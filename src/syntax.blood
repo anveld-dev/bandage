@@ -40,7 +40,8 @@ pub fn Chain.line(c: Chain) -> u32 { c.bits >> 2 }
 /// It is `.name`, which follows a value or stands for a variant and so cannot be looked up by path.
 pub fn Chain.leading(c: Chain) -> bool { c.bits & 2 != 0 }
 
-/// The item also writes the first word alone or as a label, so it may be a local or a parameter.
+/// The first word may be a local or a parameter: somewhere the item writes it as a label, or alone and not to call it.
+/// What binds a name does one of the two.
 pub fn Chain.bound(c: Chain) -> bool { c.bits & 1 != 0 }
 
 /// Token positions are indices into the file's `Lexed.tokens`; every range excludes its end. The lines
@@ -231,8 +232,8 @@ priv const NONE: u32 = 0xFFFF_FFFF
 pub struct Said {
     /// Whether chains and what else an item refers to are wanted at all.
     priv wanted: bool
-    /// By symbol: twice the number of the last item that wrote it alone or as a label, and 1 more if
-    /// that gave a chain.
+    /// By symbol: four times the number of the last item that wrote it alone or as a label, with `CHAINED` if that
+    /// gave a chain and `BOUND` if it may have bound the name.
     priv alone: Vec<u32>
     priv item: u32
     /// Where the item's chains start.
@@ -244,6 +245,8 @@ pub struct Said {
 pub fn Said.new(wanted: bool) -> Said { Said { wanted, alone: [], item: 0, from: 0, longer: Vec.filled(LONGER, NONE) } }
 
 priv const LONGER: u64 = 1024
+priv const CHAINED: u32 = 1
+priv const BOUND: u32 = 2
 
 pub fn parse(lexed: bandage.lex.Lexed, names: bandage.lex.Names, mut said: Said) -> Parsed
     requires is_in_order(lexed.holes) {
@@ -640,7 +643,7 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
         h += 1
     }
     for k in item.chains_from.to_u64()..out.chains.len() {
-        if said.alone[out.chain_syms[out.chains[k].from.to_u64()].to_u64()] >= said.item * 2 { out.chains[k].bits |= 1 }
+        if said.noted(out.chain_syms[out.chains[k].from.to_u64()]) & BOUND != 0 { out.chains[k].bits |= 1 }
     }
 }
 
@@ -689,7 +692,7 @@ priv fn chain_at(tokens: [bandage.lex.Token], i: u64, mut out: Parsed, mut said:
         if !(punct_at(tokens, i + 1, bandage.lex.DOT) && i + 2 < tokens.len() && tokens[i + 2].kind() is .Word) {
             // Before a colon it is a label: a field, a parameter, an argument name.
             if punct_at(tokens, i + 1, bandage.lex.COLON) { said.label(t.sym); return i + 2 }
-            if !said.again_alone(t.sym) {
+            if !said.again_alone(t.sym, punct_at(tokens, i + 1, bandage.lex.LPAREN)) {
                 out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: t.line() << 2 })
                 out.chain_syms.push(t.sym)
             }
@@ -708,16 +711,23 @@ priv fn chain_at(tokens: [bandage.lex.Token], i: u64, mut out: Parsed, mut said:
     j
 }
 
+/// What the current item has noted of a word: `CHAINED`, `BOUND`, both or neither.
 @inline(always)
-priv fn Said.label(mut s: Said, sym: u32) { s.alone[sym.to_u64()] = std.num.max(s.alone[sym.to_u64()], s.item * 2) }
+priv fn Said.noted(s: Said, sym: u32) -> u32 {
+    let at = s.alone[sym.to_u64()]
+    if at >> 2 == s.item { at & 3 } else { 0 }
+}
 
-/// Notes a word that is a chain by itself, and answers whether the item already has it.
 @inline(always)
-priv fn Said.again_alone(mut s: Said, sym: u32) -> bool {
-    let chained = s.item * 2 + 1
-    let again = s.alone[sym.to_u64()] == chained
-    s.alone[sym.to_u64()] = chained
-    again
+priv fn Said.label(mut s: Said, sym: u32) { s.alone[sym.to_u64()] = (s.item << 2) | s.noted(sym) | BOUND }
+
+/// Notes a word that is a chain by itself, and answers whether the item already has it. A name is never bound where
+/// it is called.
+@inline(always)
+priv fn Said.again_alone(mut s: Said, sym: u32, called: bool) -> bool {
+    let before = s.noted(sym)
+    s.alone[sym.to_u64()] = (s.item << 2) | before | CHAINED | (if called { 0 } else { BOUND })
+    before & CHAINED != 0
 }
 
 /// Notes the last chain, a longer or leading one, and answers whether the item already had it.

@@ -164,6 +164,40 @@ test "a boundary may name a package whose namespaces are called otherwise" {
     }
 }
 
+/// Two packages that share a namespace, of which `b` lists `a`.
+fn split(a: str, b: str) -> Vec<(str, str)> {
+    [
+        ("workspace.blood", "Workspace { members: [\"a\", \"b\"] }")
+        ("a/package.blood", "Package { name: \"a\" }")
+        ("a/a.blood", "namespace shared\npub fn half(x: i64) -> i64 { x / 2 }\n$a")
+        ("b/package.blood", "Package { name: \"b\", deps: [Dep { name: \"a\" }] }")
+        ("b/b.blood", "namespace shared\n$b")
+    ]
+}
+
+test "a local is no use of another package's function of that name" {
+    let b = "pub fn local(x: i64) -> i64 { half(x) }"
+    for (label, body) in [
+        ("let", "let local = x / 2\nlocal")
+        ("called", "let local = { y => y + 1 }\nlocal(x)")
+        ("tuple", "let (local, _) = (x, x)\nlocal")
+        ("loop", "for local in 0..x { let _ = local }\nx")
+        ("closure", "[x].map({ local => local + 1 })[0]")
+        ("pattern", "match std.i64.checked_add(x, 1) { .Some(local) => local, .None => x }")
+        ("field", "let local = Pair { x: x }\nlocal.x")
+        ("hole", "let local = x\nlet _ = \"$${local}\"\nx")
+    ] {
+        want(label, found(split("struct Pair { x: i64 }\npub fn go(x: i64) -> i64 {\n$body\n}", b), [.Architecture]), "")
+    }
+    want("parameter", found(split("pub fn go(local: i64) -> i64 { local }", b), [.Architecture]), "")
+    assert !found(split("pub fn go(x: i64) -> i64 { let local = x; local }", b), [.Dead]).contains("unlisted-dependency")
+}
+
+test "a call by a bare name into another package of the namespace is a use" {
+    want("cycle", found(split("pub fn go(x: i64) -> i64 { other(x) }", "pub fn other(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
+    want("type", found(split("pub fn go(x: Other) { let _ = x }", "pub struct Other { x: i64 }\npub fn go_on(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
+}
+
 test "layers and boundaries are kept, and internal namespaces stay private" {
     let files = app("app.view.draw()", "")
     files.push(("view.blood", "namespace app.view\npub fn draw() { app.store.load() }"))

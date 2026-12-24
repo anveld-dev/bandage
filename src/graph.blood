@@ -388,7 +388,8 @@ priv fn link_chain(p: bandage.project.Project, g: Graph, mut r: Resolver, node: 
     let n = g.nodes[node.to_u64()]
     r.resolve(g, words, n.space, n.pkg)
     let used: u64 = if r.hits.len() == 0 { 0 } else { r.hits[0].used.to_u64() }
-    let sure = used == 1 || !chain.bound()
+    // A type is no local, even where it is also written alone.
+    let sure = !chain.bound() || (used == 1 && p.names.is_upper(words[0]))
     let rest = used
     for h in r.hits {
         if h.def != node { record_use(g, n.pkg, mut out, h.def, chain.line(), sure) }
