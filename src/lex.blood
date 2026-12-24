@@ -303,13 +303,20 @@ pub fn lex_shallow(src: str, mut names: Names) -> Lexed {
     out
 }
 
+/// Where code may start: after a byte order mark and a `#!` line.
+pub fn code_start(src: str) -> u64 {
+    let bytes: [u8] = src
+    let at: u64 = if src.starts_with("\u{feff}") { 3 } else { 0 }
+    if at + 1 < bytes.len() && bytes[at] == '#' && bytes[at + 1] == '!' { std.bytes.find_byte2(bytes, at + 2, bytes.len(), '\n', '\r') } else { at }
+}
+
 priv fn lex_inner(src: str, mut names: Names, keep: Keep, shallow: bool) -> Lexed {
     let bytes: [u8] = src
     let cap = if shallow { 64 } else { bytes.len() / 4 + 8 }
     let side = Side { comments: [], holes: [], hole_tokens: [], spelled: [], turns: [Turn { at: 0, bits: 3 }], partner: Vec.with_capacity(cap), open: [], bracket_fault: .None, keep, shallow }
     let tokens: Vec<Token> = Vec.with_capacity(cap)
     if keep is .All { side.turns.reserve(bytes.len() / 32) }
-    let start: u64 = if bytes.len() >= 2 && bytes[0] == '#' && bytes[1] == '!' { std.bytes.find_byte2(bytes, 2, bytes.len(), '\n', '\r') } else { 0 }
+    let start = code_start(src)
     let fault: Option<Fault> = .None
     let lines: u32 = 1
     try { lines = run(src, start, 1, .EndOfFile, .None, mut tokens, mut side, mut names)?.1 } catch {
@@ -350,6 +357,13 @@ priv const ALL: u64 = 0xFFFF_FFFF_FFFF_FFFF
 priv fn Cursor.new(bytes: [u8], at: u64) -> Cursor {
     let c = Cursor.block(bytes, at & (ALL - 63))
     c.skip(at)
+    c
+}
+
+/// At the start of code. A word right after a byte order mark would else be taken for the rest of one.
+priv fn Cursor.first(bytes: [u8], at: u64) -> Cursor {
+    let c = Cursor.new(bytes, at)
+    if is_word_byte(byte_or_zero(bytes, at)) { c.starts |= 1 << (at - c.base) }
     c
 }
 
@@ -494,7 +508,7 @@ priv fn run(src: str, at: u64, first: u32, stop: Stop, owner: Option<u32>, mut o
     let top = owner is .None
     let shallow = top && side.shallow
     let turned = top && side.keep is .All
-    let cursor = Cursor.new(bytes, at)
+    let cursor = Cursor.first(bytes, at)
     loop {
         let (i, lines) = cursor.next(bytes)
         if lines != 0 { newline = true; line += lines; side.turn(turned, out.len(), line, true) }

@@ -45,6 +45,17 @@ const APP_WITH_LIB: str = "Package { name: \"app\", entry: \"app.main\", deps: [
 
 fn want(label: str, got: str, expected: str) needs { std.test.Asserts } { std.test.assert_eq_str(label, got, expected) }
 
+/// One directory of an app with a `workspace.blood` in it that says `text`.
+fn with_space(text: str) -> Vec<(str, str)> {
+    [("package.blood", APP), ("main.blood", "namespace app\npub fn main() { app.space.open() }"), ("say.blood", "namespace app\nfn say() {}"),
+        ("in/dead.blood", "namespace app\nfn dead() {}"), ("in/workspace.blood", text.clone())]
+}
+
+test "a workspace.blood below the root is a module, or keeps its directory to itself" {
+    want("module", found(with_space("namespace app.space\npub fn open() { app.say() }"), [.Dead]), "unused-function:in/dead.blood:app.dead")
+    want("manifest", found(with_space("Workspace { members: [] }"), [.Dead]), "unused-function:say.blood:app.say")
+}
+
 test "a public bench is a root" {
     want("bench", found(app("", "pub fn bench_a() {}\npriv fn bench_b() {}"), [.Dead]), "unused-function:main.blood:app.bench_b")
 }

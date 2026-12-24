@@ -51,7 +51,8 @@ pub fn read_members(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Optio
 }
 
 priv fn read_root(lexed: bandage.lex.Lexed, names: bandage.lex.Names, tag: str) -> Option<Vec<Field>> {
-    if lexed.fault is .Some(_) || lexed.tokens.len() < 2 || names.text_of(lexed.tokens[0].sym) != tag { return .None }
+    let at: u64 = if is_punct(lexed.tokens.view_of(), 0, bandage.lex.DOT) { 1 } else { 0 }
+    if lexed.fault is .Some(_) || lexed.tokens.len() < 2 || names.text_of(lexed.tokens[at].sym) != tag { return .None }
     let (value, _) = read_value(lexed, names, 0, 0)
     match move value {
         .Record { fields } => .Some(fields)

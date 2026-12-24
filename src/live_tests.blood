@@ -47,7 +47,7 @@ priv fn move_dir(mut files: Vec<(str, str)>, from: str, to: str) {
 /// Changes the files as a person or git would, and notes what a watcher says of it: the file, a directory above it,
 /// or that it lost track.
 priv fn edit(mut t: std.Tape, mut files: Vec<(str, str)>, mut named: Set<str>) {
-    let path = bandage.world.PATHS[t.pick(10)]
+    let path = bandage.world.PATHS[t.pick(bandage.world.PATHS.len())]
     match t.pick(8) {
         0 => { named.insert(path.clone()); drop_under(mut files, path) }
         1 => { named.insert("lib"); drop_under(mut files, "lib") }

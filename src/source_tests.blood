@@ -20,6 +20,11 @@ pub layer Held(move files: Vec<(str, str)>): Files {
     }
 }
 
+test "a workspace.blood is a manifest or a module by how it begins" {
+    for text in ["Workspace {}", "\u{feff}#!x\n// Workspace\n\n .Workspace // {\n {", "Workspace {{{"] { assert is_workspace(text) }
+    for text in ["", ".", "//", "// Workspace {}", "namespace app.workspace", "Workspaces {}", "Workspace", "struct Workspace {}"] { assert !is_workspace(text) }
+}
+
 test "a path with a dotted part is one load would skip" {
     assert is_skipped(".git/x.blood") && is_skipped("a/.cache/x.blood") && !is_skipped("a.b/x.blood")
 }

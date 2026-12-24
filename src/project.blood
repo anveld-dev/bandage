@@ -43,6 +43,8 @@ pub struct Project {
     pub groups: Vec<bandage.rules.Group>
     pub names: bandage.lex.Names
     pub packages: Vec<Pkg>
+    /// The directories below the root that hold a workspace of their own, which no package here reaches into.
+    priv nested: Vec<str>
     pub files: Vec<File>
     /// For each task that read files, the symbols in `names` of the names it numbered by itself.
     pub ids: Vec<Vec<u32>>
@@ -54,7 +56,7 @@ pub struct Project {
 
 pub struct Bad { pub message: str }
 
-pub fn Project.empty() -> Project { Project { config: bandage.config.Config.new(), groups: [], names: bandage.lex.Names.new(), packages: [], files: [], ids: [], entries: [], incomplete: false } }
+pub fn Project.empty() -> Project { Project { config: bandage.config.Config.new(), groups: [], names: bandage.lex.Names.new(), packages: [], nested: [], files: [], ids: [], entries: [], incomplete: false } }
 
 pub fn Project.package(p: Project, name: str) -> Option<u32> {
     for i in 0..p.packages.len() {
@@ -123,7 +125,7 @@ pub fn finish_pair(
         match move oi {
             .None => (Option<Project>.None, [], false)
             .Some(old_p) => {
-                let r = same_layout(now_src, raw.project.packages, old_src, old_p.packages)
+                let r = raw.project.nested == old_p.nested && same_layout(now_src, raw.project.packages, old_src, old_p.packages)
                 let old_paths = if r { [path.clone() for path in old_src.paths if touched.contains(path)] } else { old_src.paths.clone() }
                 let res = read_path_list(old_p.context(old_src), old_paths)
                 (.Some(old_p), res, r)
@@ -228,6 +230,7 @@ priv fn merge_and_renumber(mut batches: Vec<Batch>, mut parts: Vec<bandage.names
 priv fn init_project(source: bandage.source.Source, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Project needs { bandage.source.Files } fails { Bad } {
     assert source.is_sorted()
     let p = Project.empty()
+    p.nested = [dir_of(path) for path in source.paths if path.ends_with("/workspace.blood") && bandage.source.is_workspace(bandage.source.Files.read(path).text)]
     p.config = config.clone()
     p.groups = groups.clone()
     let members = read_members(source, mut p)?
@@ -323,9 +326,9 @@ priv fn reverse_files(move xs: Vec<File>) -> Vec<File> {
 }
 
 @derive(Copy)
-priv struct Context { source: view bandage.source.Source, packages: view Vec<Pkg>, config: view bandage.config.Config, groups: view Vec<bandage.rules.Group> }
+priv struct Context { source: view bandage.source.Source, packages: view Vec<Pkg>, nested: view Vec<str>, config: view bandage.config.Config, groups: view Vec<bandage.rules.Group> }
 
-priv fn Project.context(p: Project, source: bandage.source.Source) -> Context from { p, source } { Context { source, packages: p.packages, config: p.config, groups: p.groups } }
+priv fn Project.context(p: Project, source: bandage.source.Source) -> Context from { p, source } { Context { source, packages: p.packages, nested: p.nested, config: p.config, groups: p.groups } }
 
 /// Neighbouring files read by one task, which numbers the names it meets by itself.
 priv struct Batch { files: Vec<File>, incomplete: bool }
@@ -380,7 +383,7 @@ priv fn read_batch(c: Context, paths: [str]) -> (Batch, bandage.names.Part) need
     let said = bandage.syntax.Said.new(needs_graph(c.groups))
     let b = Batch { files: [], incomplete: false }
     for path in paths {
-        if is_any_manifest(path) { continue }
+        if is_any_manifest(path) && !is_module(c, path) { continue }
         let .Some(pkg) = owner_of(c, path) else { continue }
         let .Some(in_tests) = claim(c.packages[pkg.to_u64()], path) else { continue }
         let source = bandage.source.Files.read(path)
@@ -534,7 +537,10 @@ pub fn is_manifest(path: str, name: str) -> bool {
     path.ends_with(name) && (path.len() == name.len() || path.byte(path.len() - name.len() - 1) == '/')
 }
 
+/// Whether a manifest may have this name. Below the root, a `workspace.blood` can be a module too.
 pub fn is_any_manifest(path: str) -> bool { is_manifest(path, "package.blood") || is_manifest(path, "workspace.blood") }
+
+priv fn is_module(c: Context, path: str) -> bool { path.ends_with("/workspace.blood") && !c.nested.contains(dir_of(path)) }
 
 /// Everything before the last `/`, or nothing.
 priv fn dir_of(path: str) -> str {
@@ -562,7 +568,7 @@ priv fn is_member(members: Vec<str>, dir: str) -> bool {
 }
 
 /// The member whose directory is the nearest above `path` to hold a manifest. A nested package that
-/// is no member keeps its files to itself.
+/// is no member keeps its files to itself, and so does a nested workspace.
 priv fn owner_of(c: Context, path: str) -> Option<u32> {
     let best: Option<u32> = .None
     let best_len: u64 = 0
@@ -575,7 +581,7 @@ priv fn owner_of(c: Context, path: str) -> Option<u32> {
     }
     let dir = dir_of(path)
     while dir.len() > best_len {
-        if has_file(c.source, std.path.join(dir, "package.blood")) { return .None }
+        if has_file(c.source, std.path.join(dir, "package.blood")) || c.nested.contains(dir) { return .None }
         dir = dir_of(dir)
     }
     best

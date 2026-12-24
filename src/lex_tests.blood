@@ -27,6 +27,10 @@ test "every named symbol has the spelling its constant claims" {
     assert names.text_of(INTERIOR_MUT) == "interior_mut" && names.text_of(FINISH) == "finish"
 }
 
+test "a byte order mark and a `#!` line come before the code" {
+    assert words("\u{feff}a b") == "a b" && words("\u{feff}#!/bin/blood x\na") == "a" && words("#!x\na") == "a" && words("\u{feff}") == ""
+}
+
 test "words, numbers and punctuation" {
     assert words("a.b(0..n) ?? 1.5e-3 + 0xFFu8") == "a . b ( 0 .. n ) ?? 1.5e-3 + 0xFFu8"
     assert words("pair.0.1 r#fn x>>=y") == "pair . 0 . 1 fn x >> = y"

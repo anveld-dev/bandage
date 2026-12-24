@@ -11,8 +11,8 @@ pub struct Reach {
     pub why: Vec<u32>
     /// Used by something, the tests of its own package aside.
     pub referenced: Vec<bool>
-    /// Per package: a library, whose items that are not `priv` are its API. Blood 0.0.20 still treats
-    /// an unmarked item as public.
+    /// Per package: a library, whose items that are not `priv` are its API. Blood still treats an
+    /// unmarked item as public.
     pub library: Vec<bool>
     /// Per package: another package uses it.
     pub used: Vec<bool>

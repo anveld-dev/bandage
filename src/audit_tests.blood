@@ -227,6 +227,14 @@ test "single-read pair matches two builds when manifests change metadata, layout
         ("sub/x.blood", "namespace sub\nfn dead_sub() {}")
     ]
     assert_pair_matches_two_builds(nested, Change { added: ["sub/package.blood"], before: [] }, bandage.config.Config.new())?
+    // A module that became a nested workspace, which takes the files beside it along.
+    let space: Vec<(str, str)> = [
+        ("package.blood", MANIFEST),
+        ("main.blood", "namespace app\npub fn main() {}"),
+        ("sub/workspace.blood", "Workspace { members: [] }"),
+        ("sub/x.blood", "namespace app\nfn dead_sub() {}")
+    ]
+    assert_pair_matches_two_builds(space, Change { added: [], before: [("sub/workspace.blood", "namespace app.sub\nfn gone() {}")] }, bandage.config.Config.new())?
 }
 
 test "single-read pair respects config changes consistently on both sides" {

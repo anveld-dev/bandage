@@ -8,7 +8,7 @@ pub fn hold(proof: verify.Proof<()>) needs { std.test.Asserts } {
 }
 
 /// The files a random project may have. A directory in two packages' reach, tests, and names on both sides of others.
-pub const PATHS: [str; 10] = ["a.blood", "b.blood", "lib/c.blood", "lib/c_tests.blood", "lib/in/d.blood", "lib/package.blood", "main.blood", "package.blood", "workspace.blood", "z.blood"]
+pub const PATHS: [str; 11] = ["a.blood", "b.blood", "lib/c.blood", "lib/c_tests.blood", "lib/in/d.blood", "lib/in/workspace.blood", "lib/package.blood", "main.blood", "package.blood", "workspace.blood", "z.blood"]
 
 /// The files of a random project, sorted. Now and then it is none.
 pub fn draw_files(mut t: std.Tape) -> Vec<(str, str)> {
@@ -24,6 +24,7 @@ pub fn draw_text(mut t: std.Tape, path: str) -> str {
             "Package { name: \"$name\", src: \"in\" }", "Package { batches: [Batch { name: \"t\", marks: [.Test], include: [\"*.blood\", \"lib/*.blood\"] }] }", "Package {"][t.pick(6)].clone()
     }
     if path == "workspace.blood" { return ["Workspace { members: [\".\", \"lib\"] }", "Workspace { members: [\"lib\"] }", "fn no() {}"][t.pick(3)].clone() }
+    if path == "lib/in/workspace.blood" && t.bool() { return "Workspace { members: [\"x\"] }" }
     let out = "namespace app${["", ".x", ".y"][t.pick(3)]}\n"
     for _ in 0..1 + t.pick(5) { out.push(draw_item(mut t)) }
     if t.pick(10) == 0 { out[0..out.floor_char_boundary(t.pick(out.len()))].clone() } else { out }

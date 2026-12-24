@@ -22,7 +22,7 @@ fn draw_text(mut t: std.Tape) -> str {
         "$part${BLANKS[t.pick(BLANKS.len())]}"
     }
     let text = std.text.join(parts, "")
-    match t.pick(4) { 0 => "fn f() { $text }", 1 => "f(\"$${$text}\")", _ => text }
+    match t.pick(5) { 0 => "fn f() { $text }", 1 => "f(\"$${$text}\")", 2 => "\u{feff}$text", _ => text }
 }
 
 test "the lexer says what the plain one does" {

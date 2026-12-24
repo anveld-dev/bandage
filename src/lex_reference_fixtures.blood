@@ -165,8 +165,8 @@ priv fn expected(src: str) -> Vec<str> {
     let b: [u8] = src
     let s = Slow { lines: lines_of(b), hole_tokens: [], holes: [], comments: [] }
     let tokens: Vec<Token> = []
-    let from: u64 = 0
-    if starts(b, 0, "#!") { while from < b.len() && !(b[from] is '\n' | '\r') { from += 1 } }
+    let from: u64 = if starts(b, 0, "\u{feff}") { 3 } else { 0 }
+    if starts(b, from, "#!") { while from < b.len() && !(b[from] is '\n' | '\r') { from += 1 } }
     let fault = try { let _ = read(b, from, .None, mut tokens, mut s)?; "" } catch { Bad { at, message } => "${s.lines[at]} $message" }
     let (partner, unpaired) = pair(tokens)
     let is_bad = fault != "" || unpaired != ""

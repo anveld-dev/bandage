@@ -19,7 +19,8 @@ test "members, and what is not a manifest" {
     let lexed = bandage.lex.lex(src, mut names)
     let .Some(m) = bandage.manifest.read_members(lexed, names) else { assert false; return }
     assert m.len() == 2 && m[1] == "pkg/**"
-    assert read("fn main() {}") is .None && read("Package {") is .None
+    assert read("fn main() {}") is .None && read("Package {") is .None && read(".") is .None
+    assert read(".Package { name: \"a\" }") is .Some(p) && p.name == "a"
 }
 
 test "one value ends where the next field begins" {
