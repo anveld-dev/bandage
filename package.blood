@@ -10,5 +10,5 @@ Package {
     ffi: Ffi { symbols: [] }
     grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
     test_deps: [Dep { name: "verify", source: .Blood }]
-    toolchain: "0.0.21"
+    toolchain: "0.0.22"
 }

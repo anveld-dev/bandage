@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Built with Blood 0.0.22.
+
 ## 0.1.0 (2026-12-24)
 
 The first release. bandage finds dead code, unused dependencies, import cycles, repeated code and
