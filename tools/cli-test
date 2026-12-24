@@ -3,7 +3,7 @@
 
 usage: tools/cli-test
 """
-import concurrent.futures, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading
+import concurrent.futures, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time
 
 BANDAGE = str(pathlib.Path(__file__).resolve().parent.parent / "bandage")
 APP = 'Package { name: "app", entry: "app.main" }\n'
@@ -162,6 +162,8 @@ def watch():
     with project({}) as d:
         root = d + "/app"
         write(root, {"package.blood": APP, "main.blood": MAIN})
+        # macOS may report files saved just before the watch began as changed.
+        if sys.platform == "darwin": time.sleep(2)
         p = subprocess.Popen([BANDAGE, "watch", "app"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         # A line that never comes would be waited for.
         limit = threading.Timer(20, p.kill)
