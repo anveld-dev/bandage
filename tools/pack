@@ -1,29 +1,12 @@
 #!/usr/bin/env bash
-# Pack the built ./bandage for a release: dist/bandage-VERSION-TARGET.tar.gz
+# Pack the built ./bandage for a release: dist/bandage-TARGET.tar.gz
 #
 # usage: tools/pack TARGET        such as linux-x86_64
 #
-# Fails when the binary, package.blood and, on a tag build, the tag do not name the same version.
+# The name has no version, so that a link to the latest one stays the same.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=${1:?usage: tools/pack TARGET}
-
-version=$(./bandage --version)
-version=${version#bandage }
-manifest=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
-if [ "$manifest" != "$version" ]; then
-  echo "package.blood says $manifest, src/report.blood says $version" >&2
-  exit 1
-fi
-if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-  echo "the tag is $GITHUB_REF_NAME, the code is v$version" >&2
-  exit 1
-fi
-
-name=bandage-$version-$target
-rm -rf "dist/$name"
-mkdir -p "dist/$name"
-cp bandage LICENSE README.md "dist/$name/"
-tar -C dist -czf "dist/$name.tar.gz" "$name"
-rm -r "dist/$name"
-echo "dist/$name.tar.gz"
+mkdir -p dist
+tar -czf "dist/bandage-$target.tar.gz" bandage LICENSE README.md
+echo "dist/bandage-$target.tar.gz"

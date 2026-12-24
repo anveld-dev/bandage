@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Move bandage to another version of Blood, and show what that changes. Commits nothing.
+
+usage: tools/update-blood [VERSION]     the newest release if not given
+
+Runs all that CI does, then holds the new build against the old one and against the compiler, on
+Blood's own source. That last part takes some minutes. Some changes no test here can know of, such
+as syntax or manifests that only the new compiler takes, so read the release notes as well.
+"""
+import concurrent.futures, pathlib, re, shutil, subprocess, sys, tempfile
+
+HOME = pathlib.Path(__file__).resolve().parent.parent
+REPO = "https://github.com/anomalyco/blood"
+PIN = r'(?m)^    toolchain: "(.*)"$'
+
+def run(*command, cwd=HOME):
+    print("$", *command, flush=True)
+    subprocess.run(command, cwd=cwd, check=True)
+
+def quietly(*command, cwd=HOME):
+    """Whether it worked, and all it said."""
+    r = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    return r.returncode == 0, r.stdout
+
+def newest():
+    tags = subprocess.run(["git", "ls-remote", "--tags", "--refs", REPO, "v*"], check=True, capture_output=True, text=True).stdout
+    return ".".join(map(str, max(tuple(map(int, v)) for v in re.findall(r"refs/tags/v(\d+)\.(\d+)\.(\d+)$", tags, re.M))))
+
+def main():
+    if len(sys.argv) > 2 or sys.argv[1:2] in (["-h"], ["--help"]): sys.exit(__doc__)
+    was, now = re.search(PIN, (HOME / "package.blood").read_text())[1], sys.argv[1] if len(sys.argv) == 2 else newest()
+    if was == now: sys.exit(f"bandage is on Blood {now} already")
+    print(f"Blood {was} -> {now}: {REPO}/releases/tag/v{now}")
+    with tempfile.TemporaryDirectory(prefix="bandage-update-") as d:
+        old, blood, dead = pathlib.Path(d, "bandage"), pathlib.Path(d, "blood"), pathlib.Path(d, "dead.txt")
+        run("blood", "build", "--release")
+        shutil.copy(HOME / "bandage", old)
+        run("blood", "toolchain", "install", now)
+        run("blood", "toolchain", "use", now)
+        run("blood", "pkg", "update")
+        run("blood", "pkg", "fetch")
+        readme = HOME / "README.md"
+        readme.write_text(readme.read_text().replace(f"Blood {was}", f"Blood {now}").replace(f"Blood-{was}-", f"Blood-{now}-"))
+        for command in (["check"], ["lint"], ["test"], ["build", "--release"]): run("blood", *command)
+        run("tools/cli-test")
+        run("./bandage", "--fail-on", "warn")
+        run("git", "clone", "-q", "--depth", "1", "--branch", f"v{now}", REPO, str(blood))
+        print("Comparing on Blood's own source. The compiler takes some minutes.", flush=True)
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            truth = pool.submit(quietly, "blood", "lint", "--dead", cwd=blood)
+            others = [pool.submit(quietly, *c) for c in (["tools/compare", old, "./bandage", blood], ["tools/compare", old, "./bandage", blood, "--random", "100"], ["tools/lexer", blood])]
+            results = [f.result() for f in others]
+            dead.write_text(truth.result()[1])
+        ok, said = quietly("./bandage", blood, "--fail-on", "never")
+        results += [quietly("tools/oracle", blood, "--dead", dead), (ok, "\n".join(said.splitlines()[-3:]))]
+        for _, said in results: print(said.strip()[-3000:], end="\n\n")
+    if not all(ok for ok, _ in results): sys.exit("Something differs. Find out why before you commit.")
+    print(f"Nothing differs. The numbers for the README are above; read {REPO}/releases/tag/v{now} too.")
+
+main()

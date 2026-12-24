@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Give bandage a new version. Pushing that to main releases it, once every platform passes.
+
+usage: tools/release VERSION     such as 0.2.0; names what is unreleased in CHANGELOG.md after it
+       tools/release --notes     what CHANGELOG.md says of the version in package.blood
+"""
+import datetime, pathlib, re, subprocess, sys
+
+HOME = pathlib.Path(__file__).resolve().parent.parent
+MANIFEST, REPORT, CHANGES = HOME / "package.blood", HOME / "src/report.blood", HOME / "CHANGELOG.md"
+IN_MANIFEST, IN_REPORT = r'(?m)^(    version: ")(.*)(")$', r'(?m)^(pub const VERSION: str = ")(.*)(")$'
+UNRELEASED = "## Unreleased\n"
+
+def current(): return re.search(IN_MANIFEST, MANIFEST.read_text())[2]
+
+def section(title):
+    """What stands under the heading that begins with `title`."""
+    found = re.search(rf"(?ms)^## {re.escape(title)}(?: .*?)?\n(.*?)(?=^## |\Z)", CHANGES.read_text())
+    return found[1].strip() if found else ""
+
+def parts(version): return tuple(map(int, version.split(".")))
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"): sys.exit(__doc__)
+    if sys.argv[1] == "--notes":
+        notes = section(current())
+        if not notes: sys.exit(f"CHANGELOG.md says nothing of {current()}")
+        return print(notes)
+    version = sys.argv[1]
+    if not re.fullmatch(r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}", version): sys.exit(f"{version}: not a version such as 0.2.0")
+    if parts(version) < parts(current()): sys.exit(f"{version} is older than {current()}")
+    if subprocess.run(["git", "ls-remote", "--exit-code", "--tags", "origin", f"v{version}"], cwd=HOME, capture_output=True).returncode == 0: sys.exit(f"{version} is released already")
+    if not section("Unreleased"): sys.exit("CHANGELOG.md has nothing under `## Unreleased`")
+    for path, line in ((MANIFEST, IN_MANIFEST), (REPORT, IN_REPORT)):
+        text, n = re.subn(line, rf"\g<1>{version}\g<3>", path.read_text())
+        if n != 1: sys.exit(f"{path.name}: no version to change")
+        path.write_text(text)
+    CHANGES.write_text(CHANGES.read_text().replace(UNRELEASED, f"{UNRELEASED}\n## {version} ({datetime.date.today()})\n", 1))
+    print(f"This is {version} now. Look at `git diff`, then commit and push to main to release it.")
+
+main()

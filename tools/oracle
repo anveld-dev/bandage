@@ -54,6 +54,8 @@ def main():
         wrong += len(bad)
         for f in bad: print(f"  {f['path']}:{f['line']} {f['name']}")
     print(f"the compiler lists {len(truth['dead'])} dead and {len(truth['tests'])} test-only")
+    dead, other = ({f["name"] for r in rules for f in names[r]} & truth["dead"] for rules in (DEAD, ["test-only-definition", "unused-export"]))
+    print(f"of those dead, bandage marks {len(dead)}, flags {len(other - dead)} as exports or test-only, and misses {len(truth['dead'] - dead - other)}")
     return 1 if wrong else 0
 
 sys.exit(main())

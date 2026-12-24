@@ -3,7 +3,7 @@
 
 usage: tools/cli-test
 """
-import concurrent.futures, json, os, pathlib, shutil, subprocess, sys, tempfile, threading
+import concurrent.futures, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading
 
 BANDAGE = str(pathlib.Path(__file__).resolve().parent.parent / "bandage")
 APP = 'Package { name: "app", entry: "app.main" }\n'
@@ -57,6 +57,10 @@ def exit_codes():
         check("json error", (r.returncode, json.loads(r.stdout)["error"]), (2, "bandage.toml: unknown rule `unused-functoin`"))
     with tempfile.TemporaryDirectory(prefix="bandage-") as d: check("no project", run(d).returncode, 2)
 
+def version():
+    with open(os.path.join(os.path.dirname(BANDAGE), "package.blood")) as f: manifest = re.search(r'(?m)^    version: "(.*)"$', f.read())[1]
+    check("one version", run(".", "--version").stdout, f"bandage {manifest}\n")
+
 def places():
     # A file beside the directory and after it by name: directories are listed one level at a time.
     with project({"z.blood": "namespace app.z\n", "src/a.blood": "namespace app.a\nfn old() {}\npub fn go() {}\n", "main.blood": "namespace app\npub fn main() { app.a.go() }\nfn dead() {}\n"}) as d:
@@ -68,6 +72,10 @@ def places():
         check("one file", ids(run(d, "main.blood", "--format", "json")), ["unused-function:main.blood:app.dead"])
         pathlib.Path(d, "loop").symlink_to(d)
         check("links are not followed", len(ids(run(d, "--format", "json"))), 2)
+
+def workspace_module():
+    with project({"src/workspace.blood": "namespace app.space\nfn dead() {}\n"}) as d:
+        check("a module may be called workspace", ids(run(d + "/src", "--format", "json")), ["unused-function:src/workspace.blood:app.space.dead"])
 
 def complexity():
     steps = "".join("    " * (i + 1) + f"if x > {i} {{\n" for i in range(8)) + "".join("    " * (i + 1) + "}\n" for i in reversed(range(8)))
@@ -187,7 +195,7 @@ def attempt(test):
     except Exception as e: failures.append(f"{test.__name__}\n  stopped with {e!r}")
 
 # Most of the time goes to waiting for processes.
-tests = (exit_codes, places, complexity, typos, broken_pipe, baseline, odd_names, init, audit, watch, formats)
+tests = (exit_codes, version, places, workspace_module, complexity, typos, broken_pipe, baseline, odd_names, init, audit, watch, formats)
 with concurrent.futures.ThreadPoolExecutor(4) as pool: list(pool.map(attempt, tests))
 print("\n".join(failures) or "ok")
 sys.exit(1 if failures else 0)
