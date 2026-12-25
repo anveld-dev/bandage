@@ -17,18 +17,22 @@ pub fn run(source: bandage.source.Source, config: bandage.config.Config, name: s
     }
     let found = if exact.len() > 0 { exact } else { partial }
     if found.len() == 0 { fail NotFound { message: "nothing here is called `$name`" } }
+    let routes: Vec<(bandage.reach.State, Routes)> = []
     let out = std.text.Builder.new()
     for k in 0..found.len() {
         if k == LIMIT { out.push_str("\nand ${found.len() - LIMIT} more; give more of the name\n"); break }
         if k > 0 { out.push_str("\n") }
-        explain(p, g, r, found[k], mut out)
+        let state = r.state[found[k].to_u64()]
+        let known = for (of, _) in routes { if of == state { break true } } else { false }
+        if !(state is .Dead) && !known { routes.push((state, routes_of(p, g, r, state))) }
+        explain(p, g, r, routes, found[k], mut out)
     }
     out.finish()
 }
 
 priv const LIMIT: u64 = 10
 
-priv fn explain(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, i: u32, mut out: std.text.Builder) {
+priv fn explain(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, routes: Vec<(bandage.reach.State, Routes)>, i: u32, mut out: std.text.Builder) {
     let n = g.nodes[i.to_u64()]
     let state = r.state[i.to_u64()]
     out.push_str("${n.kind.noun()} ${g.name_of(p.names, i)}  ${place(p, n)}\n")
@@ -39,10 +43,22 @@ priv fn explain(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.r
         .Test => if p.files[n.file.to_u64()].in_tests { "test code" } else { "test-only: only tests reach it" }
     }
     out.push_str("  $verdict\n")
-    if !(state is .Dead) { path(p, g, r, i, mut out) }
-    let users = users_of(g, i)
-    if users.len() == 0 { out.push_str("  used by nothing directly\n"); return }
-    out.push_str("  used by ${users.len()}\n")
+    for (of, found) in routes { if of == state { path(p, g, found, i, mut out) } }
+    let u = users_of(p, g, i)
+    let name = p.names.text_of(g.trie.sym[n.at.to_u64()])
+    if u.sure.len() + u.likely.len() + u.others.len() == 0 { out.push_str("  used by nothing directly\n"); return }
+    if u.sure.len() > 0 { out.push_str("  used by ${u.sure.len()}\n") }
+    list(p, g, r, u.sure, mut out)
+    if u.likely.len() > 0 { out.push_str("  likely used by ${u.likely.len()}${more(u.sure.len())}, where some `$name` is named and the type is near\n") }
+    list(p, g, r, u.likely, mut out)
+    if u.others.len() > 0 { out.push_str("  perhaps used by ${u.others.len()}${more(u.sure.len() + u.likely.len())}, where some `$name` is named\n") }
+    // A list of all that name a `len` helps nobody.
+    if u.others.len() <= LIMIT { list(p, g, r, u.others, mut out) }
+}
+
+priv fn more(before: u64) -> str { if before > 0 { " more" } else { "" } }
+
+priv fn list(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, users: Vec<(u32, u32)>, mut out: std.text.Builder) {
     for k in 0..std.num.min(users.len(), LIMIT) {
         let (user, line) = users[k]
         let u = g.nodes[user.to_u64()]
@@ -52,32 +68,191 @@ priv fn explain(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.r
     if users.len() > LIMIT { out.push_str("    and ${users.len() - LIMIT} more\n") }
 }
 
-/// The chain of uses the walk took, from a root down to `i`.
-priv fn path(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, i: u32, mut out: std.text.Builder) {
-    let chain: Vec<u32> = [i]
-    let at = r.why[i.to_u64()]
-    while at != bandage.reach.ROOT && chain.len() < 64 {
-        chain.push(at)
-        at = r.why[at.to_u64()]
+/// What makes a definition live once the one before it is. `x.wrap()` says nothing of the type of `x`, so any `wrap` may
+/// be meant. It is `Likely` this one where its type is near and no other's, and else only `Named`.
+@derive(Copy, Eq)
+priv enum How { Unknown, Root, Uses, Likely, Named, Shadowed, Holds }
+
+/// For each definition the one before it on a way from a root, with as little guessing as can be.
+priv struct Routes { from: Vec<u32>, how: Vec<How>, now: Vec<u32>, later: Vec<(u32, u32, How)>, last: Vec<(u32, u32, How)> }
+
+/// The ways to all that has the state `of`.
+priv fn routes_of(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, of: bandage.reach.State) -> Routes {
+    let n = g.nodes.len()
+    let w = Routes { from: r.why.clone(), how: [if s == of { How.Unknown } else { How.Root } for s in r.state], now: [], later: [], last: [] }
+    for i in 0..n { if r.state[i] == of && r.why[i] == bandage.reach.ROOT { w.how[i] = .Root; w.now.push(i.to_u32()) } }
+    let near = Near.new(n)
+    // All that one guess more leads to waits until nothing else is left.
+    while w.now.len() > 0 {
+        let next: u64 = 0
+        while next < w.now.len() {
+            follow(p, g, mut w, mut near, w.now[next])
+            next += 1
+        }
+        w.now.clear()
+        for (from, to, how) in std.mem.take(mut w.later) { w.reached(from, to, how) }
+        if w.now.len() == 0 { for (from, to, how) in std.mem.take(mut w.last) { w.reached(from, to, how) } }
     }
-    if chain.len() == 1 { out.push_str("  it is a root itself\n"); return }
-    chain.reverse()
-    for k in 0..chain.len() {
-        let n = g.nodes[chain[k].to_u64()]
-        out.push_str("  ${if k == 0 { "root" } else { "  ->" }} ${title(p, g, chain[k])}  ${place(p, n)}\n")
+    w
+}
+
+priv fn Routes.reached(mut w: Routes, from: u32, to: u32, how: How) {
+    if !(w.how[to.to_u64()] is .Unknown) { return }
+    w.how[to.to_u64()] = how
+    w.from[to.to_u64()] = from
+    w.now.push(to)
+}
+
+priv fn follow(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Routes, mut near: Near, i: u32) {
+    let n = g.nodes[i.to_u64()]
+    if n.owner != bandage.graph.NONE { w.reached(i, n.owner, .Holds) }
+    for u in g.uses_of(n) {
+        // `T.go` is a method, even where `T` may be a local's name.
+        if u.sure || g.nodes[u.node.to_u64()].owner != bandage.graph.NONE { w.reached(i, u.node, .Uses) } else if w.how[u.node.to_u64()] is .Unknown { w.later.push((i, u.node, .Shadowed)) }
+    }
+    for m in g.mentions_of(n) {
+        let d = g.first_named[m.to_u64()]
+        while d != bandage.graph.NONE {
+            if w.how[d.to_u64()] is .Unknown {
+                if near.is_meant(g, i, d) && line_of(p, n, m) > 0 { w.reached(i, d, .Likely) } else { w.later.push((i, d, .Named)) }
+            }
+            d = g.next_named[d.to_u64()]
+        }
+    }
+    let o = g.first_owned[i.to_u64()]
+    while o != bandage.graph.NONE {
+        // Its type and its name may be all that keeps a method: the code that names it can be the language's own, or be
+        // reached in another way than the type is.
+        if g.nodes[o.to_u64()].kind is .Impl { w.reached(i, o, .Uses) } else if w.how[o.to_u64()] is .Unknown { w.last.push((i, o, .Named)) }
+        o = g.next_owned[o.to_u64()]
     }
 }
 
-priv fn users_of(g: bandage.graph.Graph, i: u32) -> Vec<(u32, u32)> {
-    let out: Vec<(u32, u32)> = []
+/// The definitions `of` may have a value of: what it uses, what its own type uses, and what those use in turn.
+priv struct Near { of: u32, turn: u32, seen: Vec<u32> }
+
+priv fn Near.new(nodes: u64) -> Near { Near { of: bandage.graph.NONE, turn: 0, seen: Vec.filled(nodes, 0) } }
+
+/// Whether `user`, which names a method called like `method`, has only that one's type near.
+priv fn Near.is_meant(mut near: Near, g: bandage.graph.Graph, user: u32, method: u32) -> bool {
+    near.look_around(g, user)
+    let m = g.nodes[method.to_u64()]
+    if !near.has(m.owner) { return false }
+    let d = g.first_named[g.trie.sym[m.at.to_u64()].to_u64()]
+    while d != bandage.graph.NONE {
+        if d != method && near.has(g.nodes[d.to_u64()].owner) { return false }
+        d = g.next_named[d.to_u64()]
+    }
+    true
+}
+
+priv fn Near.has(near: Near, i: u32) -> bool { i != bandage.graph.NONE && near.seen[i.to_u64()] == near.turn }
+
+priv fn Near.look_around(mut near: Near, g: bandage.graph.Graph, user: u32) {
+    if near.of == user { return }
+    near.of = user
+    near.turn += 1
+    near.add(g, user)
+    let owner = g.nodes[user.to_u64()].owner
+    if owner != bandage.graph.NONE { near.add(g, owner) }
+}
+
+priv fn Near.add(mut near: Near, g: bandage.graph.Graph, i: u32) {
+    near.seen[i.to_u64()] = near.turn
+    for u in g.uses_of(g.nodes[i.to_u64()]) {
+        near.seen[u.node.to_u64()] = near.turn
+        for v in g.uses_of(g.nodes[u.node.to_u64()]) { near.seen[v.node.to_u64()] = near.turn }
+    }
+}
+
+/// The chain of uses from a root down to `i`, without the middle if it is long.
+priv fn path(p: bandage.project.Project, g: bandage.graph.Graph, w: Routes, i: u32, mut out: std.text.Builder) {
+    let chain: Vec<u32> = [i]
+    let at = i
+    while !(w.how[at.to_u64()] is .Root) && w.from[at.to_u64()] != bandage.reach.ROOT && chain.len() <= g.nodes.len() {
+        at = w.from[at.to_u64()]
+        chain.push(at)
+    }
+    if chain.len() == 1 { out.push_str("  it is a root itself\n"); return }
+    chain.reverse()
+    let left_out = if chain.len() > LONGEST { chain.len() - LONGEST } else { 0 }
+    let is_likely = false
+    for k in 0..chain.len() {
+        if k > 0 && k <= left_out { if k == 1 { out.push_str("    .. $left_out more\n") }; continue }
+        let n = g.nodes[chain[k].to_u64()]
+        let how = w.how[chain[k].to_u64()]
+        let note = match how {
+            .Named => "  (perhaps: ${named(p, g, n)})"
+            .Shadowed => "  (perhaps: it may be something else of that name)"
+            .Holds => "  (the type it is a method of)"
+            _ => ""
+        }
+        if how is .Likely { is_likely = true }
+        let arrow = if k == 0 { "root" } else if how is .Likely { "  ~>" } else { "  ->" }
+        out.push_str("  $arrow ${title(p, g, chain[k])}  ${place(p, n)}$note\n")
+    }
+    if is_likely { out.push_str("  ~> is a likely step: a method of that name is called, and this one's type is near\n") }
+}
+
+priv const LONGEST: u64 = 64
+
+/// How many methods share the name of `n`.
+priv fn named(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node) -> str {
+    let sym = g.trie.sym[n.at.to_u64()]
+    let count: u32 = 0
+    let d = g.first_named[sym.to_u64()]
+    while d != bandage.graph.NONE { count += 1; d = g.next_named[d.to_u64()] }
+    if count < 2 { "some `${p.names.text_of(sym)}` is named" } else { "$count methods are called `${p.names.text_of(sym)}`" }
+}
+
+/// Who uses a definition, each with the line it does so. Who only names a method like it is `likely` to mean this one, or
+/// one of the `others`.
+priv struct Users { sure: Vec<(u32, u32)>, likely: Vec<(u32, u32)>, others: Vec<(u32, u32)> }
+
+priv fn users_of(p: bandage.project.Project, g: bandage.graph.Graph, i: u32) -> Users {
+    let out = Users { sure: [], likely: [], others: [] }
+    let near = Near.new(g.nodes.len())
+    let sym = g.trie.sym[g.nodes[i.to_u64()].at.to_u64()]
+    let by_name = is_method(g, sym, i)
     for k in 0..g.nodes.len().to_u32() {
         if k == i { continue }
         let n = g.nodes[k.to_u64()]
-        for use in g.uses_of(n) {
-            if use.node == i { out.push((k, use.line)); break }
-        }
+        let direct: Option<u32> = for use in g.uses_of(n) { if use.node == i { break .Some(use.line) } } else { .None }
+        if direct is .Some(line) { out.sure.push((k, line)); continue }
+        if !by_name || !has_word(g.mentions_of(n), sym) { continue }
+        let line = line_of(p, n, sym)
+        if line == 0 { continue }
+        if near.is_meant(g, k, i) { out.likely.push((k, line)) } else { out.others.push((k, line)) }
     }
     out
+}
+
+priv fn is_method(g: bandage.graph.Graph, sym: u32, i: u32) -> bool {
+    let d = g.first_named[sym.to_u64()]
+    while d != bandage.graph.NONE {
+        if d == i { return true }
+        d = g.next_named[d.to_u64()]
+    }
+    false
+}
+
+priv fn has_word(words: [u32], sym: u32) -> bool {
+    for w in words { if w == sym { return true } }
+    false
+}
+
+/// Where the item first names a member called `sym` of some value, or 0. In `std.sys.Poll.open` it is the type's.
+priv fn line_of(p: bandage.project.Project, n: bandage.graph.Node, sym: u32) -> u32 {
+    let file: view bandage.project.File = p.files[n.file.to_u64()]
+    let line: u32 = 0
+    file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], { chain, words =>
+        if line == 0 {
+            for i in 0..words.len() {
+                if words[i] == sym && (if i == 0 { chain.leading() } else { !p.names.is_upper(words[i - 1]) }) { line = chain.line() }
+            }
+        }
+    })
+    line
 }
 
 priv fn title(p: bandage.project.Project, g: bandage.graph.Graph, i: u32) -> str {

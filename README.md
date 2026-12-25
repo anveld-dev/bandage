@@ -80,7 +80,8 @@ By default, bandage exits with `0` for no errors, `1` for one or more errors and
 
 ### Why is this function still in use?
 
-`bandage trace` shows how an entry point reaches a definition, or tells you there's no path.
+`bandage trace` shows how an entry point reaches a definition, or tells you there's no path. It reads names, not types,
+so when a call like `x.close()` fits several methods, `~>` and "likely" mark the probable one and "perhaps" the others.
 
 ```console
 $ bandage trace shop.pricing.discount

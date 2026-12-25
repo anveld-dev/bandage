@@ -1,0 +1,96 @@
+namespace bandage.trace
+
+/// What is told of `name` in a program of these lines.
+fn told(text: str, name: str) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, NotFound } {
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\", entry: \"app.main\" }"), ("main.blood", "namespace app\n$text")]
+    let source = bandage.source.of(files)
+    provide { bandage.source.Held(move files) } { run(source, bandage.config.Config.new(), name)? }
+}
+
+const FONTS: str = "struct Tray { n: u64 }
+fn Tray.wrap(t: Tray) -> u64 { t.n }
+struct Fonts { n: u64 }
+fn Fonts.wrap(f: Fonts) -> u64 { f.n }
+struct Window { fonts: Fonts }
+fn Window.draw(w: Window) -> u64 { w.fonts.wrap() }
+"
+
+test "a method called on a value is used there, and the type nearby tells whose it is" {
+    provide { std.tasks.PoolTasks } {
+        let text = "${FONTS}pub fn main() { let w = Window { fonts: Fonts { n: 1 } }\nlet _ = w.draw() + Tray { n: 1 }.n }"
+        assert told(text, "Fonts.wrap")? == "function app.Fonts.wrap  main.blood:5
+  live: production code reaches it
+  root app.main  main.blood:8
+    ~> app.Window.draw  main.blood:7
+    ~> app.Fonts.wrap  main.blood:5
+  ~> is a likely step: a method of that name is called, and this one's type is near
+  likely used by 1, where some `wrap` is named and the type is near
+    app.Window.draw  main.blood:7
+"
+        assert told(text, "Tray.wrap")? == "function app.Tray.wrap  main.blood:3
+  live: production code reaches it
+  root app.main  main.blood:8
+    ~> app.Window.draw  main.blood:7
+    -> app.Tray.wrap  main.blood:3  (perhaps: 2 methods are called `wrap`)
+  ~> is a likely step: a method of that name is called, and this one's type is near
+  perhaps used by 1, where some `wrap` is named
+    app.Window.draw  main.blood:7
+"
+    }
+}
+
+test "a way without a guess is told before a shorter one with one" {
+    provide { std.tasks.PoolTasks } {
+        let text = "struct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }
+fn one() -> u64 { two() }\nfn two() -> u64 { A.go(A { n: 1 }) }
+pub fn main() { let _ = one() + outside().go() + B.go(B { n: 2 }) }"
+        let out = told(text, "A.go")?
+        assert out.contains("-> app.two  main.blood:7\n    -> app.A.go  main.blood:3\n") && !out.contains("methods are called")
+        assert out.contains("used by 1\n    app.two  main.blood:7\n  perhaps used by 1 more, where some `go` is named\n    app.main  main.blood:8\n")
+    }
+}
+
+test "a name after an outside type is no method of a type here" {
+    provide { std.tasks.PoolTasks } {
+        let text = "struct Bus { n: u64 }\nfn Bus.open(b: Bus) -> u64 { b.n }\nfn Bus.wait(b: Bus) -> u64 { let _ = std.sys.Poll.open()\nb.n }\npub fn main() { let _ = Bus { n: 1 }.wait() }"
+        let out = told(text, "Bus.open")?
+        assert out.contains("(perhaps: some `open` is named)") && out.contains("used by nothing directly")
+    }
+}
+
+test "a type its method keeps alive, dead code and a root" {
+    provide { std.tasks.PoolTasks } {
+        let text = "struct T {}\nfn T.new() -> u64 { 1 }\nfn dead() { deader() }\nfn deader() {}\npub fn main() { let _ = T.new() }"
+        assert told(text, "app.T")?.contains("-> app.T  main.blood:2  (the type it is a method of)")
+        assert told(text, "deader")? == "function app.deader  main.blood:5\n  dead: no root reaches it\n  used by 1\n    app.dead  main.blood:4  (dead)\n"
+        assert told(text, "main")?.contains("it is a root itself")
+        let none: Option<str> = try told(text, "nope")
+        assert none is .None
+    }
+}
+
+test "a type near is no proof, and the text never says it is" {
+    provide { std.tasks.PoolTasks } {
+        let text = "struct A {}\nfn A.go(a: A) {}\nstruct B {}\nfn B.go(b: B) {}\nstruct W { b: B }\nfn b() -> B { B {} }\nfn w() -> W { W { b: b() } }
+pub fn main() { let _ = A {}\nw().b.go() }"
+        assert told(text, "A.go")?.contains("~> app.A.go") && !told(text, "A.go")?.contains("\n  used by 1")
+        assert told(text, "B.go")?.contains("perhaps used by 1, where some `go` is named")
+    }
+}
+
+test "what only its type and the language's own calls keep alive has a way too, and so has what it uses" {
+    provide { std.tasks.PoolTasks } {
+        let text = "struct A {}\nfn A.finish(a: A) -> B { B {} }\nstruct B {}\ntrait Value { fn value(b: Self) -> u32 }
+impl Value for B { fn value(b: B) -> u32 { helper() } }\nfn helper() -> u32 { 1 }\npub fn main() { let _ = A {} }"
+        let out = told(text, "helper")?
+        assert out.contains("root app.main") && out.contains("-> app.A.finish  main.blood:3  (perhaps: some `finish` is named)") && out.contains("-> impl for app.B  main.blood:6\n    -> app.helper")
+    }
+}
+
+test "a long way keeps its root and its end" {
+    provide { std.tasks.PoolTasks } {
+        let lines = ["fn hop$i() { hop${i + 1}() }" for i in 0..90]
+        let out = told("${std.text.join(lines, "\n")}\nfn hop90() {}\npub fn main() { hop0() }", "hop90")?
+        assert out.contains("root app.main  main.blood:93\n    .. 28 more\n    -> app.hop28  main.blood:30\n") && out.contains("-> app.hop90  main.blood:92\n")
+    }
+}
