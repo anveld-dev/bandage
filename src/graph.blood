@@ -38,6 +38,8 @@ pub struct Graph {
     pub links: Vec<Links>
     /// `(enum node, variant name)` pairs seen as `Enum.Variant`.
     pub variants: Set<u64>
+    /// By symbol: some enum has a variant of that name.
+    priv is_variant: Vec<bool>
     /// Owned methods and impls by owner: `next_owned` chains from `first_owned`.
     pub first_owned: Vec<u32>
     pub next_owned: Vec<u32>
@@ -132,7 +134,7 @@ priv fn declared(p: bandage.project.Project) -> Graph {
     let items: u64 = 0
     for f in p.files { items += f.parsed.items.len() }
     let g = Graph {
-        nodes: Vec.with_capacity(items), first: Vec.with_capacity(p.files.len()), links: [], variants: Set.new()
+        nodes: Vec.with_capacity(items), first: Vec.with_capacity(p.files.len()), links: [], variants: Set.new(), is_variant: Vec.filled(p.names.len(), false)
         first_owned: [], next_owned: [], first_named: Vec.filled(p.names.len(), NONE), next_named: []
         used_pkgs: Vec.filled(p.packages.len(), false), trie: Trie.with_capacity(items)
     }
@@ -221,6 +223,7 @@ priv fn declare(p: bandage.project.Project, f: u32, mut g: Graph, mut spaces: Ve
     for item in parsed.items {
         let path = parsed.path(item)
         if item.kind.is_type() && path.len() == 1 { types.insert(key(item.ns, path[0])) }
+        if item.kind is .Enum { for m in parsed.members_of(item) { g.is_variant[m.name.to_u64()] = true } }
     }
     for i in 0..parsed.items.len() {
         let item = parsed.items[i]
@@ -388,8 +391,10 @@ priv fn link_chain(p: bandage.project.Project, g: Graph, mut r: Resolver, node: 
     let n = g.nodes[node.to_u64()]
     r.resolve(g, words, n.space, n.pkg)
     let used: u64 = if r.hits.len() == 0 { 0 } else { r.hits[0].used.to_u64() }
-    // A type is no local, even where it is also written alone, but its name may be a type parameter's or a variant's.
-    let sure = !(used == 1 && chain.shadowed()) && (!chain.bound() || (used == 1 && p.names.is_upper(words[0])))
+    // A type is no local, even where it is also written alone. Its name may be a type parameter's, or that of a variant,
+    // which a pattern may write alone: `Row(w) =>`. A declared type has no patterns.
+    let other = used == 1 && (chain.shadowed() || (words.len() == 1 && g.is_variant[words[0].to_u64()] && !n.kind.is_type()))
+    let sure = !other && (!chain.bound() || (used == 1 && p.names.is_upper(words[0])))
     let rest = used
     for h in r.hits {
         if h.def != node { record_use(g, n.pkg, mut out, h.def, chain.line(), sure) }

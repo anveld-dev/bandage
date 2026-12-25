@@ -217,13 +217,20 @@ test "a type parameter or a variant is no use of another package's type of that 
         ("struct", "pub struct Table<Row> { rows: Vec<Row> }")
         ("impl", "pub struct Table<T> { rows: Vec<T> }\npub trait Sized { fn size(t: Self) -> u64 }\nimpl<Row> Sized for Table<Row> { fn size(t: Table<Row>) -> u64 { t.rows.len() } }")
         ("operation", "pub trait Reader { fn read<Row>(rows: Vec<Row>) -> u64 }")
-        ("matched", "pub enum Shape { Row(i64), Dot }\npub fn go(s: Shape) -> i64 { match s { Row(w) => w, Dot => 1 } }")
-        ("either", "pub enum Shape { Row, Col, Dot }\npub fn go(s: Shape) -> i64 { match s { Col | Row => 0, Dot => 1 } }")
-        ("is", "pub enum Shape { Row(i64), Dot }\npub fn go(s: Shape) -> bool { s is Row(_) }")
+        ("lines", "pub fn go<\n    A: std.Eq\n    Row\n>(a: A, rows: Vec<Row>) -> u64 { rows.len() }")
     ] {
         want(label, found(split(a, b), [.Architecture]), "")
         want(label, found(split("$a\npub fn show(r: Row) { let _ = r }", b), [.Architecture]), "package-cycle:a + b")
     }
+    for (label, a) in [
+        ("matched", "match s { Row(w) => w, Dot => 1 }")
+        ("either", "match s { Dot | Row(_) => 0 }")
+        ("nested", "match (s, 1) { (Row(w), _) => w, _ => 1 }")
+        ("is", "if s is Row(_) { 1 } else { 0 }")
+        ("hole", "\"$${s is Row(_)}\".len().cast_signed()")
+    ] { want(label, found(split("pub enum Shape { Row(i64), Dot }\npub fn go(s: Shape) -> i64 { $a }", b), [.Architecture]), "") }
+    want("constant", found(split("pub fn go(x: i64) -> i64 { match x { ONE => 1, _ => 0 } }", "pub const ONE: i64 = 1\npub fn go_on(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
+    want("wrapped", found(split("pub enum Shape { Row(Row), Dot }", b), [.Architecture]), "package-cycle:a + b")
     want("caught", found(split("pub fn go(f: () -> i64 fails Row) -> i64 { try { f()? } catch { Row { x } => x } }", b), [.Architecture]), "package-cycle:a + b")
     want("closure type", found(split("pub fn go(f: |Row| -> i64) -> i64 { let _ = f; 0 }", b), [.Architecture]), "package-cycle:a + b")
     want("typed closure", found(split("pub fn go() { let _ = { r: Row => r.x } }", b), [.Architecture]), "package-cycle:a + b")
