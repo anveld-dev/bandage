@@ -5,6 +5,10 @@
 - `trace` lists the callers that may reach a method through a value, as in `w.fonts.wrap()`, where it used to say
   "used by nothing directly". Since it reads names and not types, it says whether such a call is likely or only perhaps
   of this method, and prefers a way without the doubtful ones.
+- `unused-const` is a warning for one of a list, such as `KEY_A` beside `KEY_B`, while others of the list are used.
+  Setting the rule's severity in `bandage.toml` still decides for all.
+- `unused-field` no longer advises deleting the code that fills the field, since that may do more, such as reading the
+  next value from a file.
 
 ## 0.1.1 (2026-12-25)
 

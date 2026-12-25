@@ -27,6 +27,28 @@ fn found(files: Vec<(str, str)>, groups: Vec<bandage.rules.Group>) -> str {
     }
 }
 
+/// How bad each finding in dead code is, in a program whose `bandage.toml` says `rules`.
+fn severities(uses: str, rest: str, rules: str) -> str {
+    let config: Option<bandage.config.Config> = try bandage.config.parse(rules)
+    let .Some(c) = config else { return "config" }
+    let report: Option<bandage.check.Report> = try check(app(uses, rest), c, [.Dead])
+    if report is .Some(r) { std.text.join([f.severity.word() for f in r.findings], " ") } else { "project" }
+}
+
+test "a warning that becomes an error is worse, for a baseline as for an audit and a watch" {
+    let list = "const KEY_A: u32 = 1\nconst KEY_B: u32 = 2"
+    let config = bandage.config.Config.new()
+    let mild = check(app("let _ = KEY_B", list), config, [.Dead])?.findings
+    let worse = check(app("", "const KEY_A: u32 = 1"), config, [.Dead])?.findings
+    assert mild.len() == 1 && mild[0].severity is .Warn && worse.len() == 1 && worse[0].severity is .Error && mild[0].id() == worse[0].id()
+    let step = bandage.live.step(mild, worse, [.Dead])
+    assert step.new.len() == 1 && step.gone.len() == 0 && bandage.live.step(worse, mild, [.Dead]).new.len() == 0
+    let saved = bandage.baseline.parse(bandage.baseline.render(mild))?
+    let left = worse.clone()
+    let _ = bandage.baseline.apply(saved, [.Dead], mut left)
+    assert left.len() == 1 && left[0].text() == "nothing uses this const"
+}
+
 const APP: str = "Package { name: \"app\", entry: \"app.main\" }"
 
 /// A program of one file, with `main` calling whatever `uses` says.
@@ -89,6 +111,13 @@ test "what follows a local may be a method, even if the whole is the name of a f
 test "unused types, consts and services are found under their own rules" {
     want("type", found(app("", "struct Old { x: u32 }\nfn Old.go(o: Old) { let _ = o.x }"), [.Dead]), "unused-type:main.blood:app.Old")
     want("const", found(app("let _ = NEW", "const OLD: u32 = 1\nconst NEW: u32 = 2"), [.Dead]), "unused-const:main.blood:app.OLD")
+    for (label, body, rules, expected) in [
+        ("listed", "let _ = KEY_B", "", "warn")
+        ("none used", "", "", "error error")
+        ("asked for", "let _ = KEY_B", "[rules]\nunused-const = \"error\"", "error")
+        ("off", "let _ = KEY_B", "[rules]\nunused-const = \"off\"", "")
+    ] { want(label, severities(body, "const KEY_A: u32 = 1\nconst KEY_B: u32 = 2", rules), expected) }
+    want("apart", severities("let _ = KEY_B\nlet _ = Key {}", "const KEY_A: u32 = 1\nstruct Key {}\nconst KEY_B: u32 = 2", ""), "error")
     want("service", found(app("", "service Clock { fn now() -> u64 }"), [.Dead]), "unused-service:main.blood:app.Clock")
 }
 

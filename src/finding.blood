@@ -11,7 +11,8 @@ pub struct Finding {
     pub end_line: u32
     pub name: str
     pub message: str
-    /// How bad it is, on a scale that only this rule reads: a complexity, a number of copies, or 1.
+    /// How bad it is, on a scale that only this rule reads: a complexity, a number of copies, or 1. It is 0 for
+    /// what is only a warning though its rule is an error.
     /// A baseline or an audit lets an old finding through until this grows.
     pub weight: u32
     /// The weight a baseline or the older version had, or 0.
@@ -49,10 +50,18 @@ pub fn Sink.add_with(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32
     })
 }
 
-/// Rule order, then path, line and name, so output never depends on how findings were found.
+/// Adds one that is less sure to matter than most of its rule: a warning, unless the config says how bad the rule is.
+/// It weighs nothing, so a baseline, an audit and a watch all tell when it becomes an error.
+pub fn Sink.add_mild(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32, end_line: u32, name: str, message: str) {
+    let before = s.out.len()
+    s.add(rule, path, line, end_line, name, message)
+    if s.out.len() > before && !s.config.is_set[rule.index()] { s.out[before].severity = .Warn; s.out[before].weight = 0 }
+}
+
+/// Rule order, the errors of a rule first, then path, line and name, so output never depends on how findings were found.
 pub fn sort(mut all: Vec<Finding>) {
     all.sort_by({ a, b =>
-        a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.line.cmp(b.line)).then(a.name.cmp(b.name))
+        a.rule.cmp(b.rule).then((a.severity is .Warn).cmp(b.severity is .Warn)).then(a.path.cmp(b.path)).then(a.line.cmp(b.line)).then(a.name.cmp(b.name))
     })
 }
 

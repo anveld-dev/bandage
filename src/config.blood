@@ -29,6 +29,8 @@ pub struct Config {
     pub ignore_dependencies: Vec<str>
     /// Severities in the order of `bandage.rules.TABLE`.
     pub severity: Vec<bandage.rules.Severity>
+    /// In the same order: the file says it, and it is no default.
+    pub is_set: Vec<bool>
     pub min_tokens: Tokens
     pub min_lines: Count
     pub threshold: Option<Percent>
@@ -45,6 +47,7 @@ pub fn Config.new() -> Config {
     Config {
         ignore: [], entry: [], public_packages: [], ignore_dependencies: []
         severity: [i.default for i in bandage.rules.TABLE]
+        is_set: Vec.filled(bandage.rules.COUNT, false)
         min_tokens: 50, min_lines: 5, threshold: .None, include_tests: false
         max_complexity: 25, layers: []
         boundaries: []
@@ -83,6 +86,7 @@ priv fn read_rules(v: toml.Value, mut c: Config) fails { Bad } {
             fail Bad { message: "rules.${e.key}: \"$word\" is not a severity; use \"error\", \"warn\" or \"off\"" }
         }
         c.severity[rule.index()] = s
+        c.is_set[rule.index()] = true
     }
 }
 

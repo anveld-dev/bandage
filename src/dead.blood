@@ -72,6 +72,8 @@ priv fn is_unused_file(p: bandage.project.Project, g: bandage.graph.Graph, r: ba
 priv fn definitions(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, f: u32, mut sink: bandage.finding.Sink) {
     let file: view bandage.project.File = p.files[f.to_u64()]
     let (from, to) = nodes_of(p, g, f)
+    // Where the last list of consts ends, and whether any of it is used.
+    let (list_to, is_used) = (from, false)
     for i in from..to {
         let n = g.nodes[i.to_u64()]
         if n.at == bandage.graph.NONE { continue }
@@ -87,8 +89,40 @@ priv fn definitions(p: bandage.project.Project, g: bandage.graph.Graph, r: banda
             .UnusedExport => "public, but nothing in the workspace uses it"
             _ => "nothing uses this ${n.kind.noun()}$more"
         }
+        if rule is .UnusedConst && i >= list_to {
+            let (end, any) = list_around(p, g, r, i, from, to)
+            list_to = end
+            is_used = any
+        }
+        if rule is .UnusedConst && is_used {
+            sink.add_mild(rule, file.path, line, end, name, "nothing uses this const, but others of its list are used")
+            continue
+        }
         sink.add(rule, file.path, line, end, name, message)
     }
+}
+
+/// Where the list of consts around `i` ends, such as `KEY_A` right beside `KEY_B`, and whether any of it is used.
+priv fn list_around(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, i: u32, from: u32, to: u32) -> (u32, bool) {
+    let first = i
+    while first > from && is_alike(p, g, first - 1, i) { first -= 1 }
+    let end = i + 1
+    while end < to && is_alike(p, g, end, i) { end += 1 }
+    for k in first..end { if !(r.state[k.to_u64()] is .Dead) { return (end, true) } }
+    (end, false)
+}
+
+/// Whether both are consts whose names start with the same word, up to a `_`.
+priv fn is_alike(p: bandage.project.Project, g: bandage.graph.Graph, a: u32, b: u32) -> bool {
+    let (x, y) = (g.nodes[a.to_u64()], g.nodes[b.to_u64()])
+    if !(x.kind is .Const && y.kind is .Const) { return false }
+    let left = p.names.text_of(g.trie.sym[x.at.to_u64()])
+    let right = p.names.text_of(g.trie.sym[y.at.to_u64()])
+    for i in 0..std.num.min(left.len(), right.len()) {
+        if left.byte(i) != right.byte(i) { return false }
+        if left.byte(i) == '_' { return i > 0 }
+    }
+    false
 }
 
 /// The rule a definition breaks by itself.

@@ -18,7 +18,7 @@ pub fn render(r: bandage.report.Run, top: u32, color: bool) -> str {
     let i: u64 = 0
     while i < all.len() {
         let j = i
-        while j < all.len() && all[j].rule == all[i].rule { j += 1 }
+        while j < all.len() && all[j].rule == all[i].rule && all[j].severity == all[i].severity { j += 1 }
         section(mut p, r, i, j, top)
         i = j
     }
@@ -27,7 +27,7 @@ pub fn render(r: bandage.report.Run, top: u32, color: bool) -> str {
     out.finish()
 }
 
-/// The findings `from..to`, which share a rule.
+/// The findings `from..to`, which share a rule and a severity.
 priv fn section(mut p: Page, r: bandage.report.Run, from: u64, to: u64, top: u32) {
     let all: view Vec<bandage.finding.Finding> = r.report.findings
     let info = all[from].rule.info()

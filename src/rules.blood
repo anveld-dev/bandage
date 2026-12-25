@@ -90,7 +90,7 @@ pub const TABLE: [Info; 22] = [
         why: "A stale constant misleads: it looks like a setting and changes nothing."
         fix: "Delete it."
         example: "const OLD_LIMIT: u32 = 10     // nothing reads it"
-        problems: "Code outside the workspace reads it. Add an `entry` pattern to bandage.toml."
+        problems: "Code outside the workspace reads it. Add an `entry` pattern to bandage.toml. One of a list such as `KEY_A`, `KEY_B` is often there to complete it, so it is only a warning while others of the list are used."
     },
     Info {
         rule: .UnusedService, code: "unused-service", group: .Dead, default: .Warn
@@ -128,7 +128,7 @@ pub const TABLE: [Info; 22] = [
         rule: .UnusedField, code: "unused-field", group: .Dead, default: .Warn
         finds: "A field of a live struct that is never read."
         why: "Code goes on filling the field and nothing looks at it."
-        fix: "Delete the field and the code that fills it."
+        fix: "Delete the field. Keep the code that fills it if it does something else too, such as reading the next value from a file."
         example: "struct Row { id: u32, note: str }     // `note` is set, never read"
         problems: "The field is kept for what it holds, such as a lock or a handle. A name that starts with `_` says so."
     },
