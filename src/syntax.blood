@@ -44,7 +44,7 @@ pub fn Chain.leading(c: Chain) -> bool { c.bits & 2 != 0 }
 /// What binds a name does one of the two.
 pub fn Chain.bound(c: Chain) -> bool { c.bits & 1 != 0 }
 
-/// The first word may be a type parameter or a variant and so no type: the item declares it in `<..>` or matches it bare.
+/// The first word may be a type parameter and so no type of the project: the item declares it in `<..>`.
 pub fn Chain.shadowed(c: Chain) -> bool { c.bits & 4 != 0 }
 
 /// Token positions are indices into the file's `Lexed.tokens`; every range excludes its end. The lines
@@ -236,7 +236,7 @@ pub struct Said {
     /// Whether chains and what else an item refers to are wanted at all.
     priv wanted: bool
     /// By symbol: eight times the number of the last item that wrote it alone or as a label, with `CHAINED` if that
-    /// gave a chain, `BOUND` if it may have bound the name, and `SHADOWED` if it may be no type there.
+    /// gave a chain, `BOUND` if it may have bound the name, and `SHADOWED` if it declares a type parameter of that name.
     priv alone: Vec<u32>
     priv item: u32
     /// Where the item's chains start.
@@ -627,7 +627,6 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
         }
         let t = tokens[i.to_u64()]
         if t.kind() is .Word {
-            note_bare_variant(r, mut said, i)
             i = chain_at(tokens, i.to_u64(), mut out, mut said).to_u32()
             continue
         }
@@ -657,45 +656,18 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
 @inline(always)
 priv fn chain_bits(noted: u32) -> u32 { (if noted & BOUND != 0 { 1 } else { 0 }) | (if noted & SHADOWED != 0 { 4 } else { 0 }) }
 
-/// Notes the names that the `<..>` opening at `at` declares, if it does: after the item's name, after `impl`, or after
-/// the name of an operation.
+/// Notes the names that the `<..>` opening at `at` declares, if it does: after the item's name or `impl`, or after the
+/// name of an operation. A comma or a new line separates them.
 priv fn note_params(r: Reader, mut said: Said, at: u32, name_to: u32) {
-    if at != name_to && r.sym(at - 1) != bandage.lex.IMPL && r.sym(at - 2) != bandage.lex.FN { return }
+    if at != name_to && r.sym(at - 2) != bandage.lex.FN { return }
     let end = after_generics(r, at)
     let fresh = true
     let i = at + 1
     while i < end {
-        if fresh && r.is_word(i) { said.shadow(r.word(i)) }
+        if (fresh || r.newline(i)) && r.is_word(i) { said.shadow(r.word(i)) }
         fresh = r.sym(i) == bandage.lex.COMMA
         i = if r.sym(i) == bandage.lex.LT { after_generics(r, i) } else if bandage.lex.is_open(r.lexed.tokens[i.to_u64()].sym) { r.after(i) } else { i + 1 }
     }
-}
-
-/// Notes the word at `i` if it is matched like the variant in `Row(w) =>` or `x is Dot`, by its name alone. One with
-/// braces is taken for a struct.
-@inline(always)
-priv fn note_bare_variant(r: Reader, mut said: Said, i: u32) {
-    let next = r.sym(i + 1)
-    let end = if next == bandage.lex.LPAREN { r.after(i + 1) } else { i + 1 }
-    let after = r.sym(end)
-    let prev = if i > 0 { r.sym(i - 1) } else { NONE }
-    let matched = (after == bandage.lex.FAT_ARROW && prev != bandage.lex.COLON)
-        || (after == bandage.lex.PIPE && starts_pattern(r, end + 1))
-        || (after == bandage.lex.IF && !r.newline(end) && prev != bandage.lex.IN)
-        || (next != bandage.lex.DOT && next != bandage.lex.LBRACE
-            && (prev is bandage.lex.IS | bandage.lex.LET || (prev == bandage.lex.PIPE && i > 1 && ends_pattern(r, i - 2))))
-    if matched && r.names.is_upper(r.word(i)) { said.shadow(r.word(i)) }
-}
-
-@inline(always)
-priv fn starts_pattern(r: Reader, i: u32) -> bool {
-    i < r.len() && (!(r.lexed.tokens[i.to_u64()].kind() is .Punct) || r.sym(i) is bandage.lex.DOT | bandage.lex.LPAREN | bandage.lex.LBRACKET)
-}
-
-@inline(always)
-priv fn ends_pattern(r: Reader, i: u32) -> bool {
-    let t = r.lexed.tokens[i.to_u64()]
-    !(t.kind() is .Punct) || bandage.lex.is_close(t.sym)
 }
 
 priv fn first_hole(holes: Vec<bandage.lex.Hole>, owner: u32) -> u64 {
