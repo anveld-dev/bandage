@@ -18,7 +18,7 @@ pub fn Severity.parse(s: str) -> Option<Severity> {
 }
 
 @derive(Copy, Eq)
-pub enum Group { Dead, Architecture, Duplication, Complexity, Meta }
+pub enum Group { Dead, Architecture, Duplication, Complexity, Access, Meta }
 
 pub fn Group.title(g: Group) -> str {
     match g {
@@ -26,6 +26,7 @@ pub fn Group.title(g: Group) -> str {
         .Architecture => "architecture"
         .Duplication => "duplication"
         .Complexity => "complexity"
+        .Access => "access"
         .Meta => "bandage"
     }
 }
@@ -38,6 +39,7 @@ pub enum Rule {
     PackageCycle, NamespaceCycle, BoundaryViolation, InternalUse,
     CodeDuplication,
     HighComplexity,
+    NewAccess,
     ParseError, StaleSuppression, MissingReason,
 }
 
@@ -55,9 +57,9 @@ pub struct Info {
     pub problems: str
 }
 
-pub const COUNT: u64 = 21
+pub const COUNT: u64 = 22
 
-pub const TABLE: [Info; 21] = [
+pub const TABLE: [Info; 22] = [
     Info {
         rule: .UnusedFile, code: "unused-file", group: .Dead, default: .Error
         finds: "A file where no definition is reachable."
@@ -136,7 +138,7 @@ pub const TABLE: [Info; 21] = [
         why: "Every dependency costs trust, build time and lock churn."
         fix: "Remove the `Dep`, or list it in `ignore_dependencies` if it is kept on purpose."
         example: "// package.blood, when no file says `toml.`\ndeps: [Dep { name: \"toml\", source: .Blood }]"
-        problems: "The namespaces of an outside package do not start with its name."
+        problems: "All that is used of an outside package is a method it adds to a type of someone else."
     },
     Info {
         rule: .UnlistedDependency, code: "unlisted-dependency", group: .Dead, default: .Error
@@ -201,6 +203,14 @@ pub const TABLE: [Info; 21] = [
         fix: "Return early, flatten nesting, or name an inner block as its own function."
         example: "for a in rows {             // 1\n    if a.ok {               // 2, one level deep\n        if a.big { .. }     // 3, two levels deep\n    }\n}"
         problems: "The number says how nested the control flow is, not how hard the problem is. A long parser can be clear."
+    },
+    Info {
+        rule: .NewAccess, code: "new-access", group: .Access, default: .Off
+        finds: "A capability or C access that no manifest gave the package before. Only `audit` looks for it, when turned on."
+        why: "It is one word in a manifest, and decides what the code may do to the machine it runs on."
+        fix: "Take it out if the code can do without it, or suppress with the reason it is needed."
+        example: "// package.blood, where the base had `caps: [.Net]`\ndeps: [Dep { name: \"http\", source: .Blood, caps: [.Net, .Process] }]"
+        problems: "Most new access is there because the code needs it. A comment approves only the change that adds it, so later access needs a new reason."
     },
     Info {
         rule: .ParseError, code: "parse-error", group: .Meta, default: .Error

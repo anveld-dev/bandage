@@ -17,7 +17,7 @@ test "members, and what is not a manifest" {
     let names = bandage.lex.Names.new()
     let src = "Workspace { members: [\"a\", \"pkg/**\"] }"
     let lexed = bandage.lex.lex(src, mut names)
-    let .Some(m) = bandage.manifest.read_members(lexed, names) else { assert false; return }
+    let .Some((m, _)) = bandage.manifest.read_workspace(lexed, names) else { assert false; return }
     assert m.len() == 2 && m[1] == "pkg/**"
     assert read("fn main() {}") is .None && read("Package {") is .None && read(".") is .None
     assert read(".Package { name: \"a\" }") is .Some(p) && p.name == "a"

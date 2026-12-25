@@ -16,18 +16,34 @@ pub struct Package {
     pub test_deps: Vec<Dep>
     pub unloaded: Vec<str>
     pub batches: Vec<Batch>
+    pub access: Vec<Access>
 }
+
+/// One thing a manifest lets a package or a dependency do.
+pub struct Access {
+    pub who: str
+    pub power: Power
+    /// As written.
+    pub item: str
+    pub line: u32
+    pub in_tests: bool
+}
+
+/// `AnyCap` is what a package without `caps` has. A dependency without them has none.
+@derive(Copy, Eq)
+pub enum Power { Cap, AnyCap, Ffi, Symbol, Callback }
 
 /// The first batch whose pathspecs match a file claims it.
 pub struct Batch { pub for_tests: bool, pub include: Vec<str>, pub exclude: Vec<str> }
 
-priv enum Value { Text { text: str }, List { items: Vec<Value> }, Record { fields: Vec<Field> }, Word { name: u32 }, Other }
+priv enum Value { Text { text: str, line: u32 }, List { items: Vec<Value> }, Record { fields: Vec<Field> }, Word { name: u32, line: u32 }, Other }
 
 priv struct Field { name: u32, line: u32, value: Value }
 
 pub fn read_package(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Option<Package> {
     let .Some(fields) = read_root(lexed, names, "Package") else { return .None }
-    let p = Package { name: "", src: "", entry: "", deps: [], test_deps: [], unloaded: [], batches: [] }
+    let p = Package { name: "", src: "", entry: "", deps: [], test_deps: [], unloaded: [], batches: [], access: [] }
+    let has_caps = false
     for f in fields {
         let key = names.text_of(f.name)
         if key == "name" { p.name = text_of(f.value) }
@@ -37,17 +53,84 @@ pub fn read_package(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Optio
         else if key == "batches" { p.batches = batches_of(f.value, names) }
         else if key == "deps" { p.deps = deps_of(f.value, names) }
         else if key == "test_deps" { p.test_deps = deps_of(f.value, names) }
+        else if key == "caps" { has_caps = true }
     }
+    read_access(fields, names, p.name, false, mut p.access)
+    if !has_caps && fields.len() > 0 { p.access.push(Access { who: p.name.clone(), power: .AnyCap, item: "caps", line: fields[0].line, in_tests: false }) }
     .Some(p)
 }
 
-/// The members of a workspace, as written.
-pub fn read_members(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Option<Vec<str>> {
+/// The members of a workspace, as written, and what it lets dependencies of dependencies do.
+pub fn read_workspace(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Option<(Vec<str>, Vec<Access>)> {
     let .Some(fields) = read_root(lexed, names, "Workspace") else { return .None }
+    let access: Vec<Access> = []
+    read_access(fields, names, "", false, mut access)
     for f in fields {
-        if names.text_of(f.name) == "members" { return .Some(texts_of(f.value)) }
+        if names.text_of(f.name) == "members" { return .Some((texts_of(f.value), access)) }
     }
-    .Some([])
+    .Some(([], access))
+}
+
+/// What the fields of a `Package`, `Workspace`, `Dep`, `Grant` or `Ffi` let `who` do, and those of what is in them.
+priv fn read_access(fields: Vec<Field>, names: bandage.lex.Names, who: str, in_tests: bool, mut out: Vec<Access>) {
+    for f in fields {
+        match names.text_of(f.name) {
+            "caps" => list_access(f.value, names, who, .Cap, in_tests, mut out)
+            "test_caps" => list_access(f.value, names, who, .Cap, true, mut out)
+            "symbols" => list_access(f.value, names, who, .Symbol, in_tests, mut out)
+            "allow_callbacks" => list_access(f.value, names, who, .Callback, in_tests, mut out)
+            "allow_ffi" => {
+                if f.value is .Word { name, .. } && names.text_of(name) == "true" { out.push(Access { who: who.clone(), power: .Ffi, item: "C", line: f.line, in_tests }) }
+            }
+            "ffi" => {
+                let .Record { fields: inner } = f.value else { continue }
+                out.push(Access { who: who.clone(), power: .Ffi, item: "C", line: f.line, in_tests })
+                read_access(inner, names, who, in_tests, mut out)
+            }
+            // `.Some { value: Ffi { .. } }`
+            "value" => { if f.value is .Record { fields: inner } { read_access(inner, names, who, in_tests, mut out) } }
+            "deps" | "test_deps" | "grants" => {
+                let .List { items } = f.value else { continue }
+                for item in items {
+                    let .Record { fields: inner } = item else { continue }
+                    if names.text_of(f.name) != "grants" && !is_from_outside(inner, names) { continue }
+                    read_access(inner, names, target_of(inner, names), names.text_of(f.name) == "test_deps", mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn list_access(v: Value, names: bandage.lex.Names, who: str, power: Power, in_tests: bool, mut out: Vec<Access>) {
+    let .List { items } = v else { return }
+    for one in items {
+        match one {
+            .Word { name, line } => out.push(Access { who: who.clone(), power, item: ".${names.text_of(name)}", line, in_tests })
+            .Text { text, line } => out.push(Access { who: who.clone(), power, item: text.clone(), line, in_tests })
+            _ => {}
+        }
+    }
+}
+
+/// Whether a `Dep` has its code from Blood or Git. One on a package of the workspace gives that nothing, since it may
+/// do what its own manifest says.
+priv fn is_from_outside(fields: Vec<Field>, names: bandage.lex.Names) -> bool {
+    for f in fields {
+        if names.text_of(f.name) != "source" { continue }
+        if f.value is .Record { fields: inner } { for g in inner { if names.text_of(g.name) == "url" { return true } } }
+        return f.value is .Word { name, .. } && names.text_of(name) == "Blood"
+    }
+    false
+}
+
+/// The name of a `Dep`, or the package a `Grant` is for, which is the last in `via`.
+priv fn target_of(fields: Vec<Field>, names: bandage.lex.Names) -> str {
+    for f in fields {
+        if names.text_of(f.name) == "name" { return text_of(f.value) }
+        if names.text_of(f.name) == "via" && f.value is .List { items } && items.len() > 0 { return text_of(items[items.len() - 1]) }
+    }
+    ""
 }
 
 priv fn read_root(lexed: bandage.lex.Lexed, names: bandage.lex.Names, tag: str) -> Option<Vec<Field>> {
@@ -60,7 +143,7 @@ priv fn read_root(lexed: bandage.lex.Lexed, names: bandage.lex.Names, tag: str) 
     }
 }
 
-priv fn text_of(v: Value) -> str { if v is .Text { text } { text.clone() } else { "" } }
+priv fn text_of(v: Value) -> str { if v is .Text { text, .. } { text.clone() } else { "" } }
 
 priv fn texts_of(v: Value) -> Vec<str> {
     let out: Vec<str> = []
@@ -97,7 +180,7 @@ priv fn batches_of(v: Value, names: bandage.lex.Names) -> Vec<Batch> {
             else if key == "exclude" { b.exclude = texts_of(f.value) }
             else if key == "marks" && f.value is .List { items: marks } {
                 for m in marks {
-                    if m is .Word { name } && names.text_of(name) == "Test" { b.for_tests = true }
+                    if m is .Word { name, .. } && names.text_of(name) == "Test" { b.for_tests = true }
                 }
             }
         }
@@ -111,7 +194,7 @@ priv fn read_value(lexed: bandage.lex.Lexed, names: bandage.lex.Names, at: u64, 
     let tokens: [bandage.lex.Token] = lexed.tokens.view_of()
     let i = at
     if i >= tokens.len() || depth > 32 { return (Value.Other, i + 1) }
-    if tokens[i].kind() is .Str { return (Value.Text { text: unquote(names.text_of(tokens[i].sym)) }, i + 1) }
+    if tokens[i].kind() is .Str { return (Value.Text { text: unquote(names.text_of(tokens[i].sym)), line: tokens[i].line() }, i + 1) }
     if tokens[i].kind() is .Punct && tokens[i].sym == bandage.lex.LBRACKET {
         let close = lexed.partner[i].to_u64()
         let items: Vec<Value> = []
@@ -126,10 +209,10 @@ priv fn read_value(lexed: bandage.lex.Lexed, names: bandage.lex.Names, at: u64, 
     }
     // `.Path { .. }`, `Dep { .. }`, `Option.Some(..)`, `true`, a number: the braces matter.
     if is_punct(tokens, i, bandage.lex.DOT) { i += 1 }
-    let word = if i < tokens.len() && tokens[i].kind() is .Word { Value.Word { name: tokens[i].sym } } else { Value.Other }
+    let word = if i < tokens.len() && tokens[i].kind() is .Word { Value.Word { name: tokens[i].sym, line: tokens[i].line() } } else { Value.Other }
     i += 1
     while is_punct(tokens, i, bandage.lex.DOT) && i + 1 < tokens.len() && tokens[i + 1].kind() is .Word {
-        word = Value.Word { name: tokens[i + 1].sym }
+        word = Value.Word { name: tokens[i + 1].sym, line: tokens[i + 1].line() }
         i += 2
     }
     if is_punct(tokens, i, bandage.lex.LPAREN) {

@@ -145,6 +145,10 @@ def audit():
         check("inside a hook", ids(run(d, "audit", "--format", "json", GIT_DIR=".git", GIT_INDEX_FILE=".git/other")), ["unused-function:new.blood:app.new.spare"])
         git(d, "mv", "main.blood", "start.blood")
         check("renamed file", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), [])
+        write(d, {"package.blood": APP.replace(' }', ', caps: [] }')}); git(d, "add", "."); git(d, "commit", "-qm", "three")
+        write(d, {"package.blood": APP, "bandage.toml": '[rules]\nnew-access = "warn"\n'})
+        check("caps removed", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), ["new-access:package.blood:app caps"])
+        check("access outside an audit", "new-access" in run(d).stdout, False)
         for ref in ("nope", "--output=x"): check(f"base {ref}", run(d, "audit", f"--base={ref}").returncode, 2)
     with tempfile.TemporaryDirectory(prefix="bandage-") as d:
         # The project is a directory of the repository, and its path needs quoting.

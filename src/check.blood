@@ -24,6 +24,7 @@ pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } {
         if f.ignored { continue }
         if f.fault is .Some(x) { sink.add(.ParseError, f.path, x.line, x.line, f.path, x.message) }
     }
+    if p.before is .Some(before) { bandage.access.check(p, before, mut sink) }
     // Neither half needs the other, and each has findings of rules the other never reports. The last runs on this
     // thread, which has memory ready for the graph.
     let ((duplication, copies), (used, notes)) = all { copy_rules(p), graph_rules(p) }

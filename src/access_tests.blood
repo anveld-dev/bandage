@@ -1,0 +1,120 @@
+namespace bandage.access
+
+/// What an audit says of access when the manifests at `was` become those at `now`.
+fn told(was: Vec<(str, str)>, now: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
+    let here: Set<str> = Set.new()
+    for (path, _) in now { here.insert(path.clone()) }
+    let there: Set<str> = Set.new()
+    for (path, _) in was { there.insert(path.clone()) }
+    let change = bandage.audit.Change { added: [path.clone() for (path, _) in now if !there.contains(path)], before: was.clone() }
+    let touched = here.clone()
+    for path in there.items_view() { touched.insert(path.clone()) }
+    let source = bandage.source.of(now)
+    let config = bandage.config.parse("[rules]\nnew-access = \"warn\"\n")?
+    provide { bandage.source.Held(now.clone()) } {
+        let raw = bandage.project.read_raw(source, config, bandage.check.EVERYTHING.to_vec())?
+        let (p, delta) = bandage.project.finish_pair(move raw, source, bandage.audit.before(source, change), move touched, bandage.audit.texts_before(change))
+        let out = said(bandage.check.run(p))
+        // The older side has nothing to compare with.
+        if move delta is .Some(d) { p.swap_to(move d); assert said(bandage.check.run(p)) == "" }
+        out
+    }
+}
+
+fn approved(reason: str, caps: str) -> str { "// bandage-ignore-next-line new-access -- $reason\n    caps: [$caps]" }
+
+fn said(move r: bandage.check.Report) -> str {
+    std.text.join(["${f.path}:${f.line} ${f.message}" for f in r.findings if f.rule is .NewAccess | .StaleSuppression], "\n")
+}
+
+fn app(fields: str) -> str { "Package {\n    name: \"app\"\n    $fields\n}\n" }
+
+/// What it says of one package whose manifest had the fields `was`.
+fn grown(was: str, now: str) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
+    told([("package.blood", app(was))], [("package.blood", app(now))])?.replace("package.blood:", "")
+}
+
+test "a package without caps may use them all, so leaving them out gives the most" {
+    provide { std.tasks.PoolTasks } {
+        assert grown("caps: [.Fs]", "caps: [.Net, .Fs, Process]")? == "3 `app` can now use `.Net`, `.Process`"
+        assert grown("caps: []", "")? == "2 `app` can now use every capability, since its `caps` are gone"
+        assert grown("", "caps: [.Fs, .Net]")? == "" && grown("", "")? == "" && grown("caps: [.Fs, .Net]", "caps: [.Net]")? == ""
+        assert grown("", "test_caps: [.Fs]")? == ""
+    }
+}
+
+test "what only tests could do is new for the code, and not the other way round" {
+    provide { std.tasks.PoolTasks } {
+        assert grown("caps: []", "caps: []\n    test_caps: [.Fs]")? == "4 in tests, `app` can now use `.Fs`"
+        assert grown("caps: []\n    test_caps: [.Fs]", "caps: [.Fs]")? == "3 `app` can now use `.Fs`"
+        assert grown("caps: [.Fs]", "caps: []\n    test_caps: [.Fs]")? == ""
+        assert grown("caps: []", "caps: [.Fs]\n    test_caps: [.Fs]")? == "3 `app` can now use `.Fs`"
+    }
+}
+
+test "a dependency has only what is written, wherever that is" {
+    provide { std.tasks.PoolTasks } {
+        let dep = "Dep { name: \"http\", source: .Blood, caps: [.Net] }"
+        assert grown("", "deps: [Dep { name: \"http\", source: .Blood }]")? == ""
+        assert grown("", "deps: [$dep]")? == "3 `http` can now use `.Net`"
+        assert grown("test_deps: [$dep]", "deps: [$dep]")? == "3 `http` can now use `.Net`" && grown("deps: [$dep]", "test_deps: [$dep]")? == ""
+        assert grown("deps: [$dep]", "deps: [Dep { source: .Git { url: \"github:a/http\", tag: \"v1\" }, caps: [.Net], allow_callbacks: [\"cb\"], allow_ffi: true, name: \"http\" }]")? == "3 `http` can now call C\n3 `http` can now give C the callback `cb`"
+        assert grown("deps: [$dep]", "deps: [Dep { name: \"http\", source: .Blood, caps: [.Net], allow_ffi: false }]")? == ""
+        // From a `Grant` through another package to a `Dep`, and from the package to the workspace.
+        let grant = "grants: [Grant { via: [\"web\", \"http\"], caps: [.Net] }]"
+        assert grown("", grant)? == "3 `http` can now use `.Net`" && grown(grant, "deps: [$dep]")? == ""
+        let space = "Workspace {\n    members: [\".\"]\n    $grant\n}"
+        let lone = ("package.blood", app(""))
+        let tight = ("workspace.blood", space.replace(".Net", ""))
+        assert told([("package.blood", app(grant))], [lone.clone(), ("workspace.blood", space.clone())])? == ""
+        assert told([lone.clone(), tight.clone()], [lone.clone(), ("workspace.blood", space.clone())])? == "workspace.blood:3 `http` can now use `.Net`"
+        assert told([lone.clone(), tight.clone()], [lone.clone(), ("workspace.blood", space.replace("grants", "// bandage-ignore-next-line new-access -- why\n    grants"))])? == ""
+    }
+}
+
+test "C symbols, however `ffi` is written" {
+    provide { std.tasks.PoolTasks } {
+        assert grown("ffi: .None", "ffi: Ffi {}")? == "3 `app` can now call C"
+        assert grown("ffi: Ffi { symbols: [\"b\", \"a\"] }", "ffi: .Some { value: Ffi { symbols: [\"a\", \"b\"] } }")? == ""
+        assert grown("", "ffi: .Some { value: Ffi { symbols: [\"a\", r\"b*\"] } }")? == "3 `app` can now link the C symbols `a`, `b*`"
+        // A `*` has all that starts like it, but not the calls to any address.
+        assert grown("ffi: Ffi { symbols: [\"a_*\"] }", "ffi: Ffi { symbols: [\"a_b\", \"a_c*\"] }")? == ""
+        assert grown("ffi: Ffi { symbols: [\"a_*\"] }", "ffi: Ffi { symbols: [\"a*\"] }")? == "3 `app` can now link the C symbol `a*`"
+        assert grown("ffi: Ffi { symbols: [\"*\"] }", "ffi: Ffi { symbols: [\"open\", \"@indirect\"] }")? == "3 `app` can now link the C symbol `@indirect`"
+    }
+}
+
+test "moved, reordered and renamed manifests give nothing" {
+    provide { std.tasks.PoolTasks } {
+        let lib = "Package { name: \"lib\", caps: [.Fs, .Net], ffi: Ffi { symbols: [\"x\"] } }"
+        let was: Vec<(str, str)> = [("a/package.blood", lib), ("workspace.blood", "Workspace { members: [\"a\"] }")]
+        assert told(was, [("b/c/package.blood", "// Moved.\n\nPackage {\n  ffi: Ffi { symbols: [\"x\"] }\n  caps: [\n    .Net\n    .Fs\n  ]\n  name: \"lib\" }"), ("workspace.blood", "Workspace { members: [\"b/*\"] }")])? == ""
+    }
+}
+
+test "a new package says nothing for itself, and a dep on it neither, but its other deps do" {
+    provide { std.tasks.PoolTasks } {
+        let was: Vec<(str, str)> = [("a/package.blood", "Package { name: \"a\", caps: [.Fs] }"), ("workspace.blood", "Workspace { members: [\"*\"] }")]
+        let now: Vec<(str, str)> = [("a/package.blood", "Package { name: \"a\", caps: [.Fs], deps: [Dep { name: \"b\", caps: [.Fs], allow_ffi: true }, Dep { name: \"c\", source: .Path { path: \"../c\" }, caps: [.Fs] }] }")
+            ("b/package.blood", "Package { name: \"b\", ffi: Ffi {}, deps: [Dep { name: \"http\", source: .Blood, caps: [.Net] }] }"), ("workspace.blood", "Workspace { members: [\"*\"] }")]
+        assert told(was, now)? == "b/package.blood:1 `http` can now use `.Net`"
+        assert told([now[0].clone(), ("b/package.blood", "Package { name: \"b\" }"), ("c/package.blood", "Package { name: \"c\" }"), now[2].clone()]
+            [now[0].clone(), now[1].clone(), ("c/package.blood", now[1].1.replace("\"b\"", "\"c\"").replace(".Net", ".Net, .Env")), now[2].clone()])?
+            == "b/package.blood:1 `b` can now call C\nb/package.blood:1 `http` can now use `.Net`\nc/package.blood:1 `c` can now call C\nc/package.blood:1 `http` can now use `.Env`"
+        // What the dep let `b` do is not what `b` could do.
+        let tight: Vec<(str, str)> = [now[0].clone(), ("b/package.blood", "Package { name: \"b\", caps: [] }"), now[2].clone()]
+        assert told(tight, [now[0].clone(), ("b/package.blood", "Package { name: \"b\", caps: [.Fs] }"), now[2].clone()])? == "b/package.blood:1 `b` can now use `.Fs`"
+        assert told([("package.blood", "fn no() {}")], [("package.blood", app("caps: [.Net]"))])? == ""
+    }
+}
+
+test "a comment approves the access that comes with it, and no more" {
+    provide { std.tasks.PoolTasks } {
+        assert grown("caps: []", approved("downloads", ".Net"))? == ""
+        assert grown(approved("downloads", ".Net"), approved("downloads", ".Net"))? == "" && grown(approved("downloads", ".Net"), "caps: [.Net]")? == ""
+        assert grown(approved("downloads", ".Net"), approved("downloads", ".Net, .Process"))? == "4 `app` can now use `.Process`"
+        assert grown(approved("downloads", ".Net"), approved("downloads, with git", ".Net, .Process"))? == ""
+        // On lines of their own, each needs its own.
+        assert grown("caps: []", "caps: [\n// bandage-ignore-next-line new-access -- downloads\n.Net\n.Process]")? == "6 `app` can now use `.Process`"
+    }
+}

@@ -16,6 +16,8 @@ priv struct Mark {
     rules: Vec<Named>
     unknown: Vec<str>
     has_reason: bool
+    /// The base of an audit had it, so it says nothing about access that is new now.
+    is_old: bool
 }
 
 /// Drops what comments in the source suppress and reports the comments that suppress nothing.
@@ -57,7 +59,7 @@ priv fn covers(files: Map<str, u32>, mut marks: Vec<Mark>, rule: bandage.rules.R
     let .Some(file) = files.lookup(path) else { return false }
     let found = false
     for i in 0..marks.len() {
-        if marks[i].file != file || line < marks[i].from || line > marks[i].to { continue }
+        if marks[i].file != file || line < marks[i].from || line > marks[i].to || (rule is .NewAccess && marks[i].is_old) { continue }
         if marks[i].all { marks[i].hit = true; found = true }
         for k in 0..marks[i].rules.len() {
             if marks[i].rules[k].rule == rule { marks[i].rules[k].hit = true; found = true }
@@ -72,11 +74,12 @@ priv fn read(p: bandage.project.Project, file: u32, mut marks: Vec<Mark>) {
     for o in f.orders {
         let words = o.body.replace(",", " ").split_whitespace()
         let head = words[0]
-        let m = Mark { file, line: o.line, from: 1, to: 0, all: false, hit: false, rules: [], unknown: [], has_reason: false }
+        let m = Mark { file, line: o.line, from: 1, to: 0, all: false, hit: false, rules: [], unknown: [], has_reason: false, is_old: false }
         if head == "bandage-ignore-file" { m.to = std.u32.MAX }
         else if head == "bandage-ignore-next-line" {
             m.from = o.from
             m.to = o.to
+            m.is_old = f.role is .Manifest && p.before is .Some(before) && before.orders.contains(o.body)
         } else { m.unknown.push(head.clone()) }
         for i in 1..words.len() {
             if words[i].starts_with("--") { m.has_reason = i + 1 < words.len() || words[i].len() > 2; break }
@@ -97,7 +100,7 @@ priv fn judge(p: bandage.project.Project, m: Mark, mut sink: bandage.finding.Sin
         let message = if word.starts_with(bandage.orders.WORD) { "`$word` is not a comment bandage knows; use `${bandage.orders.WORD}-next-line` or `${bandage.orders.WORD}-file`" } else { "no rule is called `$word`" }
         sink.add(.StaleSuppression, path, m.line, m.line, word, message)
     }
-    if m.all && !m.hit && p.groups.len() == 4 && !p.incomplete { sink.add(.StaleSuppression, path, m.line, m.line, "all rules", "nothing here needs suppressing") }
+    if m.all && !m.hit && p.groups.len() == 4 && !p.incomplete && (p.config.severity_of(.NewAccess) is .Off || file.role is .Code) { sink.add(.StaleSuppression, path, m.line, m.line, "all rules", "nothing here needs suppressing") }
     for n in m.rules {
         if n.hit { continue }
         let code = n.rule.code()

@@ -1,0 +1,56 @@
+/// What the manifests let packages do now and did not before, for an audit.
+namespace bandage.access
+
+pub fn check(p: bandage.project.Project, before: bandage.project.Before, mut sink: bandage.finding.Sink) {
+    let fresh: Vec<(u32, bandage.manifest.Access)> = []
+    for (file, a) in p.access {
+        if p.files[file.to_u64()].ignored || !is_new(p, before, a) { continue }
+        // What several manifests give one dependency is told once.
+        let is_told = for (_, b) in fresh { if covers(b, a) { break true } } else { false }
+        if !is_told { fresh.push((file, a.clone())) }
+    }
+    let i: u64 = 0
+    while i < fresh.len() {
+        let (file, first) = fresh[i].clone()
+        let items: Vec<str> = []
+        // One finding for each line, since that is what a comment can approve.
+        while i < fresh.len() && fresh[i].0 == file && is_alike(fresh[i].1, first) { items.push(fresh[i].1.item.clone()); i += 1 }
+        // The symbols say it already.
+        if first.power is .Ffi && i < fresh.len() && fresh[i].1.power is .Symbol && fresh[i].1.who == first.who { continue }
+        sink.add(.NewAccess, p.files[file.to_u64()].path, first.line, first.line, "${first.who} ${std.text.join(items, " ")}", describe(first, items))
+    }
+}
+
+/// A package that is new says nothing: its manifest is new as well, and all of it is there to review.
+priv fn is_new(p: bandage.project.Project, before: bandage.project.Before, a: bandage.manifest.Access) -> bool {
+    if p.package(a.who) is .Some(_) && !before.packages.contains(a.who) { return false }
+    for old in before.access { if covers(old, a) { return false } }
+    if !a.in_tests { return true }
+    for (_, now) in p.access { if !now.in_tests && covers(now, a) { return false } }
+    true
+}
+
+/// Whether `a` lets a package do what `b` does. Tests may do all that the code may.
+priv fn covers(a: bandage.manifest.Access, b: bandage.manifest.Access) -> bool {
+    if a.who != b.who || (a.in_tests && !b.in_tests) { return false }
+    if a.power != b.power { return a.power is .AnyCap && b.power is .Cap }
+    if a.item == b.item { return true }
+    // As the compiler has it, `*` stands only at the end and never for `@indirect`.
+    a.power is .Symbol && a.item.ends_with("*") && b.item != "@indirect" && b.item.starts_with(a.item[0..a.item.len() - 1])
+}
+
+priv fn is_alike(a: bandage.manifest.Access, b: bandage.manifest.Access) -> bool {
+    a.line == b.line && a.who == b.who && a.power == b.power && a.in_tests == b.in_tests
+}
+
+priv fn describe(a: bandage.manifest.Access, items: Vec<str>) -> str {
+    let who = if a.in_tests { "in tests, `${a.who}`" } else { "`${a.who}`" }
+    let list = std.text.join(["`$item`" for item in items], ", ")
+    match a.power {
+        .Cap => "$who can now use $list"
+        .AnyCap => "$who can now use every capability, since its `caps` are gone"
+        .Ffi => "$who can now call C"
+        .Symbol => "$who can now link the C symbol${if items.len() == 1 { "" } else { "s" }} $list"
+        .Callback => "$who can now give C the callback${if items.len() == 1 { "" } else { "s" }} $list"
+    }
+}

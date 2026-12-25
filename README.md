@@ -102,6 +102,7 @@ function shop.pricing.discount  src/pricing.blood:4
 | 🕸️ **Architecture** | Package and namespace cycles, violations of your layer and boundary rules, and use of another package's `.internal` |
 | 👯 **Duplication** | Repeated blocks and whether the share of repeated lines exceeds your limit |
 | 🧠 **Complexity** | Functions over your cognitive complexity limit |
+| 🔑 **Access** | In `audit`, if you turn it on: capabilities and C access a change adds to a manifest |
 
 `bandage explain` lists every rule and its default severity.
 
@@ -129,6 +130,15 @@ Check out the full Git history so `audit` can find the merge base.
 
 ```sh
 bandage audit --base origin/main --format github
+```
+
+**See new access.** With `new-access = "warn"` under `[rules]`, `audit` also reports what a change to
+`package.blood` or `workspace.blood` newly allows: `caps`, `test_caps`, `allow_ffi`, `allow_callbacks` and `ffi`. A package
+without `caps` may use them all, so removing the line is reported too. A new package isn't, but its outside
+dependencies are.
+
+```
+package.blood:4: warn new-access: `app` can now use `.Net`, `.Process`
 ```
 
 **Start from a baseline.** Save today's findings once. On later runs, use the baseline to catch

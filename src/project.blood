@@ -52,11 +52,18 @@ pub struct Project {
     pub entries: Vec<str>
     /// A file's text could not be had at all, so "nothing uses it" proves nothing.
     pub incomplete: bool
+    /// What the manifests let packages do, each with the index of its file in `files`.
+    pub access: Vec<(u32, bandage.manifest.Access)>
+    /// Only the newer side of an audit has it.
+    pub before: Option<Before>
 }
+
+/// What an audit keeps of the older manifests, to tell which access is new.
+pub struct Before { pub packages: Vec<str>, pub access: Vec<bandage.manifest.Access>, pub orders: Vec<str> }
 
 pub struct Bad { pub message: str }
 
-pub fn Project.empty() -> Project { Project { config: bandage.config.Config.new(), groups: [], names: bandage.lex.Names.new(), packages: [], nested: [], files: [], ids: [], entries: [], incomplete: false } }
+pub fn Project.empty() -> Project { Project { config: bandage.config.Config.new(), groups: [], names: bandage.lex.Names.new(), packages: [], nested: [], files: [], ids: [], entries: [], incomplete: false, access: [], before: .None } }
 
 pub fn Project.package(p: Project, name: str) -> Option<u32> {
     for i in 0..p.packages.len() {
@@ -144,7 +151,10 @@ pub fn finish_pair(
     let (now_files, old_files, shared_inc, now_inc, old_inc) = unpack_pair_batches(move batches, n_now, touched)
     p.incomplete = shared_inc || now_inc
     p.files.append_move(move now_files)
-    let Project { packages: old_pkgs, files: old_manifests, entries: old_entries, .. } = move old_p
+    let Project { packages: old_pkgs, files: old_manifests, entries: old_entries, access: old_access, .. } = move old_p
+    let before = Before { packages: [k.name.clone() for k in old_pkgs], access: [a.clone() for (_, a) in old_access], orders: [] }
+    for f in old_manifests { for o in f.orders { before.orders.push(o.body.clone()) } }
+    p.before = .Some(before)
     let delta = Delta {
         packages: old_pkgs, entries: old_entries, manifests: old_manifests, delta_files: old_files,
         incomplete: if reuse { shared_inc || old_inc } else { old_inc }, touched, same_layout: reuse
@@ -179,6 +189,7 @@ pub fn Project.swap_to(mut p: Project, move delta: Delta) {
     p.packages = packages
     p.entries = entries
     p.incomplete = incomplete
+    p.before = .None
 }
 
 /// Enough files to be worth a task that does little with each.
@@ -502,13 +513,20 @@ priv fn read_packages(source: bandage.source.Source, members: Option<Vec<str>>, 
         // Beside a workspace, a root manifest that is no member names an entry and owns no files.
         if !member { continue }
         let name = if manifest.name == "" { dir.clone() } else { manifest.name.clone() }
-        let parsed = no_items()
-        p.packages.push(Pkg { name, dir, manifest, file: p.files.len().to_u32() })
-        p.files.push(File {
-            path: path.clone(), pkg: (p.packages.len() - 1).to_u32(), role: .Manifest, in_tests: false
-            ignored: is_ignored(p.config, path) || is_generated(lexed, text), lines: lexed.lines, code: no_code(), batch: 0, turns: [], parsed, orders: bandage.orders.read(lexed, text), hard: [], fault: .None, text: ""
-        })
+        let file = add_manifest(path, text, lexed, p.packages.len().to_u32(), manifest.access, mut p)
+        p.packages.push(Pkg { name, dir, manifest, file })
     }
+}
+
+/// Answers its index in `Project.files`.
+priv fn add_manifest(path: str, text: str, lexed: bandage.lex.Lexed, pkg: u32, access: Vec<bandage.manifest.Access>, mut p: Project) -> u32 {
+    let file = p.files.len().to_u32()
+    p.files.push(File {
+        path: path.clone(), pkg, role: .Manifest, in_tests: false
+        ignored: is_ignored(p.config, path) || is_generated(lexed, text), lines: lexed.lines, code: no_code(), batch: 0, turns: [], parsed: no_items(), orders: bandage.orders.read(lexed, text), hard: [], fault: .None, text: ""
+    })
+    for a in access { p.access.push((file, a.clone())) }
+    file
 }
 
 /// A comment above all code says a tool wrote the file, so the fix would be in the tool's input.
@@ -554,9 +572,12 @@ priv fn dir_of(path: str) -> str {
 
 priv fn read_members(source: bandage.source.Source, mut p: Project) -> Option<Vec<str>> needs { bandage.source.Files } fails { Bad } {
     if !source.paths.contains("workspace.blood") { return .None }
-    let lexed = bandage.lex.lex(bandage.source.Files.read("workspace.blood").text, mut p.names)
-    let .Some(m) = bandage.manifest.read_members(lexed, p.names) else { fail Bad { message: "workspace.blood: not a workspace manifest" } }
-    .Some(m)
+    let text = bandage.source.Files.read("workspace.blood").text
+    let lexed = bandage.lex.lex(text, mut p.names)
+    let .Some((members, access)) = bandage.manifest.read_workspace(lexed, p.names) else { fail Bad { message: "workspace.blood: not a workspace manifest" } }
+    // No package owns it, so it counts as a file only when there is something in it to report.
+    if access.len() > 0 { let _ = add_manifest("workspace.blood", text, lexed, 0, access, mut p) }
+    .Some(members)
 }
 
 priv fn is_member(members: Vec<str>, dir: str) -> bool {

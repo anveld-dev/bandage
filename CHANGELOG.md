@@ -4,6 +4,9 @@
 
 Built with Blood 0.0.23.
 
+- `new-access`, off by default: `audit` reports capabilities and C access that a change adds to a manifest.
+  @mattmartinez asked for it and worked out how it should behave
+  ([#3](https://github.com/anveld-dev/bandage/issues/3)).
 - A type parameter or a variant that shares its name with a type in another package no longer causes a false
   `package-cycle` or `unlisted-dependency`. Thanks to @sxnzs, who found and fixed it
   ([#4](https://github.com/anveld-dev/bandage/pull/4)).
