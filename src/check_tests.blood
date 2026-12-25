@@ -208,6 +208,28 @@ test "a local is no use of another package's function of that name" {
     assert !found(split("pub fn go(x: i64) -> i64 { let local = x; local }", b), [.Dead]).contains("unlisted-dependency")
 }
 
+test "a type parameter or a variant is no use of another package's type of that name" {
+    let b = "pub struct Row { x: i64 }\npub fn go_on(x: i64) -> i64 { half(x) }"
+    for (label, a) in [
+        ("function", "pub fn go<Row>(rows: Vec<Row>) -> u64 { rows.len() }")
+        ("bound", "pub fn go<Row: std.Eq, Other>(a: Row, b: Row, c: Vec<Other>) -> bool { a == b }")
+        ("second", "pub fn go<A: std.Eq, Row>(a: A, rows: Vec<Row>) -> u64 { rows.len() }")
+        ("struct", "pub struct Table<Row> { rows: Vec<Row> }")
+        ("impl", "pub struct Table<T> { rows: Vec<T> }\npub trait Sized { fn size(t: Self) -> u64 }\nimpl<Row> Sized for Table<Row> { fn size(t: Table<Row>) -> u64 { t.rows.len() } }")
+        ("operation", "pub trait Reader { fn read<Row>(rows: Vec<Row>) -> u64 }")
+        ("matched", "pub enum Shape { Row(i64), Dot }\npub fn go(s: Shape) -> i64 { match s { Row(w) => w, Dot => 1 } }")
+        ("either", "pub enum Shape { Row, Col, Dot }\npub fn go(s: Shape) -> i64 { match s { Col | Row => 0, Dot => 1 } }")
+        ("is", "pub enum Shape { Row(i64), Dot }\npub fn go(s: Shape) -> bool { s is Row(_) }")
+    ] {
+        want(label, found(split(a, b), [.Architecture]), "")
+        want(label, found(split("$a\npub fn show(r: Row) { let _ = r }", b), [.Architecture]), "package-cycle:a + b")
+    }
+    want("caught", found(split("pub fn go(f: () -> i64 fails Row) -> i64 { try { f()? } catch { Row { x } => x } }", b), [.Architecture]), "package-cycle:a + b")
+    want("closure type", found(split("pub fn go(f: |Row| -> i64) -> i64 { let _ = f; 0 }", b), [.Architecture]), "package-cycle:a + b")
+    want("typed closure", found(split("pub fn go() { let _ = { r: Row => r.x } }", b), [.Architecture]), "package-cycle:a + b")
+    assert !found(split("pub fn go<Row>(rows: Vec<Row>) -> u64 { rows.len() }", b), [.Dead]).contains("unlisted-dependency")
+}
+
 test "a call by a bare name into another package of the namespace is a use" {
     want("cycle", found(split("pub fn go(x: i64) -> i64 { other(x) }", "pub fn other(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
     want("type", found(split("pub fn go(x: Other) { let _ = x }", "pub struct Other { x: i64 }\npub fn go_on(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
