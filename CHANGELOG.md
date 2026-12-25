@@ -4,6 +4,14 @@
 
 Built with Blood 0.0.23.
 
+- A type parameter or a variant that shares its name with a type in another package no longer causes a false
+  `package-cycle` or `unlisted-dependency`. Thanks to @sxnzs, who found and fixed it
+  ([#4](https://github.com/anveld-dev/bandage/pull/4)).
+- Where a name leads to several definitions, only the nearest counts for `package-cycle` and `unlisted-dependency`.
+- `unused-dependency` and `test-only-dependency` stay quiet about packages that only bring others along, and about
+  outside packages while the code names something no listed package accounts for.
+- An attribute such as `@inline`, a word of the language and a method called `main` are no longer taken for a use of a
+  function or for the start of a program.
 - `requires w is .A { n } | .B { n } { .. }`, which Blood 0.0.23 accepts, is no longer a `parse-error`. Neither is
   a contract that ends in braces when the function's body starts on the next line.
 

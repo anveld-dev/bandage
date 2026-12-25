@@ -291,12 +291,12 @@ priv fn targets(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.g
 priv fn outside_package(p: bandage.project.Project, g: bandage.graph.Graph, pkg: u32, head: u32) -> Option<str> {
     if g.trie.find(0, head) is .Some(_) { return .None }
     let text = p.names.text_of(head)
-    if text == "std" { .Some("std") } else { outside_dep(p, pkg, text) }
+    if text == "std" { .Some("std") } else { dep_called(p.packages[pkg.to_u64()].manifest.deps, text) }
 }
 
-/// The package's dependency whose names start with `head`.
-pub fn outside_dep(p: bandage.project.Project, pkg: u32, head: view str) -> Option<str> {
-    for d in p.packages[pkg.to_u64()].manifest.deps {
+/// The dependency whose names start with `head`.
+pub fn dep_called(deps: Vec<bandage.manifest.Dep>, head: view str) -> Option<str> {
+    for d in deps {
         let name = d.name.replace("-", "_")
         if name == head || (name.starts_with(head) && name.byte(head.len()) == '.') { return .Some(d.name.clone()) }
     }

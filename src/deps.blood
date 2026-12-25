@@ -39,8 +39,9 @@ priv fn listed(p: bandage.project.Project, g: bandage.graph.Graph, seen: Vec<See
     if p.incomplete { return }
     let pkg = p.packages[i.to_u64()]
     let path = p.files[pkg.file.to_u64()].path
+    let bundles = has_no_code(p, i)
     for d in pkg.manifest.deps {
-        if config.ignore_dependencies.contains(d.name) { continue }
+        if bundles || config.ignore_dependencies.contains(d.name) { continue }
         let (code, tests) = used(p, g, seen, i, d.name)
         if code { continue }
         if tests { sink.add(.TestOnlyDependency, path, d.line, d.line, d.name, "only tests of `${pkg.name}` use it") }
@@ -53,10 +54,24 @@ priv fn listed(p: bandage.project.Project, g: bandage.graph.Graph, seen: Vec<See
     }
 }
 
+/// Whether the package has at most constants outside its tests. It is there for its `deps` then, which who lists it gets
+/// along with it.
+priv fn has_no_code(p: bandage.project.Project, i: u32) -> bool {
+    for f in p.files {
+        if f.pkg != i || f.in_tests { continue }
+        for item in f.parsed.items { if !(item.kind is .Const | .Test) { return false } }
+    }
+    true
+}
+
 /// Whether the package's code, and its tests, use a dependency.
 priv fn used(p: bandage.project.Project, g: bandage.graph.Graph, seen: Vec<Seen>, i: u32, name: str) -> (bool, bool) {
     if is_broken(p, i) { return (true, true) }
-    let .Some(to) = p.package(name) else { return used_outside(p, i, name) }
+    let .Some(to) = p.package(name) else {
+        let (code, tests) = used_outside(p, i, name)
+        // What an outside package brings along may be all that is wanted of it, such as `tls` of `http`.
+        return (code || names_stranger(p, g, i, false), tests || names_stranger(p, g, i, true))
+    }
     if is_broken(p, to) { return (true, true) }
     let code = false
     let tests = false
@@ -126,6 +141,33 @@ priv fn used_outside(p: bandage.project.Project, i: u32, name: str) -> (bool, bo
     }
     (false, tests)
 }
+
+/// Whether the package's code, or its tests, name something in a namespace that neither the workspace, `std` nor a
+/// `Dep` of that name accounts for.
+priv fn names_stranger(p: bandage.project.Project, g: bandage.graph.Graph, i: u32, in_tests: bool) -> bool {
+    for n in g.nodes {
+        let file: view bandage.project.File = p.files[n.file.to_u64()]
+        if n.pkg != i || (file.in_tests || n.kind is .Test) != in_tests { continue }
+        let found = false
+        file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], { chain, words =>
+            if !found && !chain.leading() && !chain.bound() && words.len() > 1 { found = is_stranger(p, g, n, words[0]) }
+        })
+        if found { return true }
+    }
+    false
+}
+
+priv fn is_stranger(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node, head: u32) -> bool {
+    if p.names.is_upper(head) || g.trie.find(0, head) is .Some(_) || g.trie.find(n.space, head) is .Some(_) { return false }
+    let text = p.names.text_of(head)
+    for built_in in BUILT_IN { if text == built_in { return false } }
+    let manifest = p.packages[n.pkg.to_u64()].manifest
+    bandage.arch.dep_called(manifest.deps, text) is .None && bandage.arch.dep_called(manifest.test_deps, text) is .None
+}
+
+/// What a dotted name may start with that comes with the language, and what may stand before the dot of a variant.
+priv const BUILT_IN: [str; 28] = ["std", "bind", "cli", "ws", "self", "str", "bool", "simd", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f16", "f32", "f64",
+    "is", "in", "fail", "break", "continue", "true", "false"]
 
 /// Whether the item writes a dotted name that starts with `path`.
 priv fn names_path(parsed: bandage.syntax.Parsed, item: u64, ids: Vec<u32>, path: Vec<u32>) -> bool {

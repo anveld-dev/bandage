@@ -149,7 +149,7 @@ priv fn guarded(b: bandage.config.Boundary) -> Vec<str> {
 priv fn is_known(p: bandage.project.Project, g: bandage.graph.Graph, name: str) -> bool {
     let words = name.split(".")
     if words[0] == "std" || p.package(name) is .Some(_) { return true }
-    for k in 0..p.packages.len() { if bandage.arch.outside_dep(p, k.to_u32(), words[0]) is .Some(_) { return true } }
+    for k in p.packages { if bandage.arch.dep_called(k.manifest.deps, words[0]) is .Some(_) { return true } }
     let at: u32 = 0
     for word in words {
         let .Some(sym) = p.names.find(word) else { return false }

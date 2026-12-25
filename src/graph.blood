@@ -99,7 +99,12 @@ priv fn Trie.add(mut t: Trie, node: u32, sym: u32) -> u32 {
 
 pub fn Graph.name_of(g: Graph, names: bandage.lex.Names, node: u32) -> str { g.trie.path_text(names, g.nodes[node.to_u64()].at) }
 
-pub fn Graph.is_main(g: Graph, n: Node) -> bool { n.kind is .Fn && !(n.vis is .Priv) && g.trie.sym[n.at.to_u64()] == bandage.lex.MAIN }
+/// Whether a program starts there. A method called `main` starts none, `Page.main` no more than `page.main`.
+pub fn Graph.is_main(g: Graph, names: bandage.lex.Names, n: Node) -> bool {
+    if !(n.kind is .Fn) || n.vis is .Priv || g.trie.sym[n.at.to_u64()] != bandage.lex.MAIN || n.owner != NONE { return false }
+    let above = g.trie.up[n.at.to_u64()]
+    above == 0 || !names.is_upper(g.trie.sym[above.to_u64()])
+}
 
 pub fn Trie.path_text(t: Trie, names: bandage.lex.Names, at: u32) -> str {
     let parts: Vec<str> = []
@@ -271,9 +276,9 @@ priv fn own(p: bandage.project.Project, f: u32, mut g: Graph, mut r: Resolver) {
 /// The type an impl is for, and whether the workspace does not define it.
 priv fn subject_of(subject: [u32], g: Graph, mut r: Resolver, node: u32) -> (u32, bool) {
     let n = g.nodes[node.to_u64()]
-    r.resolve(g, subject, n.space, n.pkg)
+    r.resolve(g, subject, n, true)
     let owner = NONE
-    for h in r.hits { if g.nodes[h.def.to_u64()].kind.is_type() { owner = h.def } }
+    for h in r.hits { if g.nodes[h.def.to_u64()].kind.is_type() && r.is_meant(g, h, n.pkg) { owner = h.def } }
     (owner, owner == NONE)
 }
 
@@ -310,12 +315,25 @@ priv fn derived_names(names: bandage.lex.Names) -> Map<u32, u32> {
     out
 }
 
-/// Finds the longest prefix that names a definition, from the root and from the namespace, and keeps
-/// every definition at the winning length.
-priv fn Resolver.resolve(mut r: Resolver, g: Graph, chain: [u32], ns: u32, pkg: u32) {
+/// Finds the longest prefix that names a definition for the item `n`, and keeps every definition at the winning length,
+/// the nearest first: from its namespace, else, unless the first word may be a local, from beside `n` itself, as `T.b`
+/// is for `T.a`, and then from the root.
+priv fn Resolver.resolve(mut r: Resolver, g: Graph, chain: [u32], n: Node, local: bool) {
     r.hits.clear()
-    walk(g, chain, 0, pkg, mut r.hits)
-    if ns != 0 { walk(g, chain, ns, pkg, mut r.hits) }
+    if n.space != 0 { walk(g, chain, n.space, n.pkg, mut r.hits) }
+    if r.hits.len() == 0 && !local && n.at != NONE && g.trie.up[n.at.to_u64()] != 0 {
+        walk(g, chain[0..1], g.trie.up[n.at.to_u64()], n.pkg, mut r.hits)
+    }
+    walk(g, chain, 0, n.pkg, mut r.hits)
+}
+
+/// Whether the name means `h` and no other definition it leads to: the nearest hides the rest, and where two packages
+/// have one name in one namespace, all but one are private and each package means its own.
+priv fn Resolver.is_meant(r: Resolver, g: Graph, h: Hit, pkg: u32) -> bool {
+    let near = g.nodes[r.hits[0].def.to_u64()].at
+    let to = g.nodes[h.def.to_u64()]
+    if to.at != near || to.pkg == pkg { return to.at == near }
+    for o in r.hits { if g.nodes[o.def.to_u64()].at == near && g.nodes[o.def.to_u64()].pkg == pkg { break false } } else { true }
 }
 
 priv fn walk(g: Graph, chain: [u32], start: u32, pkg: u32, mut hits: Vec<Hit>) {
@@ -353,7 +371,7 @@ priv fn link_files(p: bandage.project.Project, g: Graph, derived: Map<u32, u32>,
 priv fn is_root(p: bandage.project.Project, g: Graph, parsed: bandage.syntax.Parsed, item: bandage.syntax.Item, n: Node) -> bool {
     if n.kind is .Impl { return n.foreign }
     // `blood bench` finds these by name.
-    if n.kind is .Fn && !(n.vis is .Priv) && (g.is_main(n) || p.names.text_of(g.trie.sym[n.at.to_u64()]).starts_with("bench_")) { return true }
+    if n.kind is .Fn && !(n.vis is .Priv) && (g.is_main(p.names, n) || p.names.text_of(g.trie.sym[n.at.to_u64()]).starts_with("bench_")) { return true }
     for a in parsed.attrs(item) {
         if a is bandage.lex.EXPORT | bandage.lex.C_FN | bandage.lex.DERIVER | bandage.lex.LANG | bandage.lex.INTERPOLATOR { return true }
     }
@@ -381,7 +399,7 @@ priv fn link_derived(g: Graph, derived: Map<u32, u32>, mut r: Resolver, node: u3
         let .Some(source) = derived.lookup(words[w]) else { continue }
         let path = words[0..w].to_vec()
         path.push(source)
-        r.resolve(g, path.view_of(), n.space, n.pkg)
+        r.resolve(g, path.view_of(), n, true)
         for h in r.hits { if h.used.to_u64() == path.len() && h.def != node { record_use(g, n.pkg, mut out, h.def, line, false) } }
     }
 }
@@ -389,7 +407,7 @@ priv fn link_derived(g: Graph, derived: Map<u32, u32>, mut r: Resolver, node: u3
 /// The definitions a dotted name leads to are uses; the words left over are mentions.
 priv fn link_chain(p: bandage.project.Project, g: Graph, mut r: Resolver, node: u32, words: [u32], chain: bandage.syntax.Chain, mut out: Links) {
     let n = g.nodes[node.to_u64()]
-    r.resolve(g, words, n.space, n.pkg)
+    r.resolve(g, words, n, chain.bound() && !p.names.is_upper(words[0]))
     let used: u64 = if r.hits.len() == 0 { 0 } else { r.hits[0].used.to_u64() }
     // A type is no local, even where it is also written alone. Its name may be a type parameter's, or that of a variant,
     // which a pattern may write alone: `Row(w) =>`. A declared type has no patterns.
@@ -397,7 +415,7 @@ priv fn link_chain(p: bandage.project.Project, g: Graph, mut r: Resolver, node: 
     let sure = !other && (!chain.bound() || (used == 1 && p.names.is_upper(words[0])))
     let rest = used
     for h in r.hits {
-        if h.def != node { record_use(g, n.pkg, mut out, h.def, chain.line(), sure) }
+        if h.def != node { record_use(g, n.pkg, mut out, h.def, chain.line(), sure && r.is_meant(g, h, n.pkg)) }
         if words.len() > used && has_member(p, g.nodes[h.def.to_u64()], words[used]) {
             out.variants.insert(key(h.def, words[used]))
             rest = used + 1

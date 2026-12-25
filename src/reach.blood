@@ -53,7 +53,7 @@ pub fn run(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.c
 priv fn libraries(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<bool> {
     let out = [k.manifest.entry == "" for k in p.packages]
     for n in g.nodes {
-        if g.is_main(n) && !p.files[n.file.to_u64()].in_tests { out[n.pkg.to_u64()] = false }
+        if g.is_main(p.names, n) && !p.files[n.file.to_u64()].in_tests { out[n.pkg.to_u64()] = false }
     }
     out
 }

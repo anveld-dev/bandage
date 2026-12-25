@@ -710,19 +710,33 @@ priv fn chain_at(tokens: [bandage.lex.Token], i: u64, mut out: Parsed, mut said:
         let t = tokens[i]
         if is_reserved(t) { return i + 1 }
         if t.sym == bandage.lex.PUB && i + 1 < tokens.len() && tokens[i + 1].kind() is .Word { return i + 1 }
+        // In `x is (1, _)` and `x is .None` the word names nothing.
+        if t.sym >= bandage.lex.IS && t.sym < bandage.lex.DERIVE { said.label(t.sym) }
         // The name an `fn` declares is no use of it.
         if i > 0 && tokens[i - 1].kind() is .Word && tokens[i - 1].sym == bandage.lex.FN { return i + 1 }
         // Most chains are one word, and `Said` knows those by their symbol.
         if !(punct_at(tokens, i + 1, bandage.lex.DOT) && i + 2 < tokens.len() && tokens[i + 2].kind() is .Word) {
             // Before a colon it is a label: a field, a parameter, an argument name.
             if punct_at(tokens, i + 1, bandage.lex.COLON) { said.label(t.sym); return i + 2 }
-            if !said.again_alone(t.sym, punct_at(tokens, i + 1, bandage.lex.LPAREN)) {
+            if !said.again_alone(t.sym, is_called(tokens, i)) {
                 out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: t.line() << 3 })
                 out.chain_syms.push(t.sym)
             }
             return i + 1
         }
     }
+    dotted_at(tokens, j, leading, mut out, mut said)
+}
+
+/// `@inline(always)` calls nothing.
+@inline(always)
+priv fn is_called(tokens: [bandage.lex.Token], i: u64) -> bool {
+    punct_at(tokens, i + 1, bandage.lex.LPAREN) && !(i > 0 && tokens[i - 1].sym == bandage.lex.AT)
+}
+
+/// Records the words with dots between them from `at` on.
+priv fn dotted_at(tokens: [bandage.lex.Token], at: u64, leading: bool, mut out: Parsed, mut said: Said) -> u64 {
+    let j = at
     let from = out.chain_syms.len()
     out.chains.push(Chain { from: from.to_u32(), bits: (tokens[j].line() << 3) | (if leading { 2 } else { 0 }) })
     out.chain_syms.push(tokens[j].sym)

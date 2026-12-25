@@ -73,6 +73,12 @@ test "an unused function is found, and one used through a chain, a method, a hol
     want("export", found(app("", "@export(\"on_load\") fn on_load() {}"), [.Dead]), "")
 }
 
+test "a definition may name what is beside it in the namespace of its own name" {
+    want("beside", found(app("app.sub.go()", "fn app.sub.go() { helper(LIMIT) }\npriv fn app.sub.helper(n: u32) { let _ = n }\nconst app.sub.LIMIT: u32 = 1"), [.Dead]), "")
+    want("method", found(app("app.sub.T.go()", "struct app.sub.T {}\nfn app.sub.T.go() {}\nfn app.sub.helper() {}"), [.Dead]), "unused-function:main.blood:app.sub.helper")
+    want("method of an outside type", found(app("std.Map.go(1)", "fn std.Map.go(size: u32) { let _ = size }\nfn std.Map.size() {}"), [.Dead]), "unused-function:main.blood:std.Map.size")
+}
+
 test "what follows a local may be a method, even if the whole is the name of a function" {
     let files = app("let other = Boxed {}\nother.run()", "struct Boxed {}")
     files.push(("methods.blood", "namespace app\nfn Boxed.run(x: Boxed) { called() }\nfn called() {}"))
@@ -122,6 +128,19 @@ test "a public item no other package uses is an unused export, unless the packag
     want("public", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
 }
 
+/// What is found in a library of `text` and one spare function.
+fn found_beside(text: str) -> str {
+    found([("package.blood", "Package { name: \"lib\" }"), ("lib.blood", "namespace lib\n$text\npub fn spare() {}")], [.Dead])
+}
+
+test "a method called main makes no program of a library" {
+    want("method", found_beside("pub struct Page { pub n: u32 }\npub fn Page.main(p: Page) -> u32 { p.n }"), "")
+    want("method of a type in lower case", found_beside("pub struct page { pub n: u32 }\npub fn page.main(p: page) -> u32 { p.n }"), "")
+    want("method of a type from elsewhere", found_beside("pub fn std.Vec.main() {}"), "")
+    want("program", found_beside("pub fn main() {}"), "unused-function:lib.blood:lib.spare")
+    want("program in a namespace of its own", found_beside("pub fn tool.main() {}"), "unused-function:lib.blood:lib.spare")
+}
+
 test "dependencies are checked against what the code uses" {
     let lib = "namespace lib\npub fn used() {}"
     let unused = found(pair(APP_WITH_LIB, "namespace app\npub fn main() {}", lib), [.Dead])
@@ -136,6 +155,31 @@ test "dependencies are checked against what the code uses" {
     let outside = "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"toml\", source: .Blood }] }"
     want("outside", found([("package.blood", outside.clone()), ("main.blood", "namespace app\npub fn main() {}")], [.Dead]), "unused-dependency:package.blood:toml")
     want("outside, used", found([("package.blood", outside), ("main.blood", "namespace app\npub fn main() { let _ = toml.parse(\"\") }")], [.Dead]), "")
+}
+
+test "a package without code is there for its dependencies" {
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used() }", "namespace lib\npub fn used() {}")
+    files[0] = ("workspace.blood", "Workspace { members: [\"app\", \"lib\", \"all\"] }")
+    files.push(("all/package.blood", "Package { name: \"all\", deps: [Dep { name: \"lib\" }], test_deps: [Dep { name: \"app\" }] }"))
+    files.push(("all/all.blood", "namespace all\npub const VERSION: str = \"1\""))
+    want("bundle", found(files, [.Dead]), "unused-dependency:all/package.blood:app")
+    files.push(("all/go.blood", "namespace all\npub fn go() {}"))
+    want("with code", found(files, [.Dead]), "unused-dependency:all/package.blood:app\nunused-dependency:all/package.blood:lib")
+}
+
+test "an outside package may be there for a package it brings along" {
+    let outside = "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"http\", source: .Blood }] }"
+    let of_main: Vec<(str, str)> = [("package.blood", outside), ("main.blood", "")]
+    for (label, body, expected) in [
+        ("brought", "let _ = tls.connect()", "")
+        ("a local", "let tls = [1u32]\nlet _ = tls.len()", "unused-dependency:package.blood:http")
+        ("comes with Blood", "let x: Option<u64> = .Some(u64.MAX)\nif x is .Some(_) { std.sys.Process.exit(1) }", "unused-dependency:package.blood:http")
+    ] {
+        of_main[1] = ("main.blood", "namespace app\npub fn main() {\n$body\n}")
+        want(label, found(of_main, [.Dead]), expected)
+    }
+    of_main[1] = ("main.blood", "namespace app\npub fn main() {}\ntest \"t\" { let _ = tls.connect() }")
+    want("in a test", found(of_main, [.Dead]), "test-only-dependency:package.blood:http")
 }
 
 test "a package is used when its methods on types of others are called" {
@@ -237,9 +281,57 @@ test "a type parameter or a variant is no use of another package's type of that 
     assert !found(split("pub fn go<Row>(rows: Vec<Row>) -> u64 { rows.len() }", b), [.Dead]).contains("unlisted-dependency")
 }
 
+test "an attribute or a word of the language calls no function of that name" {
+    for (label, name, a) in [
+        ("attribute", "inline", "@inline(always) pub fn go(x: i64) -> i64 { x }")
+        ("is", "is", "pub fn go(x: i64) -> bool { (x, x) is (1, _) }")
+        ("is a variant", "is", "pub fn go(x: Option<i64>) -> bool { x is .None }")
+        ("in", "in", "pub fn go(x: i64) -> i64 { for _ in (0..x) { break 1 } else { 0 } }")
+    ] { want(label, found(split(a, "pub fn $name(x: i64) -> i64 { half(x) }"), [.Architecture]), "") }
+    want("called", found(split("pub fn go(x: i64) -> i64 { inline(x) }", "pub fn inline(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
+}
+
+test "a name means the nearest definition, and the package's own private one" {
+    let root = "pub struct Odd { x: i64 }\npub fn other(o: Odd) -> i64 { shared.half(o.x) }\npub fn Kept.other(o: Odd) -> i64 { o.x }"
+    for (label, a) in [
+        ("function", "pub fn other(x: i64) -> i64 { x }\npub fn go(x: i64) -> i64 { other(x) }")
+        ("itself", "pub fn other(x: i64) -> i64 { if x > 1 { other(x - 1) } else { x } }")
+        ("beside a method", "pub struct Pair { x: i64 }\npub fn Pair.other(x: i64) -> i64 { x }\npub fn Pair.go(p: Pair) -> i64 { other(p.x) }")
+        ("beside a function", "pub fn in.other(x: i64) -> i64 { x }\npub fn in.go(x: i64) -> i64 { other(x) }")
+        ("dotted", "pub struct Kept { x: i64 }\npub fn Kept.other(x: i64) -> i64 { x }\npub fn go(x: i64) -> i64 { Kept.other(x) }")
+    ] {
+        let files = split(a, "")
+        files[4] = ("b/b.blood", root.clone())
+        want(label, found(files, [.Architecture]), "")
+    }
+    let hidden = "priv fn other(x: i64) -> i64 { x }\npub fn go(x: i64) -> i64 { other(x) }"
+    want("private", found(split(hidden, "pub fn other(x: bool) -> i64 { half(1) }"), [.Architecture]), "")
+    let files = split("pub fn go(x: i64) -> i64 { other(x) }", "")
+    files[4] = ("b/b.blood", "pub fn other(x: i64) -> i64 { shared.half(x) }")
+    want("only in the root", found(files, [.Architecture]), "package-cycle:a + b")
+}
+
+test "a function beside a method is used where that calls it by its bare name" {
+    let rest = "struct T { x: i64 }\nfn T.go(t: T) -> i64 { twice(t.x) }\nfn T.twice(x: i64) -> i64 { x * 2 }"
+    want("called", found(app("let _ = T { x: 1 }.go()", rest), [.Dead]), "")
+    want("a local", found(app("let _ = T { x: 1 }.go()", "struct T { x: i64 }\nfn T.go(t: T) -> i64 { let twice = t.x; twice }\nfn T.twice(x: i64) -> i64 { x * 2 }"), [.Dead]), "unused-function:main.blood:app.T.twice")
+}
+
 test "a call by a bare name into another package of the namespace is a use" {
     want("cycle", found(split("pub fn go(x: i64) -> i64 { other(x) }", "pub fn other(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
     want("type", found(split("pub fn go(x: Other) { let _ = x }", "pub struct Other { x: i64 }\npub fn go_on(x: i64) -> i64 { half(x) }"), [.Architecture]), "package-cycle:a + b")
+}
+
+test "a name means what the compiler finds first: in the namespace, then in the root, and in the package itself" {
+    let own = "priv fn local(x: i64) -> i64 { x }\npub fn go(x: i64) -> i64 { local(x) }"
+    let other = "pub fn local(x: i64) -> i64 { half(x) }"
+    want("private", found(split(own, other), [.Architecture]), "")
+    assert !found(split(own, other), [.Dead]).contains("unlisted-dependency")
+    let child = "pub fn go(x: i64) -> i64 { near.local(x) }\nnamespace shared.near\npub fn local(x: i64) -> i64 { x }"
+    let root = "pub fn go_on(x: i64) -> i64 { half(x) }\nnamespace near\npub fn local(x: i64) -> i64 { x }"
+    want("child", found(split(child, root), [.Architecture]), "")
+    assert !found(split(child, root), [.Dead]).contains("unlisted-dependency")
+    want("neither", found(split("pub fn go(x: i64) -> i64 { near.local(x) }", root), [.Architecture]), "package-cycle:a + b")
 }
 
 test "layers and boundaries are kept, and internal namespaces stay private" {
