@@ -33,7 +33,8 @@ def main():
     print(f"Blood {was} -> {now}: {REPO}/releases/tag/v{now}")
     with tempfile.TemporaryDirectory(prefix="bandage-update-") as d:
         old, blood, dead = pathlib.Path(d, "bandage"), pathlib.Path(d, "blood"), pathlib.Path(d, "dead.txt")
-        run("blood", "build", "--release")
+        # A new Blood may refuse the old pin, so ask for the old one by name.
+        run("env", f"BLOOD_TOOLCHAIN={was}", "blood", "build", "--release")
         shutil.copy(HOME / "bandage", old)
         run("blood", "toolchain", "install", now)
         run("blood", "toolchain", "use", now)

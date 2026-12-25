@@ -1,15 +1,17 @@
 namespace bandage.dupes_tests
 
-fn clones(files: Vec<(str, str)>, settings: str) -> Vec<bandage.finding.Finding> { checked(files, settings).1 }
+fn clones(files: Vec<(str, str)>, settings: str) -> Vec<bandage.finding.Finding> needs { std.tasks.Tasks } { checked(files, settings).1 }
 
-fn checked(files: Vec<(str, str)>, settings: str) -> (u64, Vec<bandage.finding.Finding>) {
+/// On real threads, as in `main`: the search asks C for its memory, and `blood test` interprets a test that only has
+/// `Tasks.Deterministic`, where no C can be called.
+fn checked(files: Vec<(str, str)>, settings: str) -> (u64, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
     let all = files.clone()
     all.push(("package.blood", "Package { name: \"a\", entry: \"a.main\" }"))
     try {
         let config = bandage.config.parse(settings)?
-        let p = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(all.clone()) } { bandage.project.build(bandage.source.of(all), config, [.Duplication])? }
+        let p = provide { bandage.source.Held(all.clone()) } { bandage.project.build(bandage.source.of(all), config, [.Duplication])? }
         let sink = bandage.finding.Sink.new(config)
-        let stats = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { bandage.dupes.check(p, mut sink) }
+        let stats = bandage.dupes.check(p, mut sink)
         (stats.duplicated, sink.out.clone())
     } catch {
         bandage.config.Bad { message } => { assert message == ""; (0, []) }
@@ -21,68 +23,84 @@ const BODY: str = "    let total = 0\n    for x in xs {\n        if x > limit { 
 const SMALL: str = "[duplication]\nmin_tokens = 30\nmin_lines = 4\n"
 
 test "the same body in two files is one clone at its whole lines" {
-    let found = clones([
-        ("a.blood", "namespace a\nfn one(xs: Vec<u32>, limit: u32) -> u32 {\n$BODY}\n"),
-        ("b.blood", "namespace a\n\nfn other(limit: u32, xs: Vec<u32>) -> u32 {\n    start()\n$BODY}\n"),
-    ], SMALL)
-    assert found.len() == 1
-    assert found[0].weight == 2 && found[0].path == "a.blood" && found[0].line == 3 && found[0].end_line == 8
-    assert found[0].related[1].path == "b.blood" && found[0].related[1].line == 5 && found[0].related[1].end_line == 10
+    provide { std.tasks.PoolTasks } {
+        let found = clones([
+            ("a.blood", "namespace a\nfn one(xs: Vec<u32>, limit: u32) -> u32 {\n$BODY}\n"),
+            ("b.blood", "namespace a\n\nfn other(limit: u32, xs: Vec<u32>) -> u32 {\n    start()\n$BODY}\n"),
+        ], SMALL)
+        assert found.len() == 1
+        assert found[0].weight == 2 && found[0].path == "a.blood" && found[0].line == 3 && found[0].end_line == 8
+        assert found[0].related[1].path == "b.blood" && found[0].related[1].line == 5 && found[0].related[1].end_line == 10
+    }
 }
 
 test "three copies are one group, and its id survives a move" {
-    let a = clones([("a.blood", "fn a() {\n$BODY}\n"), ("b.blood", "fn b() {\n$BODY}\n"), ("c.blood", "fn c() {\n$BODY}\n")], SMALL)
-    let b = clones([("x.blood", "// moved\n\nfn a() {\n$BODY}\n"), ("y.blood", "fn b() {\n$BODY}\n")], SMALL)
-    assert a.len() == 1 && a[0].weight == 3 && b.len() == 1 && a[0].id() == b[0].id()
+    provide { std.tasks.PoolTasks } {
+        let a = clones([("a.blood", "fn a() {\n$BODY}\n"), ("b.blood", "fn b() {\n$BODY}\n"), ("c.blood", "fn c() {\n$BODY}\n")], SMALL)
+        let b = clones([("x.blood", "// moved\n\nfn a() {\n$BODY}\n"), ("y.blood", "fn b() {\n$BODY}\n")], SMALL)
+        assert a.len() == 1 && a[0].weight == 3 && b.len() == 1 && a[0].id() == b[0].id()
+    }
 }
 
 test "tests, small blocks and tables are not clones" {
-    assert clones([("a.blood", "fn a() {\n$BODY}\n"), ("a_tests.blood", "fn b() {\n$BODY}\n")], SMALL).len() == 0
-    assert clones([("a.blood", "fn a() {\n$BODY}\ntest \"t\" {\n$BODY}\n")], SMALL).len() == 0
-    assert clones([("a.blood", "fn a() {\n$BODY}\n"), ("b.blood", "fn b() {\n$BODY}\n")], "").len() == 0
-    let rows = "    0, 0, 0, 0,\n".repeat(60)
-    assert clones([("a.blood", "const A: [u32; 240] = [\n$rows]\n")], SMALL).len() == 0
+    provide { std.tasks.PoolTasks } {
+        assert clones([("a.blood", "fn a() {\n$BODY}\n"), ("a_tests.blood", "fn b() {\n$BODY}\n")], SMALL).len() == 0
+        assert clones([("a.blood", "fn a() {\n$BODY}\ntest \"t\" {\n$BODY}\n")], SMALL).len() == 0
+        assert clones([("a.blood", "fn a() {\n$BODY}\n"), ("b.blood", "fn b() {\n$BODY}\n")], "").len() == 0
+        let rows = "    0, 0, 0, 0,\n".repeat(60)
+        assert clones([("a.blood", "const A: [u32; 240] = [\n$rows]\n")], SMALL).len() == 0
+    }
 }
 
 test "a line in two clones counts once" {
-    let long = "$BODY    let rest = [1, 2]\n    rest.push(limit)\n"
-    let (lines, found) = checked([("a.blood", "fn a() {\n$long}\n"), ("b.blood", "fn b() {\n$long}\n"), ("c.blood", "fn c() {\n$BODY}\n")], SMALL)
-    assert found.len() == 2 && found[0].weight + found[1].weight == 5
-    assert lines == 8 + 8 + 6
+    provide { std.tasks.PoolTasks } {
+        let long = "$BODY    let rest = [1, 2]\n    rest.push(limit)\n"
+        let (lines, found) = checked([("a.blood", "fn a() {\n$long}\n"), ("b.blood", "fn b() {\n$long}\n"), ("c.blood", "fn c() {\n$BODY}\n")], SMALL)
+        assert found.len() == 2 && found[0].weight + found[1].weight == 5
+        assert lines == 8 + 8 + 6
+    }
 }
 
 test "whole identical files are one clone" {
-    let text = "namespace a\nfn a() {\n${BODY}}\nfn b(q: u8) {\n    one(two(three(four(5))))\n    let k = [1, 2, 3, q]\n    k\n}\n"
-    let found = clones([("a.blood", text.clone()), ("b.blood", text)], SMALL)
-    assert found.len() == 1 && found[0].line == 1 && found[0].end_line == 14
+    provide { std.tasks.PoolTasks } {
+        let text = "namespace a\nfn a() {\n${BODY}}\nfn b(q: u8) {\n    one(two(three(four(5))))\n    let k = [1, 2, 3, q]\n    k\n}\n"
+        let found = clones([("a.blood", text.clone()), ("b.blood", text)], SMALL)
+        assert found.len() == 1 && found[0].line == 1 && found[0].end_line == 14
+    }
 }
 
 test "a clone of the smallest size is found wherever it stands, and one token less is none" {
-    for before in 0..20 {
-        let calls = "    x${before}()\n".repeat(before)
-        let files: Vec<(str, str)> = [("a.blood", "fn a() {\n$BODY}\n"), ("b.blood", "fn b() {\n$calls$BODY    more()\n}\n")]
-        assert clones(files, "[duplication]\nmin_tokens = 46\nmin_lines = 4\n").len() == 1
-        assert clones(files, "[duplication]\nmin_tokens = 47\nmin_lines = 4\n").len() == 0
+    provide { std.tasks.PoolTasks } {
+        for before in 0..20 {
+            let calls = "    x${before}()\n".repeat(before)
+            let files: Vec<(str, str)> = [("a.blood", "fn a() {\n$BODY}\n"), ("b.blood", "fn b() {\n$calls$BODY    more()\n}\n")]
+            assert clones(files, "[duplication]\nmin_tokens = 46\nmin_lines = 4\n").len() == 1
+            assert clones(files, "[duplication]\nmin_tokens = 47\nmin_lines = 4\n").len() == 0
+        }
     }
 }
 
 test "windows that differ only in the last token are told apart" {
-    // The outer two of three nested calls start a window like the inner two, but for its end. Taken for
-    // the same, they would look like a table and hide the clone.
-    let call = "        with_pool<bool>(|| -> bool {\n"
-    let close = "        })\n"
-    let twice = "    let a = try {\n${call.repeat(2)}            fail Bad {}\n${close.repeat(2)}    }\n"
-    let thrice = "    let b = try {\n${call.repeat(3)}            fail Bad {}\n${close.repeat(3)}    }\n"
-    let found = clones([("a.blood", "fn a() {\n$twice$thrice}\n")], "[duplication]\nmin_tokens = 20\nmin_lines = 2\n")
-    assert found.len() == 1 && found[0].line == 3 && found[0].end_line == 7
+    provide { std.tasks.PoolTasks } {
+        // The outer two of three nested calls start a window like the inner two, but for its end. Taken for
+        // the same, they would look like a table and hide the clone.
+        let call = "        with_pool<bool>(|| -> bool {\n"
+        let close = "        })\n"
+        let twice = "    let a = try {\n${call.repeat(2)}            fail Bad {}\n${close.repeat(2)}    }\n"
+        let thrice = "    let b = try {\n${call.repeat(3)}            fail Bad {}\n${close.repeat(3)}    }\n"
+        let found = clones([("a.blood", "fn a() {\n$twice$thrice}\n")], "[duplication]\nmin_tokens = 20\nmin_lines = 2\n")
+        assert found.len() == 1 && found[0].line == 3 && found[0].end_line == 7
+    }
 }
 
 test "the names of files do not decide what is a clone" {
-    let body = "    let a: i32 = 1;\n    let b: i32 = 2;\n    let c: i32 = 3;\n    let d: i32 = 4;\n    let e: i32 = 5;\n"
-    let long = "namespace a\nfn one() {\n$body}\n"
-    let short = "namespace a\nfn two() {\n${body.replace("\n    ", " ")}}\n"
-    let settings = "[duplication]\nmin_tokens = 10\nmin_lines = 5\n"
-    let first = clones([("b.blood", long.clone()), ("c.blood", short.clone())], settings)
-    let last = clones([("c.blood", long), ("b.blood", short)], settings)
-    assert first.len() == 1 && last.len() == 1 && first[0].id() == last[0].id() && first[0].message == last[0].message
+    provide { std.tasks.PoolTasks } {
+        let body = "    let a: i32 = 1;\n    let b: i32 = 2;\n    let c: i32 = 3;\n    let d: i32 = 4;\n    let e: i32 = 5;\n"
+        let long = "namespace a\nfn one() {\n$body}\n"
+        let short = "namespace a\nfn two() {\n${body.replace("\n    ", " ")}}\n"
+        let settings = "[duplication]\nmin_tokens = 10\nmin_lines = 5\n"
+        let first = clones([("b.blood", long.clone()), ("c.blood", short.clone())], settings)
+        let last = clones([("c.blood", long), ("b.blood", short)], settings)
+        assert first.len() == 1 && last.len() == 1 && first[0].id() == last[0].id() && first[0].message == last[0].message
+    }
 }

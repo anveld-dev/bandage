@@ -15,7 +15,7 @@ import cycles, repeated code and hard-to-follow functions.
 [Quickstart](#quickstart) · [What it finds](#what-it-finds) · [CI](#in-ci) · [Configure](#configure)
 
 [![CI](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml/badge.svg)](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml)
-![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-dc1f3a)
+![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)
 [![License: MIT](https://img.shields.io/badge/license-MIT-dc1f3a)](LICENSE)
 
 <br>
@@ -30,7 +30,7 @@ import cycles, repeated code and hard-to-follow functions.
 The project above passes `blood check`. It still has two unused functions, an unused dependency
 and an import cycle.
 
-- **Fast.** All 3.9 million lines of Blood's own repository in about 0.2 seconds, on a 16-core desktop.
+- **Fast.** All 4.2 million lines of Blood's own repository in about 0.2 seconds, on a 16-core desktop.
   There's no cache to warm up.
 - **No build required.** bandage works offline, even with type errors. If it can't read a file,
   it reports the problem and keeps going.
@@ -53,7 +53,7 @@ Linux needs glibc 2.34 or newer, as in Ubuntu 22.04, and an x86-64 processor nee
 <details>
 <summary>Build it yourself</summary>
 
-You need Blood 0.0.22, Clang 16 or newer and lld. Install Clang and lld with
+You need Blood 0.0.23, Clang 16 or newer and lld. Install Clang and lld with
 `sudo apt install clang lld`. Set `BLOOD_CC` to select a different Clang.
 
 ```sh
@@ -109,9 +109,9 @@ function shop.pricing.discount  src/pricing.blood:4
 and the compiler for occasional cleanups.
 
 If five functions are called `parse`, the compiler knows which one a call means. bandage mostly goes by
-name, so one live call can keep all five alive. On Blood's own repository at 0.0.22, the compiler listed 1,595
-dead definitions. bandage marked 99 as dead, flagged 242 more as unused exports or test-only,
-and missed 1,254. The compiler agreed on [all 1,438 definitions](#can-i-trust-it) that bandage
+name, so one live call can keep all five alive. On Blood's own repository at 0.0.23, the compiler listed 1,237
+dead definitions. bandage marked 107 as dead, flagged 246 more as unused exports or test-only,
+and missed 884. The compiler agreed on [all 1,476 definitions](#can-i-trust-it) that bandage
 marked dead or test-only.
 
 | | bandage | `blood lint --dead` |
@@ -171,16 +171,16 @@ pub fn on_load() { }
 
 ## Can I trust it?
 
-We checked bandage's findings against the compiler across Blood's 149 packages, 5,677 files
-and 3.9 million lines.
+We checked bandage's findings against the compiler across Blood's 152 packages, 5,806 files
+and 4.2 million lines.
 
 | Finding | Count | Compiler disagreed |
 | --- | ---: | ---: |
-| Dead function, type, const or service | 99 | **0** |
-| Only tests use it | 1,339 | **0** |
-| Export unused in the workspace (warning) | 2,522 | 18 |
+| Dead function, type, const or service | 107 | **0** |
+| Only tests use it | 1,369 | **0** |
+| Export unused in the workspace (warning) | 2,628 | 22 |
 
-The compiler generates code that uses those 18 exports. Check for generated code and callers outside
+The compiler generates code that uses those 22 exports. Check for generated code and callers outside
 your workspace before removing a public export.
 
 Run `tools/oracle WORKSPACE` to check your own workspace.

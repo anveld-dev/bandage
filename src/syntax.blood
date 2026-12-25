@@ -498,8 +498,9 @@ priv fn header_end(r: Reader, at: u32) -> (u32, bool) {
     let i = after_generics(r, at)
     while i < r.len() {
         let s = r.sym(i)
-        // `requires if x { true } else { false } { .. }`: a body has nothing after it on its line.
-        if s == bandage.lex.LBRACE && !r.newline(r.after(i)) && r.sym(r.after(i)) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR {
+        // `requires if x { true } else { false } { .. }`, `requires x is .A { n } | .B { n } { .. }`: no declaration
+        // starts with what follows these braces, on their line or the next, so they are not the body.
+        if s == bandage.lex.LBRACE && r.sym(r.after(i)) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE {
             i = r.after(i)
             continue
         }

@@ -188,8 +188,10 @@ priv fn source_of(d: Disk) -> bandage.source.Source {
     bandage.source.of(files_of(Disk { a: std.num.min(d.a, 1), lib: std.num.min(d.lib, 1), moved: std.num.min(d.moved, 1), ..d }))
 }
 
-priv fn open_at(d: Disk) -> Option<Live> {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files_of(d)) } {
+priv fn open_at(d: Disk) -> Option<Live> { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { opened(d) } }
+
+priv fn opened(d: Disk) -> Option<Live> needs { std.tasks.Tasks } {
+    provide { bandage.source.Held(files_of(d)) } {
         let source = source_of(d)
         try { .Some(Live.open(source, bandage.config.parse(source.config ?? "")?, bandage.check.EVERYTHING.to_vec())?) } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => .None }
     }
@@ -207,15 +209,16 @@ priv struct Real {
     disks: Map<str, Disk>
 }
 
-priv fn real(model: Watching) -> Option<Real> {
+/// On real threads, or `blood test` would interpret the test, which then could not call C or hold all this.
+priv fn real(model: Watching) -> Option<Real> needs { std.tasks.Tasks } {
     let disks: Map<str, Disk> = Map.new()
     for a: u64 in 0..4 { for lib: u64 in 0..4 { for moved: u64 in 0..4 { for config: u64 in 0..2 {
         let d = Disk { a: a.to_u8(), lib: lib.to_u8(), moved: moved.to_u8(), config: config.to_u8(), workspace: 0 }
-        if open_at(d) is .Some(l) { disks.insert(told(l), d) }
+        if opened(d) is .Some(l) { disks.insert(bandage.world.told(l.report()), d) }
     } } } }
     // Each disk has a report of its own, or the test could not tell them apart.
     if disks.len() != 128 { return .None }
-    let .Some(live) = open_at(START) else { return .None }
+    let .Some(live) = opened(START) else { return .None }
     .Some(Real { model, at: State { disk: START, queue: NOTHING, named: NOTHING, listed: .None, shown: .Some(START), edits: model.edits }, live: move live, listed: .None, disks: move disks })
 }
 
@@ -253,5 +256,5 @@ test "the real watch mode does what the model does" {
     let model = Watching { edits: 2, bug: .None }
     let spec = verify.spec<Watching, State, Act>(model)
     let space = spec.explore(.{ name: "watch" })
-    if move real(model) is .Some(r) { spec.conform(space, mut r, .{ name: "watch" }) } else { assert false }
+    if move provide { std.tasks.PoolTasks } { real(model) } is .Some(r) { spec.conform(space, mut r, .{ name: "watch" }) } else { assert false }
 }

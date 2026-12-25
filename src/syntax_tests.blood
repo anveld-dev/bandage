@@ -110,6 +110,14 @@ test "contextual words are names and generics have defaults" {
 test "braces in a contract are not the body" {
     std.test.assert_eq_str("shape", shape("fn w(x: u32) -> u32 requires if x > 0 { true } else { false } { g(x) }\nimpl T for S {\n fn a(x: u8)\n requires x > 0\n && x < 9 { h() }\n}\n"),
         "function w: u32 requires x true false g\nimpl  {a} for S: impl T S u8 requires x h\n")
+    for (clause, said) in [
+        ("w is .A { v } | .B { v } ", "w is.A v .B"),
+        ("w is .A { v }\n | .B { v }\n", "w is.A v .B"),
+        ("w is .A { v: _ }\n", "w is.A _"),
+        ("w is .A { .. }\n && ok() ", "w is.A ok"),
+    ] {
+        std.test.assert_eq_str(clause, shape("fn f(w: W) requires $clause{ g() }\nfn h() {}\n"), "function f: W requires $said g\nfunction h\n")
+    }
 }
 
 test "field reads across lines and through generics" {

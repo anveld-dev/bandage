@@ -3,7 +3,11 @@ namespace bandage.check
 
 /// `run` on inline texts, one task after another.
 priv fn check(files: Vec<(str, str)>, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Report fails { bandage.project.Bad } {
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files.clone()) } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { checked(files, config, groups)? }
+}
+
+priv fn checked(files: Vec<(str, str)>, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Report needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    provide { bandage.source.Held(files.clone()) } {
         run(bandage.project.build(bandage.source.of(files), config, groups)?)
     }
 }
@@ -315,14 +319,16 @@ const BODY: str = "let a = x + 1\nlet b = a * 2\nlet c = b - x\nlet d = c / 3 + 
 fn copy(name: str) -> str { "fn $name(x: u32) -> u32 {\n${BODY}i + h\n}\n" }
 
 test "suppressing one of three copies leaves two, and two of three leaves none" {
-    let hush = "// bandage-ignore-next-line code-duplication -- on purpose\n"
-    let config = bandage.config.Config.new()
-    let three = check(app("", "${copy("one")}${copy("two")}${copy("three")}"), config, [.Duplication])?
-    assert three.findings.len() == 1 && three.findings[0].related.len() == 3
-    let start = "x: u32) -> u32 {\n"
-    let two = check(app("", "${copy("one").replace(start, "$start$hush")}${copy("two")}${copy("three")}"), config, [.Duplication])?
-    assert two.findings.len() == 1 && two.findings[0].weight == 2
-    want("message", two.findings[0].text().split(" in ")[1], "2 places")
-    let none = check(app("", "${copy("one").replace(start, "$start$hush")}${copy("two").replace(start, "$start$hush")}${copy("three")}"), config, [.Duplication])?
-    assert none.findings.len() == 0 && none.suppressed == 1
+    provide { std.tasks.PoolTasks } {
+        let hush = "// bandage-ignore-next-line code-duplication -- on purpose\n"
+        let config = bandage.config.Config.new()
+        let three = checked(app("", "${copy("one")}${copy("two")}${copy("three")}"), config, [.Duplication])?
+        assert three.findings.len() == 1 && three.findings[0].related.len() == 3
+        let start = "x: u32) -> u32 {\n"
+        let two = checked(app("", "${copy("one").replace(start, "$start$hush")}${copy("two")}${copy("three")}"), config, [.Duplication])?
+        assert two.findings.len() == 1 && two.findings[0].weight == 2
+        want("message", two.findings[0].text().split(" in ")[1], "2 places")
+        let none = checked(app("", "${copy("one").replace(start, "$start$hush")}${copy("two").replace(start, "$start$hush")}${copy("three")}"), config, [.Duplication])?
+        assert none.findings.len() == 0 && none.suppressed == 1
+    }
 }

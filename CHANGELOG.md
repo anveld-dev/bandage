@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-Built with Blood 0.0.22.
+Built with Blood 0.0.23.
+
+- `requires w is .A { n } | .B { n } { .. }`, which Blood 0.0.23 accepts, is no longer a `parse-error`. Neither is
+  a contract that ends in braces when the function's body starts on the next line.
 
 ## 0.1.0 (2026-12-24)
 
