@@ -31,11 +31,11 @@ pub enum Vis { Pub, Bare, Priv }
 pub struct Member { pub name: u32, pub at: u32, pub line: u32 }
 
 /// A dotted run of names, which starts at `from` in `Parsed.chain_syms` and ends where the next one starts.
-/// A large project has millions, so the rest is one number: the line, times 4.
+/// A large project has millions, so the rest is one number: the line, times 8.
 @derive(Copy)
 pub struct Chain { priv from: u32, priv bits: u32 }
 
-pub fn Chain.line(c: Chain) -> u32 { c.bits >> 2 }
+pub fn Chain.line(c: Chain) -> u32 { c.bits >> 3 }
 
 /// It is `.name`, which follows a value or stands for a variant and so cannot be looked up by path.
 pub fn Chain.leading(c: Chain) -> bool { c.bits & 2 != 0 }
@@ -43,6 +43,9 @@ pub fn Chain.leading(c: Chain) -> bool { c.bits & 2 != 0 }
 /// The first word may be a local or a parameter: somewhere the item writes it as a label, or alone and not to call it.
 /// What binds a name does one of the two.
 pub fn Chain.bound(c: Chain) -> bool { c.bits & 1 != 0 }
+
+/// The first word may be a type parameter or a variant and so no type: the item declares it in `<..>` or matches it bare.
+pub fn Chain.shadowed(c: Chain) -> bool { c.bits & 4 != 0 }
 
 /// Token positions are indices into the file's `Lexed.tokens`; every range excludes its end. The lines
 /// are here because the tokens are gone by the time most files are reported on.
@@ -232,8 +235,8 @@ priv const NONE: u32 = 0xFFFF_FFFF
 pub struct Said {
     /// Whether chains and what else an item refers to are wanted at all.
     priv wanted: bool
-    /// By symbol: four times the number of the last item that wrote it alone or as a label, with `CHAINED` if that
-    /// gave a chain and `BOUND` if it may have bound the name.
+    /// By symbol: eight times the number of the last item that wrote it alone or as a label, with `CHAINED` if that
+    /// gave a chain, `BOUND` if it may have bound the name, and `SHADOWED` if it may be no type there.
     priv alone: Vec<u32>
     priv item: u32
     /// Where the item's chains start.
@@ -247,6 +250,7 @@ pub fn Said.new(wanted: bool) -> Said { Said { wanted, alone: [], item: 0, from:
 priv const LONGER: u64 = 1024
 priv const CHAINED: u32 = 1
 priv const BOUND: u32 = 2
+priv const SHADOWED: u32 = 4
 
 pub fn parse(lexed: bandage.lex.Lexed, names: bandage.lex.Names, mut said: Said) -> Parsed
     requires is_in_order(lexed.holes) {
@@ -623,6 +627,7 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
         }
         let t = tokens[i.to_u64()]
         if t.kind() is .Word {
+            note_bare_variant(r, mut said, i)
             i = chain_at(tokens, i.to_u64(), mut out, mut said).to_u32()
             continue
         }
@@ -630,6 +635,7 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
             i = chain_at(tokens, i.to_u64(), mut out, mut said).to_u32()
             continue
         }
+        if t.sym == bandage.lex.LT { note_params(r, mut said, i, name_to) }
         if check_braces && t.sym == bandage.lex.LBRACE { note_field_reads(r, mut out, i) }
         i += 1
     }
@@ -643,8 +649,53 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
         h += 1
     }
     for k in item.chains_from.to_u64()..out.chains.len() {
-        if said.noted(out.chain_syms[out.chains[k].from.to_u64()]) & BOUND != 0 { out.chains[k].bits |= 1 }
+        out.chains[k].bits |= chain_bits(said.noted(out.chain_syms[out.chains[k].from.to_u64()]))
     }
+}
+
+/// What `Chain` holds of the notes on a first word.
+@inline(always)
+priv fn chain_bits(noted: u32) -> u32 { (if noted & BOUND != 0 { 1 } else { 0 }) | (if noted & SHADOWED != 0 { 4 } else { 0 }) }
+
+/// Notes the names that the `<..>` opening at `at` declares, if it does: after the item's name, after `impl`, or after
+/// the name of an operation.
+priv fn note_params(r: Reader, mut said: Said, at: u32, name_to: u32) {
+    if at != name_to && r.sym(at - 1) != bandage.lex.IMPL && r.sym(at - 2) != bandage.lex.FN { return }
+    let end = after_generics(r, at)
+    let fresh = true
+    let i = at + 1
+    while i < end {
+        if fresh && r.is_word(i) { said.shadow(r.word(i)) }
+        fresh = r.sym(i) == bandage.lex.COMMA
+        i = if r.sym(i) == bandage.lex.LT { after_generics(r, i) } else if bandage.lex.is_open(r.lexed.tokens[i.to_u64()].sym) { r.after(i) } else { i + 1 }
+    }
+}
+
+/// Notes the word at `i` if it is matched like the variant in `Row(w) =>` or `x is Dot`, by its name alone. One with
+/// braces is taken for a struct.
+@inline(always)
+priv fn note_bare_variant(r: Reader, mut said: Said, i: u32) {
+    let next = r.sym(i + 1)
+    let end = if next == bandage.lex.LPAREN { r.after(i + 1) } else { i + 1 }
+    let after = r.sym(end)
+    let prev = if i > 0 { r.sym(i - 1) } else { NONE }
+    let matched = (after == bandage.lex.FAT_ARROW && prev != bandage.lex.COLON)
+        || (after == bandage.lex.PIPE && starts_pattern(r, end + 1))
+        || (after == bandage.lex.IF && !r.newline(end) && prev != bandage.lex.IN)
+        || (next != bandage.lex.DOT && next != bandage.lex.LBRACE
+            && (prev is bandage.lex.IS | bandage.lex.LET || (prev == bandage.lex.PIPE && i > 1 && ends_pattern(r, i - 2))))
+    if matched && r.names.is_upper(r.word(i)) { said.shadow(r.word(i)) }
+}
+
+@inline(always)
+priv fn starts_pattern(r: Reader, i: u32) -> bool {
+    i < r.len() && (!(r.lexed.tokens[i.to_u64()].kind() is .Punct) || r.sym(i) is bandage.lex.DOT | bandage.lex.LPAREN | bandage.lex.LBRACKET)
+}
+
+@inline(always)
+priv fn ends_pattern(r: Reader, i: u32) -> bool {
+    let t = r.lexed.tokens[i.to_u64()]
+    !(t.kind() is .Punct) || bandage.lex.is_close(t.sym)
 }
 
 priv fn first_hole(holes: Vec<bandage.lex.Hole>, owner: u32) -> u64 {
@@ -693,14 +744,14 @@ priv fn chain_at(tokens: [bandage.lex.Token], i: u64, mut out: Parsed, mut said:
             // Before a colon it is a label: a field, a parameter, an argument name.
             if punct_at(tokens, i + 1, bandage.lex.COLON) { said.label(t.sym); return i + 2 }
             if !said.again_alone(t.sym, punct_at(tokens, i + 1, bandage.lex.LPAREN)) {
-                out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: t.line() << 2 })
+                out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: t.line() << 3 })
                 out.chain_syms.push(t.sym)
             }
             return i + 1
         }
     }
     let from = out.chain_syms.len()
-    out.chains.push(Chain { from: from.to_u32(), bits: (tokens[j].line() << 2) | (if leading { 2 } else { 0 }) })
+    out.chains.push(Chain { from: from.to_u32(), bits: (tokens[j].line() << 3) | (if leading { 2 } else { 0 }) })
     out.chain_syms.push(tokens[j].sym)
     j += 1
     while punct_at(tokens, j, bandage.lex.DOT) && j + 1 < tokens.len() && tokens[j + 1].kind() is .Word {
@@ -711,22 +762,25 @@ priv fn chain_at(tokens: [bandage.lex.Token], i: u64, mut out: Parsed, mut said:
     j
 }
 
-/// What the current item has noted of a word: `CHAINED`, `BOUND`, both or neither.
+/// What the current item has noted of a word: any of `CHAINED`, `BOUND` and `SHADOWED`.
 @inline(always)
 priv fn Said.noted(s: Said, sym: u32) -> u32 {
     let at = s.alone[sym.to_u64()]
-    if at >> 2 == s.item { at & 3 } else { 0 }
+    if at >> 3 == s.item { at & 7 } else { 0 }
 }
 
 @inline(always)
-priv fn Said.label(mut s: Said, sym: u32) { s.alone[sym.to_u64()] = (s.item << 2) | s.noted(sym) | BOUND }
+priv fn Said.label(mut s: Said, sym: u32) { s.alone[sym.to_u64()] = (s.item << 3) | s.noted(sym) | BOUND }
+
+@inline(always)
+priv fn Said.shadow(mut s: Said, sym: u32) { s.alone[sym.to_u64()] = (s.item << 3) | s.noted(sym) | SHADOWED }
 
 /// Notes a word that is a chain by itself, and answers whether the item already has it. A name is never bound where
 /// it is called.
 @inline(always)
 priv fn Said.again_alone(mut s: Said, sym: u32, called: bool) -> bool {
     let before = s.noted(sym)
-    s.alone[sym.to_u64()] = (s.item << 2) | before | CHAINED | (if called { 0 } else { BOUND })
+    s.alone[sym.to_u64()] = (s.item << 3) | before | CHAINED | (if called { 0 } else { BOUND })
     before & CHAINED != 0
 }
 

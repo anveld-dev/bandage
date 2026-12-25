@@ -1,13 +1,13 @@
 namespace bandage.syntax
 
 /// A chain as the source of truth: its flags and its words.
-priv struct Written { line: u32, leading: bool, bound: bool, words: Vec<u32> }
+priv struct Written { line: u32, leading: bool, bound: bool, shadowed: bool, words: Vec<u32> }
 
 priv fn draw_item(mut t: std.Tape) -> Vec<Written> {
     t.vec<Written>(4) { mut t =>
         let words: Vec<u32> = [draw_word(mut t)]
         words.append_move(t.vec<u32>(3) { mut t => draw_word(mut t) })
-        Written { line: if t.pick(8) == 0 { 0x1FFF_FFFF } else { t.pick(200).to_u32() + 1 }, leading: t.bool(), bound: t.bool(), words }
+        Written { line: if t.pick(8) == 0 { 0x0FFF_FFFF } else { t.pick(200).to_u32() + 1 }, leading: t.bool(), bound: t.bool(), shadowed: t.bool(), words }
     }
 }
 
@@ -25,7 +25,7 @@ priv fn parsed_of(items: Vec<Vec<Written>>) -> Parsed {
     for i in 0..items.len() {
         p.items[i].chains_from = p.chains.len().to_u32()
         for c in items[i] {
-            p.chains.push(Chain { from: p.chain_syms.len().to_u32(), bits: (c.line << 2) | (if c.leading { 2 } else { 0 }) | (if c.bound { 1 } else { 0 }) })
+            p.chains.push(Chain { from: p.chain_syms.len().to_u32(), bits: (c.line << 3) | (if c.shadowed { 4 } else { 0 }) | (if c.leading { 2 } else { 0 }) | (if c.bound { 1 } else { 0 }) })
             for w in c.words { p.chain_syms.push(w) }
         }
         p.items[i].chains_to = p.chains.len().to_u32()
@@ -53,6 +53,6 @@ test "packed chains are read as they were, item by item" {
 }
 
 priv fn is_same(want: Written, c: Chain, words: [u32]) -> bool {
-    if c.line() != want.line || c.leading() != want.leading || c.bound() != want.bound || words.len() != want.words.len() { return false }
+    if c.line() != want.line || c.leading() != want.leading || c.bound() != want.bound || c.shadowed() != want.shadowed || words.len() != want.words.len() { return false }
     for i in 0..words.len() { if words[i] != want.words[i] * 2 + 1 { break false } } else { true }
 }
