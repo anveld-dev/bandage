@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1 (2026-12-25)
+
 Built with Blood 0.0.23.
 
 - `new-access`, off by default: `audit` reports capabilities and C access that a change adds to a manifest.

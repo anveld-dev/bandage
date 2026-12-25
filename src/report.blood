@@ -1,7 +1,7 @@
 /// One report, five ways to write it.
 namespace bandage.report
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 @derive(cli.Value, Copy, Eq)
 pub enum Format { Human, Json, Compact, Sarif, Github }
