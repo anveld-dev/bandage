@@ -9,19 +9,21 @@ pub const WORD: str = "bandage-ignore"
 
 pub fn read(lexed: bandage.lex.Lexed, text: str) -> Vec<Order> {
     let out: Vec<Order> = []
-    for c in lexed.comments {
+    for idx in 0..lexed.comments.len() {
+        let c = lexed.comments[idx]
         if c.doc { continue }
-        let body = std.text.trim(text[c.lo.to_u64() + 2..c.hi.to_u64()])
+        let raw: view str = text[c.lo.to_u64() + 2..c.hi.to_u64()]
+        let body = std.text.trim_view(raw)
         if !body.starts_with(WORD) { continue }
-        let (from, to) = next_code(lexed, c.line)
-        out.push(Order { line: c.line, body, from, to })
+        let (from, to) = next_code(lexed, c.line, idx)
+        out.push(Order { line: c.line, body: body.to_owned(), from, to })
     }
     out
 }
 
 /// From the first code after `line` through the line where its attributes end. Only comments may come
 /// between: a blank line breaks the link.
-priv fn next_code(lexed: bandage.lex.Lexed, line: u32) -> (u32, u32) {
+priv fn next_code(lexed: bandage.lex.Lexed, line: u32, idx: u64) -> (u32, u32) {
     let lo: u64 = 0
     let hi = lexed.tokens.len()
     while lo < hi {
@@ -30,9 +32,15 @@ priv fn next_code(lexed: bandage.lex.Lexed, line: u32) -> (u32, u32) {
     }
     if lo == lexed.tokens.len() { return (1, 0) }
     let first = lexed.tokens[lo].line()
-    let between: u32 = 0
-    for c in lexed.comments { if c.line > line && c.line < first { between += 1 } }
-    if between != first - line - 1 { return (1, 0) }
+    if first > line + 1 {
+        let between: u32 = 0
+        let j = idx + 1
+        while j < lexed.comments.len() && lexed.comments[j].line < first {
+            if lexed.comments[j].line > line { between += 1 }
+            j += 1
+        }
+        if between != first - line - 1 { return (1, 0) }
+    }
     let i = lo
     while i < lexed.tokens.len() && is_sym(lexed, i, bandage.lex.AT) {
         i += 2

@@ -1,168 +1,307 @@
 /// What each package's manifest says it depends on, against what its code uses.
 namespace bandage.deps
 
-/// The first place `from` uses `to`. Production uses win over test uses.
-priv struct Seen { from: u32, to: u32, path: str, line: u32, name: str, in_tests: bool, sure: bool }
+/// Strongest evidence that a package uses `to` (copyable, zero-alloc until a finding is emitted).
+@derive(Copy)
+priv struct Ev { to: u32, file: u32, node: u32, line: u32, in_tests: bool, sure: bool, set: bool }
 
-pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) {
-    let seen = uses(p, g)
-    for i in 0..p.packages.len() {
-        if p.files[p.packages[i].file.to_u64()].ignored { continue }
-        listed(p, g, seen, config, i.to_u32(), mut sink)
-        unlisted(p, seen, config, i.to_u32(), mut sink)
-    }
+priv const EMPTY_EV: Ev = Ev { to: 0, file: 0, node: 0, line: 0, in_tests: false, sure: false, set: false }
+
+/// Precomputed per-package file lists and flags from one linear scan over `p.files`.
+priv struct PkgIndex {
+    broken: Vec<bool>
+    has_code: Vec<bool>
+    files: Vec<Vec<u32>>
 }
 
-priv fn uses(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<Seen> {
-    let out: Vec<Seen> = []
-    let at: Map<u64, u64> = Map.new()
-    for n in g.nodes {
-        let file: view bandage.project.File = p.files[n.file.to_u64()]
-        let in_tests = file.in_tests || n.kind is .Test
-        for use in g.uses_of(n) {
-            let to = g.nodes[use.node.to_u64()].pkg
-            if to == n.pkg { continue }
-            // Production before tests, sure before unsure: keep the strongest evidence.
-            let key = (bandage.graph.key(n.pkg, to) << 1) | (if in_tests { 1 } else { 0 })
-            if at.lookup(key) is .Some(k) && (out[k].sure || !use.sure()) { continue }
-            let s = Seen { from: n.pkg, to, path: file.path.clone(), line: use.line(), name: g.name_of(p.names, use.node), in_tests, sure: use.sure() }
-            if at.lookup(key) is .Some(k) { out[k] = move s } else {
-                at.insert(key, out.len())
-                out.push(move s)
+priv fn PkgIndex.of(p: bandage.project.Project) -> PkgIndex {
+    let n = p.packages.len()
+    let broken: Vec<bool> = Vec.filled(n, false)
+    let has_code: Vec<bool> = Vec.filled(n, false)
+    let files: Vec<Vec<u32>> = [[] for _ in 0..n]
+    for f in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[f]
+        let pkg = file.pkg.to_u64()
+        if file.fault is .Some(_) { broken[pkg] = true }
+        if file.role is .Manifest { continue }
+        files[pkg].push(f.to_u32())
+        if !file.in_tests && !has_code[pkg] {
+            for item in file.parsed.items {
+                if !(item.kind is .Const | .Test) { has_code[pkg] = true; break }
             }
         }
     }
-    out
+    PkgIndex { broken, has_code, files }
 }
 
-priv fn listed(p: bandage.project.Project, g: bandage.graph.Graph, seen: Vec<Seen>, config: bandage.config.Config, i: u32, mut sink: bandage.finding.Sink) {
-    if p.incomplete { return }
-    let pkg = p.packages[i.to_u64()]
-    let path = p.files[pkg.file.to_u64()].path
-    let bundles = has_no_code(p, i)
-    for d in pkg.manifest.deps {
-        if bundles || config.ignore_dependencies.contains(d.name) { continue }
-        let (code, tests) = used(p, g, seen, i, d.name)
-        if code { continue }
-        if tests { sink.add(.TestOnlyDependency, path, d.line, d.line, d.name, "only tests of `${pkg.name}` use it") }
-        else { sink.add(.UnusedDependency, path, d.line, d.line, d.name, "nothing in `${pkg.name}` uses it") }
+@derive(Copy)
+priv struct Rules { want_unused: bool, want_test_only: bool, want_unlisted: bool }
+
+pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
+    let rules = Rules {
+        want_unused: !(config.severity_of(.UnusedDependency) is .Off)
+        want_test_only: !(config.severity_of(.TestOnlyDependency) is .Off)
+        want_unlisted: !(config.severity_of(.UnlistedDependency) is .Off)
     }
+    let want_listed = !p.incomplete && (rules.want_unused || rules.want_test_only)
+    if !want_listed && !rules.want_unlisted { return }
+    let idx = PkgIndex.of(p)
+    let n = p.packages.len()
+    if n <= 1 {
+        for i in 0..n { check_pkg(p, g, idx, config, rules, want_listed, i.to_u32(), mut sink) }
+        return
+    }
+    let pkgs = [i.to_u32() for i in 0..n if !p.files[p.packages[i].file.to_u64()].ignored]
+    for found in move std.tasks.par_map_dynamic(pkgs.view_of(), 1, { i =>
+        let own = bandage.finding.Sink.new(config)
+        check_pkg(p, g, idx, config, rules, want_listed, i, mut own)
+        std.mem.take(mut own.out)
+    }) { sink.out.append_move(move found) }
+}
+
+/// Cross-package uses originating from one package.
+priv struct PkgUses { slots: Vec<Ev>, order: Vec<u32> }
+
+priv fn uses_of_pkg(p: bandage.project.Project, g: bandage.graph.Graph, files: Vec<u32>, pkg: u32) -> PkgUses {
+    let slots: Vec<Ev> = Vec.filled(p.packages.len() * 2, EMPTY_EV)
+    let order: Vec<u32> = []
+    for f in files {
+        let file: view bandage.project.File = p.files[f.to_u64()]
+        let start = g.first[f.to_u64()]
+        let end = start + file.parsed.items.len().to_u32()
+        for i in start..end {
+            let n = g.nodes[i.to_u64()]
+            let in_tests = file.in_tests || n.kind is .Test
+            for use in g.uses_of(n) {
+                let to = g.nodes[use.node.to_u64()].pkg
+                if to == pkg { continue }
+                let slot = (to.to_u64() << 1) | (if in_tests { 1 } else { 0 })
+                let cur = slots[slot]
+                if cur.set && (cur.sure || !use.sure()) { continue }
+                if !cur.set { order.push(slot.to_u32()) }
+                slots[slot] = Ev { to, file: f, node: use.node, line: use.line(), in_tests, sure: use.sure(), set: true }
+            }
+        }
+    }
+    PkgUses { slots, order }
+}
+
+/// Per-package lazy caches for `listed`.
+priv struct PkgCache {
+    stranger_code: Option<bool>
+    stranger_tests: Option<bool>
+    known_heads: Option<Set<u32>>
+    words_buf: Vec<u32>
+}
+
+priv fn check_pkg(p: bandage.project.Project, g: bandage.graph.Graph, idx: PkgIndex, config: bandage.config.Config, rules: Rules, want_listed: bool, i: u32, mut sink: bandage.finding.Sink) {
+    if p.files[p.packages[i.to_u64()].file.to_u64()].ignored { return }
+    let used = uses_of_pkg(p, g, idx.files[i.to_u64()], i)
+    if want_listed { listed(p, g, idx, used, config, rules, i, mut sink) }
+    if rules.want_unlisted { unlisted(p, g, used, config, i, mut sink) }
+}
+
+priv fn listed(p: bandage.project.Project, g: bandage.graph.Graph, idx: PkgIndex, used: PkgUses, config: bandage.config.Config, rules: Rules, i: u32, mut sink: bandage.finding.Sink) {
+    if idx.broken[i.to_u64()] { return }
+    let pkg: view bandage.project.Pkg = p.packages[i.to_u64()]
+    let path = p.files[pkg.file.to_u64()].path
+    let bundles = !idx.has_code[i.to_u64()]
+    let cache = PkgCache { stranger_code: .None, stranger_tests: .None, known_heads: .None, words_buf: Vec.with_capacity(8) }
+    if !bundles {
+        for d in pkg.manifest.deps {
+            if config.ignore_dependencies.contains(d.name) { continue }
+            check_dep(p, g, idx, used, rules, i, pkg.name, path, d, mut cache, mut sink)
+        }
+    }
+    if !rules.want_unused { return }
     for d in pkg.manifest.test_deps {
         if config.ignore_dependencies.contains(d.name) { continue }
-        let (code, tests) = used(p, g, seen, i, d.name)
-        if !code && !tests { sink.add(.UnusedDependency, path, d.line, d.line, d.name, "no test in `${pkg.name}` uses it") }
+        check_test_dep(p, g, idx, used, i, pkg.name, path, d, mut cache, mut sink)
     }
 }
 
-/// Whether the package has at most constants outside its tests. It is there for its `deps` then, which who lists it gets
-/// along with it.
-priv fn has_no_code(p: bandage.project.Project, i: u32) -> bool {
-    for f in p.files {
-        if f.pkg != i || f.in_tests { continue }
-        for item in f.parsed.items { if !(item.kind is .Const | .Test) { return false } }
+priv fn check_dep(
+    p: bandage.project.Project, g: bandage.graph.Graph, idx: PkgIndex, used: PkgUses, rules: Rules
+    i: u32, pkg_name: str, path: str, d: bandage.manifest.Dep, mut cache: PkgCache, mut sink: bandage.finding.Sink
+) {
+    let (code, tests) = if p.package(d.name) is .Some(to) {
+        if idx.broken[to.to_u64()] { return }
+        let (c, t) = direct_used_by_name(p, used, d.name)
+        if c { return }
+        let (ac, at) = calls_added(p, g, idx, i, to, false)
+        (ac, t || at)
+    } else {
+        let (c, t) = used_outside(p, idx.files[i.to_u64()], d.name, false, mut cache.words_buf)
+        if c || pkg_stranger(p, g, idx, i, false, mut cache) { return }
+        let tt = t || (rules.want_test_only && pkg_stranger(p, g, idx, i, true, mut cache))
+        (false, tt)
     }
-    true
+    if code { return }
+    if tests { sink.add(.TestOnlyDependency, path, d.line, d.line, d.name, "only tests of `$pkg_name` use it") }
+    else { sink.add(.UnusedDependency, path, d.line, d.line, d.name, "nothing in `$pkg_name` uses it") }
 }
 
-/// Whether the package's code, and its tests, use a dependency.
-priv fn used(p: bandage.project.Project, g: bandage.graph.Graph, seen: Vec<Seen>, i: u32, name: str) -> (bool, bool) {
-    if is_broken(p, i) { return (true, true) }
-    let .Some(to) = p.package(name) else {
-        let (code, tests) = used_outside(p, i, name)
-        // What an outside package brings along may be all that is wanted of it, such as `tls` of `http`.
-        return (code || names_stranger(p, g, i, false), tests || names_stranger(p, g, i, true))
+priv fn check_test_dep(
+    p: bandage.project.Project, g: bandage.graph.Graph, idx: PkgIndex, used: PkgUses
+    i: u32, pkg_name: str, path: str, d: bandage.manifest.Dep, mut cache: PkgCache, mut sink: bandage.finding.Sink
+) {
+    let ok = if p.package(d.name) is .Some(to) {
+        if idx.broken[to.to_u64()] { return }
+        let (c, t) = direct_used_by_name(p, used, d.name)
+        if c || t { return }
+        let (ac, at) = calls_added(p, g, idx, i, to, true)
+        ac || at
+    } else {
+        let (c, t) = used_outside(p, idx.files[i.to_u64()], d.name, true, mut cache.words_buf)
+        if c || t { return }
+        pkg_stranger(p, g, idx, i, true, mut cache) || pkg_stranger(p, g, idx, i, false, mut cache)
     }
-    if is_broken(p, to) { return (true, true) }
+    if !ok { sink.add(.UnusedDependency, path, d.line, d.line, d.name, "no test in `$pkg_name` uses it") }
+}
+
+priv fn direct_used_by_name(p: bandage.project.Project, used: PkgUses, name: str) -> (bool, bool) {
     let code = false
     let tests = false
-    for s in seen {
-        if s.from == i && p.packages[s.to.to_u64()].name == name { if s.in_tests { tests = true } else { code = true } }
+    for slot in used.order {
+        let ev = used.slots[slot.to_u64()]
+        if p.packages[ev.to.to_u64()].name == name {
+            if ev.in_tests { tests = true } else { code = true }
+        }
     }
-    if code { return (code, tests) }
-    let (calls, test_calls) = calls_added(p, g, i, to)
-    (calls, tests || test_calls)
-}
-
-/// Whether a file of the package did not parse, so that what it uses and declares is not known.
-priv fn is_broken(p: bandage.project.Project, i: u32) -> bool {
-    for f in p.files { if f.pkg == i && f.fault is .Some(_) { return true } }
-    false
+    (code, tests)
 }
 
 /// Whether the package's code, and its tests, may call a method that `to` adds to a type of someone else. Such a call
 /// names neither the package nor anything in it.
-priv fn calls_added(p: bandage.project.Project, g: bandage.graph.Graph, i: u32, to: u32) -> (bool, bool) {
-    let added = methods_added(p, g, to)
+priv fn calls_added(p: bandage.project.Project, g: bandage.graph.Graph, idx: PkgIndex, i: u32, to: u32, any_ok: bool) -> (bool, bool) {
+    let added = methods_added(p, g, idx.files[to.to_u64()], to)
     let tests = false
     if added.len() == 0 { return (false, false) }
-    for n in g.nodes {
-        if n.pkg != i { continue }
-        let calls = for m in g.mentions_of(n) { if added.contains(m) { break true } } else { false }
-        if !calls { continue }
-        if n.kind is .Test || p.files[n.file.to_u64()].in_tests { tests = true } else { return (true, tests) }
+    for f in idx.files[i.to_u64()] {
+        let file: view bandage.project.File = p.files[f.to_u64()]
+        let start = g.first[f.to_u64()]
+        let end = start + file.parsed.items.len().to_u32()
+        for node_id in start..end {
+            let n = g.nodes[node_id.to_u64()]
+            let calls = for m in g.mentions_of(n) { if added.contains(m) { break true } } else { false }
+            if !calls { continue }
+            if any_ok { return (true, true) }
+            if n.kind is .Test || file.in_tests { tests = true } else { return (true, tests) }
+        }
     }
     (false, tests)
 }
 
 /// The last names of the methods that the package gives to types it does not define.
-priv fn methods_added(p: bandage.project.Project, g: bandage.graph.Graph, to: u32) -> Set<u32> {
+priv fn methods_added(p: bandage.project.Project, g: bandage.graph.Graph, files: Vec<u32>, to: u32) -> Set<u32> {
     let out: Set<u32> = Set.new()
     // What an impl leaves out it has from the trait.
     let defaults: Vec<u32> = []
     let has_impl = false
-    for n in g.nodes {
-        if n.pkg != to || p.files[n.file.to_u64()].in_tests { continue }
-        let adds = n.foreign || (n.owner != bandage.graph.NONE && g.nodes[n.owner.to_u64()].pkg != to)
-        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
-        let members = parsed.members_of(parsed.items[n.item.to_u64()])
-        if n.kind is .Trait { for m in members { defaults.push(m.name) } }
-        if !adds { continue }
-        if n.kind is .Impl { has_impl = true; for m in members { out.insert(m.name) } }
-        else if !(n.vis is .Priv) { out.insert(g.trie.sym[n.at.to_u64()]) }
+    for f in files {
+        let file: view bandage.project.File = p.files[f.to_u64()]
+        if file.in_tests { continue }
+        let start = g.first[f.to_u64()]
+        for item_i in 0..file.parsed.items.len() {
+            note_added_item(g, file.parsed, item_i, g.nodes[(start + item_i.to_u32()).to_u64()], to, mut defaults, mut has_impl, mut out)
+        }
     }
     if has_impl { for name in defaults { out.insert(name) } }
     out
 }
 
+priv fn note_added_item(
+    g: bandage.graph.Graph, parsed: bandage.syntax.Parsed, item_i: u64, n: bandage.graph.Node, to: u32
+    mut defaults: Vec<u32>, mut has_impl: bool, mut out: Set<u32>
+) {
+    let members = parsed.members_of(parsed.items[item_i])
+    if n.kind is .Trait { for m in members { defaults.push(m.name) } }
+    let adds = n.foreign || (n.owner != bandage.graph.NONE && g.nodes[n.owner.to_u64()].pkg != to)
+    if !adds { return }
+    if n.kind is .Impl { has_impl = true; for m in members { out.insert(m.name) } }
+    else if !(n.vis is .Priv) { let _ = out.insert(g.trie.sym[n.at.to_u64()]) }
+}
+
 /// The same for a package from outside the workspace, whose namespace is taken to be its name.
-priv fn used_outside(p: bandage.project.Project, i: u32, name: str) -> (bool, bool) {
+priv fn used_outside(p: bandage.project.Project, files: Vec<u32>, name: str, any_ok: bool, mut words_buf: Vec<u32>) -> (bool, bool) {
     let tests = false
     let path: Vec<u32> = []
     for part in name.replace("-", "_").split(".") {
         let .Some(sym) = p.names.find(part) else { return (false, false) }
         path.push(sym)
     }
-    for f in p.files {
-        if f.pkg != i || f.role is .Manifest { continue }
-        for item in 0..f.parsed.items.len() {
-            if !names_path(f.parsed, item, p.ids[f.batch.to_u64()], path) { continue }
-            if f.in_tests || f.parsed.items[item].kind is .Test { tests = true } else { return (true, tests) }
+    for f in files {
+        let file: view bandage.project.File = p.files[f.to_u64()]
+        if any_ok && tests { return (false, true) }
+        if file.in_tests && tests { continue }
+        for item in 0..file.parsed.items.len() {
+            if !names_path(file.parsed, item, p.ids[file.batch.to_u64()], path, mut words_buf) { continue }
+            if any_ok { return (true, true) }
+            if file.in_tests || file.parsed.items[item].kind is .Test { tests = true } else { return (true, tests) }
         }
     }
     (false, tests)
 }
 
+priv fn pkg_stranger(p: bandage.project.Project, g: bandage.graph.Graph, idx: PkgIndex, i: u32, in_tests: bool, mut cache: PkgCache) -> bool {
+    if in_tests {
+        if cache.stranger_tests is .Some(v) { return v }
+        let v = names_stranger(p, g, idx.files[i.to_u64()], i, true, mut cache)
+        cache.stranger_tests = .Some(v)
+        return v
+    }
+    if cache.stranger_code is .Some(v) { return v }
+    let v = names_stranger(p, g, idx.files[i.to_u64()], i, false, mut cache)
+    cache.stranger_code = .Some(v)
+    v
+}
+
+priv fn build_known_heads(p: bandage.project.Project, i: u32) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for built_in in BUILT_IN { if p.names.find(built_in) is .Some(sym) { out.insert(sym) } }
+    let manifest: view bandage.manifest.Package = p.packages[i.to_u64()].manifest
+    add_dep_heads(p.names, manifest.deps, mut out)
+    add_dep_heads(p.names, manifest.test_deps, mut out)
+    out
+}
+
+priv fn add_dep_heads(names: bandage.lex.Names, deps: Vec<bandage.manifest.Dep>, mut out: Set<u32>) {
+    for d in deps {
+        let norm = d.name.replace("-", "_")
+        let bytes: [u8] = norm
+        let end: u64 = 0
+        while end < bytes.len() && bytes[end] != '.' { end += 1 }
+        let head: view str = norm[0..end]
+        if names.find(head) is .Some(sym) { out.insert(sym) }
+    }
+}
+
 /// Whether the package's code, or its tests, name something in a namespace that neither the workspace, `std` nor a
 /// `Dep` of that name accounts for.
-priv fn names_stranger(p: bandage.project.Project, g: bandage.graph.Graph, i: u32, in_tests: bool) -> bool {
-    for n in g.nodes {
-        let file: view bandage.project.File = p.files[n.file.to_u64()]
-        if n.pkg != i || (file.in_tests || n.kind is .Test) != in_tests { continue }
-        let found = false
-        file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], { chain, words =>
-            if !found && !chain.leading() && !chain.bound() && words.len() > 1 { found = is_stranger(p, g, n, words[0]) }
-        })
-        if found { return true }
+priv fn names_stranger(p: bandage.project.Project, g: bandage.graph.Graph, files: Vec<u32>, i: u32, in_tests: bool, mut cache: PkgCache) -> bool {
+    if cache.known_heads is .None { cache.known_heads = .Some(build_known_heads(p, i)) }
+    let .Some(known) = cache.known_heads else { return false }
+    for f in files {
+        let file: view bandage.project.File = p.files[f.to_u64()]
+        if file.in_tests && !in_tests { continue }
+        let start = g.first[f.to_u64()]
+        for item_i in 0..file.parsed.items.len() {
+            let n = g.nodes[(start + item_i.to_u32()).to_u64()]
+            if (file.in_tests || n.kind is .Test) != in_tests { continue }
+            let found = false
+            file.parsed.each_chain(item_i, p.ids[file.batch.to_u64()], mut cache.words_buf, { chain, words =>
+                if !found && !chain.leading() && !chain.bound() && words.len() > 1 { found = is_stranger(g, n, known, words[0]) }
+            })
+            if found { return true }
+        }
     }
     false
 }
 
-priv fn is_stranger(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node, head: u32) -> bool {
-    if p.names.is_upper(head) || g.trie.find(0, head) is .Some(_) || g.trie.find(n.space, head) is .Some(_) { return false }
-    let text = p.names.text_of(head)
-    for built_in in BUILT_IN { if text == built_in { return false } }
-    let manifest = p.packages[n.pkg.to_u64()].manifest
-    bandage.arch.dep_called(manifest.deps, text) is .None && bandage.arch.dep_called(manifest.test_deps, text) is .None
+@inline
+priv fn is_stranger(g: bandage.graph.Graph, n: bandage.graph.Node, known: Set<u32>, head: u32) -> bool {
+    if g.sym_is_upper(head) || g.trie.has_root_child(head) || g.trie.find(n.space, head) is .Some(_) { return false }
+    !known.contains(head)
 }
 
 /// What a dotted name may start with that comes with the language, and what may stand before the dot of a variant.
@@ -170,32 +309,34 @@ priv const BUILT_IN: [str; 28] = ["std", "bind", "cli", "ws", "self", "str", "bo
     "is", "in", "fail", "break", "continue", "true", "false"]
 
 /// Whether the item writes a dotted name that starts with `path`.
-priv fn names_path(parsed: bandage.syntax.Parsed, item: u64, ids: Vec<u32>, path: Vec<u32>) -> bool {
+priv fn names_path(parsed: bandage.syntax.Parsed, item: u64, ids: Vec<u32>, path: Vec<u32>, mut words_buf: Vec<u32>) -> bool {
     let found = false
-    parsed.each_chain(item, ids, { chain, words =>
-        if !chain.leading() && words.len() >= path.len() && words[0..path.len()] == path.view_of() { found = true }
+    parsed.each_chain(item, ids, mut words_buf, { chain, words =>
+        if !found && !chain.leading() && words.len() >= path.len() && words[0..path.len()] == path.view_of() { found = true }
     })
     found
 }
 
-priv fn unlisted(p: bandage.project.Project, seen: Vec<Seen>, config: bandage.config.Config, i: u32, mut sink: bandage.finding.Sink) {
-    let pkg = p.packages[i.to_u64()]
+priv fn unlisted(p: bandage.project.Project, g: bandage.graph.Graph, used: PkgUses, config: bandage.config.Config, i: u32, mut sink: bandage.finding.Sink) {
+    let pkg: view bandage.project.Pkg = p.packages[i.to_u64()]
     let done: Vec<str> = []
     // Production first, so one finding tells the worse story.
     for in_tests in [false, true] {
-        for s in seen {
-            if s.from != i || s.in_tests != in_tests || !s.sure { continue }
+        for slot in used.order {
+            let s = used.slots[slot.to_u64()]
+            if s.in_tests != in_tests || !s.sure { continue }
             let name = p.packages[s.to.to_u64()].name
             if name == pkg.name || name == "std" || done.contains(name) || config.ignore_dependencies.contains(name) { continue }
             if lists(pkg.manifest.deps, name) { continue }
             let test_dep = lists(pkg.manifest.test_deps, name)
             if test_dep && in_tests { continue }
             done.push(name.clone())
-            let message = if test_dep { "`${pkg.name}` uses `${s.name}` outside tests, but lists `$name` only in `test_deps`" }
-                else { "`${pkg.name}` uses `${s.name}` and does not list `$name` in `${if in_tests { "test_deps" } else { "deps" }}`" }
+            let sym_name = g.name_of(p.names, s.node)
+            let message = if test_dep { "`${pkg.name}` uses `$sym_name` outside tests, but lists `$name` only in `test_deps`" }
+                else { "`${pkg.name}` uses `$sym_name` and does not list `$name` in `${if in_tests { "test_deps" } else { "deps" }}`" }
             // Placed in the manifest, where the fix goes, so its id does not hang on which use came first.
-            sink.add_with(.UnlistedDependency, p.files[pkg.file.to_u64()].path, 1, 1, name, message, 1
-                [bandage.finding.Place { path: s.path.clone(), line: s.line, end_line: s.line, note: "uses `${s.name}`" }])
+            sink.add_with_owned(.UnlistedDependency, p.files[pkg.file.to_u64()].path, 1, 1, name.clone(), move message, 1
+                [bandage.finding.Place { path: p.files[s.file.to_u64()].path.clone(), line: s.line, end_line: s.line, note: "uses `$sym_name`" }])
         }
     }
 }

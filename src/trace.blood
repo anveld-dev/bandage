@@ -29,7 +29,7 @@ pub fn run(p: bandage.project.Project, name: str) -> str needs { std.tasks.Tasks
 
 /// The files with a fault that may name `word`, or that hold no text to look in.
 pub fn unread(p: bandage.project.Project, word: str) -> Vec<str> {
-    [f.path.clone() for f in p.files if f.fault is .Some(_) && (f.text == "" || bandage.reach.raw_words(f.text).contains(word))]
+    [f.path.clone() for f in p.files if f.fault is .Some(_) && (f.text == "" || bandage.reach.has_raw_word(f.text, word))]
 }
 
 pub fn some_of(paths: Vec<str>) -> str {
@@ -125,40 +125,86 @@ priv struct Routes {
     /// All that is in `later` is followed at the end of a turn. By name, the turn that put its methods there, or 0.
     turn: u32
     named: Vec<u32>
-    /// The definitions asked about that no way was found to yet.
-    goals: Vec<u32>
+    /// Per method name: how many methods of that name still have `how == Unknown`.
+    unknown_by_name: Vec<u32>
+    /// Per-node dedup stamp for `g.methods_named_by(n)`.
+    seen_m: Vec<u32>
+    m_gen: u32
+    /// Fast goal membership and countdown.
+    is_goal: Vec<bool>
+    goals_left: u64
 }
 
 /// The ways to `goals`, which have the state `of`, and to what is met before the last of them.
 priv fn routes_to(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, of: bandage.reach.State, goals: Vec<u32>) -> Routes {
     let n = g.nodes.len()
-    let w = Routes {
-        from: r.why.clone(), how: [if s == of { How.Unknown } else { How.Root } for s in r.state], now: [], later: [], last: []
-        is_later: Vec.filled(n, false), turn: 1, named: Vec.filled(p.names.len(), 0), goals: [i for i in goals if r.why[i.to_u64()] != bandage.reach.ROOT]
+    let n_names = p.names.len()
+    let how = [if s == of { How.Unknown } else { How.Root } for s in r.state]
+    let unknown_by_name = count_unknown_methods(g, how, n_names)
+    let is_goal: Vec<bool> = Vec.filled(n, false)
+    let goals_left: u64 = 0
+    for i in goals {
+        if r.why[i.to_u64()] != bandage.reach.ROOT && !is_goal[i.to_u64()] { is_goal[i.to_u64()] = true; goals_left += 1 }
     }
-    for i in 0..n { if r.state[i] == of && r.why[i] == bandage.reach.ROOT { w.how[i] = .Root; w.now.push(i.to_u32()) } }
+    let w = Routes {
+        from: r.why.clone(), how, now: [], later: [], last: []
+        is_later: Vec.filled(n, false), turn: 1, named: Vec.filled(n_names, 0)
+        unknown_by_name, seen_m: Vec.filled(n_names, 0), m_gen: 0, is_goal, goals_left
+    }
+    seed_route_roots(g, r, of, mut w)
     let near = Near.new(g)
     // All that one guess more leads to waits until nothing else is left.
-    while w.now.len() > 0 && w.goals.len() > 0 {
+    while w.now.len() > 0 && w.goals_left > 0 {
         let next: u64 = 0
-        while next < w.now.len() && w.goals.len() > 0 {
+        while next < w.now.len() && w.goals_left > 0 {
             follow(p, g, mut w, mut near, w.now[next])
             next += 1
         }
         w.now.clear()
         w.turn += 1
-        for (from, to, how) in std.mem.take(mut w.later) { w.reached(from, to, how) }
-        if w.now.len() == 0 { for (from, to, how) in std.mem.take(mut w.last) { w.reached(from, to, how) } }
+        for (from, to, how) in std.mem.take(mut w.later) { w.reached(g, from, to, how) }
+        if w.now.len() == 0 { for (from, to, how) in std.mem.take(mut w.last) { w.reached(g, from, to, how) } }
     }
     w
 }
 
-priv fn Routes.reached(mut w: Routes, from: u32, to: u32, how: How) {
+priv fn count_unknown_methods(g: bandage.graph.Graph, how: Vec<How>, n_names: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(n_names, 0)
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        if how[i] is .Unknown && node.at != bandage.graph.NONE && (node.owner != bandage.graph.NONE || node.foreign) && !(node.kind is .Impl | .Test) {
+            out[g.trie.sym[node.at.to_u64()].to_u64()] += 1
+        }
+    }
+    out
+}
+
+priv fn seed_route_roots(g: bandage.graph.Graph, r: bandage.reach.Reach, of: bandage.reach.State, mut w: Routes) {
+    for i in 0..g.nodes.len() {
+        if r.state[i] == of && r.why[i] == bandage.reach.ROOT {
+            w.how[i] = .Root
+            w.dec_unknown_method(g, i.to_u32())
+            w.now.push(i.to_u32())
+        }
+    }
+}
+
+@inline
+priv fn Routes.dec_unknown_method(mut w: Routes, g: bandage.graph.Graph, node: u32) {
+    let n = g.nodes[node.to_u64()]
+    if n.at != bandage.graph.NONE && (n.owner != bandage.graph.NONE || n.foreign) && !(n.kind is .Impl | .Test) {
+        let s = g.trie.sym[n.at.to_u64()].to_u64()
+        if w.unknown_by_name[s] > 0 { w.unknown_by_name[s] -= 1 }
+    }
+}
+
+priv fn Routes.reached(mut w: Routes, g: bandage.graph.Graph, from: u32, to: u32, how: How) {
     if !(w.how[to.to_u64()] is .Unknown) { return }
     w.how[to.to_u64()] = how
     w.from[to.to_u64()] = from
+    w.dec_unknown_method(g, to)
     w.now.push(to)
-    if w.goals.contains(to) { w.goals = [i for i in w.goals if i != to] }
+    if w.is_goal[to.to_u64()] { w.is_goal[to.to_u64()] = false; w.goals_left -= 1 }
 }
 
 /// Keeps a guess for when nothing surer is left.
@@ -180,37 +226,54 @@ priv fn Routes.reached_by_name(mut w: Routes, g: bandage.graph.Graph, from: u32,
 
 priv fn follow(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Routes, mut near: Near, i: u32) {
     let n = g.nodes[i.to_u64()]
-    if n.owner != bandage.graph.NONE { w.reached(i, n.owner, .Holds) }
+    if n.owner != bandage.graph.NONE { w.reached(g, i, n.owner, .Holds) }
     for u in g.uses_of(n) {
         // `T.go` is a method, even where `T` may be a local's name.
-        if u.sure() || g.nodes[u.node.to_u64()].owner != bandage.graph.NONE { w.reached(i, u.node, .Uses) } else { w.reached_later(i, u.node, .Shadowed) }
+        if u.sure() || g.nodes[u.node.to_u64()].owner != bandage.graph.NONE { w.reached(g, i, u.node, .Uses) } else { w.reached_later(i, u.node, .Shadowed) }
     }
+    w.m_gen += 1
+    let gen = w.m_gen
     for m in g.methods_named_by(n) {
-        let turn = w.named[m.to_u64()]
+        let ms = m.to_u64()
+        if w.seen_m[ms] == gen { continue }
+        w.seen_m[ms] = gen
+        let turn = w.named[ms]
         // All methods of that name have had a way since that turn ended.
         if turn != 0 && turn < w.turn { continue }
+        if w.unknown_by_name[ms] == 0 {
+            if turn == 0 { w.named[ms] = w.turn }
+            continue
+        }
         let meant = near.meant(g, i, m)
-        if meant != bandage.graph.NONE && w.how[meant.to_u64()] is .Unknown && near.line_of(p, n, m) > 0 { w.reached(i, meant, .Likely) }
+        if meant != bandage.graph.NONE && w.how[meant.to_u64()] is .Unknown && near.line_of(p, g, n, m) > 0 { w.reached(g, i, meant, .Likely) }
         if turn == 0 { w.reached_by_name(g, i, m) }
     }
     let o = g.first_owned[i.to_u64()]
     while o != bandage.graph.NONE {
         // Its type and its name may be all that keeps a method: the code that names it can be the language's own, or be
         // reached in another way than the type is.
-        if g.nodes[o.to_u64()].kind is .Impl { w.reached(i, o, .Uses) } else if w.how[o.to_u64()] is .Unknown { w.last.push((i, o, .Named)) }
+        if g.nodes[o.to_u64()].kind is .Impl { w.reached(g, i, o, .Uses) } else if w.how[o.to_u64()] is .Unknown { w.last.push((i, o, .Named)) }
         o = g.next_owned[o.to_u64()]
     }
 }
 
+priv const AMBIG: u32 = 0xFFFF_FFFE
+
 /// The definitions `of` may have a value of: what it uses, what its own type uses, and what those use in turn.
 pub struct Near {
     /// By symbol: some const is called that.
-    priv is_const: Vec<bool>
+    pub is_const: Vec<bool>
     priv of: u32
     priv turn: u32
     priv seen: Vec<u32>
     /// Those whose own uses are in `seen` too.
     priv whole: Vec<u32>
+    /// Owners in the current 2-hop neighborhood that have owned methods.
+    priv near_owners: Vec<u32>
+    /// `(owner, sym) -> method` (or `AMBIG` if an owner has multiple methods of that name).
+    priv owner_method: Map<u64, u32>
+    /// Reusable chain decode buffer for `line_of`.
+    priv words_buf: Vec<u32>
     /// The methods of types here with the type of each, those of one name side by side, and where those of each name begin.
     priv methods: Vec<(u32, u32)>
     priv begins: Vec<u32>
@@ -218,33 +281,55 @@ pub struct Near {
 
 pub fn Near.new(g: bandage.graph.Graph) -> Near {
     let n = g.nodes.len()
-    let near = Near { is_const: Vec.filled(g.first_named.len(), false), of: bandage.graph.NONE, turn: 0, seen: Vec.filled(n, 0), whole: Vec.filled(n, 0), methods: [], begins: Vec.with_capacity(g.first_named.len() + 1) }
-    for first in g.first_named {
+    let near = Near {
+        is_const: const_table(g), of: bandage.graph.NONE, turn: 0
+        seen: Vec.filled(n, 0), whole: Vec.filled(n, 0), near_owners: Vec.with_capacity(32)
+        owner_method: Map.with_capacity(n / 4), words_buf: Vec.with_capacity(8)
+        methods: [], begins: Vec.with_capacity(g.first_named.len() + 1)
+    }
+    for sym in 0..g.first_named.len() {
         near.begins.push(near.methods.len().to_u32())
-        let d = first
+        let d = g.first_named[sym]
         while d != bandage.graph.NONE {
             let owner = g.nodes[d.to_u64()].owner
-            if owner != bandage.graph.NONE { near.methods.push((d, owner)) }
+            if owner != bandage.graph.NONE {
+                near.methods.push((d, owner))
+                let k = bandage.graph.key(owner, sym.to_u32())
+                let _ = near.owner_method.update_or_insert(k, { => d }, { mut cur => cur = AMBIG })
+            }
             d = g.next_named[d.to_u64()]
         }
     }
     near.begins.push(near.methods.len().to_u32())
-    for d in g.nodes { if d.kind is .Const && d.at != bandage.graph.NONE { near.is_const[g.trie.sym[d.at.to_u64()].to_u64()] = true } }
     near
 }
 
-/// An empty `Near` for callers that never query methods.
-pub fn Near.empty() -> Near { Near { of: bandage.graph.NONE, turn: 0, seen: [], whole: [], methods: [], begins: [], is_const: [] } }
+pub fn const_table(g: bandage.graph.Graph) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(g.first_named.len(), false)
+    for d in g.nodes { if d.kind is .Const && d.at != bandage.graph.NONE { out[g.trie.sym[d.at.to_u64()].to_u64()] = true } }
+    out
+}
 
 /// The method that `user` most likely means by `sym`: the only one of that name whose type is near, or `NONE`.
 pub fn Near.meant(mut near: Near, g: bandage.graph.Graph, user: u32, sym: u32) -> u32 {
     let (from, to) = (near.begins[sym.to_u64()], near.begins[sym.to_u64() + 1])
-    let found = bandage.graph.NONE
-    if from == to { return found }
+    if from == to { return bandage.graph.NONE }
     near.look_around(g, user)
-    for (method, owner) in near.methods.view_of()[from.to_u64()..to.to_u64()] {
-        if near.seen[owner.to_u64()] != near.turn { continue }
-        if found != bandage.graph.NONE { return bandage.graph.NONE }
+    if near.near_owners.len() == 0 { return bandage.graph.NONE }
+    let count = (to - from).to_u64()
+    if count <= near.near_owners.len() * 2 {
+        let found = bandage.graph.NONE
+        for (method, owner) in near.methods.view_of()[from.to_u64()..to.to_u64()] {
+            if near.seen[owner.to_u64()] != near.turn { continue }
+            if found != bandage.graph.NONE { return bandage.graph.NONE }
+            found = method
+        }
+        return found
+    }
+    let found = bandage.graph.NONE
+    for owner in near.near_owners {
+        let .Some(method) = near.owner_method.lookup(bandage.graph.key(owner, sym)) else { continue }
+        if method == AMBIG || found != bandage.graph.NONE { return bandage.graph.NONE }
         found = method
     }
     found
@@ -254,19 +339,70 @@ priv fn Near.look_around(mut near: Near, g: bandage.graph.Graph, user: u32) {
     if near.of == user { return }
     near.of = user
     near.turn += 1
+    near.near_owners.clear()
     near.add(g, user)
     let owner = g.nodes[user.to_u64()].owner
     if owner != bandage.graph.NONE { near.add(g, owner) }
 }
 
+@inline
+priv fn Near.mark_seen(mut near: Near, g: bandage.graph.Graph, node: u32) {
+    let i = node.to_u64()
+    if near.seen[i] == near.turn { return }
+    near.seen[i] = near.turn
+    if g.first_owned[i] != bandage.graph.NONE { near.near_owners.push(node) }
+}
+
 priv fn Near.add(mut near: Near, g: bandage.graph.Graph, i: u32) {
-    near.seen[i.to_u64()] = near.turn
+    near.mark_seen(g, i)
     for u in g.uses_of(g.nodes[i.to_u64()]) {
         if near.whole[u.node.to_u64()] == near.turn { continue }
         near.whole[u.node.to_u64()] = near.turn
-        near.seen[u.node.to_u64()] = near.turn
-        for v in g.uses_of(g.nodes[u.node.to_u64()]) { near.seen[v.node.to_u64()] = near.turn }
+        near.mark_seen(g, u.node)
+        for v in g.uses_of(g.nodes[u.node.to_u64()]) { near.mark_seen(g, v.node) }
     }
+}
+
+/// Nodes that can have any of `owners` in their `Near` 2-hop neighborhood (including via their own type).
+pub fn rev2_owners(g: bandage.graph.Graph, owners: Vec<u32>) -> Vec<bool> needs { std.tasks.Tasks } {
+    let n = g.nodes.len()
+    let rev0: Vec<bool> = Vec.filled(n, false)
+    for o in owners { if o != bandage.graph.NONE { rev0[o.to_u64()] = true } }
+    let rev1 = rev_step(g, rev0)
+    let rev2 = rev_step(g, rev1)
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let owner = g.nodes[i].owner
+        out.push(rev2[i] || (owner != bandage.graph.NONE && rev2[owner.to_u64()]))
+    }
+    out
+}
+
+priv const REV_CHUNK: u64 = 4096
+
+priv fn rev_step(g: bandage.graph.Graph, prev: Vec<bool>) -> Vec<bool> needs { std.tasks.Tasks } {
+    let n = g.nodes.len()
+    if n <= REV_CHUNK {
+        return rev_step_chunk(g, prev, 0, n)
+    }
+    let starts = [i * REV_CHUNK for i in 0..(n + REV_CHUNK - 1) / REV_CHUNK]
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for part in move std.tasks.par_map_dynamic(starts.view_of(), 1, { from => rev_step_chunk(g, prev, from, std.num.min(from + REV_CHUNK, n)) }) {
+        out.append_copy(part)
+    }
+    out
+}
+
+priv fn rev_step_chunk(g: bandage.graph.Graph, prev: Vec<bool>, from: u64, to: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let hit = prev[i]
+        if !hit {
+            for u in g.uses_of(g.nodes[i]) { if prev[u.node.to_u64()] { hit = true; break } }
+        }
+        out.push(hit)
+    }
+    out
 }
 
 /// The chain of uses from a root down to `i`, without the middle if it is long.
@@ -313,37 +449,108 @@ priv fn named(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.gra
 /// one of the `others`.
 pub struct Users { pub sure: Vec<(u32, u32)>, pub likely: Vec<(u32, u32)>, pub others: Vec<(u32, u32)> }
 
+@derive(Copy)
+priv struct MethodHit { node: u32, line: u32, mask: u32, maybe_near: bool }
+
 /// The users of each of `asked`, which all have the same last word.
-priv fn users_of(p: bandage.project.Project, g: bandage.graph.Graph, asked: [u32]) -> Vec<Users> {
-    let out = [Users { sure: [], likely: [], others: [] } for _ in asked]
+priv fn users_of(p: bandage.project.Project, g: bandage.graph.Graph, asked: [u32]) -> Vec<Users> needs { std.tasks.Tasks } {
     let sym = g.trie.sym[g.nodes[asked[0].to_u64()].at.to_u64()]
     let is_named = [is_method(g, sym, i) for i in asked]
     let is_any_named = is_named.contains(true)
     let is_asked: Vec<bool> = Vec.filled(g.nodes.len(), false)
     for i in asked { is_asked[i.to_u64()] = true }
-    let near = if is_any_named { Near.new(g) } else { Near.empty() }
-    for k in 0..g.nodes.len().to_u32() {
-        let n = g.nodes[k.to_u64()]
-        for use in g.uses_of(n) { if is_asked[use.node.to_u64()] && use.node != k { add_sure(asked, use, k, mut out) } }
-        if !is_any_named || !has_word(g.methods_named_by(n), sym) { continue }
-        let line = near.line_of(p, n, sym)
-        if line == 0 { continue }
-        let meant = near.meant(g, k, sym)
-        for t in 0..asked.len() {
-            if !is_named[t] || asked[t] == k || out[t].has_sure(k) { continue }
-            if asked[t] == meant { out[t].likely.push((k, line)) } else { out[t].others.push((k, line)) }
-        }
+    let owners = if is_any_named { [g.nodes[asked[t].to_u64()].owner for t in 0..asked.len() if is_named[t] && g.nodes[asked[t].to_u64()].owner != bandage.graph.NONE] } else { [] }
+    let can_near = if owners.len() > 0 { rev2_owners(g, owners) } else { [] }
+    let is_const = if is_any_named { const_table(g) } else { [] }
+    let n = g.nodes.len()
+    let chunks: Vec<(Vec<Vec<(u32, u32)>>, Vec<MethodHit>)> = if n <= REV_CHUNK {
+        [users_chunk(p, g, asked, sym, is_named, is_any_named, is_asked, is_const, can_near, 0, n)]
+    } else {
+        let starts = [i * REV_CHUNK for i in 0..(n + REV_CHUNK - 1) / REV_CHUNK]
+        std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
+            users_chunk(p, g, asked, sym, is_named, is_any_named, is_asked, is_const, can_near, from, std.num.min(from + REV_CHUNK, n))
+        })
+    }
+    let out = [Users { sure: [], likely: [], others: [] } for _ in asked]
+    if has_any_near(chunks) {
+        let near = Near.new(g)
+        merge_users_near(g, asked, sym, move chunks, mut near, mut out)
+    } else {
+        merge_users_plain(asked, move chunks, mut out)
     }
     out
 }
 
-/// Adds `user` to those of the definition it uses, but for the first use only.
-priv fn add_sure(asked: [u32], use: bandage.graph.Use, user: u32, mut out: Vec<Users>) {
-    for t in 0..asked.len() { if asked[t] == use.node && !out[t].has_sure(user) { out[t].sure.push((user, use.line())) } }
+priv fn has_any_near(chunks: Vec<(Vec<Vec<(u32, u32)>>, Vec<MethodHit>)>) -> bool {
+    for (_, hits) in chunks { for h in hits { if h.maybe_near { return true } } }
+    false
 }
 
-/// Whether `user` is the last one added.
-priv fn Users.has_sure(u: Users, user: u32) -> bool { u.sure.len() > 0 && u.sure[u.sure.len() - 1].0 == user }
+priv fn merge_users_plain(asked: [u32], move chunks: Vec<(Vec<Vec<(u32, u32)>>, Vec<MethodHit>)>, mut out: Vec<Users>) {
+    for (sure_lists, hits) in move chunks {
+        for t in 0..asked.len() { out[t].sure.append_copy(sure_lists[t]) }
+        for h in hits {
+            for t in 0..asked.len() {
+                if (h.mask & (1u32 << t.to_u32())) != 0 { out[t].others.push((h.node, h.line)) }
+            }
+        }
+    }
+}
+
+priv fn merge_users_near(
+    g: bandage.graph.Graph, asked: [u32], sym: u32
+    move chunks: Vec<(Vec<Vec<(u32, u32)>>, Vec<MethodHit>)>, mut near: Near, mut out: Vec<Users>
+) {
+    for (sure_lists, hits) in move chunks {
+        for t in 0..asked.len() { out[t].sure.append_copy(sure_lists[t]) }
+        for h in hits {
+            let meant = if h.maybe_near { near.meant(g, h.node, sym) } else { bandage.graph.NONE }
+            for t in 0..asked.len() {
+                if (h.mask & (1u32 << t.to_u32())) == 0 { continue }
+                if asked[t] == meant { out[t].likely.push((h.node, h.line)) } else { out[t].others.push((h.node, h.line)) }
+            }
+        }
+    }
+}
+
+priv fn users_chunk(
+    p: bandage.project.Project, g: bandage.graph.Graph, asked: [u32], sym: u32, is_named: Vec<bool>, is_any_named: bool
+    is_asked: Vec<bool>, is_const: Vec<bool>, can_near: Vec<bool>, from: u64, to: u64
+) -> (Vec<Vec<(u32, u32)>>, Vec<MethodHit>) {
+    let sure: Vec<Vec<(u32, u32)>> = [[] for _ in asked]
+    let hits: Vec<MethodHit> = []
+    let words_buf: Vec<u32> = Vec.with_capacity(8)
+    for k_u64 in from..to {
+        let k = k_u64.to_u32()
+        let n = g.nodes[k_u64]
+        record_sure_uses(g, asked, is_asked, n, k, mut sure)
+        if !is_any_named || !has_word(g.methods_named_by(n), sym) { continue }
+        let mask = method_need_mask(asked, is_named, sure, k)
+        if mask == 0 { continue }
+        let line = line_of_word(p, g, is_const, n, sym, mut words_buf)
+        if line > 0 { hits.push(MethodHit { node: k, line, mask, maybe_near: can_near.len() > 0 && can_near[k_u64] }) }
+    }
+    (sure, hits)
+}
+
+@inline
+priv fn record_sure_uses(g: bandage.graph.Graph, asked: [u32], is_asked: Vec<bool>, n: bandage.graph.Node, k: u32, mut sure: Vec<Vec<(u32, u32)>>) {
+    for use in g.uses_of(n) {
+        if !is_asked[use.node.to_u64()] || use.node == k { continue }
+        for t in 0..asked.len() {
+            if asked[t] == use.node && (sure[t].len() == 0 || sure[t][sure[t].len() - 1].0 != k) { sure[t].push((k, use.line())) }
+        }
+    }
+}
+
+@inline
+priv fn method_need_mask(asked: [u32], is_named: Vec<bool>, sure: Vec<Vec<(u32, u32)>>, k: u32) -> u32 {
+    let mask: u32 = 0
+    for t in 0..asked.len() {
+        if is_named[t] && asked[t] != k && (sure[t].len() == 0 || sure[t][sure[t].len() - 1].0 != k) { mask |= 1u32 << t.to_u32() }
+    }
+    mask
+}
 
 pub fn is_method(g: bandage.graph.Graph, sym: u32, i: u32) -> bool {
     let d = g.first_named[sym.to_u64()]
@@ -361,17 +568,30 @@ pub fn has_word(words: [u32], sym: u32) -> bool {
 
 /// Where the item first names a member called `sym` of some value, or 0. In `std.sys.Poll.open` it is the type's, and not
 /// in `Mode.On.label`, `.On.label` or `FIRST.label`.
-pub fn Near.line_of(near: Near, p: bandage.project.Project, n: bandage.graph.Node, sym: u32) -> u32 {
+pub fn Near.line_of(mut near: Near, p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node, sym: u32) -> u32 {
+    line_of_word(p, g, near.is_const, n, sym, mut near.words_buf)
+}
+
+pub fn line_of_word(p: bandage.project.Project, g: bandage.graph.Graph, is_const_tbl: Vec<bool>, n: bandage.graph.Node, sym: u32, mut words_buf: Vec<u32>) -> u32 {
     let file: view bandage.project.File = p.files[n.file.to_u64()]
     let line: u32 = 0
-    file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], { chain, words =>
+    file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], mut words_buf, { chain, words =>
         if line == 0 {
             for i in 0..words.len() {
-                if words[i] == sym && (if i == 0 { chain.leading() } else { !p.names.is_upper(words[i - 1]) || (if i == 1 { chain.leading() || chain.shadowed() } else { p.names.is_upper(words[i - 2]) }) || near.is_const[words[i - 1].to_u64()] || is_const(p.names.text_of(words[i - 1])) }) { line = chain.line() }
+                if words[i] == sym && is_value_member(p, g, is_const_tbl, chain, words, i) { line = chain.line() }
             }
         }
     })
     line
+}
+
+@inline
+pub fn is_value_member(p: bandage.project.Project, g: bandage.graph.Graph, is_const_tbl: Vec<bool>, chain: bandage.syntax.Chain, words: [u32], i: u64) -> bool {
+    if i == 0 { return chain.leading() }
+    !g.sym_is_upper(words[i - 1])
+        || (if i == 1 { chain.leading() || chain.shadowed() } else { g.sym_is_upper(words[i - 2]) })
+        || is_const_tbl[words[i - 1].to_u64()]
+        || is_const(p.names.text_of(words[i - 1]))
 }
 
 /// Whether the name is written as those of consts are, for one of another package.

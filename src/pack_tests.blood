@@ -42,7 +42,8 @@ test "packed chains are read as they were, item by item" {
         let ok = p.items.len() == items.len()
         for i in 0..items.len() {
             let at: u64 = 0
-            p.each_chain(i, ids, { chain, words =>
+            let words_buf: Vec<u32> = Vec.with_capacity(8)
+            p.each_chain(i, ids, mut words_buf, { chain, words =>
                 ok = ok && at < items[i].len() && is_same(items[i][at], chain, words)
                 at += 1
             })

@@ -41,12 +41,18 @@ test "a warning that becomes an error is worse, for a baseline as for an audit a
     let mild = check(app("let _ = KEY_B", list), config, [.Dead])?.findings
     let worse = check(app("", "const KEY_A: u32 = 1"), config, [.Dead])?.findings
     assert mild.len() == 1 && mild[0].severity is .Warn && worse.len() == 1 && worse[0].severity is .Error && mild[0].id() == worse[0].id()
-    let step = bandage.live.step(mild, worse)
-    assert step.new.len() == 1 && step.gone.len() == 0 && bandage.live.step(worse, mild).new.len() == 0
+    let (step, _) = bandage.live.step(mild, bandage.baseline.of(mild), worse)
+    assert step.new.len() == 1 && step.gone.len() == 0 && bandage.live.step(worse, bandage.baseline.of(worse), mild).0.new.len() == 0
     let saved = bandage.baseline.parse(bandage.baseline.render(mild))?
     let left = worse.clone()
     let _ = bandage.baseline.apply(saved, [.Dead], mut left)
-    assert left.len() == 1 && left[0].text("") == "nothing uses this const"
+    assert left.len() == 1 && finding_text(left[0]) == "nothing uses this const"
+}
+
+fn finding_text(f: bandage.finding.Finding) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    f.push_text("", mut out)
+    out.into_str_lossy()
 }
 
 const APP: str = "Package { name: \"app\", entry: \"app.main\" }"
@@ -150,11 +156,13 @@ test "variants and fields nobody names are found, and a derive that reads them k
     want("bound", found(app("let Row { a, b } = Row { a: 1, b: 2 }\nlet _ = a + b", "struct Row { a: u32, b: u32 }"), [.Dead]), "")
 }
 
-test "a public item no other package uses is an unused export, unless the package is public" {
+test "a public item no other package uses is an unused export when enabled, unless the package is public" {
     let lib = "namespace lib\npub fn used() {}\npub fn spare() {}\npriv fn dead() {}"
     let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used() }", lib)
+    want("off by default", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
+    files.push(("bandage.toml", "[rules]\nunused-export = \"warn\""))
     want("export", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead\nunused-export:lib/lib.blood:lib.spare")
-    files.push(("bandage.toml", "public_packages = [\"lib\"]"))
+    files[files.len() - 1] = ("bandage.toml", "public_packages = [\"lib\"]\n[rules]\nunused-export = \"warn\"")
     want("public", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
 }
 
@@ -478,7 +486,7 @@ test "suppressing one of three copies leaves two, and two of three leaves none" 
         let start = "x: u32) -> u32 {\n"
         let two = checked(app("", "${copy("one").replace(start, "$start$hush")}${copy("two")}${copy("three")}"), config, [.Duplication])?
         assert two.findings.len() == 1 && two.findings[0].weight == 2
-        want("message", two.findings[0].text("").split(" in ")[1], "2 places")
+        want("message", finding_text(two.findings[0]).split(" in ")[1], "2 places")
         let none = checked(app("", "${copy("one").replace(start, "$start$hush")}${copy("two").replace(start, "$start$hush")}${copy("three")}"), config, [.Duplication])?
         assert none.findings.len() == 0 && none.suppressed == 1
     }

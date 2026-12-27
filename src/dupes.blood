@@ -35,8 +35,15 @@ struct Group { len: u32, places: Vec<u32> }
 pub fn check(p: bandage.project.Project, mut sink: bandage.finding.Sink) -> Stats needs { std.tasks.Tasks } {
     let c = read(p)
     let groups = settle(c, search(c))
+    if groups.len() == 0 { return Stats { lines: c.lines, duplicated: 0 } }
+    if p.config.severity_of(.CodeDuplication) is .Off {
+        let copies: Vec<Copy> = []
+        for d in groups { for at in d.places { copies.push(where_is(c, at, d.len)) } }
+        return Stats { lines: c.lines, duplicated: count_lines(move copies) }
+    }
+    let chunk = std.num.clamp(groups.len() / (std.tasks.Tasks.width() * 4), 1, 8)
     let copies: Vec<Copy> = []
-    for x in std.tasks.par_map_dynamic(groups.view_of(), 32, { d => describe(c, d) }) {
+    for x in std.tasks.par_map_dynamic(groups.view_of(), chunk, { d => describe(c, d) }) {
         report(p, x, mut sink)
         copies.append_copy(x.copies)
     }
@@ -53,7 +60,7 @@ priv fn Copy.lines(c: Copy) -> u32 { c.last - c.first + 1 }
 
 /// How many lines are in some copy.
 priv fn count_lines(move copies: Vec<Copy>) -> u64 {
-    copies.sort_by({ a, b => a.file.cmp(b.file).then(a.first.cmp(b.first)) })
+    copies.sort_unstable_by({ a, b => if a.file != b.file { a.file.cmp(b.file) } else { a.first.cmp(b.first) } })
     let count: u64 = 0
     // The file of the copy before, and the first line after it and all before that.
     let (file, next): (u32, u32) = (std.u32.MAX, 0)
@@ -161,27 +168,58 @@ priv fn smallest(recent: [u64; 16], i: u64, count: u64) -> (u64, u64) {
     best
 }
 
-/// Minimal seeds recorded in `note` for one part: each `u32` packs `(slot << 4) | (delta - 1)`,
-/// where `delta` (`1..=16`) is the token distance from the previous minimal seed in the same run.
-/// Keeping these avoids re-running the seed pass in `repeated` and skips runs with no repeated seed.
-priv struct Noted { seeds: Vec<u32>, ends: Vec<u32> }
+/// Minimal seeds recorded in `note` for one part: each `u64` packs a 3-hash word-local Bloom entry
+/// `(word: 23b) | (s1: 5b) | (s2: 5b) | (s3: 5b) | ((delta - 1): 4b)`.
+priv struct Noted { seeds: Vec<u64>, ends: Vec<u32> }
 
-/// Caps `seen` at 2^28 slots (64 MB) so every slot fits in the upper 28 bits of a packed `u32`.
+/// Caps `seen` at 2^23 words (64 MB) so every word index fits in 23 bits.
 priv const MAX_WORDS: u64 = 1 << 23
 
 @inline(always)
-priv fn mark_seen(seen: [std.sync.Atomic<u64>], slot: u64) {
-    let w = slot >> 5
-    let once = 1u64 << ((slot & 31) * 2)
+@overflow(wrap)
+priv fn pack_seed(mixed: u64, word_mask: u64, delta_m1: u64) -> u64 {
+    let w = (mixed >> 5) & word_mask
+    let s1 = mixed & 31
+    let r2 = (mixed >> 28) & 31
+    let s2 = if r2 == s1 { (r2 + 1) & 31 } else { r2 }
+    let r3 = (mixed >> 33) & 31
+    let s3 = if r3 == s1 || r3 == s2 {
+        let t = (r3 + 1) & 31
+        if t == s1 || t == s2 { (t + 1) & 31 } else { t }
+    } else { r3 }
+    w | (s1 << 23) | (s2 << 28) | (s3 << 33) | (delta_m1 << 38)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn seed_once(packed: u64) -> u64 {
+    (1u64 << (((packed >> 23) & 31) * 2)) | (1u64 << (((packed >> 28) & 31) * 2)) | (1u64 << (((packed >> 33) & 31) * 2))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mark_seen(seen: [std.sync.Atomic<u64>], packed: u64) {
+    let w = packed & 0x7F_FFFF
+    let once = seed_once(packed)
+    let twice = once << 1
     let old = seen[w].load(.Relaxed)
-    if old & (once << 1) == 0 {
-        if old & once != 0 || seen[w].fetch_or(once, .Relaxed) & once != 0 { let _ = seen[w].fetch_or(once << 1, .Relaxed) }
+    if (old & twice) != twice {
+        let prev = seen[w].fetch_or(once, .Relaxed)
+        let both = prev & once
+        if both != 0 && (prev & (both << 1)) != (both << 1) { let _ = seen[w].fetch_or(both << 1, .Relaxed) }
     }
 }
 
-/// Records the minimal seeds of one run into `seen` and appends their packed `(slot, delta)` entries.
+@inline(always)
 @overflow(wrap)
-priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, mask: u64, seen: [std.sync.Atomic<u64>], mut out: Vec<u32>) {
+priv fn is_seed_repeated(seen: [std.sync.Atomic<u64>], packed: u64) -> bool {
+    let twice = seed_once(packed) << 1
+    (seen[packed & 0x7F_FFFF].load(.Relaxed) & twice) == twice
+}
+
+/// Records the minimal seeds of one run into `seen` and appends their packed 3-hash Bloom entries.
+@overflow(wrap)
+priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, word_mask: u64, seen: [std.sync.Atomic<u64>], mut out: Vec<u64>) {
     let g: u64 = 0
     for i in 0..seed - 1 { g = g * BASE + (rv[i].to_u64() + 1) }
     let recent: [u64; 16] = [0; 16]
@@ -193,9 +231,9 @@ priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, 
         recent[i & 15] = mixed
         if mixed <= low.0 { low = (mixed, i) }
     }
-    let first_slot = low.0 & mask
-    mark_seen(seen, first_slot)
-    out.push(first_slot.to_u32() << 4)
+    let first_packed = pack_seed(low.0, word_mask, 0)
+    mark_seen(seen, first_packed)
+    out.push(first_packed)
     let prev = window - 1
     for i in window..rv.len() {
         g = g * BASE + (rv[i].to_u64() + 1)
@@ -206,60 +244,55 @@ priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, 
         if mixed <= low.0 { low = (mixed, i); fresh = true }
         else if low.1 + seeds <= i { low = smallest(recent, i, seeds); fresh = true }
         if fresh {
-            let slot = low.0 & mask
-            mark_seen(seen, slot)
-            out.push((slot.to_u32() << 4) | (i - prev - 1).to_u32())
+            let packed = pack_seed(low.0, word_mask, i - prev - 1)
+            mark_seen(seen, packed)
+            out.push(packed)
             prev = i
         }
     }
 }
 
-/// Notes which seeds come up and which come up again, with two bits for each slot. Only the smallest seed
-/// of each window counts: equal windows have equal ones, and neighbours mostly share theirs, so the tasks
-/// seldom write to the table they share. A slot two seeds share by chance only lets both through to the
-/// comparison.
+/// Notes which seeds come up and which come up again, with a 3-hash word-local 2-bit Bloom filter.
 @overflow(wrap)
-priv fn note(c: Code, part: (u64, u64), seen: [std.sync.Atomic<u64>]) -> Noted {
-    let mask = seen.len() * 32 - 1
+priv fn note(c: Code, part: (u64, u64, u32), seen: [std.sync.Atomic<u64>]) -> Noted {
+    let word_mask = seen.len() - 1
     let seeds = std.num.min(c.window / 2, SEEDS)
     let seed = c.window + 1 - seeds
     let seed_lead = power(seed - 1)
     let run: Vec<u32> = []
-    let out = Noted { seeds: [], ends: Vec.with_capacity(part.1 - part.0) }
+    let out = Noted { seeds: Vec.with_capacity(part.2.to_u64() / 7 + 16), ends: Vec.with_capacity(part.1 - part.0) }
     for r in c.runs.view_of()[part.0..part.1] {
         if r.len.to_u64() >= c.window {
             c.tokens(r, 0).copy_to(mut run)
-            note_run(run.view_of(), c.window, seeds, seed, seed_lead, mask, seen, mut out.seeds)
+            note_run(run.view_of(), c.window, seeds, seed, seed_lead, word_mask, seen, mut out.seeds)
         }
         out.ends.push(out.seeds.len().to_u32())
     }
     out
 }
 
-priv fn has_repeated(seeds: [u32], seen: [std.sync.Atomic<u64>]) -> bool {
+priv fn has_repeated(seeds: [u64], seen: [std.sync.Atomic<u64>]) -> bool {
     for e in seeds {
-        let s = (e >> 4).to_u64()
-        if seen[s >> 5].load(.Relaxed) & (2u64 << ((s & 31) * 2)) != 0 { return true }
+        if is_seed_repeated(seen, e) { return true }
     }
     false
 }
 
 /// Emits hashed windows for stretches of one run whose recorded minimal seed appeared more than once.
 @overflow(wrap)
-priv fn repeat_run(rv: [u32], r_start: u32, window: u64, lead: u64, seeds: [u32], seen: [std.sync.Atomic<u64>], mut out: Vec<Vec<u64>>) {
+priv fn repeat_run(rv: [u32], r_start: u32, window: u64, lead: u64, seeds: [u64], seen: [std.sync.Atomic<u64>], mut out: Vec<Vec<u64>>) {
     let h: u64 = 0
     let h_valid = false
     let pos = window - 1
     for k in 0..seeds.len() {
-        if k > 0 { pos += ((seeds[k] & 15) + 1).to_u64() }
-        let next_pos = if k + 1 < seeds.len() { pos + ((seeds[k + 1] & 15) + 1).to_u64() } else { rv.len() }
-        let s = (seeds[k] >> 4).to_u64()
-        if seen[s >> 5].load(.Relaxed) & (2u64 << ((s & 31) * 2)) == 0 { h_valid = false; continue }
+        if k > 0 { pos += ((seeds[k] >> 38) & 15) + 1 }
+        let next_pos = if k + 1 < seeds.len() { pos + ((seeds[k + 1] >> 38) & 15) + 1 } else { rv.len() }
+        if !is_seed_repeated(seen, seeds[k]) { h_valid = false; continue }
         for i in pos..next_pos {
             let from = i + 1 - window
             if h_valid { h = h * BASE + (rv[i].to_u64() + 1) } else { h = window_hash(rv, from, i + 1); h_valid = true }
             let mh = mix(h)
-            out[mh >> 59].push(((mh >> 32) << 32) | (r_start + from.to_u32()).to_u64())
+            out[mh >> 58].push(((mh >> 32) << 32) | (r_start + from.to_u32()).to_u64())
             h -= lead * (rv[from].to_u64() + 1)
         }
     }
@@ -269,7 +302,7 @@ priv fn repeat_run(rv: [u32], r_start: u32, window: u64, lead: u64, seeds: [u32]
 /// sorting brings equal windows together, in place order. They come split by the first bits of the hash.
 /// Reuses the packed seeds from `note`, so runs with no repeated seed are never copied or scanned again.
 @overflow(wrap)
-priv fn repeated(c: Code, part: (u64, u64), noted: Noted, seen: [std.sync.Atomic<u64>]) -> Vec<Vec<u64>> {
+priv fn repeated(c: Code, part: (u64, u64, u32), noted: Noted, seen: [std.sync.Atomic<u64>]) -> Vec<Vec<u64>> {
     let lead = power(c.window - 1)
     let run: Vec<u32> = []
     let out: Vec<Vec<u64>> = [[] for _ in 0..SHARES]
@@ -277,7 +310,7 @@ priv fn repeated(c: Code, part: (u64, u64), noted: Noted, seen: [std.sync.Atomic
     for idx in 0..part.1 - part.0 {
         let to_s = noted.ends[idx].to_u64()
         if to_s > from_s {
-            let slice: [u32] = noted.seeds.view_of()[from_s..to_s]
+            let slice: [u64] = noted.seeds.view_of()[from_s..to_s]
             if has_repeated(slice, seen) {
                 let r = c.runs[part.0 + idx]
                 c.tokens(r, 0).copy_to(mut run)
@@ -303,10 +336,9 @@ fn search(c: Code) -> Vec<Group> needs { std.tasks.Tasks } {
     if c.len.to_u64() < c.window { return [] }
     let width = std.tasks.Tasks.width()
     let parts = c.parts(width)
-    // Only the smallest of `SEEDS` (16) seeds per window enters `seen` (~1 in 8.5 tokens), so one slot per
-    // token keeps load around 12% while cutting table size 4x so it stays in cache.
+    // 2x slots for the 3-hash word-local Bloom filter keeps per-seed false positives under ~0.3%.
     let words: u64 = 1024
-    while words * 32 < c.len.to_u64() && words < MAX_WORDS { words *= 2 }
+    while words * 16 < c.len.to_u64() && words < MAX_WORDS { words *= 2 }
     let seen = Vec.zeroed_atomic_u64(words)
     let noted = std.tasks.par_map_dynamic(parts.view_of(), 1, { part => note(c, part, seen.view_of()) })
     let idxs = [i for i in 0..parts.len()]
@@ -314,51 +346,72 @@ fn search(c: Code) -> Vec<Group> needs { std.tasks.Tasks } {
     noted.clear()
     seen.clear()
     let total: u64 = 0
-    let active: Vec<u64> = []
+    let active: Vec<(u64, u64)> = []
     for s in 0..SHARES {
         let count: u64 = 0
         for part in found { count += part[s].len() }
-        if count >= 2 { active.push(s); total += count }
+        if count >= 2 { active.push((s, count)); total += count }
     }
     if active.len() == 0 { return [] }
+    if active.len() > 1 { active.sort_unstable_by({ a, b => b.1.cmp(a.1) }) }
     // Equal windows have equal hashes, so each task can look for clones among the hashes that begin with
-    // its number. In that order what they find is as if one had sorted them all.
+    // its number. Heaviest shares run first to prevent tail stragglers.
     let out: Vec<Group> = []
     let some = std.num.clamp(active.len() * WINDOWS / total, 1, active.len())
-    for groups in move std.tasks.par_map_dynamic(active.view_of(), some, { i => compare_share(c, found, i) }) { out.append_move(move groups) }
+    for groups in move std.tasks.par_map_dynamic(active.view_of(), some, { s => compare_share(c, found, s.0) }) { out.append_move(move groups) }
     out
 }
 
 /// Enough windows that came up again to be worth a task.
 priv const WINDOWS: u64 = 4096
 
-priv const SHARES: u64 = 32
+priv const SHARES: u64 = 64
 
-/// Ranges of runs with about as many tokens in each.
-priv fn Code.parts(c: Code, width: u64) -> Vec<(u64, u64)> {
+/// Ranges of runs with about as many tokens in each, cut before exceeding `step` and ordered heaviest first.
+priv fn Code.parts(c: Code, width: u64) -> Vec<(u64, u64, u32)> {
     let step = part_size(c.len, width)
-    let out: Vec<(u64, u64)> = []
+    let out: Vec<(u64, u64, u32)> = []
     let from: u64 = 0
     for i in 0..c.runs.len() {
-        let end = c.runs[i].start + c.runs[i].len
-        if end - c.runs[from].start >= step || i + 1 == c.runs.len() { out.push((from, i + 1)); from = i + 1 }
+        let span = (c.runs[i].start + c.runs[i].len) - c.runs[from].start
+        if i > from && span > step {
+            let prev_span = (c.runs[i - 1].start + c.runs[i - 1].len) - c.runs[from].start
+            out.push((from, i, prev_span))
+            from = i
+        }
     }
+    if from < c.runs.len() {
+        let last = c.runs.len() - 1
+        out.push((from, c.runs.len(), (c.runs[last].start + c.runs[last].len) - c.runs[from].start))
+    }
+    if out.len() > 1 { out.sort_unstable_by({ a, b => b.2.cmp(a.2) }) }
     out
 }
 
-/// Keeps medium projects busy across threads without starving the serial graph build on huge workspaces.
+/// Keeps medium and large projects balanced across threads without starving the graph build.
 priv fn part_size(len: u32, width: u64) -> u32 {
     if len < 60_000 || width <= 1 { return std.num.max(len, 1) }
-    if len < PART * 8 {
-        let target = std.num.min(width, 12).to_u32()
-        return std.num.min(PART, std.num.max(32_000, len / target))
-    }
-    PART
+    let target = std.num.min(width, 16).to_u32()
+    std.num.clamp(len / target, 32_000, PART)
 }
 
-/// Enough tokens to be worth a task. With less in each, a large project keeps every core at this, and the one
-/// task that builds the graph beside it takes twice as long.
+/// Enough tokens to be worth a task.
 priv const PART: u32 = 700_000
+
+priv struct BucketScratch {
+    places: Vec<u32>
+    entries: Vec<PlaceEntry>
+    qstack: Vec<(u64, u64, u64)>
+    stack: Vec<(u64, u64)>
+    starts: Vec<Option<u32>>
+    work: Vec<u32>
+    prev_lines: Vec<u32>
+    cur_lines: Vec<u32>
+}
+
+priv fn BucketScratch.new() -> BucketScratch {
+    BucketScratch { places: [], entries: [], qstack: [], stack: [], starts: Vec.with_capacity(16), work: [], prev_lines: [], cur_lines: [] }
+}
 
 priv fn compare_share(c: Code, found: Vec<Vec<Vec<u64>>>, share: u64) -> Vec<Group> {
     let total: u64 = 0
@@ -367,42 +420,149 @@ priv fn compare_share(c: Code, found: Vec<Vec<Vec<u64>>>, share: u64) -> Vec<Gro
     for part in found { mine.append_copy(part[share]) }
     mine.sort_u64()
     let out: Vec<Group> = []
-    let places: Vec<u32> = []
-    let stack: Vec<(u64, u64)> = []
+    let scratch = BucketScratch.new()
     let i: u64 = 0
     while i < mine.len() {
         let j = i + 1
         while j < mine.len() && mine[j] >> 32 == mine[i] >> 32 { j += 1 }
-        if j - i > 1 { bucket(c, mine.view_of()[i..j], mut places, mut stack, mut out) }
+        if j - i > 1 { bucket(c, mine.view_of()[i..j], mut scratch, mut out) }
         i = j
     }
     out
 }
 
-priv fn bucket(c: Code, found: [u64], mut places: Vec<u32>, mut stack: Vec<(u64, u64)>, mut out: Vec<Group>) {
-    places.clear()
+@derive(Copy)
+priv struct PlaceEntry { place: u32, file: u32, tok: u32, len: u32 }
+
+priv const END_TOK: u64 = 0x1_0000_0000
+
+@inline(always)
+priv fn entry_tok(c: Code, e: PlaceEntry, depth: u64) -> u64 {
+    if depth >= e.len.to_u64() { return END_TOK }
+    let file: view bandage.project.File = c.files[e.file.to_u64()]
+    c.ids[file.batch.to_u64()][file.code.at(e.tok.to_u64() + depth).to_u64()].to_u64()
+}
+
+priv fn entry_agree(c: Code, a: PlaceEntry, b: PlaceEntry, from: u64) -> u64 {
+    let lim = std.num.min(a.len, b.len).to_u64()
+    let n = from
+    while n < lim && entry_tok(c, a, n) == entry_tok(c, b, n) { n += 1 }
+    n
+}
+
+/// 3-way MSD radix quicksort on pre-resolved entries: avoids $O(M^2 \log M \cdot P)$ re-scans on periodic blocks.
+priv fn sort_entries(c: Code, mut entries: Vec<PlaceEntry>, mut qstack: Vec<(u64, u64, u64)>) {
+    qstack.clear()
+    qstack.push((0, entries.len(), 0))
+    while qstack.try_pop() is .Some((lo, hi, depth)) { sort_run(c, mut entries, lo, hi, depth, mut qstack) }
+}
+
+priv fn sort_run(c: Code, mut entries: Vec<PlaceEntry>, lo0: u64, hi0: u64, depth0: u64, mut qstack: Vec<(u64, u64, u64)>) {
+    let (lo, hi, depth) = (lo0, hi0, depth0)
+    while hi - lo > 1 {
+        if hi - lo == 2 {
+            if cmp_entry_from(c, entries[lo], entries[lo + 1], depth) is .Greater { swap_entry(mut entries, lo, lo + 1) }
+            return
+        }
+        let pv = pivot_tok(c, entries, lo, hi, depth)
+        let (lt, gt) = partition_3way(c, mut entries, lo, hi, depth, pv)
+        if lt - lo > 1 { qstack.push((lo, lt, depth)) }
+        if hi - gt > 1 { qstack.push((gt, hi, depth)) }
+        if gt - lt <= 1 { return }
+        if pv == END_TOK { sort_range_by_place(mut entries, lt, gt); return }
+        lo = lt
+        hi = gt
+        depth += 1
+    }
+}
+
+priv fn pivot_tok(c: Code, entries: Vec<PlaceEntry>, lo: u64, hi: u64, depth: u64) -> u64 {
+    let a = entry_tok(c, entries[lo], depth)
+    let b = entry_tok(c, entries[lo + (hi - lo) / 2], depth)
+    let d = entry_tok(c, entries[hi - 1], depth)
+    if (a <= b && b <= d) || (d <= b && b <= a) { b } else if (b <= a && a <= d) || (d <= a && a <= b) { a } else { d }
+}
+
+priv fn partition_3way(c: Code, mut entries: Vec<PlaceEntry>, lo: u64, hi: u64, depth: u64, pv: u64) -> (u64, u64) {
+    let (lt, i, gt) = (lo, lo, hi)
+    while i < gt {
+        let v = entry_tok(c, entries[i], depth)
+        if v < pv { swap_entry(mut entries, lt, i); lt += 1; i += 1 }
+        else if v > pv { gt -= 1; swap_entry(mut entries, i, gt) }
+        else { i += 1 }
+    }
+    (lt, gt)
+}
+
+@inline(always)
+priv fn swap_entry(mut entries: Vec<PlaceEntry>, a: u64, b: u64) {
+    let tmp = entries[a]
+    entries[a] = entries[b]
+    entries[b] = tmp
+}
+
+priv fn cmp_entry_from(c: Code, a: PlaceEntry, b: PlaceEntry, from: u64) -> std.Ordering {
+    let n = entry_agree(c, a, b, from)
+    let ta = entry_tok(c, a, n)
+    let tb = entry_tok(c, b, n)
+    if ta != tb { ta.cmp(tb) } else { a.place.cmp(b.place) }
+}
+
+priv fn sort_range_by_place(mut entries: Vec<PlaceEntry>, lo: u64, hi: u64) {
+    for i in lo + 1..hi {
+        let key = entries[i]
+        let j = i
+        while j > lo && entries[j - 1].place > key.place {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+        entries[j] = key
+    }
+}
+
+priv fn bucket(c: Code, found: [u64], mut s: BucketScratch, mut out: Vec<Group>) {
+    s.places.clear()
     for k in 0..found.len() {
         let place = (found[k] & 0xFFFF_FFFF).to_u32()
         // A place that recurs within half a window is inside a short repeating pattern: a table.
         let near = (k > 0 && place.to_u64() - (found[k - 1] & 0xFFFF_FFFF) < c.window / 2)
             || (k + 1 < found.len() && (found[k + 1] & 0xFFFF_FFFF) - place.to_u64() < c.window / 2)
-        if !near { places.push(place) }
+        if !near { s.places.push(place) }
     }
-    if places.len() < 2 || !differs_before(c, places.view_of()) { return }
-    places.sort_unstable_by({ a, b => compare(c, a, b) })
+    if s.places.len() < 2 || !differs_before(c, s.places.view_of()) { return }
+    if s.places.len() == 2 {
+        let len = agree(c.at(s.places[0]), c.at(s.places[1]))
+        if len >= c.window {
+            if whole_lines(c, len.to_u32(), s.places.view_of(), mut s.starts, mut s.work, mut s.prev_lines, mut s.cur_lines) is .Some(g) { out.push(g) }
+        }
+        return
+    }
+    bucket_many(c, mut s, mut out)
+}
+
+priv fn bucket_many(c: Code, mut s: BucketScratch, mut out: Vec<Group>) {
+    s.entries.clear()
+    for p in s.places {
+        let r = c.run_at(p)
+        s.entries.push(PlaceEntry { place: p, file: r.file, tok: r.token + (p - r.start), len: r.len - (p - r.start) })
+    }
+    sort_entries(c, mut s.entries, mut s.qstack)
+    for k in 0..s.entries.len() { s.places[k] = s.entries[k].place }
     // Neighbours agree the longest, so the maximal sets are the intervals of this list.
-    stack.clear()
-    for k in 1..places.len() + 1 {
-        let shared = if k < places.len() { agree(c.at(places[k - 1]), c.at(places[k])) } else { 0 }
+    s.stack.clear()
+    for k in 1..s.entries.len() + 1 {
+        let shared = if k < s.entries.len() { entry_agree(c, s.entries[k - 1], s.entries[k], 0) } else { 0 }
         let from = k - 1
-        while stack.len() > 0 && stack[stack.len() - 1].0 > shared {
-            let (len, start) = stack[stack.len() - 1]
-            let _ = stack.try_pop()
-            let set: [u32] = places.view_of()[start..k]
-            if len >= c.window && differs_before(c, set) && whole_lines(c, Group { len: len.to_u32(), places: set.to_vec() }) is .Some(g) { out.push(g) }
+        while s.stack.len() > 0 && s.stack[s.stack.len() - 1].0 > shared {
+            let (len, start) = s.stack[s.stack.len() - 1]
+            let _ = s.stack.try_pop()
+            let set: [u32] = s.places.view_of()[start..k]
+            if len >= c.window && differs_before(c, set) {
+                if whole_lines(c, len.to_u32(), set, mut s.starts, mut s.work, mut s.prev_lines, mut s.cur_lines) is .Some(g) { out.push(g) }
+            }
             from = start
         }
-        if shared >= c.window && (stack.len() == 0 || stack[stack.len() - 1].0 < shared) { stack.push((shared, from)) }
+        if shared >= c.window && (s.stack.len() == 0 || s.stack[s.stack.len() - 1].0 < shared) { s.stack.push((shared, from)) }
     }
 }
 
@@ -430,52 +590,81 @@ fn agree(a: bandage.symbols.Stretch, b: bandage.symbols.Stretch) -> u64 {
     n
 }
 
-/// Orders places by the code there. What runs out comes last.
-priv fn compare(c: Code, a: u32, b: u32) -> std.Ordering {
-    let x = c.at(a)
-    let y = c.at(b)
-    let n = agree(x, y)
-    if n < x.len && n < y.len { return x.at(n).cmp(y.at(n)) }
-    if n < x.len { .Less } else if n < y.len { .Greater } else { a.cmp(b) }
+priv fn cmp_group(a: Group, b: Group) -> std.Ordering {
+    if a.len != b.len { return b.len.cmp(a.len) }
+    if a.places.len() != b.places.len() { return b.places.len().cmp(a.places.len()) }
+    a.places.cmp(b.places)
 }
 
 /// Drops what is inside a bigger clone.
 fn settle(c: Code, move groups: Vec<Group>) -> Vec<Group> {
-    groups.sort_by({ a, b => b.len.cmp(a.len).then(b.places.len().cmp(a.places.len())).then(a.places.cmp(b.places)) })
+    if groups.len() == 0 { return [] }
+    groups.sort_unstable_by({ a, b => cmp_group(a, b) })
     let cover: Vec<Vec<Span>> = [[] for _ in 0..c.len / BLOCK + 1]
     let out: Vec<Group> = []
-    for d in groups {
+    for d in move groups {
         if is_covered(cover, d) { continue }
         for q in d.places {
             for b in q / BLOCK..(q + d.len - 1) / BLOCK + 1 { cover[b.to_u64()].push(Span { from: q, to: q + d.len, group: out.len().to_u32() }) }
         }
-        out.push(Group { len: d.len, places: d.places.clone() })
+        out.push(move d)
     }
     out
 }
 
 /// Trims to complete code, and drops what is too small or overlapping.
-fn whole_lines(c: Code, r: Group) -> Option<Group> {
-    let places = r.places.clone()
-    places.sort()
-    let (skip, len) = longest_trim(c, places, r.len)
+fn whole_lines(
+    c: Code, raw_len: u32, raw_places: [u32]
+    mut starts: Vec<Option<u32>>, mut work: Vec<u32>, mut prev_lines: Vec<u32>, mut cur_lines: Vec<u32>
+) -> Option<Group> {
+    work.clear()
+    for p in raw_places { work.push(p) }
+    work.sort()
+    if (work[work.len() - 1] - work[0]).to_u64() < c.window { return .None }
+    let (skip, len) = longest_trim(c, work, raw_len, mut starts, mut prev_lines, mut cur_lines)
     if len.to_u64() < c.window { return .None }
-    let kept: Vec<u32> = []
-    for q in places {
-        let at = q + skip
-        if kept.len() == 0 || at >= kept[kept.len() - 1] + len { kept.push(at) }
+    let write: u64 = 0
+    for k in 0..work.len() {
+        let at = work[k] + skip
+        if write == 0 || at >= work[write - 1] + len { work[write] = at; write += 1 }
     }
-    if kept.len() < 2 { return .None }
-    for at in kept { if where_is(c, at, len).lines() >= c.min_lines { return .Some(Group { len, places: kept }) } }
+    if write < 2 { return .None }
+    for k in 0..write {
+        if where_is(c, work[k], len).lines() >= c.min_lines {
+            return .Some(Group { len, places: work.view_of()[0..write].to_vec() })
+        }
+    }
     .None
+}
+
+priv fn fill_line_starts(file: bandage.project.File, base: u32, len: u32, mut out: Vec<u32>) {
+    out.clear()
+    let turn = file.turn_after(base) - 1
+    let limit = base + len
+    while turn < file.turns.len() {
+        let t = file.turns.get(turn)
+        if t.at > limit { break }
+        if t.at >= base && t.starts_line() { out.push(t.at - base) }
+        turn += 1
+    }
+    if (base + len).to_u64() >= file.code.len() && (out.len() == 0 || out[out.len() - 1] != len) { out.push(len) }
 }
 
 /// The trim that keeps the most, over all copies: their lines may break in other places, and which comes first is up to
 /// the names of the files.
-priv fn longest_trim(c: Code, places: Vec<u32>, len: u32) -> (u32, u32) {
+priv fn longest_trim(c: Code, places: Vec<u32>, len: u32, mut starts: Vec<Option<u32>>, mut prev_lines: Vec<u32>, mut cur_lines: Vec<u32>) -> (u32, u32) {
     let best: (u32, u32) = (0, 0)
+    let have_prev = false
     for at in places {
-        if trim(c, at, len) is .Some(t) && (t.1 > best.1 || (t.1 == best.1 && t.0 < best.0)) { best = t }
+        let run = c.run_at(at)
+        let file: view bandage.project.File = c.files[run.file.to_u64()]
+        let base = run.token + (at - run.start)
+        fill_line_starts(file, base, len, mut cur_lines)
+        if have_prev && cur_lines == prev_lines { continue }
+        prev_lines.clear()
+        prev_lines.append_copy(cur_lines)
+        have_prev = true
+        if trim_at(file, base, len, mut starts) is .Some(t) && (t.1 > best.1 || (t.1 == best.1 && t.0 < best.0)) { best = t }
         if best.1 == len { break }
     }
     best
@@ -498,21 +687,20 @@ priv fn holder(cover: Vec<Vec<Span>>, place: u32) -> Option<u32> {
 priv fn is_covered(cover: Vec<Vec<Span>>, d: Group) -> bool {
     let first = holder(cover, d.places[0])
     if first is .None { return false }
-    for q in d.places { if holder(cover, q) != first || holder(cover, q + d.len - 1) != first { return false } }
+    if holder(cover, d.places[0] + d.len - 1) != first { return false }
+    for q in d.places.view_of()[1..] { if holder(cover, q) != first || holder(cover, q + d.len - 1) != first { return false } }
     true
 }
 
-/// The longest part of `at..at + len` made of whole lines whose brackets all close inside it: how
+/// The longest part of `base..base + len` made of whole lines whose brackets all close inside it: how
 /// many tokens to skip, and how many are left.
-priv fn trim(c: Code, at: u32, len: u32) -> Option<(u32, u32)> {
-    let run = c.run_at(at)
-    let file: view bandage.project.File = c.files[run.file.to_u64()]
-    let base = run.token + (at - run.start)
+priv fn trim_at(file: bandage.project.File, base: u32, len: u32, mut starts: Vec<Option<u32>>) -> Option<(u32, u32)> {
     let turn = file.turn_after(base) - 1
     let best: Option<(u32, u32)> = .None
     let best_len: u32 = 0
     // The first line start at each open bracket level. A close whose open is outside starts afresh.
-    let starts: Vec<Option<u32>> = [.None]
+    starts.clear()
+    starts.push(.None)
     for i in 0..len + 1 {
         let k = (base + i).to_u64()
         let level = starts.len() - 1
@@ -537,7 +725,8 @@ priv fn where_is(c: Code, at: u32, len: u32) -> Copy {
     let r = c.run_at(at)
     let file: view bandage.project.File = c.files[r.file.to_u64()]
     let first = r.token + (at - r.start)
-    let text = c.names.text_of(c.at(at).at((len - 1).to_u64()))
+    let last_sym = c.ids[file.batch.to_u64()][file.code.at((first + len - 1).to_u64()).to_u64()]
+    let text = c.names.text_of(last_sym)
     Copy { file: r.file, first: file.line_of(first), last: file.line_of(first + len - 1) + bandage.lex.lines_in(text) }
 }
 

@@ -99,22 +99,56 @@ pub fn parse_diff(diff: str) -> (Vec<str>, Vec<str>) {
     (added, restored)
 }
 
-/// How many files one git process is asked for. All of a large project at once would be more than the standard
-/// library takes from a process.
-priv const GROUP: u64 = 256
+/// How many files or request bytes one `git cat-file --batch` process takes. Keeping request bytes below 8 KB
+/// prevents stdin/stdout pipe deadlocks on every OS pipe buffer size.
+priv const GROUP: u64 = 128
+priv const MAX_REQ_BYTES: u64 = 8192
 
-/// The texts `paths` had. One process gives a whole group of them, since a large change would start thousands.
-priv fn texts(repo: Repo, base: Base, paths: Vec<str>) -> Vec<(str, str)> needs { std.sys.Process } fails { Bad } {
-    let out: Vec<(str, str)> = Vec.with_capacity(paths.len())
+priv fn text_chunks(base: Base, paths: Vec<str>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
     let from: u64 = 0
-    while from < paths.len() {
-        let group = paths.view_of()[from..std.num.min(from + GROUP, paths.len())]
-        // What a group cannot give for any reason is asked for one by one, which also tells which file is at fault.
-        let found = texts_together(repo, base, group) ?? texts_apart(repo, base, group)?
-        for i in 0..group.len() { out.push((group[i].clone(), found[i].clone())) }
-        from += GROUP
+    let bytes: u64 = 0
+    let overhead = base.commit.len() + 4
+    for i in 0..paths.len() {
+        let add = overhead + paths[i].len()
+        if i > from && (i - from >= GROUP || bytes + add > MAX_REQ_BYTES) {
+            out.push((from, i))
+            from = i
+            bytes = 0
+        }
+        bytes += add
+    }
+    if from < paths.len() { out.push((from, paths.len())) }
+    out
+}
+
+/// The texts `paths` had. One process gives a whole group of them, parallelized for large diffs.
+priv fn texts(repo: Repo, base: Base, paths: Vec<str>) -> Vec<(str, str)> needs { std.sys.Process, std.tasks.Tasks } fails { Bad } {
+    if paths.len() == 0 { return [] }
+    let ranges = text_chunks(base, paths)
+    let out: Vec<(str, str)> = Vec.with_capacity(paths.len())
+    if ranges.len() == 1 {
+        let found = read_group(repo, base, paths.view_of())?
+        let idx: u64 = 0
+        for text in move found { out.push((paths[idx].clone(), move text)); idx += 1 }
+        return out
+    }
+    let results = std.tasks.par_map_dynamic(ranges.view_of(), 1, { r => read_group_res(repo, base, paths.view_of(), r) })
+    for res in move results {
+        let (from, found) = match move res { .Ok(v) => v, .Err(message) => fail Bad { message } }
+        let idx = from
+        for text in move found { out.push((paths[idx].clone(), move text)); idx += 1 }
     }
     out
+}
+
+priv fn read_group_res(repo: Repo, base: Base, paths: [str], r: (u64, u64)) -> Result<(u64, Vec<str>), str> needs { std.sys.Process } {
+    try { .Ok((r.0, read_group(repo, base, paths[r.0..r.1])?)) } catch { Bad { message } => .Err(message) }
+}
+
+priv fn read_group(repo: Repo, base: Base, group: [str]) -> Vec<str> needs { std.sys.Process } fails { Bad } {
+    // What a group cannot give for any reason is asked for one by one, which also tells which file is at fault.
+    texts_together(repo, base, group) ?? texts_apart(repo, base, group)?
 }
 
 priv const WIDTH: u64 = 8
@@ -173,20 +207,70 @@ pub fn parse_objects(answer: [u8], count: u64) -> Option<Vec<str>> {
 
 /// The files of the project before the change. It keeps today's config, so editing the config is not a change.
 pub fn before(now: bandage.source.Source, change: Change) -> bandage.source.Source {
-    let gone: Set<str> = Set.new()
-    for path in change.added { gone.insert(path.clone()) }
-    for (path, _) in change.before { gone.insert(path.clone()) }
-    let paths = [path.clone() for path in now.paths if !gone.contains(path)]
-    for (path, _) in change.before { if !bandage.source.is_skipped(path) { paths.push(path.clone()) } }
-    paths.sort()
+    let gone_set: Set<str> = Set.new()
+    for path in change.added { gone_set.insert(path.clone()) }
+    for (path, _) in change.before { gone_set.insert(path.clone()) }
+    let restored: Vec<str> = [path.clone() for (path, _) in change.before if !bandage.source.is_skipped(path)]
+    restored.sort()
+    let paths: Vec<str> = Vec.with_capacity(now.paths.len() + restored.len())
+    let (i, j): (u64, u64) = (0, 0)
+    while i < now.paths.len() {
+        if gone_set.contains(now.paths[i]) { i += 1; continue }
+        while j < restored.len() && restored[j] <= now.paths[i] { paths.push(restored[j].clone()); j += 1 }
+        paths.push(now.paths[i].clone())
+        i += 1
+    }
+    while j < restored.len() { paths.push(restored[j].clone()); j += 1 }
     bandage.source.Source { paths, config: now.config.clone() }
 }
 
 /// The texts its changed files had, for reading them with `source.Swapped`.
 pub fn texts_before(change: Change) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
+    let out: Map<str, str> = Map.with_capacity(change.before.len())
     for (path, text) in change.before { out.insert(path.clone(), text.clone()) }
     out
+}
+
+/// Lazy caches for `is_old_text` and `is_edited_together` so `change.before` is lexed at most once.
+priv struct CopyCache {
+    ready: bool
+    touched: Set<str>
+    names: bandage.lex.Names
+    before_syms: Vec<Vec<u32>>
+    now_tokens: Map<str, (Vec<u32>, Vec<u32>)>
+    gone_spans: Map<str, u32>
+}
+
+priv fn CopyCache.new() -> CopyCache {
+    CopyCache { ready: false, touched: Set.new(), names: bandage.lex.Names.new(), before_syms: [], now_tokens: Map.new(), gone_spans: Map.new() }
+}
+
+priv fn CopyCache.ensure(mut cc: CopyCache, older: Vec<bandage.finding.Finding>, current: bandage.baseline.Known, change: Change) {
+    if cc.ready { return }
+    cc.ready = true
+    for path in change.added { cc.touched.insert(path.clone()) }
+    for (path, _) in change.before { cc.touched.insert(path.clone()) }
+    cc.before_syms = Vec.with_capacity(change.before.len())
+    for (_, text) in change.before {
+        let lexed = bandage.lex.lex(text, mut cc.names)
+        cc.before_syms.push([t.sym for t in lexed.tokens])
+    }
+    let buf = std.bytes.Bytes.with_capacity(128)
+    for o in older {
+        if !o.rule.is_about_copies() { continue }
+        buf.clear()
+        o.push_id(mut buf)
+        if current.has_bytes(buf.view_of()) { continue }
+        let span = o.end_line - o.line
+        let _ = cc.gone_spans.update_or_insert(copy_group_key(o), { => span }, { mut best => if span > best { best = span } })
+    }
+}
+
+priv fn copy_group_key(f: bandage.finding.Finding) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + f.related.len() * 32)
+    out.push_str(f.rule.code())
+    for x in f.related { out.push_byte(0); out.push_str(x.path) }
+    out.into_str_lossy()
 }
 
 /// The older version's findings as a baseline for the newer ones, following what only moved:
@@ -194,35 +278,48 @@ pub fn texts_before(change: Change) -> Map<str, str> {
 /// - Anything in a file that was moved. That a like finding is gone elsewhere is no sign of a move.
 /// - A clone whose bounds shifted. Its id is a hash of its text, so editing beside or inside an old
 ///   clone renames what is left of it. It is new only if there are now more copies of that text.
-pub fn known(older: Vec<bandage.finding.Finding>, newer: Vec<bandage.finding.Finding>, now: bandage.source.Source, change: Change) -> bandage.baseline.Known needs { bandage.source.Files } {
+/// Also returns `current = baseline.of(newer)` so the caller can pass it to `baseline.apply_with_now`.
+pub fn known(older: Vec<bandage.finding.Finding>, newer: Vec<bandage.finding.Finding>, now: bandage.source.Source, change: Change) -> (bandage.baseline.Known, bandage.baseline.Known) needs { bandage.source.Files } {
     let k = bandage.baseline.of(older)
     let current = bandage.baseline.of(newer)
     let left: Map<str, str> = Map.new()
-    for f in older { if is_of_definition(f.rule) && !current.has(f.id()) { left.insert(without_path(f), f.id()) } }
-    let moves = Moves { gone: gone(now, change), added: added(change), from: Map.new() }
+    let buf = std.bytes.Bytes.with_capacity(128)
+    for f in older {
+        if !is_of_definition(f.rule) { continue }
+        buf.clear()
+        f.push_id(mut buf)
+        if !current.has_bytes(buf.view_of()) { left.insert(without_path(f), f.id()) }
+    }
+    let moves = Moves.new(gone(now, change), added(change))
+    let cc = CopyCache.new()
     for f in newer {
+        buf.clear()
+        f.push_id(mut buf)
+        if k.has_bytes(buf.view_of()) { continue }
         let id = f.id()
-        if k.has(id) { continue }
         if is_of_definition(f.rule) && left.lookup(without_path(f)) is .Some(was) { k.rename(was, id); continue }
         if moves.source_of(f.path) is .Some(path) {
             let was = id_at(f, path)
             if k.has(was) { k.rename(was, id); continue }
         }
-        if f.rule.is_about_copies() && (is_old_text(f, change) || is_edited_together(f, older, current)) { k.accept(f) }
+        if f.rule.is_about_copies() {
+            cc.ensure(older, current, change)
+            if is_old_text(f, mut cc) || is_edited_together(f, cc) { k.accept(f) }
+        }
     }
-    k
+    (k, current)
 }
 
 /// Copies are reported at the first of them. In an audit that is the first the change made or touched, which is where
 /// someone can still use the other one.
 pub fn show_at_change(change: Change, mut findings: Vec<bandage.finding.Finding>) {
     let added = added(change)
-    let edited: Set<str> = Set.new()
-    for (path, _) in change.before { edited.insert(path.clone()) }
+    let before_idx: Map<str, u64> = Map.with_capacity(change.before.len())
+    for i in 0..change.before.len() { before_idx.insert(change.before[i].0.clone(), i) }
     for f in mut findings {
         if !f.rule.is_about_copies() || f.related.len() == 0 { continue }
-        let home = for i in 0..f.related.len() { if added.contains(f.related[i].path) || (f.rule is .DuplicateFunction && is_new(f.related[i], change)) { break i } } else {
-            for i in 0..f.related.len() { if edited.contains(f.related[i].path) { break i } } else { continue }
+        let home = for i in 0..f.related.len() { if added.contains(f.related[i].path) || (f.rule is .DuplicateFunction && is_new(f.related[i], change, before_idx)) { break i } } else {
+            for i in 0..f.related.len() { if before_idx.contains_str(f.related[i].path) { break i } } else { continue }
         }
         f.path = f.related[home].path.clone()
         f.line = f.related[home].line
@@ -232,31 +329,40 @@ pub fn show_at_change(change: Change, mut findings: Vec<bandage.finding.Finding>
 }
 
 /// Whether the change made a function of that name in a file that was there.
-priv fn is_new(place: bandage.finding.Place, change: Change) -> bool {
-    let words = place.note.split(".")
-    let name = words[words.len() - 1].clone()
-    for (path, text) in change.before {
-        if path == place.path { return !(text.contains(" $name(") || text.contains(".$name(") || text.contains(" $name<") || text.contains(".$name<")) }
-    }
-    false
+priv fn is_new(place: bandage.finding.Place, change: Change, before_idx: Map<str, u64>) -> bool {
+    let .Some(idx) = before_idx.lookup(place.path) else { return false }
+    let text: view str = change.before[idx].1
+    let note = place.note
+    let bytes: [u8] = note
+    let dot = bytes.len()
+    while dot > 0 && bytes[dot - 1] != '.' { dot -= 1 }
+    let name: view str = note[dot..note.len()]
+    !(text.contains(" $name(") || text.contains(".$name(") || text.contains(" $name<") || text.contains(".$name<"))
 }
 
 /// Whether the changed files held at least as many copies of the clone before the change. Copies in
 /// other files are the same on both sides.
-priv fn is_old_text(f: bandage.finding.Finding, change: Change) -> bool needs { bandage.source.Files } {
-    let touched: Set<str> = Set.new()
-    for path in change.added { touched.insert(path.clone()) }
-    for (path, _) in change.before { touched.insert(path.clone()) }
+priv fn is_old_text(f: bandage.finding.Finding, mut cc: CopyCache) -> bool needs { bandage.source.Files } {
     let copies: u64 = 0
-    for c in f.related { if touched.contains(c.path) { copies += 1 } }
-    let names = bandage.lex.Names.new()
-    let now = bandage.lex.lex(bandage.source.Files.read(f.path).text, mut names)
-    let clone = [t.sym for t in now.tokens if t.line() >= f.line && t.line() <= f.end_line]
+    for c in f.related { if cc.touched.contains(c.path) { copies += 1 } }
+    if !cc.now_tokens.contains_str(f.path) {
+        let now = bandage.lex.lex(bandage.source.Files.read(f.path).text, mut cc.names)
+        let syms: Vec<u32> = Vec.with_capacity(now.tokens.len())
+        let lines: Vec<u32> = Vec.with_capacity(now.tokens.len())
+        for t in now.tokens { syms.push(t.sym); lines.push(t.line()) }
+        cc.now_tokens.insert(f.path.clone(), (syms, lines))
+    }
+    let clone: Vec<u32> = []
+    if cc.now_tokens.get_view(f.path) is .Some(pair) {
+        for i in 0..pair.0.len() {
+            if pair.1[i] >= f.line && pair.1[i] <= f.end_line { clone.push(pair.0[i]) }
+        }
+    }
     if clone.len() == 0 { return false }
     let before: u64 = 0
-    for (_, text) in change.before {
-        let syms = [t.sym for t in bandage.lex.lex(text, mut names).tokens]
+    for syms in cc.before_syms {
         before += occurrences(syms.view_of(), clone.view_of())
+        if before >= copies { return true }
     }
     before >= copies
 }
@@ -264,9 +370,11 @@ priv fn is_old_text(f: bandage.finding.Finding, change: Change) -> bool needs { 
 /// How often `part` appears in `all` without overlap.
 priv fn occurrences(all: [u32], part: [u32]) -> u64 {
     let n: u64 = 0
+    let first = part[0]
+    let plen = part.len()
     let i: u64 = 0
-    while i + part.len() <= all.len() {
-        if all[i..i + part.len()] == part { n += 1; i += part.len() } else { i += 1 }
+    while i + plen <= all.len() {
+        if all[i] == first && all[i..i + plen] == part { n += 1; i += plen } else { i += 1 }
     }
     n
 }
@@ -276,13 +384,9 @@ priv const GROWTH: u32 = 5
 
 /// Whether an old clone in the same files is gone and this one is about its size: someone changed all
 /// of its copies alike, which is what a clone asks for.
-priv fn is_edited_together(f: bandage.finding.Finding, older: Vec<bandage.finding.Finding>, current: bandage.baseline.Known) -> bool {
-    for o in older {
-        if o.rule != f.rule || o.related.len() != f.related.len() || current.has(o.id()) { continue }
-        let same = for i in 0..o.related.len() { if o.related[i].path != f.related[i].path { break false } } else { true }
-        if same && f.end_line - f.line < o.end_line - o.line + GROWTH { return true }
-    }
-    false
+priv fn is_edited_together(f: bandage.finding.Finding, cc: CopyCache) -> bool {
+    let .Some(max_span) = cc.gone_spans.lookup(copy_group_key(f)) else { return false }
+    f.end_line - f.line < max_span + GROWTH
 }
 
 /// Whether the rule's findings have the full name of a definition, which says what they are about in any file.
@@ -303,14 +407,32 @@ priv struct Moves {
     /// The files that are no more, with the text they had.
     gone: Vec<(str, str)>
     added: Set<str>
+    /// Lazy indices into `gone` by full-text hash and by file basename.
+    indexed: bool
+    by_hash: Map<u64, Vec<u32>>
+    by_name: Map<str, Vec<u32>>
     /// By path, where the file was before. Empty when it is new.
     from: Map<str, str>
 }
 
+priv fn Moves.new(move gone: Vec<(str, str)>, move added: Set<str>) -> Moves {
+    Moves { gone, added, indexed: false, by_hash: Map.new(), by_name: Map.new(), from: Map.new() }
+}
+
+priv fn Moves.ensure_index(mut m: Moves) {
+    if m.indexed { return }
+    m.indexed = true
+    for i in 0..m.gone.len() {
+        let idx = i.to_u32()
+        let h = std.hash.fnv1a(m.gone[i].1)
+        let _ = m.by_hash.update_or_insert(h, { => [idx] }, { mut v => v.push(idx) })
+        let base = file_name(m.gone[i].0).to_owned()
+        let _ = m.by_name.update_or_insert(move base, { => [idx] }, { mut v => v.push(idx) })
+    }
+}
+
 priv fn gone(now: bandage.source.Source, change: Change) -> Vec<(str, str)> {
-    let here: Set<str> = Set.new()
-    for path in now.paths { here.insert(path.clone()) }
-    [(path.clone(), text.clone()) for (path, text) in change.before if !here.contains(path)]
+    [(path.clone(), text.clone()) for (path, text) in change.before if !now.has_path(path)]
 }
 
 priv fn added(change: Change) -> Set<str> {
@@ -322,38 +444,52 @@ priv fn added(change: Change) -> Set<str> {
 /// Where the file was: a file that is gone and had the same text, or the same name and much of the text.
 priv fn Moves.source_of(mut m: Moves, path: str) -> Option<str> needs { bandage.source.Files } {
     if m.gone.len() == 0 || !m.added.contains(path) { return .None }
-    let from = match m.from.lookup(path) {
-        .Some(known) => known
-        .None => {
-            let text = bandage.source.Files.read(path).text
-            let best = ""
-            for (old, was) in m.gone {
-                if was == text { best = old.clone(); break }
-                if best == "" && file_name(old) == file_name(path) && is_much_alike(was, text) { best = old.clone() }
-            }
-            m.from.insert(path.clone(), best.clone())
-            best
-        }
+    if m.from.get_view(path) is .Some(known) {
+        return if known == "" { .None } else { .Some(known.to_owned()) }
     }
-    if from == "" { .None } else { .Some(from) }
+    m.ensure_index()
+    let text = bandage.source.Files.read(path).text
+    let best = find_moved_source(m, path, text)
+    m.from.insert(path.clone(), best.clone())
+    if best == "" { .None } else { .Some(best) }
 }
 
-priv fn file_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+priv fn find_moved_source(m: Moves, path: str, text: str) -> str {
+    let h = std.hash.fnv1a(text)
+    if m.by_hash.get_view(h) is .Some(idxs) {
+        for idx in idxs.view_of() { if m.gone[idx.to_u64()].1 == text { return m.gone[idx.to_u64()].0.clone() } }
+    }
+    let base = file_name(path)
+    if m.by_name.get_view(base) is .Some(idxs) {
+        for idx in idxs.view_of() { if is_much_alike(m.gone[idx.to_u64()].1, text) { return m.gone[idx.to_u64()].0.clone() } }
+    }
+    ""
+}
+
+priv fn file_name(path: str) -> view str {
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0 && bytes[i - 1] != '/' { i -= 1 }
+    path[i..bytes.len()]
+}
 
 /// Whether at least half of the lines are in both, blank ones and lone brackets aside.
 priv fn is_much_alike(a: str, b: str) -> bool {
     let left: Map<str, u64> = Map.new()
     let (count, same): (u64, u64) = (0, 0)
     for line in a.split("\n") {
-        let words = std.text.trim(line)
-        if words.len() > 2 { left.insert(words.clone(), (left.lookup(words) ?? 0) + 1); count += 1 }
+        let words = std.text.trim_view(line)
+        if words.len() > 2 {
+            let _ = left.update_or_insert(words.to_owned(), { => 1 }, { mut n => n += 1 })
+            count += 1
+        }
     }
     let others: u64 = 0
     for line in b.split("\n") {
-        let words = std.text.trim(line)
+        let words = std.text.trim_view(line)
         if words.len() <= 2 { continue }
         others += 1
-        if left.lookup(words) is .Some(n) && n > 0 { left.insert(words.clone(), n - 1); same += 1 }
+        if left.lookup(words) is .Some(n) && n > 0 { left.insert(words.to_owned(), n - 1); same += 1 }
     }
     same > 0 && same * 2 >= std.num.max(count, others)
 }

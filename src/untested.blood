@@ -6,7 +6,7 @@ pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reac
     if p.incomplete { return }
     let asked = candidates(p, g, r, old)
     if asked.len() == 0 { return }
-    let is_reached = bandage.reach.from(p, g, tests(p, g))
+    let is_reached = bandage.reach.from_until(p, g, tests(p, g), asked)
     for i in asked {
         if is_reached[i.to_u64()] { continue }
         let n = g.nodes[i.to_u64()]
@@ -23,13 +23,18 @@ priv fn candidates(p: bandage.project.Project, g: bandage.graph.Graph, r: bandag
     let found: Vec<(u64, u64)> = []
     let nodes: Vec<u32> = []
     let rest: Vec<u32> = []
-    for i in 0..g.nodes.len() {
-        let n = g.nodes[i]
-        let file: view bandage.project.File = p.files[n.file.to_u64()]
-        if !(n.kind is .Fn) || file.in_tests || file.ignored || file.fault is .Some(_) || !old.touched.contains(file.path) { continue }
-        let item: view bandage.syntax.Item = file.parsed.items[n.item.to_u64()]
-        found.push((file.content(item, p.names, p.ids, mut rest), file.full_name(item)))
-        nodes.push(i.to_u32())
+    for f in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[f]
+        if file.in_tests || file.ignored || file.fault is .Some(_) || !old.touched.contains(file.path) { continue }
+        let first = g.first[f]
+        for idx in 0..file.parsed.items.len() {
+            let i = first + idx.to_u32()
+            let n = g.nodes[i.to_u64()]
+            if !(n.kind is .Fn) { continue }
+            let item: view bandage.syntax.Item = file.parsed.items[idx]
+            found.push((file.content(item, p.names, p.ids, mut rest), file.full_name(item)))
+            nodes.push(i)
+        }
     }
     let is_old = old.has(found)
     for k in 0..nodes.len() {
@@ -43,7 +48,17 @@ priv fn candidates(p: bandage.project.Project, g: bandage.graph.Graph, r: bandag
 
 /// The tests, and the impls for types from elsewhere: any code may call those without a word of it.
 priv fn tests(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<u32> {
-    [i for i in 0..g.nodes.len().to_u32() if g.nodes[i.to_u64()].kind is .Test || (g.nodes[i.to_u64()].kind is .Impl && g.nodes[i.to_u64()].is_root) || (p.files[g.nodes[i.to_u64()].file.to_u64()].in_tests && g.nodes[i.to_u64()].is_root)]
+    let out: Vec<u32> = []
+    for f in 0..p.files.len() {
+        let in_tests = p.files[f].in_tests
+        let from = g.first[f]
+        let to = from + p.files[f].parsed.items.len().to_u32()
+        for i in from..to {
+            let n = g.nodes[i.to_u64()]
+            if n.kind is .Test || (n.kind is .Impl && n.is_root) || (in_tests && n.is_root) { out.push(i) }
+        }
+    }
+    out
 }
 
 /// `blood bench` runs these.

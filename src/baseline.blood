@@ -12,11 +12,11 @@ pub struct Tally { pub hidden: u32, pub gone: u32 }
 
 /// Two findings with one id count together.
 pub fn of(findings: Vec<bandage.finding.Finding>) -> Known {
-    let k = Known { weight: Map.new() }
+    let k = Known { weight: Map.with_capacity(findings.len()) }
     for f in findings {
         let id = f.id()
-        let before = k.weight.lookup(id) ?? 0
-        k.weight.insert(id, before + f.weight)
+        let w = f.weight
+        let _ = k.weight.update_or_insert(move id, { => w }, { mut cur => cur += w })
     }
     k
 }
@@ -31,52 +31,105 @@ pub fn Known.rename(mut k: Known, from: str, to: str) {
 
 pub fn Known.accept(mut k: Known, f: bandage.finding.Finding) { k.weight.insert(f.id(), f.weight) }
 
-pub fn Known.has(k: Known, id: str) -> bool { k.weight.lookup(id) is .Some(_) }
+pub fn Known.has(k: Known, id: str) -> bool { k.weight.contains_str(id) }
+
+pub fn Known.has_bytes(k: Known, id: [u8]) -> bool { k.weight.lookup_bytes(id) is .Some(_) }
 
 pub fn render(findings: Vec<bandage.finding.Finding>) -> str {
     let k = of(findings)
-    let ids = k.weight.keys()
-    ids.sort()
-    let out = std.text.Builder.new()
+    let entries = k.weight.into_entries()
+    entries.sort_by({ a, b => a.0.cmp(b.0) })
+    let out = std.bytes.Bytes.with_capacity(64 + entries.len() * 96)
     out.push_str("{\n  \"tool\": \"bandage\",\n  \"version\": 1,\n  \"findings\": {")
-    for i in 0..ids.len() {
+    for i in 0..entries.len() {
         out.push_str(if i == 0 { "\n    " } else { ",\n    " })
-        out.push_str(std.json.encode(ids[i]))
-        out.push_str(": ${k.weight.lookup(ids[i]) ?? 1}")
+        std.json.push_str(mut out, entries[i].0)
+        out.push_str(": ")
+        out.push_u64(entries[i].1.to_u64())
     }
-    out.push_str(if ids.len() == 0 { "}\n}\n" } else { "\n  }\n}\n" })
-    out.finish()
+    out.push_str(if entries.len() == 0 { "}\n}\n" } else { "\n  }\n}\n" })
+    std.json.Writer.from_bytes(move out).finish()
 }
 
 pub fn parse(text: str) -> Known fails { Bad } {
-    let doc = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Bad { message: "not JSON" } }
-    if !(doc.get_view("version") is .Some(v) && v.as_u64() is .Some(1)) { fail Bad { message: "not a version 1 bandage baseline" } }
-    let .Some(.Object { keys, values }) = doc.get_view("findings") else { fail Bad { message: "`findings` is missing" } }
-    let k = Known { weight: Map.new() }
-    for i in 0..keys.len() {
-        let .Some(weight) = values[i].as_u64() else { fail Bad { message: "\"${keys[i]}\": expected a whole number" } }
-        k.weight.insert(keys[i].clone(), std.num.min(weight, 1_000_000_000).to_u32())
+    let cur = std.json.Cursor.new(text)
+    try {
+        let parsed = {
+            let .Some(doc) = cur.next_doc()? else { fail Bad { message: "not JSON" } }
+            parse_doc(mut doc, text.len())?
+        }
+        if cur.next_doc()? is .Some(_) { fail Bad { message: "not JSON" } }
+        parsed
+    } catch {
+        std.json.Bad { .. } => fail Bad { message: "not JSON" }
+        _ => ?
     }
+}
+
+priv fn parse_doc(mut doc: std.json.Cursor, text_len: u64) -> Known fails { Bad, std.json.Bad } {
+    if !(doc.kind()? is .Object) { fail Bad { message: "not a version 1 bandage baseline" } }
+    let is_v1 = false
+    let has_findings = false
+    let bad_entry: Option<str> = .None
+    let k = Known { weight: Map.new() }
+    while doc.next_field()? is .Some(f) {
+        if f.key_eq("version") {
+            is_v1 = try { f.value.as_u64()? == 1 } catch { std.json.Bad { .. } => false }
+        } else if f.key_eq("findings") {
+            let fc = f.value
+            let (ok, bad) = parse_findings(mut fc, text_len, mut k)?
+            has_findings = ok
+            bad_entry = bad
+        }
+    }
+    if !is_v1 { fail Bad { message: "not a version 1 bandage baseline" } }
+    if !has_findings { fail Bad { message: "`findings` is missing" } }
+    if bad_entry is .Some(key) { fail Bad { message: "\"$key\": expected a whole number" } }
     k
 }
 
-/// Whether the finding was there before and has not grown. `now` has what the findings weigh now.
-pub fn Known.hides(k: Known, now: Known, id: str) -> bool { k.weight.lookup(id) is .Some(was) && (now.weight.lookup(id) ?? 0) <= was }
+priv fn parse_findings(mut fc: std.json.Cursor, text_len: u64, mut k: Known) -> (bool, Option<str>) fails { std.json.Bad } {
+    if !(fc.kind()? is .Object) { return (false, .None) }
+    k.weight = Map.with_capacity(if text_len > 256 { text_len / 64 } else { 0 })
+    let bad_entry: Option<str> = .None
+    while fc.next_field()? is .Some(entry) {
+        if bad_entry is .Some(_) { continue }
+        let key = entry.key_str()?
+        let parsed: Option<u64> = try { .Some(entry.value.as_u64()?) } catch { std.json.Bad { .. } => .None }
+        match parsed {
+            .Some(weight) => { k.weight.insert(move key, std.num.min(weight, 1_000_000_000).to_u32()) }
+            .None => { bad_entry = .Some(move key) }
+        }
+    }
+    (true, bad_entry)
+}
 
-/// Tells a finding that grew what it weighed before.
-pub fn Known.remind(k: Known, mut f: bandage.finding.Finding) { if k.weight.lookup(f.id()) is .Some(was) { f.was = was } }
+/// Whether the finding was there before and has not grown, and what it weighed before (0 when absent).
+pub fn Known.hides_bytes(k: Known, now: Known, id: [u8]) -> (bool, u32) {
+    let .Some(was) = k.weight.lookup_bytes(id) else { return (false, 0) }
+    ((now.weight.lookup_bytes(id) ?? 0) <= was, was)
+}
 
 /// Removes the findings already known, unless they have grown. Only the rules that ran can tell
 /// that a known finding is gone.
 pub fn apply(k: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.finding.Finding>) -> Tally {
     let now = of(findings)
+    apply_with_now(k, now, ran, mut findings)
+}
+
+/// Same as `apply`, reusing an already-computed `now = of(findings)`.
+pub fn apply_with_now(k: Known, now: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.finding.Finding>) -> Tally {
     let hidden: u32 = 0
-    let kept: Vec<bandage.finding.Finding> = []
     let all = std.mem.replace(mut findings, [])
+    let kept: Vec<bandage.finding.Finding> = Vec.with_capacity(all.len())
+    let buf = std.bytes.Bytes.with_capacity(128)
     for f in move all {
-        if k.hides(now, f.id()) { hidden += 1; continue }
+        buf.clear()
+        f.push_id(mut buf)
+        let (is_hidden, was) = k.hides_bytes(now, buf.view_of())
+        if is_hidden { hidden += 1; continue }
         let left = move f
-        k.remind(mut left)
+        if was > 0 { left.was = was }
         kept.push(move left)
     }
     findings = move kept
@@ -86,7 +139,7 @@ pub fn apply(k: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.
         let rule = if id.starts_with("dup:") { Option.Some(bandage.rules.Rule.CodeDuplication) } else { bandage.rules.find(before_colon(id)) }
         let judged = match rule {
             .Some(.StaleSuppression) => judges_comment(id, ran)
-            .Some(r) => { let group = r.info().group; group is .Meta || ran.contains(group) }
+            .Some(r) => { let group = r.group(); group is .Meta || ran.contains(group) }
             .None => true
         }
         if judged { gone += 1 }
@@ -96,14 +149,20 @@ pub fn apply(k: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.
 
 /// Whether a run can tell that a comment suppresses nothing, which it ends in the name of: that of a rule, or all.
 priv fn judges_comment(id: str, ran: Vec<bandage.rules.Group>) -> bool {
-    let words = id.split(":")
-    let name = words[words.len() - 1].clone()
+    let start: u64 = 0
+    let i = id.len()
+    while i > 0 {
+        i -= 1
+        if id.byte(i) == ':' { start = i + 1; break }
+    }
+    let name: view str = id[start..id.len()]
     if name == "all rules" { return ran.len() >= bandage.check.EVERYTHING.len() }
     let .Some(rule) = bandage.rules.find(name) else { return true }
-    rule.info().group is .Meta || ran.contains(rule.info().group)
+    let group = rule.group()
+    group is .Meta || ran.contains(group)
 }
 
-priv fn before_colon(id: str) -> str {
+priv fn before_colon(id: str) -> view str {
     for i in 0..id.len() { if id.byte(i) == ':' { return id[0..i] } }
-    id.clone()
+    id[0..id.len()]
 }

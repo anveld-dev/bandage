@@ -18,7 +18,8 @@ fn shape(src: str) -> str {
         }
         if item.kind is .Impl { out.push_str(" for ${words(names, parsed.subject(item))}") }
         let sep = ": "
-        parsed.each_chain(k, same, { chain, own =>
+        let words_buf: Vec<u32> = Vec.with_capacity(8)
+        parsed.each_chain(k, same, mut words_buf, { chain, own =>
             out.push_str("${sep}${if chain.leading() { "." } else { "" }}${words(names, own)}")
             sep = " "
         })

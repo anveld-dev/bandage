@@ -8,6 +8,20 @@ pub struct Source { pub paths: Vec<str>, pub config: Option<str> }
 /// Whether each path is there once and in its place. Searches would else miss files without a word.
 pub fn Source.is_sorted(s: Source) -> bool { for i in 1..s.paths.len() { if s.paths[i - 1] >= s.paths[i] { break false } } else { true } }
 
+/// Binary search for `target` in `s.paths`.
+pub fn Source.has_path(s: Source, target: str) -> bool {
+    let (lo, hi): (u64, u64) = (0, s.paths.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match s.paths[mid].cmp(target) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return true
+        }
+    }
+    false
+}
+
 /// A file that cannot be read has its fault, so the analysis knows it is incomplete.
 pub struct Text { pub text: str, pub fault: Option<str> }
 
@@ -70,7 +84,8 @@ pub fn load(root: str, config: Option<str>) -> Source needs { std.sys.Fs, std.ta
     let dirs: Vec<str> = [""]
     while dirs.len() > 0 {
         let next: Vec<str> = []
-        for d in move std.tasks.par_map_dynamic(dirs.view_of(), 4, { dir => list(root, dir) }) {
+        let chunk: u64 = if dirs.len() <= 32 { 1 } else { 4 }
+        for d in move std.tasks.par_map_dynamic(dirs.view_of(), chunk, { dir => list(root, dir) }) {
             if d.fault is .Some(e) { fail e.clone() }
             let Listed { dirs: below, files, .. } = move d
             next.append_move(move below)
@@ -97,10 +112,9 @@ priv fn list(root: str, dir: str) -> Listed needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(std.path.join(root, dir))? } catch { std.sys.IoError { kind, path } => { out.fault = .Some(std.sys.io(kind, path)); [] } }
     for entry in entries {
         if entry.name.starts_with(".") { continue }
-        let path = std.path.join(dir, entry.name)
         match entry.kind {
-            .Dir => out.dirs.push(move path)
-            .File => { if path.ends_with(".blood") { out.files.push(move path) } }
+            .Dir => out.dirs.push(std.path.join(dir, entry.name))
+            .File => { if entry.name.ends_with(".blood") { out.files.push(std.path.join(dir, entry.name)) } }
             .Symlink | .Other => {}
         }
     }
@@ -134,5 +148,5 @@ pub layer Swapped(move texts: Map<str, str>): Files needs { Files } {
             .None => Files.read(path)
         }
     }
-    fn size(path: str) -> u64 { match texts.lookup(path) { .Some(text) => text.len(), .None => Files.size(path) } }
+    fn size(path: str) -> u64 { match texts.get_view(path) { .Some(text) => text.len(), .None => Files.size(path) } }
 }

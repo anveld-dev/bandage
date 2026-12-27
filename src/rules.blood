@@ -102,7 +102,7 @@ pub const TABLE: [Info; 25] = [
         problems: "The service is there for programs outside the workspace to provide."
     },
     Info {
-        rule: .UnusedExport, code: "unused-export", group: .Dead, default: .Warn
+        rule: .UnusedExport, code: "unused-export", group: .Dead, default: .Off
         finds: "An item of a library's API that nothing in the workspace uses."
         why: "The library has users here and none of them needs it. Someone outside the workspace may."
         fix: "Delete it if the library is internal, or list the package in `public_packages`."
@@ -215,15 +215,15 @@ pub const TABLE: [Info; 25] = [
     },
     Info {
         rule: .HighComplexity, code: "high-complexity", group: .Complexity, default: .Warn
-        finds: "A function whose cognitive complexity is over the limit (25)."
+        finds: "A function whose cognitive complexity is over the limit (35)."
         why: "Nested and tangled control flow is where readers lose track and bugs hide."
         fix: "Return early, flatten nesting, or name an inner block as its own function."
         example: "for a in rows {             // 1\n    if a.ok {               // 2, one level deep\n        if a.big { .. }     // 3, two levels deep\n    }\n}"
         problems: "The number says how nested the control flow is, not how hard the problem is. A long parser can be clear."
     },
     Info {
-        rule: .NewAccess, code: "new-access", group: .Access, default: .Off
-        finds: "A capability or C access that no manifest gave the package before. Only `audit` looks for it, when turned on."
+        rule: .NewAccess, code: "new-access", group: .Access, default: .Warn
+        finds: "A capability or C access that no manifest gave the package before. Only `audit` looks for it."
         why: "It is one word in a manifest, and decides what the code may do to the machine it runs on."
         fix: "Take it out if the code can do without it, or suppress with the reason it is needed."
         example: "// package.blood, where the base had `caps: [.Net]`\ndeps: [Dep { name: \"http\", source: .Blood, caps: [.Net, .Process] }]"
@@ -264,12 +264,38 @@ pub const TABLE: [Info; 25] = [
 ]
 
 pub fn Rule.index(r: Rule) -> u64 {
-    // Lent as a slice: `TABLE[i]` on the const itself copies every row and its texts each time.
-    let rows: [Info] = TABLE
-    for i in 0..COUNT {
-        if rows[i].rule == r { return i }
+    match r {
+        .UnusedFile => 0
+        .UnusedFunction => 1
+        .UnusedType => 2
+        .UnusedConst => 3
+        .UnusedService => 4
+        .UnusedExport => 5
+        .TestOnlyDefinition => 6
+        .UnusedVariant => 7
+        .UnbuiltVariant => 8
+        .UnusedField => 9
+        .UnusedDependency => 10
+        .UnlistedDependency => 11
+        .TestOnlyDependency => 12
+        .PackageCycle => 13
+        .NamespaceCycle => 14
+        .BoundaryViolation => 15
+        .InternalUse => 16
+        .CodeDuplication => 17
+        .DuplicateFunction => 18
+        .HighComplexity => 19
+        .NewAccess => 20
+        .UntestedChange => 21
+        .ParseError => 22
+        .StaleSuppression => 23
+        .MissingReason => 24
     }
-    0
+}
+
+pub fn Rule.group(r: Rule) -> Group {
+    let rows: [Info] = TABLE
+    rows[r.index()].group
 }
 
 /// Whether its findings are about several like places, which `related` has all of.
@@ -284,14 +310,62 @@ pub fn Rule.info(r: Rule) -> Info {
 }
 
 pub fn Rule.code(r: Rule) -> str {
-    let rows: [Info] = TABLE
-    rows[r.index()].code.clone()
+    match r {
+        .UnusedFile => "unused-file"
+        .UnusedFunction => "unused-function"
+        .UnusedType => "unused-type"
+        .UnusedConst => "unused-const"
+        .UnusedService => "unused-service"
+        .UnusedExport => "unused-export"
+        .TestOnlyDefinition => "test-only-definition"
+        .UnusedVariant => "unused-variant"
+        .UnbuiltVariant => "unbuilt-variant"
+        .UnusedField => "unused-field"
+        .UnusedDependency => "unused-dependency"
+        .UnlistedDependency => "unlisted-dependency"
+        .TestOnlyDependency => "test-only-dependency"
+        .PackageCycle => "package-cycle"
+        .NamespaceCycle => "namespace-cycle"
+        .BoundaryViolation => "boundary-violation"
+        .InternalUse => "internal-use"
+        .CodeDuplication => "code-duplication"
+        .DuplicateFunction => "duplicate-function"
+        .HighComplexity => "high-complexity"
+        .NewAccess => "new-access"
+        .UntestedChange => "untested-change"
+        .ParseError => "parse-error"
+        .StaleSuppression => "stale-suppression"
+        .MissingReason => "missing-suppression-reason"
+    }
 }
 
 pub fn find(code: str) -> Option<Rule> {
-    let rows: [Info] = TABLE
-    for info in rows {
-        if info.code == code { return .Some(info.rule) }
+    match code {
+        "unused-file" => .Some(.UnusedFile)
+        "unused-function" => .Some(.UnusedFunction)
+        "unused-type" => .Some(.UnusedType)
+        "unused-const" => .Some(.UnusedConst)
+        "unused-service" => .Some(.UnusedService)
+        "unused-export" => .Some(.UnusedExport)
+        "test-only-definition" => .Some(.TestOnlyDefinition)
+        "unused-variant" => .Some(.UnusedVariant)
+        "unbuilt-variant" => .Some(.UnbuiltVariant)
+        "unused-field" => .Some(.UnusedField)
+        "unused-dependency" => .Some(.UnusedDependency)
+        "unlisted-dependency" => .Some(.UnlistedDependency)
+        "test-only-dependency" => .Some(.TestOnlyDependency)
+        "package-cycle" => .Some(.PackageCycle)
+        "namespace-cycle" => .Some(.NamespaceCycle)
+        "boundary-violation" => .Some(.BoundaryViolation)
+        "internal-use" => .Some(.InternalUse)
+        "code-duplication" => .Some(.CodeDuplication)
+        "duplicate-function" => .Some(.DuplicateFunction)
+        "high-complexity" => .Some(.HighComplexity)
+        "new-access" => .Some(.NewAccess)
+        "untested-change" => .Some(.UntestedChange)
+        "parse-error" => .Some(.ParseError)
+        "stale-suppression" => .Some(.StaleSuppression)
+        "missing-suppression-reason" => .Some(.MissingReason)
+        _ => .None
     }
-    .None
 }

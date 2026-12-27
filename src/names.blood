@@ -18,16 +18,27 @@ pub fn Part.empty() -> Part { Part { text: "", ends: [], ids: [], begins: [], co
 /// `used` says of each name whether anything still refers to it.
 pub fn Part.of(names: bandage.lex.Names, used: Vec<bool>, shares: u64) -> Part
     requires used.len() == names.len() {
-    let met = [(id.to_u32(), bandage.lex.share_of(names.text_of(id.to_u32()), shares)) for id in bandage.lex.SEEDS..used.len() if used[id]]
+    let count: u64 = 0
+    for id in bandage.lex.SEEDS..used.len() { if used[id] { count += 1 } }
+    let met: Vec<(u32, u32)> = Vec.with_capacity(count)
     let begins: Vec<u32> = Vec.filled(shares + 1, 0)
-    for (_, s) in met { begins[s + 1] += 1 }
+    let size: u64 = 0
+    for id in bandage.lex.SEEDS..used.len() {
+        if !used[id] { continue }
+        let text = names.text_of(id.to_u32())
+        let s = bandage.lex.share_of(text, shares)
+        met.push((id.to_u32(), s.to_u32()))
+        begins[s + 1] += 1
+        size += text.len()
+    }
     for s in 0..shares { begins[s + 1] += begins[s] }
     let next = begins.clone()
-    let out = Part { text: "", ends: Vec.with_capacity(met.len()), ids: Vec.filled(met.len(), 0), begins, count: used.len() }
-    let size: u64 = 0
-    for (id, s) in met { out.ids[next[s].to_u64()] = id; next[s] += 1; size += names.text_of(id).len() }
-    // A text that grows moves again and again, which would take longer than to fill it.
-    out.text = std.text.with_capacity(size)
+    let out = Part { text: std.text.with_capacity(size), ends: Vec.with_capacity(count), ids: Vec.filled(count, 0), begins, count: used.len() }
+    for (id, s) in met {
+        let slot = s.to_u64()
+        out.ids[next[slot].to_u64()] = id
+        next[slot] += 1
+    }
     for id in out.ids {
         std.text.push(mut out.text, names.text_of(id))
         out.ends.push(out.text.len().to_u32())
@@ -45,9 +56,15 @@ priv struct Places { ids: Vec<u32>, begins: Vec<u64> }
 /// the ids there are now.
 pub fn merge(parts: Vec<Part>, shares: u64) -> (bandage.lex.Names, Vec<Vec<u32>>) needs { std.tasks.Tasks }
     requires are_split(parts, shares) {
-    let merged: Vec<Map<str, ()>> = []
-    let places: Vec<Places> = []
-    for (share, own) in move std.tasks.par_map_dynamic([s for s in 0..shares].view_of(), 1, { s => let names: Map<str, ()> = Map.new(); let own = gather(parts, s, mut names); (names, own) }) {
+    let merged: Vec<Map<str, ()>> = Vec.with_capacity(shares)
+    let places: Vec<Places> = Vec.with_capacity(shares)
+    for (share, own) in move std.tasks.par_map_dynamic([s for s in 0..shares].view_of(), 1, { s =>
+        let (total, max_part) = share_bounds(parts, s)
+        let est = std.num.min(total, std.num.max(max_part * 2, 64))
+        let names: Map<str, ()> = Map.with_capacity(est)
+        let own = gather(parts, s, total, mut names)
+        (names, own)
+    }) {
         merged.push(move share)
         places.push(move own)
     }
@@ -56,18 +73,49 @@ pub fn merge(parts: Vec<Part>, shares: u64) -> (bandage.lex.Names, Vec<Vec<u32>>
 }
 
 /// Adds the names of parts to those merged before, which keep their ids, and answers like `merge`.
-pub fn add(mut names: bandage.lex.Names, parts: Vec<Part>) -> Vec<Vec<u32>>
+pub fn add(mut names: bandage.lex.Names, parts: Vec<Part>) -> Vec<Vec<u32>> needs { std.tasks.Tasks }
     requires are_split(parts, names.shares.len()) {
-    let places = [gather(parts, s, mut names.shares[s]) for s in 0..names.shares.len()]
-    [new_ids(parts[i], places, i) for i in 0..parts.len()]
+    if parts.len() <= 1 {
+        let places = [gather(parts, s, share_bounds(parts, s).0, mut names.shares[s]) for s in 0..names.shares.len()]
+        return [new_ids(parts[i], places, i) for i in 0..parts.len()]
+    }
+    let n_shares = names.shares.len()
+    let pairs: Vec<(Map<str, ()>, Places)> = Vec.with_capacity(n_shares)
+    for share in move std.mem.take(mut names.shares) {
+        pairs.push((move share, Places { ids: [], begins: [] }))
+    }
+    std.tasks.par_for_chunks_mut(mut pairs, 1, { s, mut chunk =>
+        let (total, _) = share_bounds(parts, s)
+        chunk[0].1 = gather(parts, s, total, mut chunk[0].0)
+    })
+    let places: Vec<Places> = Vec.with_capacity(n_shares)
+    names.shares.reserve(n_shares)
+    for (share, own) in move pairs {
+        names.shares.push(move share)
+        places.push(move own)
+    }
+    let numbers = [i for i in 0..parts.len()]
+    std.tasks.par_map_dynamic(numbers.view_of(), 1, { i => new_ids(parts[i], places, i) })
+}
+
+priv fn share_bounds(parts: Vec<Part>, share: u64) -> (u64, u64) {
+    let total: u64 = 0
+    let most: u64 = 0
+    for part in parts {
+        let (first, end) = part.share(share)
+        let n = end - first
+        total += n
+        if n > most { most = n }
+    }
+    (total, most)
 }
 
 /// Whether each part has that many shares. What is in one too many would get no id.
 priv fn are_split(parts: Vec<Part>, shares: u64) -> bool { for p in parts { if p.begins.len() != shares + 1 { break false } } else { true } }
 
 /// Adds the names of one share, and answers where they are there.
-priv fn gather(parts: Vec<Part>, share: u64, mut names: Map<str, ()>) -> Places {
-    let out = Places { ids: [], begins: [] }
+priv fn gather(parts: Vec<Part>, share: u64, total: u64, mut names: Map<str, ()>) -> Places {
+    let out = Places { ids: Vec.with_capacity(total), begins: Vec.with_capacity(parts.len()) }
     for part in parts {
         out.begins.push(out.ids.len())
         let (first, end) = part.share(share)

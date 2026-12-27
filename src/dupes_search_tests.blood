@@ -26,7 +26,11 @@ priv fn split(c: Code, places: Vec<u32>, from: u64, mut out: Vec<Group>) {
     let len = std.u64.MAX
     for p in places { len = std.num.min(len, agree(c.at(places[0]), c.at(p))) }
     if len < from { return }
-    if differs_before(c, places.view_of()) && whole_lines(c, Group { len: len.to_u32(), places: places.clone() }) is .Some(g) { out.push(g) }
+    let starts: Vec<Option<u32>> = []
+    let work: Vec<u32> = []
+    let prev_lines: Vec<u32> = []
+    let cur_lines: Vec<u32> = []
+    if differs_before(c, places.view_of()) && whole_lines(c, len.to_u32(), places.view_of(), mut starts, mut work, mut prev_lines, mut cur_lines) is .Some(g) { out.push(g) }
     let left = places.clone()
     while left.len() > 0 {
         let with: Vec<u32> = []

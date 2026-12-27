@@ -8,37 +8,39 @@ pub struct Symbols { priv low: Vec<u16>, priv high: Vec<u16> }
 pub fn Symbols.with_capacity(count: u64) -> Symbols { Symbols { low: Vec.with_capacity(count), high: [] } }
 
 /// The symbols of `tokens`, all of them below `limit`. One above would lose its upper half and be another.
-pub fn Symbols.of(tokens: Vec<bandage.lex.Token>, limit: u64) -> Symbols
-    requires are_below(tokens, limit) {
-    Symbols { low: halves(tokens, 0), high: if limit > 0x1_0000 { halves(tokens, 16) } else { [] } }
-}
-
-priv fn are_below(tokens: Vec<bandage.lex.Token>, limit: u64) -> bool {
+pub fn Symbols.of(tokens: Vec<bandage.lex.Token>, limit: u64) -> Symbols {
+    let n = tokens.len()
+    let low: Vec<u16> = Vec.with_capacity(n)
     let most: u32 = 0
-    for t in tokens { most = std.num.max(most, t.sym) }
-    tokens.len() == 0 || most.to_u64() < limit
-}
-
-/// Half of each symbol, from the bit `shift` on.
-@inline(always)
-priv fn halves(tokens: Vec<bandage.lex.Token>, shift: u32) -> Vec<u16> {
-    let out: Vec<u16> = Vec.with_capacity(tokens.len())
-    for t in tokens { out.push(((t.sym >> shift) & 0xFFFF).to_u16()) }
-    out
+    for t in tokens {
+        let sym = t.sym
+        if sym > most { most = sym }
+        low.push((sym & 0xFFFF).to_u16())
+    }
+    assert n == 0 || most.to_u64() < limit
+    let high: Vec<u16> = if most > 0xFFFF {
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for t in tokens { out.push((t.sym >> 16).to_u16()) }
+        out
+    } else { [] }
+    Symbols { low, high }
 }
 
 pub fn Symbols.len(s: Symbols) -> u64 { s.low.len() }
 
 @inline(always)
 pub fn Symbols.push(mut s: Symbols, sym: u32) {
-    if sym > 0xFFFF || s.high.len() > 0 { s.push_high(sym >> 16) }
+    if s.high.len() > 0 { s.high.push((sym >> 16).to_u16()) }
+    else if sym > 0xFFFF { s.init_high(sym >> 16) }
     s.low.push((sym & 0xFFFF).to_u16())
 }
 
 /// The upper halves are there from the first symbol on that has one.
-priv fn Symbols.push_high(mut s: Symbols, high: u32) {
-    while s.high.len() < s.low.len() { s.high.push(0) }
-    s.high.push(high.to_u16())
+priv fn Symbols.init_high(mut s: Symbols, high: u32) {
+    let n = s.low.len()
+    let h: Vec<u16> = Vec.filled(n + 1, 0)
+    h[n] = high.to_u16()
+    s.high = move h
 }
 
 @inline(always)
@@ -69,18 +71,4 @@ pub fn Stretch.copy_to(s: Stretch, mut out: Vec<u32>) {
         let high: [u16] = s.all.high.view_of()
         for i in s.from..end { out.push(ids[(low[i].to_u32() | (high[i].to_u32() << 16)).to_u64()]) }
     }
-}
-
-/// A hash that is the same for any two whose symbols are, but for each `skip`.
-@overflow(wrap)
-pub fn Stretch.hash_without(s: Stretch, skip: u32) -> u64 {
-    let ids: [u32] = s.ids.view_of()
-    let (low, high): ([u16], [u16]) = (s.all.low.view_of(), s.all.high.view_of())
-    let h: u64 = 0
-    for i in s.from..s.from + s.len {
-        // Few files have so many symbols that `high` is needed.
-        let sym = ids[(if high.len() == 0 { low[i].to_u32() } else { low[i].to_u32() | (high[i].to_u32() << 16) }).to_u64()]
-        if sym != skip { h = (h + sym.to_u64()) * 0x9E37_79B9_7F4A_7C15 }
-    }
-    h ^ (h >> 32)
 }

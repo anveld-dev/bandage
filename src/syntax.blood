@@ -171,25 +171,32 @@ priv fn Parsed.is_tiled(p: Parsed) -> bool {
     next.to_u64() == p.chains.len()
 }
 
-/// Calls back with each chain of the item at `i` and its words, by the numbers `ids` has for the file's own.
+/// Calls back with each chain of the item at `i` and its words, by the numbers `ids` has for the file's own,
+/// reusing `words` across items to avoid per-item heap allocation.
 @inline
-pub fn Parsed.each_chain(p: Parsed, i: u64, ids: Vec<u32>, body: (Chain, [u32]) -> ()) {
+pub fn Parsed.each_chain(p: Parsed, i: u64, ids: Vec<u32>, mut words: Vec<u32>, body: (Chain, [u32]) -> ()) {
     let item = p.items[i]
     let from = p.refs.starts[i].to_u64()
-    let words: Vec<u32> = Vec.with_capacity(8)
     for c in item.chains_from.to_u64()..item.chains_to.to_u64() {
         let head = p.refs.heads.at(c)
+        let first = ids[p.refs.words.at(from).to_u64()]
+        let one: [u32; 1] = [first]
         let at = from + 1
-        words.clear()
-        words.push(ids[p.refs.words.at(from).to_u64()])
-        if head & 1 != 0 {
-            while p.refs.words.at(at) != bandage.lex.SEMI {
-                words.push(ids[p.refs.words.at(at).to_u64()])
+        let slice: [u32] = if head & 1 == 0 {
+            one
+        } else {
+            words.clear()
+            words.push(first)
+            loop {
+                let w = p.refs.words.at(at)
+                if w == bandage.lex.SEMI { break }
+                words.push(ids[w.to_u64()])
                 at += 1
             }
             at += 1
+            words.view_of()
         }
-        body(Chain { from: from.to_u32(), bits: head >> 1 }, words.view_of())
+        body(Chain { from: from.to_u32(), bits: head >> 1 }, slice)
         from = at
     }
 }
@@ -272,9 +279,16 @@ priv const NONE: u32 = 0xFFFF_FFFF
 @derive(Copy)
 pub enum Wanted { Nothing, Uses, All }
 
+/// Enclosing open bracket during `collect`, with memoized hop distance to a pattern marker.
+/// `dist`: 0 = unknown, 1..=254 = `1 + hops`, 255 = not a pattern.
+@derive(Copy)
+priv struct Open { at: u32, close: u32, dist: u8 }
+
 /// What the current item has written so far. One is shared by all files read with the same names.
 pub struct Said {
     pub wanted: Wanted
+    pub need_members: bool
+    pub need_funcs: bool
     /// The last dotted chain has a name like a variant's after a dot. Most have methods and fields there.
     priv has_upper: bool
     /// By symbol: eight times the number of the last item that wrote it alone or as a label, with `CHAINED` if that
@@ -288,9 +302,20 @@ pub struct Said {
     priv file: u32
     /// By symbol: what was last put in `Parsed.made` of that name and in which file.
     priv made: Vec<u64>
+    /// By symbol: the last `file` that recorded it in `Parsed.spelled`.
+    priv spelled_seen: Vec<u32>
+    /// Reusable per-item attribute/derive and enclosing-bracket scratch buffers.
+    priv attrs: Vec<u32>
+    priv derives: Vec<u32>
+    priv opens: Vec<Open>
 }
 
-pub fn Said.new(wanted: Wanted) -> Said { Said { wanted, has_upper: false, alone: [], item: 0, from: 0, longer: Vec.filled(LONGER, NONE), file: 0, made: [] } }
+pub fn Said.new(wanted: Wanted) -> Said {
+    Said {
+        wanted, need_members: true, need_funcs: true, has_upper: false, alone: [], item: 0, from: 0
+        longer: Vec.filled(LONGER, NONE), file: 0, made: [], spelled_seen: [], attrs: [], derives: [], opens: []
+    }
+}
 
 priv const LONGER: u64 = 1024
 priv const CHAINED: u32 = 1
@@ -299,9 +324,34 @@ priv const SHADOWED: u32 = 4
 
 pub fn parse(lexed: bandage.lex.Lexed, names: bandage.lex.Names, mut said: Said) -> Parsed
     requires is_in_order(lexed.holes) {
-    let out = Parsed { namespaces: [[]], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: if said.wanted is .All { lexed.spelled.clone() } else { [] }, made: [], fault: .None }
     said.file += 1
-    while said.alone.len() < names.len() { said.alone.push(0); said.made.push(0) }
+    let need = names.len()
+    if !(said.wanted is .Nothing) && said.alone.len() < need {
+        said.alone.reserve(need - said.alone.len())
+        while said.alone.len() < need { said.alone.push(0) }
+    }
+    if said.wanted is .All {
+        if said.made.len() < need {
+            said.made.reserve(need - said.made.len())
+            while said.made.len() < need { said.made.push(0) }
+        }
+        if said.spelled_seen.len() < need {
+            said.spelled_seen.reserve(need - said.spelled_seen.len())
+            while said.spelled_seen.len() < need { said.spelled_seen.push(0) }
+        }
+    }
+    let spelled: Vec<u32> = []
+    if said.wanted is .All && lexed.spelled.len() > 0 {
+        let stamp = said.file
+        for s in lexed.spelled {
+            let idx = s.to_u64()
+            if said.spelled_seen[idx] != stamp {
+                said.spelled_seen[idx] = stamp
+                spelled.push(s)
+            }
+        }
+    }
+    let out = Parsed { namespaces: [[]], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled, made: [], fault: .None }
     if lexed.fault is .Some(f) {
         out.fault = .Some(f.clone())
         return out
@@ -378,10 +428,10 @@ priv fn read_item(r: Reader, mut out: Parsed, mut said: Said, start: u32) -> u32
         out.namespaces.push(move path)
         return end
     }
-    let attrs: Vec<u32> = []
-    let derives: Vec<u32> = []
+    said.attrs.clear()
+    said.derives.clear()
     let i = start
-    while r.sym(i) == bandage.lex.AT { i = read_attr(r, i, mut attrs, mut derives) }
+    while r.sym(i) == bandage.lex.AT { i = read_attr(r, i, mut said.attrs, mut said.derives) }
     let vis: Vis = .Bare
     loop {
         match r.sym(i) {
@@ -420,17 +470,17 @@ priv fn read_item(r: Reader, mut out: Parsed, mut said: Said, start: u32) -> u32
         out.item_words.push(r.lexed.tokens[(i + 1).to_u64()].sym)
         name_to = i + 2
     } else {
-        let (path, end) = read_path(r, i + 1)
-        if path.len() == 0 { return recover(r, mut out, i) }
-        out.item_words.append_copy(path)
+        let before_words = out.item_words.len()
+        let end = push_path(r, i + 1, mut out.item_words)
+        if out.item_words.len() == before_words { return recover(r, mut out, i) }
         name_to = end
     }
     item.path_to = out.item_words.len().to_u32()
-    out.item_words.append_copy(attrs)
+    if said.attrs.len() > 0 { out.item_words.append_copy(said.attrs) }
     item.attrs_to = out.item_words.len().to_u32()
-    out.item_words.append_copy(derives)
+    if said.derives.len() > 0 { out.item_words.append_copy(said.derives) }
     item.derives_to = out.item_words.len().to_u32()
-    item.to = std.num.min(read_rest(r, mut out, mut item, name_to), r.len())
+    item.to = std.num.min(read_rest(r, mut out, mut item, said.need_members, said.need_funcs, name_to), r.len())
     item.subject_to = out.item_words.len().to_u32()
     item.members_to = out.members.len().to_u32()
     if !(said.wanted is .Nothing) { collect(r, mut out, mut said, item, name_to) }
@@ -457,20 +507,36 @@ priv fn recover(r: Reader, mut out: Parsed, at: u32) -> u32 {
 
 priv fn read_path(r: Reader, at: u32) -> (Vec<u32>, u32) {
     let path: Vec<u32> = []
+    let end = push_path(r, at, mut path)
+    (path, end)
+}
+
+priv fn push_path(r: Reader, at: u32, mut dst: Vec<u32>) -> u32 {
     let i = at
     while r.is_word(i) {
-        path.push(r.word(i))
+        dst.push(r.word(i))
         i += 1
         if r.sym(i) != bandage.lex.DOT || !r.is_word(i + 1) { break }
         i += 1
     }
-    (path, i)
+    i
+}
+
+priv fn skip_path(r: Reader, at: u32) -> (u32, u32) {
+    let last = NONE
+    let i = at
+    while r.is_word(i) {
+        last = r.word(i)
+        i += 1
+        if r.sym(i) != bandage.lex.DOT || !r.is_word(i + 1) { break }
+        i += 1
+    }
+    (last, i)
 }
 
 priv fn read_attr(r: Reader, at: u32, mut attrs: Vec<u32>, mut derives: Vec<u32>) -> u32 {
-    let (path, end) = read_path(r, at + 1)
-    if path.len() == 0 { return at + 1 }
-    let name = path[path.len() - 1]
+    let (name, end) = skip_path(r, at + 1)
+    if end == at + 1 { return at + 1 }
     attrs.push(name)
     if r.sym(end) != bandage.lex.LPAREN || r.newline(end) { return end }
     let close = r.lexed.partner[end.to_u64()]
@@ -492,53 +558,60 @@ priv fn derive_name(r: Reader, last: u32) -> u32 {
 }
 
 /// Everything after the name. Records members and function bodies; answers the item's end.
-priv fn read_rest(r: Reader, mut out: Parsed, mut item: Item, at: u32) -> u32 {
+priv fn read_rest(r: Reader, mut out: Parsed, mut item: Item, need_members: bool, need_funcs: bool, at: u32) -> u32 {
     let index = out.items.len().to_u32()
     match item.kind {
         .Const | .Alias | .Bundle => return value_end(r, at)
-        .Struct | .Enum => {
-            let (open, body) = header_end(r, at)
-            if !body { return open }
-            let end = r.after(open)
-            if item.kind is .Struct { read_fields(r, open + 1, end - 1, mut out.members) }
-            else { read_variants(r, open + 1, end - 1, mut out.members) }
-            return end
-        }
-        .Fn | .Test => {
-            let (open, body) = header_end(r, at)
-            if !body { return open }
-            let end = r.after(open)
-            if item.kind is .Fn { out.funcs.push(Func { item: index, name_at: item.name_at, name_to: at, from: item.name_at - 1, body: open, to: end }) }
-            return end
-        }
+        .Struct | .Enum => return read_type_body(r, mut out, item.kind, need_members, at)
+        .Fn | .Test => return read_fn_body(r, mut out, item, index, need_funcs, at)
         .Trait | .Service | .Layer | .Impl => {}
     }
-    let first = at
     if item.kind is .Layer && r.sym(at) == bandage.lex.ASSIGN { return value_end(r, at) }
     let (open, body) = header_end(r, at)
-    if item.kind is .Impl {
-        let i = first
-        while i < open && r.sym(i) != bandage.lex.FOR { i += 1 }
-        i += 1
-        while i < open && !r.is_word(i) { i += 1 }
-        if i < open { out.item_words.append_copy(read_path(r, i).0) }
-    }
+    if item.kind is .Impl { read_impl_subject(r, mut out.item_words, at, open) }
     if !body { return open }
     let end = r.after(open)
-    read_operations(r, mut out, index, item.kind is .Impl | .Trait, open + 1, end - 1)
+    let named = need_members && (item.kind is .Impl | .Trait)
+    if named || need_funcs { read_operations(r, mut out, index, named, need_funcs, open + 1, end - 1) }
     end
 }
 
+priv fn read_type_body(r: Reader, mut out: Parsed, kind: ItemKind, need_members: bool, at: u32) -> u32 {
+    let (open, body) = header_end(r, at)
+    if !body { return open }
+    let end = r.after(open)
+    if !need_members { return end }
+    if kind is .Struct { read_fields(r, open + 1, end - 1, mut out.members) }
+    else { read_variants(r, open + 1, end - 1, mut out.members) }
+    end
+}
+
+priv fn read_fn_body(r: Reader, mut out: Parsed, item: Item, index: u32, need_funcs: bool, at: u32) -> u32 {
+    let (open, body) = header_end(r, at)
+    if !body { return open }
+    let end = r.after(open)
+    if need_funcs && item.kind is .Fn { out.funcs.push(Func { item: index, name_at: item.name_at, name_to: at, from: item.name_at - 1, body: open, to: end }) }
+    end
+}
+
+priv fn read_impl_subject(r: Reader, mut item_words: Vec<u32>, first: u32, open: u32) {
+    let i = first
+    while i < open && r.sym(i) != bandage.lex.FOR { i += 1 }
+    i += 1
+    while i < open && !r.is_word(i) { i += 1 }
+    if i < open { let _ = push_path(r, i, mut item_words) }
+}
+
 /// The functions with bodies in an impl, trait, service or layer. For an impl or trait the names of all are its members.
-priv fn read_operations(r: Reader, mut out: Parsed, index: u32, named: bool, from: u32, to: u32) {
+priv fn read_operations(r: Reader, mut out: Parsed, index: u32, named: bool, need_funcs: bool, from: u32, to: u32) {
     let i = from
     while i < to {
         if r.sym(i) == bandage.lex.FN && r.is_word(i + 1) {
-            let (_, name_to) = read_path(r, i + 1)
+            let (_, name_to) = skip_path(r, i + 1)
             if named { out.members.push(Member { name: r.word(name_to - 1), at: name_to - 1, line: r.line(i) }) }
             let (stop, has_body) = header_end(r, name_to)
             if has_body {
-                out.funcs.push(Func { item: index, name_at: i + 1, name_to, from: i, body: stop, to: r.after(stop) })
+                if need_funcs { out.funcs.push(Func { item: index, name_at: i + 1, name_to, from: i, body: stop, to: r.after(stop) }) }
                 i = r.after(stop)
             } else { i = if stop > i { stop } else { i + 1 } }
         } else if bandage.lex.is_open(r.lexed.tokens[i.to_u64()].sym) { i = r.after(i) } else { i += 1 }
@@ -560,7 +633,7 @@ priv fn header_end(r: Reader, at: u32) -> (u32, bool) {
         if s == bandage.lex.SEMI || s == bandage.lex.RBRACE { return (i, false) }
         if s == bandage.lex.ASSIGN {
             if r.sym(i + 1) != bandage.lex.AT { return (i + 2, false) }
-            let (_, end) = read_path(r, i + 2)
+            let (_, end) = skip_path(r, i + 2)
             return (if r.sym(end) == bandage.lex.LPAREN { r.after(end) } else { end }, false)
         }
         if i > at && r.newline(i) && starts_item(r, i) { return (i, false) }
@@ -655,7 +728,7 @@ priv fn read_variants(r: Reader, from: u32, to: u32, mut members: Vec<Member>) {
 }
 
 priv fn skip_attr(r: Reader, at: u32) -> u32 {
-    let (_, end) = read_path(r, at + 1)
+    let (_, end) = skip_path(r, at + 1)
     if r.sym(end) == bandage.lex.LPAREN && !r.newline(end) { r.after(end) } else if end > at { end } else { at + 1 }
 }
 
@@ -663,6 +736,7 @@ priv fn skip_attr(r: Reader, at: u32) -> u32 {
 priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to: u32) {
     said.item += 1
     said.from = item.chains_from
+    said.opens.clear()
     let tokens = r.lexed.tokens.view_of()[..item.to.to_u64()]
     let is_all = said.wanted is .All
     let check_braces = is_all && !(item.kind is .Struct | .Enum)
@@ -684,13 +758,19 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
             continue
         }
         if t.sym == bandage.lex.LT { note_params(r, mut said, i, name_to) }
-        if check_braces && t.sym == bandage.lex.LBRACE { note_field_reads(r, mut out, i) }
+        if check_braces && bandage.lex.is_open(t.sym) { note_open_brace(r, mut out, mut said.opens, i, t.sym) }
         i += 1
     }
     collect_holes(r, mut out, mut said, item)
     for k in item.chains_from.to_u64()..out.chains.len() {
         out.chains[k].bits |= chain_bits(said.noted(out.chain_syms[out.chains[k].from.to_u64()]))
     }
+}
+
+priv fn note_open_brace(r: Reader, mut out: Parsed, mut opens: Vec<Open>, i: u32, sym: u32) {
+    while opens.len() > 0 && opens[opens.len() - 1].close < i { let _ = opens.try_pop() }
+    if sym == bandage.lex.LBRACE { note_field_reads(r, mut out, mut opens, i) }
+    opens.push(Open { at: i, close: r.lexed.partner[i.to_u64()], dist: 0 })
 }
 
 priv fn collect_holes(r: Reader, mut out: Parsed, mut said: Said, item: Item) {
@@ -779,6 +859,7 @@ priv fn first_hole(holes: Vec<bandage.lex.Hole>, owner: u32) -> u64 {
 priv fn hole_chains(tokens: [bandage.lex.Token], mut out: Parsed, mut said: Said) {
     let i: u64 = 0
     while i < tokens.len() { i = chain_at(tokens, i, mut out, mut said) }
+    if !(said.wanted is .All) { return }
     // Holes have no bracket partners, so any label or shorthand in braces counts as a read.
     for k in 1..tokens.len() {
         let opened = punct_at(tokens, k - 1, bandage.lex.LBRACE) || punct_at(tokens, k - 1, bandage.lex.COMMA)
@@ -905,7 +986,7 @@ priv fn Said.again(mut s: Said, out: Parsed) -> bool {
 }
 
 /// `Path { a, b: x }`: shorthand names always, and labels when the braces are a pattern.
-priv fn note_field_reads(r: Reader, mut out: Parsed, open: u32) {
+priv fn note_field_reads(r: Reader, mut out: Parsed, mut opens: Vec<Open>, open: u32) {
     if open == 0 || r.newline(open) { return }
     let head = before_generics(r, open)
     if head == 0 || !r.is_upper(head - 1) { return }
@@ -922,7 +1003,7 @@ priv fn note_field_reads(r: Reader, mut out: Parsed, open: u32) {
             else if next == bandage.lex.COLON {
                 let p = match pattern {
                     .Some(v) => v
-                    .None => { let v = is_pattern(r, open, 0); pattern = .Some(v); v }
+                    .None => { let v = is_pattern(r, mut opens, open); pattern = .Some(v); v }
                 }
                 if p { out.field_reads.push(r.word(i)) }
             }
@@ -931,26 +1012,41 @@ priv fn note_field_reads(r: Reader, mut out: Parsed, open: u32) {
     }
 }
 
-/// Whether the group at `open` is matched against rather than built. Leans to yes: a wrong yes only
-/// hides an unused field.
-priv fn is_pattern(r: Reader, open: u32, depth: u32) -> bool {
-    if depth > 8 || open == 0 { return false }
+/// Immediate check on the group at `open`: 2 = pattern, 1 = check enclosing bracket, 0 = not a pattern.
+priv fn pattern_here(r: Reader, open: u32) -> u8 {
+    if open == 0 { return 0 }
     let after = r.after(open)
-    if r.sym(after) is bandage.lex.FAT_ARROW | bandage.lex.PIPE { return true }
-    if r.sym(after) == bandage.lex.IF && (!r.newline(after) || is_guard(r, after)) { return true }
-    if !r.newline(after) && r.sym(after) is bandage.lex.ASSIGN | bandage.lex.IN { return true }
+    if r.sym(after) is bandage.lex.FAT_ARROW | bandage.lex.PIPE { return 2 }
+    if r.sym(after) == bandage.lex.IF && (!r.newline(after) || is_guard(r, after)) { return 2 }
+    if !r.newline(after) && r.sym(after) is bandage.lex.ASSIGN | bandage.lex.IN { return 2 }
     let i = before_generics(r, open)
     while i > 0 && (r.is_word(i - 1) || r.sym(i - 1) == bandage.lex.DOT) && !(r.sym(i - 1) is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR) { i -= 1 }
-    if i == 0 { return false }
+    if i == 0 { return 0 }
     let before = r.sym(i - 1)
-    if before is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR | bandage.lex.PIPE { return true }
-    if !(before is bandage.lex.LPAREN | bandage.lex.LBRACE | bandage.lex.COMMA | bandage.lex.COLON) { return false }
-    let j = i - 1
-    while !bandage.lex.is_open(r.lexed.tokens[j.to_u64()].sym) {
-        if j == 0 { return false }
-        j = if bandage.lex.is_close(r.lexed.tokens[j.to_u64()].sym) { r.lexed.partner[j.to_u64()] } else { j }
-        if j == 0 { return false }
-        j -= 1
-    }
-    is_pattern(r, j, depth + 1)
+    if before is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR | bandage.lex.PIPE { return 2 }
+    if before is bandage.lex.LPAREN | bandage.lex.LBRACE | bandage.lex.COMMA | bandage.lex.COLON { 1 } else { 0 }
+}
+
+/// Hops from `opens[idx]` to a direct pattern marker, or 255 if none. Memoized on `opens`.
+priv fn pattern_dist(r: Reader, mut opens: Vec<Open>, idx: u64) -> u8 {
+    let cached = opens[idx].dist
+    if cached != 0 { return if cached == 255 { 255 } else { cached - 1 } }
+    let here = pattern_here(r, opens[idx].at)
+    let d: u8 = if here == 2 { 0 }
+        else if here == 0 || idx == 0 { 255 }
+        else {
+            let up = pattern_dist(r, mut opens, idx - 1)
+            if up >= 253 { 255 } else { up + 1 }
+        }
+    opens[idx].dist = if d == 255 { 255 } else { d + 1 }
+    d
+}
+
+/// Whether the group at `open` is matched against rather than built. Leans to yes: a wrong yes only
+/// hides an unused field.
+priv fn is_pattern(r: Reader, mut opens: Vec<Open>, open: u32) -> bool {
+    let here = pattern_here(r, open)
+    if here == 2 { return true }
+    if here == 0 || opens.len() == 0 { return false }
+    pattern_dist(r, mut opens, opens.len() - 1) <= 7
 }

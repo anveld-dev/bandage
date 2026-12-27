@@ -239,7 +239,7 @@ impl verify.Sut<State, Act> for Real {
             .Read => {
                 let .Some(source) = std.mem.replace(mut r.listed, .None) else { fail verify.Refused {} }
                 let is_read = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files_of(r.at.disk)) } {
-                    try { let _ = r.live.follow(source, bandage.config.parse(source.config ?? "")?)?; true } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => false }
+                    try { let cfg = bandage.config.parse(source.config ?? "")?; let _ = r.live.follow(move source, cfg)?; true } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => false }
                 }
                 next.shown = if is_read { r.disks.lookup(told(mut r.live)) } else { .None }
             }

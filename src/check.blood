@@ -16,18 +16,27 @@ pub struct Report {
     pub notes: Vec<str>
 }
 
-pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } { recheck(p, mut Option<bandage.graph.Graph>.None) }
+pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } { recheck_with(p, mut Option<bandage.graph.Graph>.None, true, true) }
 
 /// Runs both sides of an audit with the same graph where the declarations allow it.
 pub fn audit_pair(mut p: bandage.project.Project, move delta: Option<bandage.project.Delta>) -> (Report, Option<Report>) needs { std.tasks.Tasks } {
     let saved: Option<bandage.graph.Graph> = .None
-    let report = recheck(p, mut saved)
+    let report = recheck_with(p, mut saved, true, true)
     let .Some(d) = move delta else { return (report, .None) }
     bandage.graph.revise(mut saved, p.swap_to(move d))
-    (report, .Some(recheck(p, mut saved)))
+    (report, .Some(recheck_with(p, mut saved, true, true)))
 }
 
 pub fn recheck(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>) -> Report needs { std.tasks.Tasks } {
+    recheck_with(p, mut saved, true, true)
+}
+
+/// Like `recheck`, skipping config `unmatched` notes and stats-only duplication work (unused on post-startup watch saves).
+pub fn recheck_update(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>) -> Report needs { std.tasks.Tasks } {
+    recheck_with(p, mut saved, false, false)
+}
+
+priv fn recheck_with(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>, want_notes: bool, want_dupes_stats: bool) -> Report needs { std.tasks.Tasks } {
     let sink = bandage.finding.Sink.new(p.config)
     let lines: u64 = 0
     for f in p.files {
@@ -35,12 +44,12 @@ pub fn recheck(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph
         if f.ignored { continue }
         if f.fault is .Some(x) { sink.add(.ParseError, f.path, x.line, x.line, f.path, x.message) }
     }
-    if p.before is .Some(before) { bandage.access.check(p, before, mut sink) }
     // Neither half needs the other, and each has findings of rules the other never reports. The last runs on this
     // thread, which has memory ready for the graph.
     let ((duplication, copies), (used, notes)) = scope {
-        let task = fork { copy_rules(p) }
-        let result = graph_rules(p, mut saved)
+        let task = fork { copy_rules(p, want_dupes_stats) }
+        if p.before is .Some(before) && !(p.config.severity_of(.NewAccess) is .Off) { bandage.access.check(p, before, mut sink) }
+        let result = graph_rules(p, mut saved, want_notes)
         (std.tasks.Task.join_ok(move task), result)
     }
     sink.out.append_move(move used)
@@ -63,38 +72,70 @@ pub fn Report.count_complex(mut r: Report) {
     r.complex = .Some(count)
 }
 
+priv fn has_dead_rules(p: bandage.project.Project, config: bandage.config.Config) -> bool {
+    bandage.dead.has_any_rule(config) || (p.before is .Some(b) && b.functions is .Some(_))
+}
+
+priv fn has_deps_rules(config: bandage.config.Config) -> bool {
+    !(config.severity_of(.UnusedDependency) is .Off) || !(config.severity_of(.TestOnlyDependency) is .Off) || !(config.severity_of(.UnlistedDependency) is .Off)
+}
+
+priv fn has_arch_rules(config: bandage.config.Config) -> bool {
+    !(config.severity_of(.PackageCycle) is .Off) || !(config.severity_of(.NamespaceCycle) is .Off)
+        || !(config.severity_of(.InternalUse) is .Off) || !(config.severity_of(.BoundaryViolation) is .Off)
+}
+
 /// The findings of every analysis that asks who uses what, and the settings that match nothing.
-priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>) -> (Vec<bandage.finding.Finding>, Vec<str>) needs { std.tasks.Tasks } {
+priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>, want_notes: bool) -> (Vec<bandage.finding.Finding>, Vec<str>) needs { std.tasks.Tasks } {
     let config: view bandage.config.Config = p.config
     let dead = p.groups.contains(.Dead)
     let arch = p.groups.contains(.Architecture)
     if !dead && !arch { return (hard_functions(p), []) }
+    let run_dead = dead && has_dead_rules(p, config)
+    let run_deps = dead && has_deps_rules(config)
+    let run_arch = arch && has_arch_rules(config)
+    let notes_need_graph = want_notes && (config.layers.len() + config.boundaries.len() > 0)
+    if !run_dead && !run_deps && !run_arch && !notes_need_graph {
+        let notes = if want_notes { unmatched_basic(p, config) } else { [] }
+        return (hard_functions(p), notes)
+    }
     let g = bandage.graph.refresh(p, saved.take())
-    let (found, unlisted, cycles, hard) = all {
-        found_by(config, dead, { mut sink =>
-            // Neither needs the other. The last runs on this thread, and it takes the longest.
-            let (named, r) = all { bandage.dead.Named.of(p, g), bandage.reach.run(p, g, config) }
-            bandage.dead.check(p, g, r, named, config, mut sink)
-            if p.before is .Some(before) && before.functions is .Some(old) { bandage.untested.check(p, g, r, old, mut sink) }
-        })
-        found_by(config, dead, { mut sink => bandage.deps.check(p, g, config, mut sink) })
-        found_by(config, arch, { mut sink => bandage.arch.check(p, g, config, mut sink) })
+    // Place the heaviest arm (`dead`) last so it runs on the main thread while lighter arms run concurrently.
+    let (unlisted, cycles, hard, notes, found) = all {
+        found_by(config, run_deps, { mut sink => bandage.deps.check(p, g, config, mut sink) })
+        found_by(config, run_arch, { mut sink => bandage.arch.check(p, g, config, mut sink) })
         hard_functions(p)
+        if want_notes { unmatched(p, g, config) } else { [] }
+        found_by(config, run_dead, { mut sink => run_dead_and_untested(p, g, config, mut sink) })
     }
     found.append_move(move unlisted)
     found.append_move(move cycles)
     found.append_move(move hard)
-    let notes = unmatched(p, g, config)
     saved = .Some(move g)
     (found, notes)
 }
 
+priv fn run_dead_and_untested(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
+    // Neither needs the other. The last runs on this thread, and it takes the longest.
+    let (named, r) = all { bandage.dead.Named.of(p, g, config), bandage.reach.run(p, g, config) }
+    if p.before is .Some(before) && before.functions is .Some(old) {
+        let (dead_out, untested_out) = all {
+            found_by(config, true, { mut s => bandage.dead.check(p, g, r, named, config, mut s) })
+            found_by(config, true, { mut s => bandage.untested.check(p, g, r, old, mut s) })
+        }
+        sink.out.append_move(move dead_out)
+        sink.out.append_move(move untested_out)
+    } else {
+        bandage.dead.check(p, g, r, named, config, mut sink)
+    }
+}
+
 priv fn hard_functions(p: bandage.project.Project) -> Vec<bandage.finding.Finding> {
-    found_by(p.config, p.groups.contains(.Complexity), { mut sink =>
+    found_by(p.config, p.groups.contains(.Complexity) && !(p.config.severity_of(.HighComplexity) is .Off), { mut sink =>
         for f in p.files {
             for h in f.hard {
                 let message = "cognitive complexity ${h.score}, over the limit of ${p.config.max_complexity.to_u64()}"
-                sink.add_with(.HighComplexity, f.path, h.line, h.end_line, h.name, message, h.score, [])
+                sink.add_with_owned(.HighComplexity, f.path, h.line, h.end_line, h.name.clone(), move message, h.score, [])
             }
         }
     })
@@ -107,12 +148,18 @@ priv fn found_by(config: bandage.config.Config, asked: bool, analysis: |mut band
     std.mem.take(mut sink.out)
 }
 
-priv fn copy_rules(p: bandage.project.Project) -> (Option<bandage.dupes.Stats>, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
+priv fn copy_rules(p: bandage.project.Project, want_stats: bool) -> (Option<bandage.dupes.Stats>, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
     if !p.groups.contains(.Duplication) { return (.None, []) }
+    let need_dupes = want_stats || !(p.config.severity_of(.CodeDuplication) is .Off)
+    if !need_dupes {
+        let sink = bandage.finding.Sink.new(p.config)
+        bandage.copies.report(bandage.copies.find(p), mut sink)
+        return (.None, std.mem.take(mut sink.out))
+    }
     let (copies, (stats, found)) = all { bandage.copies.find(p), blocks(p) }
     let sink = bandage.finding.Sink.new(p.config)
     sink.out = move found
-    bandage.copies.report(copies, mut sink)
+    bandage.copies.report(move copies, mut sink)
     (.Some(stats), std.mem.take(mut sink.out))
 }
 
@@ -127,21 +174,35 @@ priv fn unmatched(p: bandage.project.Project, g: bandage.graph.Graph, config: ba
     let out: Vec<str> = []
     for name in config.public_packages { if p.package(name) is .None { out.push("public_packages: no package is called `$name`") } }
     if config.layers.len() + config.boundaries.len() > 0 { out.append_move(unmatched_spaces(p, g, config)) }
+    unmatched_tail(p, config, mut out)
+    out
+}
+
+priv fn unmatched_basic(p: bandage.project.Project, config: bandage.config.Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in config.public_packages { if p.package(name) is .None { out.push("public_packages: no package is called `$name`") } }
+    unmatched_tail(p, config, mut out)
+    out
+}
+
+priv fn unmatched_tail(p: bandage.project.Project, config: bandage.config.Config, mut out: Vec<str>) {
     for glob in config.ignore { if !matches_file(p, glob) { out.push("ignore: `$glob` matches no file") } }
     for name in config.ignore_dependencies {
         if p.package(name) is .None && !is_dep(p, name) { out.push("ignore_dependencies: no package depends on `$name`") }
     }
-    out
 }
 
+/// Uses `g.trie.space` directly with a single bottom-up sweep instead of joining every file's namespace strings.
 priv fn unmatched_spaces(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Vec<str> {
     let out: Vec<str> = []
-    let spaces: Set<str> = Set.new()
-    for f in p.files {
-        for path in f.parsed.namespaces { spaces.insert(std.text.join([p.names.text_of(s).to_owned() for s in path], ".")) }
+    let has_space = g.trie.space.clone()
+    let k = has_space.len()
+    while k > 1 {
+        k -= 1
+        if has_space[k] { has_space[g.trie.up[k].to_u64()] = true }
     }
-    for name in config.layers { if !is_declared(spaces, name) { out.push("layers: nothing is in namespace `$name`") } }
-    for b in config.boundaries { out.append_move(unmatched_names(p, g, spaces, b)) }
+    for name in config.layers { if !is_declared(p, g, has_space, name) { out.push("layers: nothing is in namespace `$name`") } }
+    for b in config.boundaries { out.append_move(unmatched_names(p, g, has_space, b)) }
     out
 }
 
@@ -155,11 +216,10 @@ priv fn is_dep(p: bandage.project.Project, name: str) -> bool {
     false
 }
 
-priv fn unmatched_names(p: bandage.project.Project, g: bandage.graph.Graph, spaces: Set<str>, b: bandage.config.Boundary) -> Vec<str> {
+priv fn unmatched_names(p: bandage.project.Project, g: bandage.graph.Graph, has_space: Vec<bool>, b: bandage.config.Boundary) -> Vec<str> {
     let out: Vec<str> = []
-    let users = b.only_from.clone()
-    if b.from != "" { users.push(b.from.clone()) }
-    for name in users { if !is_declared(spaces, name) { out.push("boundary: nothing is in namespace `$name`") } }
+    for name in b.only_from { if !is_declared(p, g, has_space, name) { out.push("boundary: nothing is in namespace `$name`") } }
+    if b.from != "" && !is_declared(p, g, has_space, b.from) { out.push("boundary: nothing is in namespace `${b.from}`") }
     for name in guarded(b) { if !is_known(p, g, name) { out.push("boundary: nothing is called `$name`") } }
     out
 }
@@ -177,17 +237,24 @@ priv fn guarded(b: bandage.config.Boundary) -> Vec<str> {
 priv fn is_known(p: bandage.project.Project, g: bandage.graph.Graph, name: str) -> bool {
     let words = name.split(".")
     if words[0] == "std" || p.package(name) is .Some(_) { return true }
-    for k in p.packages { if bandage.arch.dep_called(k.manifest.deps, words[0]) is .Some(_) { return true } }
     let at: u32 = 0
-    for word in words {
-        let .Some(sym) = p.names.find(word) else { return false }
+    let in_trie = for word in words {
+        let .Some(sym) = p.names.find(word) else { break false }
+        let .Some(next) = g.trie.find(at, sym) else { break false }
+        at = next
+    } else { true }
+    if in_trie { return true }
+    for k in p.packages { if bandage.arch.dep_called(k.manifest.deps, words[0]) is .Some(_) { return true } }
+    false
+}
+
+priv fn is_declared(p: bandage.project.Project, g: bandage.graph.Graph, has_space: Vec<bool>, name: str) -> bool {
+    if name == "" { return has_space.len() > 0 && has_space[0] }
+    let at: u32 = 0
+    for seg in name.split(".") {
+        let .Some(sym) = p.names.find(seg) else { return false }
         let .Some(next) = g.trie.find(at, sym) else { return false }
         at = next
     }
-    true
-}
-
-priv fn is_declared(spaces: Set<str>, name: str) -> bool {
-    for s in spaces.items_view() { if bandage.arch.within(s, name) { return true } }
-    false
+    has_space[at.to_u64()]
 }

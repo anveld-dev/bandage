@@ -6,15 +6,18 @@ pub fn render(r: bandage.report.Run) -> str {
     out.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bandage\",\"version\":\"")
     out.push_str(bandage.report.VERSION)
     out.push_str("\",\"rules\":[")
-    for i in 0..bandage.rules.TABLE.len() {
+    let rows: [bandage.rules.Info] = bandage.rules.TABLE
+    for i in 0..rows.len() {
         if i > 0 { out.push_byte(',') }
-        rule(mut out, bandage.rules.TABLE[i])
+        rule(mut out, rows[i])
     }
     out.push_str("]}},\"results\":[")
     let buf = std.bytes.Bytes.with_capacity(256)
+    let prefix_uri = std.bytes.Bytes.with_capacity(r.prefix.len())
+    if r.prefix.len() > 0 { push_uri(mut prefix_uri, r.prefix) }
     for i in 0..r.report.findings.len() {
         if i > 0 { out.push_byte(',') }
-        result(mut out, mut buf, r.prefix, r.report.findings[i])
+        result(mut out, mut buf, r.prefix, prefix_uri.view_of(), r.report.findings[i])
     }
     out.push_str("]}]}\n")
     std.json.Writer.from_bytes(move out).finish()
@@ -42,7 +45,7 @@ priv fn level(s: bandage.rules.Severity) -> str {
     }
 }
 
-priv fn result(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, prefix: str, f: bandage.finding.Finding) {
+priv fn result(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, prefix: str, prefix_uri: [u8], f: bandage.finding.Finding) {
     out.push_str("{\"ruleId\":\"")
     out.push_str(f.rule.code())
     out.push_str("\",\"ruleIndex\":")
@@ -55,14 +58,14 @@ priv fn result(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, prefix: str, 
     f.push_text(prefix, mut buf)
     std.json.push_str_bytes(mut out, buf.view_of())
     out.push_str("},\"locations\":[")
-    place(mut out, prefix, f.path, f.line, f.end_line, "")
+    place(mut out, prefix_uri, f.path, f.line, f.end_line, "")
     out.push_byte(']')
     if f.related.len() > 0 {
         out.push_str(",\"relatedLocations\":[")
         for i in 0..f.related.len() {
             if i > 0 { out.push_byte(',') }
             let x: view bandage.finding.Place = f.related[i]
-            place(mut out, prefix, x.path, x.line, x.end_line, x.note)
+            place(mut out, prefix_uri, x.path, x.line, x.end_line, x.note)
         }
         out.push_byte(']')
     }
@@ -73,10 +76,10 @@ priv fn result(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, prefix: str, 
     out.push_str("}}")
 }
 
-priv fn place(mut out: std.bytes.Bytes, prefix: str, path: str, line: u32, end_line: u32, note: str) {
+priv fn place(mut out: std.bytes.Bytes, prefix_uri: [u8], path: str, line: u32, end_line: u32, note: str) {
     out.push_str("{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"")
     // Every byte a URI keeps or percent-encodes is safe in a JSON string without escaping.
-    if prefix.len() > 0 { push_uri(mut out, prefix) }
+    if prefix_uri.len() > 0 { out.push_bytes(prefix_uri) }
     push_uri(mut out, path)
     out.push_str("\"},\"region\":{\"startLine\":")
     out.push_u64(line.to_u64())

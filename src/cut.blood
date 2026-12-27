@@ -43,11 +43,14 @@ priv const LIMIT: u64 = 40
 
 /// Cutting two things because their names end alike would be a mistake.
 priv fn one_name(p: bandage.project.Project, g: bandage.graph.Graph, found: Vec<u32>, name: str) fails { bandage.trace.NotFound } {
-    let names: Vec<str> = []
-    for i in found { let full = g.name_of(p.names, i); if !names.contains(full) { names.push(full) } }
-    if names.len() == 1 { return }
-    let some = std.text.join(["`$n`" for n in names.view_of()[0..std.num.min(names.len(), 5)]], ", ")
-    let more = if names.len() > 5 { " and ${names.len() - 5} more" } else { "" }
+    let seen: Set<u32> = Set.new()
+    let sample: Vec<u32> = []
+    for i in found {
+        if seen.insert(g.nodes[i.to_u64()].at) && sample.len() < 5 { sample.push(i) }
+    }
+    if seen.len() == 1 { return }
+    let some = std.text.join(["`${g.name_of(p.names, i)}`" for i in sample], ", ")
+    let more = if seen.len() > 5 { " and ${seen.len() - 5} more" } else { "" }
     fail bandage.trace.NotFound { message: "`$name` may be $some$more; give more of the name" }
 }
 
@@ -69,14 +72,23 @@ priv fn outside(p: bandage.project.Project, g: bandage.graph.Graph, was: bandage
             else if !(n.vis is .Priv) && was.library[n.pkg.to_u64()] && !p.files[n.file.to_u64()].in_tests { "may break what is outside: it is public in `${bandage.report.plain(p.packages[n.pkg.to_u64()].name)}`" } else { continue }
         if !out.contains(note) { out.push(note) }
     }
+    let faults = [f for f in 0..p.files.len() if p.files[f].fault is .Some(_)]
+    if faults.len() > 0 { add_outside_unread(p, g, cut, faults, mut out) }
+    out
+}
+
+priv fn add_outside_unread(p: bandage.project.Project, g: bandage.graph.Graph, cut: Vec<u32>, faults: Vec<u64>, mut out: Vec<str>) {
     let unread: Vec<str> = []
     for i in cut {
         let n = g.nodes[i.to_u64()]
         if n.at == bandage.graph.NONE { continue }
-        for path in bandage.trace.unread(p, p.names.text_of(g.trie.sym[n.at.to_u64()])) { if !unread.contains(path) { unread.push(path.clone()) } }
+        let word = p.names.text_of(g.trie.sym[n.at.to_u64()])
+        for f in faults {
+            let file: view bandage.project.File = p.files[f]
+            if (file.text == "" || bandage.reach.has_raw_word(file.text, word)) && !unread.contains(file.path) { unread.push(file.path.clone()) }
+        }
     }
     if unread.len() > 0 { out.push("may break ${bandage.trace.some_of(unread)}, which could not be read") }
-    out
 }
 
 priv fn broken(p: bandage.project.Project, g: bandage.graph.Graph, was: bandage.reach.Reach, u: bandage.trace.Users, is_noted: bool, mut out: std.text.Builder) {
@@ -89,27 +101,123 @@ priv fn broken(p: bandage.project.Project, g: bandage.graph.Graph, was: bandage.
     if u.others.len() <= LIMIT / 4 { bandage.trace.list(p, g, was, u.others, LIMIT, mut out) }
 }
 
+@derive(Copy)
+priv struct CutMethod { node: u32, sym: u32, can_be_likely: bool }
+
+@derive(Copy)
+priv struct CutHit { user: u32, direct_other: u32, line: u32, needs_near: bool }
+
+priv const CUT_CHUNK: u64 = 4096
+
 /// The users of any of `cut`, but for those that are cut too.
-priv fn users_of(p: bandage.project.Project, g: bandage.graph.Graph, cut: Vec<u32>) -> bandage.trace.Users {
-    let out = bandage.trace.Users { sure: [], likely: [], others: [] }
+priv fn users_of(p: bandage.project.Project, g: bandage.graph.Graph, cut: Vec<u32>) -> bandage.trace.Users needs { std.tasks.Tasks } {
     let is_cut: Vec<bool> = Vec.filled(g.nodes.len(), false)
     for i in cut { is_cut[i.to_u64()] = true }
-    let named = [(i, g.trie.sym[g.nodes[i.to_u64()].at.to_u64()]) for i in cut if g.nodes[i.to_u64()].at != bandage.graph.NONE]
-    let methods = [(i, sym) for (i, sym) in named if bandage.trace.is_method(g, sym, i)]
+    let methods = collect_cut_methods(p, g, cut)
     let has_methods = methods.len() > 0
     let bits: Vec<u64> = if has_methods { Vec.filled((p.names.len() + 63) / 64, 0) } else { [] }
-    for (_, sym) in methods { let s = sym.to_u64(); bits[s >> 6] |= 1u64 << (s & 63) }
-    let near = if has_methods { bandage.trace.Near.new(g) } else { bandage.trace.Near.empty() }
-    let matched: Vec<u32> = []
-    for k in 0..g.nodes.len().to_u32() {
-        if is_cut[k.to_u64()] { continue }
-        let (sure, direct_other) = direct_use(g, is_cut, k)
-        if sure > 0 { out.sure.push((k, sure)); continue }
-        let (called, is_likely) = if has_methods { call_in(p, g, mut near, k, methods, bits.view_of(), mut matched) } else { (0u32, false) }
-        let line = if called == 0 { direct_other } else { called }
-        if is_likely { out.likely.push((k, line)) } else if line > 0 { out.others.push((k, line)) }
+    for m in methods { bandage.graph.bit_set(mut bits, m.sym) }
+    let owners = if has_methods { [g.nodes[m.node.to_u64()].owner for m in methods if m.can_be_likely] } else { [] }
+    let can_near = if owners.len() > 0 { bandage.trace.rev2_owners(g, owners) } else { [] }
+    let is_const = if has_methods { bandage.trace.const_table(g) } else { [] }
+    let n = g.nodes.len()
+    let chunks: Vec<(Vec<(u32, u32)>, Vec<CutHit>)> = if n <= CUT_CHUNK {
+        [cut_users_chunk(p, g, is_cut, methods, bits, is_const, can_near, 0, n)]
+    } else {
+        let starts = [i * CUT_CHUNK for i in 0..(n + CUT_CHUNK - 1) / CUT_CHUNK]
+        std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
+            cut_users_chunk(p, g, is_cut, methods, bits, is_const, can_near, from, std.num.min(from + CUT_CHUNK, n))
+        })
+    }
+    merge_cut_users(p, g, methods, bits, move chunks)
+}
+
+priv fn collect_cut_methods(p: bandage.project.Project, g: bandage.graph.Graph, cut: Vec<u32>) -> Vec<CutMethod> {
+    let out: Vec<CutMethod> = []
+    for i in cut {
+        let n = g.nodes[i.to_u64()]
+        if n.at == bandage.graph.NONE { continue }
+        let sym = g.trie.sym[n.at.to_u64()]
+        if !bandage.trace.is_method(g, sym, i) { continue }
+        let can_be_likely = n.owner != bandage.graph.NONE && !has_field(p, g.nodes[n.owner.to_u64()], sym)
+        out.push(CutMethod { node: i, sym, can_be_likely })
     }
     out
+}
+
+priv fn has_cut_near(chunks: Vec<(Vec<(u32, u32)>, Vec<CutHit>)>) -> bool {
+    for (_, hits) in chunks { for h in hits { if h.needs_near { return true } } }
+    false
+}
+
+priv fn merge_cut_users(p: bandage.project.Project, g: bandage.graph.Graph, methods: Vec<CutMethod>, bits: Vec<u64>, move chunks: Vec<(Vec<(u32, u32)>, Vec<CutHit>)>) -> bandage.trace.Users {
+    let out = bandage.trace.Users { sure: [], likely: [], others: [] }
+    if !has_cut_near(chunks) {
+        for (sure_part, hits) in move chunks {
+            out.sure.append_copy(sure_part)
+            for h in hits {
+                let line = if h.line == 0 { h.direct_other } else { h.line }
+                if line > 0 { out.others.push((h.user, line)) }
+            }
+        }
+        return out
+    }
+    let near = bandage.trace.Near.new(g)
+    let matched: Vec<u32> = []
+    for (sure_part, hits) in move chunks {
+        out.sure.append_copy(sure_part)
+        for h in hits { apply_cut_hit(p, g, methods, bits, h, mut near, mut matched, mut out) }
+    }
+    out
+}
+
+priv fn apply_cut_hit(p: bandage.project.Project, g: bandage.graph.Graph, methods: Vec<CutMethod>, bits: Vec<u64>, h: CutHit, mut near: bandage.trace.Near, mut matched: Vec<u32>, mut out: bandage.trace.Users) {
+    if !h.needs_near {
+        let line = if h.line == 0 { h.direct_other } else { h.line }
+        if line > 0 { out.others.push((h.user, line)) }
+        return
+    }
+    let (called, is_likely) = call_in_near(p, g, mut near, h.user, methods, bits, mut matched)
+    let line = if called == 0 { h.direct_other } else { called }
+    if is_likely { out.likely.push((h.user, line)) } else if line > 0 { out.others.push((h.user, line)) }
+}
+
+priv fn cut_users_chunk(
+    p: bandage.project.Project, g: bandage.graph.Graph, is_cut: Vec<bool>, methods: Vec<CutMethod>
+    bits: Vec<u64>, is_const: Vec<bool>, can_near: Vec<bool>, from: u64, to: u64
+) -> (Vec<(u32, u32)>, Vec<CutHit>) {
+    let sure_out: Vec<(u32, u32)> = []
+    let hits: Vec<CutHit> = []
+    let matched: Vec<u32> = []
+    let words_buf: Vec<u32> = Vec.with_capacity(8)
+    for k_u64 in from..to {
+        if is_cut[k_u64] { continue }
+        let k = k_u64.to_u32()
+        let (sure, direct_other) = direct_use(g, is_cut, k)
+        if sure > 0 { sure_out.push((k, sure)); continue }
+        if classify_cut_hit(p, g, methods, bits, is_const, can_near, k, direct_other, mut matched, mut words_buf) is .Some(hit) {
+            hits.push(hit)
+        }
+    }
+    (sure_out, hits)
+}
+
+priv fn classify_cut_hit(
+    p: bandage.project.Project, g: bandage.graph.Graph, methods: Vec<CutMethod>, bits: Vec<u64>
+    is_const: Vec<bool>, can_near: Vec<bool>, k: u32, direct_other: u32, mut matched: Vec<u32>, mut words_buf: Vec<u32>
+) -> Option<CutHit> {
+    if methods.len() > 0 {
+        let n = g.nodes[k.to_u64()]
+        matched.clear()
+        for m in g.methods_named_by(n) { if bandage.graph.bit_get(bits, m) { matched.push(m) } }
+        if matched.len() > 0 {
+            if can_near.len() > 0 && can_near[k.to_u64()] { return .Some(CutHit { user: k, direct_other, line: 0, needs_near: true }) }
+            let line = first_call_line(p, g, is_const, n, methods, matched, mut words_buf)
+            if line > 0 || direct_other > 0 { return .Some(CutHit { user: k, direct_other, line, needs_near: false }) }
+            return .None
+        }
+    }
+    if direct_other > 0 { .Some(CutHit { user: k, direct_other, line: 0, needs_near: false }) } else { .None }
 }
 
 /// First direct sure use of `cut` in `k`, and first shadowed direct use (or 0 for either).
@@ -124,22 +232,46 @@ priv fn direct_use(g: bandage.graph.Graph, is_cut: Vec<bool>, k: u32) -> (u32, u
     (0, other)
 }
 
+/// Finds the first line matching any method in `methods` order when `user` is known not to be near the owner.
+priv fn first_call_line(
+    p: bandage.project.Project, g: bandage.graph.Graph, is_const: Vec<bool>, n: bandage.graph.Node
+    methods: Vec<CutMethod>, matched: Vec<u32>, mut words_buf: Vec<u32>
+) -> u32 {
+    if matched.len() == 1 {
+        return bandage.trace.line_of_word(p, g, is_const, n, matched[0], mut words_buf)
+    }
+    let lines: Vec<u32> = Vec.filled(matched.len(), 0)
+    let file: view bandage.project.File = p.files[n.file.to_u64()]
+    file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], mut words_buf, { chain, words =>
+        for i in 0..words.len() {
+            let w = words[i]
+            for mi in 0..matched.len() {
+                if matched[mi] == w && lines[mi] == 0 && bandage.trace.is_value_member(p, g, is_const, chain, words, i) {
+                    lines[mi] = chain.line()
+                }
+            }
+        }
+    })
+    for m in methods {
+        for mi in 0..matched.len() {
+            if matched[mi] == m.sym && lines[mi] > 0 { return lines[mi] }
+        }
+    }
+    0
+}
+
 /// The line where `user` calls something like one of the `methods`, or 0, and whether that one is likely meant.
-priv fn call_in(p: bandage.project.Project, g: bandage.graph.Graph, mut near: bandage.trace.Near, user: u32, methods: Vec<(u32, u32)>, bits: [u64], mut matched: Vec<u32>) -> (u32, bool) {
+priv fn call_in_near(p: bandage.project.Project, g: bandage.graph.Graph, mut near: bandage.trace.Near, user: u32, methods: Vec<CutMethod>, bits: Vec<u64>, mut matched: Vec<u32>) -> (u32, bool) {
     let n = g.nodes[user.to_u64()]
     matched.clear()
-    for m in g.methods_named_by(n) {
-        let s = m.to_u64()
-        if (bits[s >> 6] & (1u64 << (s & 63))) != 0 { matched.push(m) }
-    }
-    if matched.len() == 0 { return (0, false) }
+    for m in g.methods_named_by(n) { if bandage.graph.bit_get(bits, m) { matched.push(m) } }
     let at: u32 = 0
-    for (i, sym) in methods {
-        if !matched.contains(sym) { continue }
-        let line = near.line_of(p, n, sym)
+    for m in methods {
+        if !matched.contains(m.sym) { continue }
+        let line = near.line_of(p, g, n, m.sym)
         if line == 0 { continue }
         // It may read the field of that name.
-        if near.meant(g, user, sym) == i && !has_field(p, g.nodes[g.nodes[i.to_u64()].owner.to_u64()], sym) { return (line, true) }
+        if m.can_be_likely && near.meant(g, user, m.sym) == m.node { return (line, true) }
         if at == 0 { at = line }
     }
     (at, false)

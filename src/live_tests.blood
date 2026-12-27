@@ -20,7 +20,8 @@ priv fn told_live(mut l: Live, files: Vec<(str, str)>) -> str needs { std.tasks.
     let source = bandage.source.of(files)
     try {
         provide { bandage.source.Held(files.clone()) } {
-            let _ = l.follow(source, bandage.config.parse(source.config ?? "")?)?
+            let cfg = bandage.config.parse(source.config ?? "")?
+            let _ = l.follow(move source, cfg)?
             bandage.world.told(l.report())
         }
     } catch {
@@ -91,7 +92,8 @@ fn hard(name: str, weight: u32, was: u32) -> bandage.finding.Finding {
 }
 
 test "a step tells what a finding weighed before, and leaves alone what a baseline said of a new one" {
-    let s = step([hard("app.a", 20, 0), hard("app.b", 20, 0), hard("app.c", 20, 0)], [hard("app.a", 25, 0), hard("app.b", 20, 0), hard("app.d", 30, 18)])
+    let before: Vec<bandage.finding.Finding> = [hard("app.a", 20, 0), hard("app.b", 20, 0), hard("app.c", 20, 0)]
+    let (s, _) = step(before, bandage.baseline.of(before), [hard("app.a", 25, 0), hard("app.b", 20, 0), hard("app.d", 30, 18)])
     assert [f.name.clone() for f in s.new] == ["app.a", "app.d"] && [f.was for f in s.new] == [20, 18]
     assert [f.name.clone() for f in s.gone] == ["app.c"]
 }
@@ -126,7 +128,7 @@ test "watching duplication alone does not need the members of an enum" {
         provide { bandage.source.Held(files.clone()) } {
             let l = Live.open(source, config, [.Duplication])?
             l.named.insert("color.blood")
-            let changed = l.follow(source, config)?
+            let changed = l.follow(move source, config)?
             assert changed.len() == 1 && l.report().findings.len() == 0
         }
     }

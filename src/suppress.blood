@@ -24,13 +24,16 @@ priv struct Mark {
 /// Answers how many findings were dropped.
 pub fn apply(p: bandage.project.Project, mut sink: bandage.finding.Sink) -> u32 {
     let marks: Vec<Mark> = []
-    for f in 0..p.files.len() { read(p, f.to_u32(), mut marks) }
+    let files: Map<str, (u64, u64)> = Map.new()
+    for f in 0..p.files.len() {
+        let start = marks.len()
+        read(p, f.to_u32(), mut marks)
+        if marks.len() > start { files.insert(p.files[f].path.clone(), (start, marks.len())) }
+    }
     if marks.len() == 0 { return 0 }
-    let files: Map<str, u32> = Map.new()
-    for m in marks { files.insert(p.files[m.file.to_u64()].path.clone(), m.file) }
     let dropped: u32 = 0
-    let kept: Vec<bandage.finding.Finding> = []
     let all = std.mem.replace(mut sink.out, [])
+    let kept: Vec<bandage.finding.Finding> = Vec.with_capacity(all.len())
     for one in move all {
         let f = move one
         if is_dropped(files, mut marks, mut f) { dropped += 1 } else { kept.push(move f) }
@@ -41,10 +44,22 @@ pub fn apply(p: bandage.project.Project, mut sink: bandage.finding.Sink) -> u32 
 }
 
 /// A clone loses the copies that are suppressed, and is dropped when fewer than two are left.
-priv fn is_dropped(files: Map<str, u32>, mut marks: Vec<Mark>, mut f: bandage.finding.Finding) -> bool {
+priv fn is_dropped(files: Map<str, (u64, u64)>, mut marks: Vec<Mark>, mut f: bandage.finding.Finding) -> bool {
     if !f.rule.is_about_copies() { return covers(files, mut marks, f.rule, f.path, f.line) }
-    let left: Vec<bandage.finding.Place> = []
-    for c in f.related { if !covers(files, mut marks, f.rule, c.path, c.line) { left.push(c.clone()) } }
+    let first_hit = f.related.len()
+    for i in 0..f.related.len() {
+        let c: view bandage.finding.Place = f.related[i]
+        if covers(files, mut marks, f.rule, c.path, c.line) { first_hit = i; break }
+    }
+    if first_hit == f.related.len() { return false }
+    let all = std.mem.replace(mut f.related, [])
+    let left: Vec<bandage.finding.Place> = Vec.with_capacity(all.len() - 1)
+    let idx: u64 = 0
+    for c in move all {
+        let drop = if idx < first_hit { false } else if idx == first_hit { true } else { covers(files, mut marks, f.rule, c.path, c.line) }
+        if !drop { left.push(move c) }
+        idx += 1
+    }
     if left.len() < 2 { return true }
     f.path = left[0].path.clone()
     f.line = left[0].line
@@ -55,11 +70,11 @@ priv fn is_dropped(files: Map<str, u32>, mut marks: Vec<Mark>, mut f: bandage.fi
 }
 
 /// Every mark that covers the place counts as used, not only the first.
-priv fn covers(files: Map<str, u32>, mut marks: Vec<Mark>, rule: bandage.rules.Rule, path: str, line: u32) -> bool {
-    let .Some(file) = files.lookup(path) else { return false }
+priv fn covers(files: Map<str, (u64, u64)>, mut marks: Vec<Mark>, rule: bandage.rules.Rule, path: str, line: u32) -> bool {
+    let .Some((from, to)) = files.lookup(path) else { return false }
     let found = false
-    for i in 0..marks.len() {
-        if marks[i].file != file || line < marks[i].from || line > marks[i].to || (rule is .NewAccess && marks[i].is_old) { continue }
+    for i in from..to {
+        if line < marks[i].from || line > marks[i].to || (rule is .NewAccess && marks[i].is_old) { continue }
         if marks[i].all { marks[i].hit = true; found = true }
         for k in 0..marks[i].rules.len() {
             if marks[i].rules[k].rule == rule { marks[i].rules[k].hit = true; found = true }
@@ -95,26 +110,25 @@ priv fn read(p: bandage.project.Project, file: u32, mut marks: Vec<Mark>) {
 
 priv fn judge(p: bandage.project.Project, m: Mark, mut sink: bandage.finding.Sink) {
     let file: view bandage.project.File = p.files[m.file.to_u64()]
-    let path = file.path.clone()
     for word in m.unknown {
         let message = if word.starts_with(bandage.orders.WORD) { "`$word` is not a comment bandage knows; use `${bandage.orders.WORD}-next-line` or `${bandage.orders.WORD}-file`" } else { "no rule is called `$word`" }
-        sink.add(.StaleSuppression, path, m.line, m.line, word, message)
+        sink.add(.StaleSuppression, file.path, m.line, m.line, word, message)
     }
-    if m.all && !m.hit && p.groups.len() == 4 && !p.incomplete && p.config.severity_of(if file.role is .Code { .UntestedChange } else { .NewAccess }) is .Off { sink.add(.StaleSuppression, path, m.line, m.line, "all rules", "nothing here needs suppressing") }
+    if m.all && !m.hit && p.groups.len() == 4 && !p.incomplete && p.config.severity_of(if file.role is .Code { .UntestedChange } else { .NewAccess }) is .Off { sink.add(.StaleSuppression, file.path, m.line, m.line, "all rules", "nothing here needs suppressing") }
     for n in m.rules {
         if n.hit { continue }
         let code = n.rule.code()
         if !n.rule.can_ignore() {
-            sink.add(.StaleSuppression, path, m.line, m.line, code, "`$code` cannot be suppressed; turn it off in bandage.toml")
+            sink.add(.StaleSuppression, file.path, m.line, m.line, code, "`$code` cannot be suppressed; turn it off in bandage.toml")
         } else if can_judge(p, n.rule, file.in_tests) {
-            sink.add(.StaleSuppression, path, m.line, m.line, code, "no `$code` finding here to suppress")
+            sink.add(.StaleSuppression, file.path, m.line, m.line, code, "no `$code` finding here to suppress")
         }
     }
-    if !m.has_reason && m.unknown.len() == 0 { sink.add(.MissingReason, path, m.line, m.line, "line ${m.line}", "add ` -- ` and the reason") }
+    if !m.has_reason && m.unknown.len() == 0 { sink.add(.MissingReason, file.path, m.line, m.line, "line ${m.line}", "add ` -- ` and the reason") }
 }
 
 priv fn can_judge(p: bandage.project.Project, rule: bandage.rules.Rule, in_tests: bool) -> bool {
-    let group = rule.info().group
+    let group = rule.group()
     if !(rule is .ParseError || p.groups.contains(group)) || p.config.severity_of(rule) is .Off { return false }
     !(p.incomplete && group is .Dead) && !(in_tests && group is .Duplication && !p.config.include_tests)
 }

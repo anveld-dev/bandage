@@ -56,38 +56,53 @@ pub fn Finding.push_text(f: Finding, prefix: str, mut out: std.bytes.Bytes) {
     if f.was > 0 { out.push_str(" (was "); out.push_u64(f.was.to_u64()); out.push_byte(')') }
 }
 
-pub fn Finding.text(f: Finding, prefix: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(256)
-    f.push_text(prefix, mut out)
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 /// Which of the copies is the one it is reported at. Another may start on the same line.
 pub fn Finding.home(f: Finding) -> u64 { for i in 0..f.related.len() { if f.related[i].path == f.path && f.related[i].line == f.line { break i } } else { f.related.len() } }
 
 /// Collects findings, dropping the ones whose rule is off.
-pub struct Sink { priv config: bandage.config.Config, pub out: Vec<Finding> }
+pub struct Sink { priv severity: [bandage.rules.Severity; 25], priv is_set: [bool; 25], pub out: Vec<Finding> }
 
-pub fn Sink.new(config: bandage.config.Config) -> Sink { Sink { config: config.clone(), out: [] } }
+pub fn Sink.new(config: bandage.config.Config) -> Sink {
+    let severity: [bandage.rules.Severity; 25] = [.Off; 25]
+    let is_set: [bool; 25] = [false; 25]
+    for i in 0..bandage.rules.COUNT {
+        severity[i] = config.severity[i]
+        is_set[i] = config.is_set[i]
+    }
+    Sink { severity, is_set, out: [] }
+}
 
 pub fn Sink.add(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32, end_line: u32, name: str, message: str) {
     s.add_with(rule, path, line, end_line, name, message, 1, [])
 }
 
 pub fn Sink.add_with(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32, end_line: u32, name: str, message: str, weight: u32, move related: Vec<Place>) {
-    let severity = s.config.severity_of(rule)
+    let severity = s.severity[rule.index()]
     if severity is .Off { return }
     s.out.push(Finding {
         rule, severity, path: path.clone(), line, end_line, name: name.clone(), message: message.clone(), weight, was: 0, related
     })
 }
 
+pub fn Sink.add_with_owned(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32, end_line: u32, move name: str, move message: str, weight: u32, move related: Vec<Place>) {
+    let severity = s.severity[rule.index()]
+    if severity is .Off { return }
+    s.out.push(Finding {
+        rule, severity, path: path.clone(), line, end_line, name, message, weight, was: 0, related
+    })
+}
+
 /// Adds one that is less sure to matter than most of its rule: a warning, unless the config says how bad the rule is.
 /// It weighs nothing, so a baseline, an audit and a watch all tell when it becomes an error.
 pub fn Sink.add_mild(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32, end_line: u32, name: str, message: str) {
-    let before = s.out.len()
-    s.add(rule, path, line, end_line, name, message)
-    if s.out.len() > before && !s.config.is_set[rule.index()] { s.out[before].severity = .Warn; s.out[before].weight = 0 }
+    let idx = rule.index()
+    let severity = s.severity[idx]
+    if severity is .Off { return }
+    let mild = !s.is_set[idx]
+    s.out.push(Finding {
+        rule, severity: if mild { .Warn } else { severity }, path: path.clone(), line, end_line
+        name: name.clone(), message: message.clone(), weight: if mild { 0 } else { 1 }, was: 0, related: []
+    })
 }
 
 /// Rule order, the errors of a rule first, then path, line and name, so output never depends on how findings were found.
@@ -111,5 +126,5 @@ pub fn digest(text: str) -> str { hex(std.hash.fnv1a(text)) }
 pub fn hex(n: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(16)
     for i in 0..16 { out.push_byte(std.enc.hex_digit_lower((n >> ((15 - i) * 4)) & 15)) }
-    std.text.from_utf8_lossy(out.view_of())
+    out.into_str_lossy()
 }

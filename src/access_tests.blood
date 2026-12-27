@@ -2,7 +2,7 @@ namespace bandage.access
 
 /// What an audit says of access when the manifests at `was` become those at `now`.
 fn told(was: Vec<(str, str)>, now: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
-    let (newer, older) = bandage.audit.compared(was, now, "new-access = \"warn\"")?
+    let (newer, older) = bandage.audit.compared(was, now, "")?
     // The older side has nothing to compare with.
     assert said(older) == ""
     said(newer)

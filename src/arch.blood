@@ -5,13 +5,21 @@ namespace bandage.arch
 @derive(Copy)
 priv struct Edge { from: u32, to: u32, node: u32, target: u32, line: u32 }
 
-pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) {
-    let c = collect_edges(p, g)
-    cycles(p, g, c.pkg, p.packages.len(), [], .PackageCycle, mut sink)
-    let (ns_edges, ns_units) = compact_edges(c.ns)
-    cycles(p, g, ns_edges, ns_units.len(), ns_units, .NamespaceCycle, mut sink)
-    emit_internals(p, g, c.internal, mut sink)
-    boundaries(p, g, config, mut sink)
+pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
+    let want_pkg = !(config.severity_of(.PackageCycle) is .Off)
+    let want_ns = !(config.severity_of(.NamespaceCycle) is .Off)
+    let want_int = !(config.severity_of(.InternalUse) is .Off)
+    let want_bnd = !(config.severity_of(.BoundaryViolation) is .Off) && (config.boundaries.len() > 0 || config.layers.len() > 0)
+    if want_pkg || want_ns || want_int {
+        let c = collect_edges(p, g, want_pkg, want_ns, want_int)
+        if want_pkg { cycles(p, g, c.pkg, p.packages.len(), [], .PackageCycle, mut sink) }
+        if want_ns {
+            let (ns_edges, ns_units) = compact_edges(c.ns)
+            cycles(p, g, ns_edges, ns_units.len(), ns_units, .NamespaceCycle, mut sink)
+        }
+        if want_int { emit_internals(p, g, c.internal, mut sink) }
+    }
+    if want_bnd { boundaries(p, g, config, mut sink) }
 }
 
 @derive(Copy)
@@ -19,9 +27,12 @@ priv struct InternalHit { node: u32, target: u32, line: u32 }
 
 priv struct Collected { pkg: Vec<Edge>, ns: Vec<Edge>, internal: Vec<InternalHit> }
 
+priv const ARCH_FILES: u64 = 128
+
 /// Precomputes for every trie node the deepest declared namespace above it, and (when `"internal"` exists)
 /// whether that node or an ancestor is named `"internal"`. Parents precede children in `Trie`, so one sweep suffices.
-priv fn trie_tables(t: bandage.graph.Trie, internal: Option<u32>) -> (Vec<u32>, Vec<bool>) {
+priv fn trie_tables(t: bandage.graph.Trie, need_space: bool, internal: Option<u32>) -> (Vec<u32>, Vec<bool>) {
+    if !need_space { return ([], []) }
     let n = t.sym.len()
     let space_of: Vec<u32> = Vec.with_capacity(n)
     let has_int: Vec<bool> = if internal is .Some(_) { Vec.with_capacity(n) } else { [] }
@@ -38,53 +49,128 @@ priv fn trie_tables(t: bandage.graph.Trie, internal: Option<u32>) -> (Vec<u32>, 
     (space_of, has_int)
 }
 
-/// Collects package edges, namespace edges, and cross-package internal uses in one pass over non-test files.
+/// Assigns a dense id to each distinct package name so cross-package checks avoid string compares.
+priv fn pkg_name_ids(p: bandage.project.Project) -> Vec<u32> {
+    let ids: Map<str, u32> = Map.with_capacity(p.packages.len())
+    let out: Vec<u32> = Vec.with_capacity(p.packages.len())
+    let next: u32 = 0
+    for k in p.packages {
+        if ids.lookup(k.name) is .Some(id) { out.push(id) }
+        else { ids.insert(k.name.clone(), next); out.push(next); next += 1 }
+    }
+    out
+}
+
+priv fn make_pkg_seen(name_ids: Vec<u32>, want_pkg: bool) -> Vec<bool> {
+    let n = name_ids.len()
+    if !want_pkg || n > 512 { return [] }
+    let out: Vec<bool> = Vec.filled(n * n, false)
+    for a in 0..n {
+        for b in 0..n {
+            if name_ids[a] == name_ids[b] { out[a * n + b] = true }
+        }
+    }
+    out
+}
+
+/// Collects package edges, namespace edges, and cross-package internal uses in parallel across non-test files.
 /// A namespace and its ancestors are left out: a type in `app` that `app.view` shows is no cycle.
-priv fn collect_edges(p: bandage.project.Project, g: bandage.graph.Graph) -> Collected {
-    let (space_of, has_int) = trie_tables(g.trie, p.names.find("internal"))
+priv fn collect_edges(p: bandage.project.Project, g: bandage.graph.Graph, want_pkg: bool, want_ns: bool, want_int: bool) -> Collected needs { std.tasks.Tasks } {
+    let int_sym: Option<u32> = if want_int { p.names.find("internal") } else { .None }
+    let (space_of, has_int) = trie_tables(g.trie, want_ns || int_sym is .Some(_), int_sym)
+    let name_ids = if want_pkg { pkg_name_ids(p) } else { [] }
+    if p.files.len() <= ARCH_FILES {
+        return collect_chunk(p, g, 0, p.files.len(), want_pkg, want_ns, space_of, has_int, name_ids)
+    }
+    let starts = [i * ARCH_FILES for i in 0..(p.files.len() + ARCH_FILES - 1) / ARCH_FILES]
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
+        collect_chunk(p, g, from, std.num.min(from + ARCH_FILES, p.files.len()), want_pkg, want_ns, space_of, has_int, name_ids)
+    })
+    merge_collected(move parts, p.packages.len(), want_pkg, want_ns)
+}
+
+priv fn collect_chunk(
+    p: bandage.project.Project, g: bandage.graph.Graph, from_file: u64, to_file: u64
+    want_pkg: bool, want_ns: bool, space_of: Vec<u32>, has_int: Vec<bool>, name_ids: Vec<u32>
+) -> Collected {
     let pkg: Vec<Edge> = []
     let ns: Vec<Edge> = []
     let internal: Vec<InternalHit> = []
+    let pkg_flat = make_pkg_seen(name_ids, want_pkg)
     let pkg_seen: Set<u64> = Set.new()
     let ns_seen: Set<u64> = Set.new()
     let int_seen: Set<u64> = Set.new()
-    for f in 0..p.files.len() {
+    for f in from_file..to_file {
         if p.files[f].in_tests || p.files[f].ignored { continue }
         let from = g.first[f]
         let end = if f + 1 < p.files.len() { g.first[f + 1] } else { g.nodes.len().to_u32() }
         for i in from..end {
             let n = g.nodes[i.to_u64()]
             if n.kind is .Test { continue }
-            scan_node(p, g, i, n, space_of, has_int, mut pkg, mut ns, mut internal, mut pkg_seen, mut ns_seen, mut int_seen)
+            scan_node(g, i, n, want_pkg, want_ns, space_of, has_int, name_ids, mut pkg, mut ns, mut internal, mut pkg_flat, mut pkg_seen, mut ns_seen, mut int_seen)
         }
     }
     Collected { pkg, ns, internal }
 }
 
+priv fn merge_collected(move parts: Vec<Collected>, n_pkgs: u64, want_pkg: bool, want_ns: bool) -> Collected {
+    let pkg: Vec<Edge> = []
+    let ns: Vec<Edge> = []
+    let internal: Vec<InternalHit> = []
+    let pkg_flat: Vec<bool> = if want_pkg && n_pkgs <= 512 { Vec.filled(n_pkgs * n_pkgs, false) } else { [] }
+    let pkg_seen: Set<u64> = Set.new()
+    let ns_seen: Set<u64> = Set.new()
+    for part in move parts {
+        let Collected { pkg: cp, ns: cn, internal: ci } = move part
+        for e in cp { if mark_pkg_edge(e.from, e.to, n_pkgs, mut pkg_flat, mut pkg_seen) { pkg.push(e) } }
+        if want_ns { for e in cn { if ns_seen.insert(bandage.graph.key(e.from, e.to)) { ns.push(e) } } }
+        internal.append_move(move ci)
+    }
+    Collected { pkg, ns, internal }
+}
+
+@inline(always)
+priv fn mark_pkg_edge(from: u32, to: u32, n_pkgs: u64, mut pkg_flat: Vec<bool>, mut pkg_seen: Set<u64>) -> bool {
+    if pkg_flat.len() > 0 {
+        let idx = from.to_u64() * n_pkgs + to.to_u64()
+        if pkg_flat[idx] { return false }
+        pkg_flat[idx] = true
+        return true
+    }
+    pkg_seen.insert(bandage.graph.key(from, to))
+}
+
 priv fn scan_node(
-    p: bandage.project.Project, g: bandage.graph.Graph, i: u32, n: bandage.graph.Node, space_of: Vec<u32>, has_int: Vec<bool>
+    g: bandage.graph.Graph, i: u32, n: bandage.graph.Node, want_pkg: bool, want_ns: bool
+    space_of: Vec<u32>, has_int: Vec<bool>, name_ids: Vec<u32>
     mut pkg: Vec<Edge>, mut ns: Vec<Edge>, mut internal: Vec<InternalHit>
-    mut pkg_seen: Set<u64>, mut ns_seen: Set<u64>, mut int_seen: Set<u64>
+    mut pkg_flat: Vec<bool>, mut pkg_seen: Set<u64>, mut ns_seen: Set<u64>, mut int_seen: Set<u64>
 ) {
     let check_int = has_int.len() > 0
+    let n_pkgs = name_ids.len()
     for use in g.uses_of(n) {
         if !use.sure() { continue }
         let to = g.nodes[use.node.to_u64()]
         if n.pkg == to.pkg {
-            let space = space_of[to.at.to_u64()]
-            if n.space != space && ns_seen.insert(bandage.graph.key(n.space, space)) {
-                if !g.trie.under(n.space, space) && !g.trie.under(space, n.space) {
-                    ns.push(Edge { from: n.space, to: space, node: i, target: use.node, line: use.line() })
-                }
-            }
+            if want_ns { record_ns_edge(g, i, n.space, space_of[to.at.to_u64()], use, mut ns_seen, mut ns) }
             continue
         }
-        if p.packages[n.pkg.to_u64()].name != p.packages[to.pkg.to_u64()].name && pkg_seen.insert(bandage.graph.key(n.pkg, to.pkg)) {
-            pkg.push(Edge { from: n.pkg, to: to.pkg, node: i, target: use.node, line: use.line() })
+        if want_pkg && (pkg_flat.len() > 0 || name_ids[n.pkg.to_u64()] != name_ids[to.pkg.to_u64()]) {
+            if mark_pkg_edge(n.pkg, to.pkg, n_pkgs, mut pkg_flat, mut pkg_seen) {
+                pkg.push(Edge { from: n.pkg, to: to.pkg, node: i, target: use.node, line: use.line() })
+            }
         }
         if check_int && has_int[space_of[to.at.to_u64()].to_u64()] && int_seen.insert(bandage.graph.key(i, use.node)) {
             internal.push(InternalHit { node: i, target: use.node, line: use.line() })
         }
+    }
+}
+
+@inline
+priv fn record_ns_edge(g: bandage.graph.Graph, i: u32, from_space: u32, to_space: u32, use: bandage.graph.Use, mut ns_seen: Set<u64>, mut ns: Vec<Edge>) {
+    if from_space == to_space || !ns_seen.insert(bandage.graph.key(from_space, to_space)) { return }
+    if !g.trie.under(from_space, to_space) && !g.trie.under(to_space, from_space) {
+        ns.push(Edge { from: from_space, to: to_space, node: i, target: use.node, line: use.line() })
     }
 }
 
@@ -131,7 +217,7 @@ priv fn cycles(p: bandage.project.Project, g: bandage.graph.Graph, edges: Vec<Ed
     let out = by_source(edges, units)
     for group in components(edges, out, units) {
         let names: Vec<str> = [unit_name(p, g, rule, raw_unit(unit_ids, u)) for u in group]
-        let ring = shortest_loop(edges, out, group)
+        let ring = shortest_loop(edges, out, group, units)
         let related: Vec<bandage.finding.Place> = []
         let steps: Vec<str> = []
         for e in ring {
@@ -166,7 +252,6 @@ priv fn unit_name(p: bandage.project.Project, g: bandage.graph.Graph, rule: band
 }
 
 /// Tarjan's strongly connected components of two or more, each sorted.
-// bandage-ignore-next-line high-complexity -- one loop is the algorithm; pieces would share all of its state
 priv fn components(edges: Vec<Edge>, out: Out, units: u64) -> Vec<Vec<u32>> {
     let none: u32 = bandage.graph.NONE
     let found: Vec<Vec<u32>> = []
@@ -218,34 +303,47 @@ priv fn components(edges: Vec<Edge>, out: Out, units: u64) -> Vec<Vec<u32>> {
 }
 
 /// The edges of a shortest way round, over every member as a start.
-priv fn shortest_loop(edges: Vec<Edge>, out: Out, group: Vec<u32>) -> Vec<u32> {
+priv fn shortest_loop(edges: Vec<Edge>, out: Out, group: Vec<u32>, units: u64) -> Vec<u32> {
     let best: Vec<u32> = []
-    let inside: Set<u32> = Set.new()
-    for u in group { inside.insert(u) }
+    let inside: Vec<bool> = Vec.filled(units, false)
+    for u in group { inside[u.to_u64()] = true }
+    let seen: Vec<u32> = Vec.filled(units, 0)
+    let came: Vec<u32> = Vec.filled(units, 0)
+    let dist: Vec<u32> = Vec.filled(units, 0)
+    let queue: Vec<u32> = Vec.with_capacity(group.len())
     // Every member of a huge knot as a start would be quadratic, and a few find a short loop.
     let starts = std.num.min(group.len(), 64)
     for s in 0..starts {
-        let ring = loop_from(edges, out, inside, group[s])
+        let gen = (s + 1).to_u32()
+        let ring = loop_from(edges, out, inside, group[s], gen, best.len(), mut seen, mut came, mut dist, mut queue)
         if ring.len() > 0 && (best.len() == 0 || ring.len() < best.len()) { best = move ring }
         if best.len() == 2 { break }
     }
     best
 }
 
-/// Breadth first from `from` until an edge leads back to it.
-priv fn loop_from(edges: Vec<Edge>, out: Out, inside: Set<u32>, from: u32) -> Vec<u32> {
-    let came: Map<u32, u32> = Map.new()
-    let queue: Vec<u32> = [from]
+/// Breadth first from `from` until an edge leads back to it, pruned by `limit` (the best length so far, or 0).
+priv fn loop_from(
+    edges: Vec<Edge>, out: Out, inside: Vec<bool>, from: u32, gen: u32, limit: u64
+    mut seen: Vec<u32>, mut came: Vec<u32>, mut dist: Vec<u32>, mut queue: Vec<u32>
+) -> Vec<u32> {
+    queue.clear()
+    queue.push(from)
+    dist[from.to_u64()] = 0
     let k: u64 = 0
     while k < queue.len() {
         let u = queue[k].to_u64()
         k += 1
+        let d = dist[u]
+        if limit > 0 && (d + 1).to_u64() >= limit { break }
         for e in out.starts[u]..out.starts[u + 1] {
             let edge = out.order[e.to_u64()]
             let to = edges[edge.to_u64()].to
             if to == from { return path_back(edges, came, edge, from) }
-            if inside.contains(to) && !came.contains(to) {
-                came.insert(to, edge)
+            if inside[to.to_u64()] && seen[to.to_u64()] != gen && (limit == 0 || (d + 2).to_u64() < limit) {
+                seen[to.to_u64()] = gen
+                came[to.to_u64()] = edge
+                dist[to.to_u64()] = d + 1
                 queue.push(to)
             }
         }
@@ -253,10 +351,11 @@ priv fn loop_from(edges: Vec<Edge>, out: Out, inside: Set<u32>, from: u32) -> Ve
     []
 }
 
-priv fn path_back(edges: Vec<Edge>, came: Map<u32, u32>, last: u32, from: u32) -> Vec<u32> {
+priv fn path_back(edges: Vec<Edge>, came: Vec<u32>, last: u32, from: u32) -> Vec<u32> {
     let ring: Vec<u32> = [last]
     let at = edges[last.to_u64()].from
-    while at != from && came.lookup(at) is .Some(edge) {
+    while at != from {
+        let edge = came[at.to_u64()]
         ring.push(edge)
         at = edges[edge.to_u64()].from
     }
@@ -285,27 +384,287 @@ pub fn within(name: str, space: str) -> bool {
     name.starts_with(space) && (name.len() == space.len() || name.byte(space.len()) == '.')
 }
 
-priv fn boundaries(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) {
-    if config.boundaries.len() == 0 && config.layers.len() == 0 { return }
-    let seen: Set<str> = Set.new()
-    for i in 0..g.nodes.len().to_u32() {
-        let n = g.nodes[i.to_u64()]
-        let file: view bandage.project.File = p.files[n.file.to_u64()]
-        if n.kind is .Test || file.in_tests || file.ignored { continue }
-        let from = g.trie.path_text(p.names, n.space)
-        if !is_judged(config, from) { continue }
-        let user = Target { name: from.clone(), package: p.packages[n.pkg.to_u64()].name.clone(), line: 0 }
-        for target in targets(p, g, n) {
-            let .Some((rule, limit)) = broken(config, user, target) else { continue }
-            let name = "${label(p, g, n, i)} -> $limit"
-            if seen.insert("${file.path}:$name") { sink.add(.BoundaryViolation, file.path, target.line, target.line, name, "`$from` uses `${target.name}`: $rule") }
+priv const NO_LAYER: u32 = 0xFFFF_FFFF
+
+/// Precomputed per-trie-node and per-package layer/boundary tables (zero per-use string allocations).
+priv struct BndTables {
+    words: u64
+    trie_layer: Vec<u32>
+    outside_layer_min: u32
+    trie_from: Vec<u64>
+    trie_deny: Vec<u64>
+    trie_allow: Vec<u64>
+    trie_to: Vec<u64>
+    trie_only_from: Vec<u64>
+    pkg_deny: Vec<u64>
+    pkg_allow: Vec<u64>
+    pkg_to: Vec<u64>
+    in_mask: Vec<u64>
+    has_allow: Vec<u64>
+    out_touches_outside: Vec<u64>
+    in_touches_outside: Vec<u64>
+    outside_heads: Vec<Map<u32, str>>
+}
+
+priv fn resolve_trie(p: bandage.project.Project, g: bandage.graph.Graph, pattern: str) -> Option<u32> {
+    if pattern == "" { return .None }
+    let at: u32 = 0
+    for seg in pattern.split(".") {
+        let .Some(sym) = p.names.find(seg) else { return .None }
+        let .Some(next) = g.trie.find(at, sym) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+priv fn is_outside_pattern(p: bandage.project.Project, g: bandage.graph.Graph, pattern: str) -> bool {
+    if pattern == "" { return false }
+    let head = first_seg(pattern)
+    if head == "std" { return true }
+    let .Some(sym) = p.names.find(head) else { return true }
+    !g.trie.has_root_child(sym)
+}
+
+priv fn first_seg(s: str) -> view str {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] != '.' { i += 1 }
+    s[0..i]
+}
+
+priv fn set_table_bit(mut tbl: Vec<u64>, row: u64, words: u64, b: u64) {
+    tbl[row * words + (b >> 6)] |= 1u64 << (b & 63)
+}
+
+priv fn mark_target_pattern(p: bandage.project.Project, g: bandage.graph.Graph, pattern: str, words: u64, b: u64, mut trie_tbl: Vec<u64>, mut pkg_tbl: Vec<u64>) {
+    if resolve_trie(p, g, pattern) is .Some(at) { set_table_bit(mut trie_tbl, at.to_u64(), words, b) }
+    for pk in 0..p.packages.len() {
+        if p.packages[pk].name == pattern { set_table_bit(mut pkg_tbl, pk, words, b) }
+    }
+}
+
+priv fn build_bnd_tables(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> BndTables {
+    let m = g.trie.sym.len()
+    let np = p.packages.len()
+    let nb = config.boundaries.len()
+    let words = (nb + 63) / 64
+    let trie_layer: Vec<u32> = Vec.filled(m, NO_LAYER)
+    let outside_layer_min = NO_LAYER
+    for i in 0..config.layers.len() {
+        if resolve_trie(p, g, config.layers[i]) is .Some(at) {
+            if trie_layer[at.to_u64()] == NO_LAYER { trie_layer[at.to_u64()] = i.to_u32() }
+        }
+        if outside_layer_min == NO_LAYER && is_outside_pattern(p, g, config.layers[i]) { outside_layer_min = i.to_u32() }
+    }
+    for k in 1..m {
+        if trie_layer[k] == NO_LAYER { trie_layer[k] = trie_layer[g.trie.up[k].to_u64()] }
+    }
+    let t = BndTables {
+        words, trie_layer, outside_layer_min
+        trie_from: Vec.filled(m * words, 0), trie_deny: Vec.filled(m * words, 0), trie_allow: Vec.filled(m * words, 0)
+        trie_to: Vec.filled(m * words, 0), trie_only_from: Vec.filled(m * words, 0)
+        pkg_deny: Vec.filled(np * words, 0), pkg_allow: Vec.filled(np * words, 0), pkg_to: Vec.filled(np * words, 0)
+        in_mask: Vec.filled(words, 0), has_allow: Vec.filled(words, 0)
+        out_touches_outside: Vec.filled(words, 0), in_touches_outside: Vec.filled(words, 0), outside_heads: []
+    }
+    if words > 0 { fill_boundary_masks(p, g, config, mut t) }
+    let any_outside = outside_layer_min != NO_LAYER
+        || (for x in t.out_touches_outside { if x != 0 { break true } } else { false })
+        || (for x in t.in_touches_outside { if x != 0 { break true } } else { false })
+    if any_outside { t.outside_heads = build_outside_heads(p, g) }
+    t
+}
+
+priv fn fill_boundary_masks(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut t: BndTables) {
+    for bi in 0..config.boundaries.len() {
+        let b: view bandage.config.Boundary = config.boundaries[bi]
+        if b.to == "" { fill_kept_out_mask(p, g, b, bi, mut t) } else { fill_kept_in_mask(p, g, b, bi, mut t) }
+    }
+    propagate_trie_masks(g.trie, t.words, mut t)
+}
+
+priv fn fill_kept_out_mask(p: bandage.project.Project, g: bandage.graph.Graph, b: bandage.config.Boundary, bi: u64, mut t: BndTables) {
+    let bit = 1u64 << (bi & 63)
+    let w = bi >> 6
+    if resolve_trie(p, g, b.from) is .Some(at) { set_table_bit(mut t.trie_from, at.to_u64(), t.words, bi) }
+    for d in b.deny {
+        mark_target_pattern(p, g, d, t.words, bi, mut t.trie_deny, mut t.pkg_deny)
+        if is_outside_pattern(p, g, d) { t.out_touches_outside[w] |= bit }
+    }
+    if b.allow is .Some(allow) {
+        t.has_allow[w] |= bit
+        t.out_touches_outside[w] |= bit
+        for a in allow { mark_target_pattern(p, g, a, t.words, bi, mut t.trie_allow, mut t.pkg_allow) }
+    }
+}
+
+priv fn fill_kept_in_mask(p: bandage.project.Project, g: bandage.graph.Graph, b: bandage.config.Boundary, bi: u64, mut t: BndTables) {
+    let bit = 1u64 << (bi & 63)
+    let w = bi >> 6
+    t.in_mask[w] |= bit
+    mark_target_pattern(p, g, b.to, t.words, bi, mut t.trie_to, mut t.pkg_to)
+    if is_outside_pattern(p, g, b.to) { t.in_touches_outside[w] |= bit }
+    for u in b.only_from {
+        if resolve_trie(p, g, u) is .Some(at) { set_table_bit(mut t.trie_only_from, at.to_u64(), t.words, bi) }
+    }
+}
+
+priv fn propagate_trie_masks(trie: bandage.graph.Trie, words: u64, mut t: BndTables) {
+    for k in 1..trie.sym.len() {
+        let u = trie.up[k].to_u64() * words
+        let c = k * words
+        for w in 0..words {
+            t.trie_from[c + w] |= t.trie_from[u + w]
+            t.trie_deny[c + w] |= t.trie_deny[u + w]
+            t.trie_allow[c + w] |= t.trie_allow[u + w]
+            t.trie_to[c + w] |= t.trie_to[u + w]
+            t.trie_only_from[c + w] |= t.trie_only_from[u + w]
         }
     }
 }
 
-priv fn is_judged(config: bandage.config.Config, from: str) -> bool {
-    for b in config.boundaries { if b.to != "" || within(from, b.from) { return true } }
-    layer_of(config, from) is .Some(_)
+priv fn build_outside_heads(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<Map<u32, str>> {
+    let out: Vec<Map<u32, str>> = Vec.with_capacity(p.packages.len())
+    let has_std = !g.trie.has_root_child(bandage.lex.STD)
+    for k in p.packages {
+        let m: Map<u32, str> = Map.with_capacity(k.manifest.deps.len() + 1)
+        if has_std { m.insert(bandage.lex.STD, "std") }
+        for d in k.manifest.deps {
+            let norm = d.name.replace("-", "_")
+            let head = first_seg(norm)
+            if p.names.find(head) is .Some(sym) && !g.trie.has_root_child(sym) && !m.contains(sym) {
+                m.insert(sym, d.name.clone())
+            }
+        }
+        out.push(move m)
+    }
+    out
+}
+
+priv fn boundaries(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
+    if config.boundaries.len() == 0 && config.layers.len() == 0 { return }
+    let tbl = build_bnd_tables(p, g, config)
+    if p.files.len() <= ARCH_FILES {
+        boundaries_chunk(p, g, config, tbl, 0, p.files.len(), mut sink)
+        return
+    }
+    let starts = [i * ARCH_FILES for i in 0..(p.files.len() + ARCH_FILES - 1) / ARCH_FILES]
+    for found in move std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
+        let own = bandage.finding.Sink.new(config)
+        boundaries_chunk(p, g, config, tbl, from, std.num.min(from + ARCH_FILES, p.files.len()), mut own)
+        std.mem.take(mut own.out)
+    }) { sink.out.append_move(move found) }
+}
+
+priv fn boundaries_chunk(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, tbl: BndTables, from_file: u64, to_file: u64, mut sink: bandage.finding.Sink) {
+    let words_buf: Vec<u32> = Vec.with_capacity(8)
+    let seen: Set<str> = Set.new()
+    for f in from_file..to_file {
+        let file: view bandage.project.File = p.files[f]
+        if file.in_tests || file.ignored { continue }
+        if seen.len() > 0 { seen.clear() }
+        let start = g.first[f]
+        let end = if f + 1 < p.files.len() { g.first[f + 1] } else { g.nodes.len().to_u32() }
+        for i in start..end {
+            let n = g.nodes[i.to_u64()]
+            if n.kind is .Test { continue }
+            check_node_boundaries(p, g, config, tbl, file, i, n, mut words_buf, mut seen, mut sink)
+        }
+    }
+}
+
+priv fn node_needs_check(tbl: BndTables, n: bandage.graph.Node) -> (bool, bool) {
+    let my_layer = tbl.trie_layer[n.space.to_u64()]
+    let any = my_layer != NO_LAYER
+    let need_outside = my_layer != NO_LAYER && tbl.outside_layer_min < my_layer
+    let sp = n.space.to_u64() * tbl.words
+    let pk = n.pkg.to_u64() * tbl.words
+    for w in 0..tbl.words {
+        let act_out = tbl.trie_from[sp + w]
+        let act_in = tbl.in_mask[w] & ~(tbl.trie_to[sp + w] | tbl.pkg_to[pk + w] | tbl.trie_only_from[sp + w])
+        if act_out != 0 || act_in != 0 { any = true }
+        if (act_out & tbl.out_touches_outside[w]) != 0 || (act_in & tbl.in_touches_outside[w]) != 0 { need_outside = true }
+    }
+    (any, need_outside)
+}
+
+@inline
+priv fn workspace_use_breaks(tbl: BndTables, n: bandage.graph.Node, to: bandage.graph.Node) -> bool {
+    let my_layer = tbl.trie_layer[n.space.to_u64()]
+    if my_layer != NO_LAYER && tbl.trie_layer[to.at.to_u64()] < my_layer { return true }
+    if tbl.words == 0 { return false }
+    let sp = n.space.to_u64() * tbl.words
+    let pk = n.pkg.to_u64() * tbl.words
+    let ta = to.at.to_u64() * tbl.words
+    let tp = to.pkg.to_u64() * tbl.words
+    for w in 0..tbl.words {
+        let act_out = tbl.trie_from[sp + w] & ~tbl.trie_from[ta + w]
+        if act_out != 0 {
+            let bad_deny = act_out & (tbl.trie_deny[ta + w] | tbl.pkg_deny[tp + w])
+            let bad_allow = act_out & tbl.has_allow[w] & ~(tbl.trie_allow[ta + w] | tbl.pkg_allow[tp + w])
+            if (bad_deny | bad_allow) != 0 { return true }
+        }
+        let act_in = tbl.in_mask[w] & ~(tbl.trie_to[sp + w] | tbl.pkg_to[pk + w] | tbl.trie_only_from[sp + w])
+        if (act_in & (tbl.trie_to[ta + w] | tbl.pkg_to[tp + w])) != 0 { return true }
+    }
+    false
+}
+
+priv fn check_node_boundaries(
+    p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, tbl: BndTables
+    file: bandage.project.File, i: u32, n: bandage.graph.Node
+    mut words_buf: Vec<u32>, mut seen: Set<str>, mut sink: bandage.finding.Sink
+) {
+    let (any, need_outside) = node_needs_check(tbl, n)
+    if !any { return }
+    let user: Option<Target> = .None
+    for use in g.uses_of(n) {
+        if !use.sure() { continue }
+        let to = g.nodes[use.node.to_u64()]
+        if !workspace_use_breaks(tbl, n, to) { continue }
+        let u = ensure_user(p, g, n, mut user)
+        let target = Target { name: g.name_of(p.names, use.node), package: p.packages[to.pkg.to_u64()].name.clone(), line: use.line() }
+        emit_boundary_if_broken(p, g, config, file, i, n, u, target, mut seen, mut sink)
+    }
+    if need_outside && tbl.outside_heads.len() > 0 {
+        check_outside_chains(p, g, config, tbl.outside_heads[n.pkg.to_u64()], file, i, n, mut user, mut words_buf, mut seen, mut sink)
+    }
+}
+
+priv fn ensure_user(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node, mut slot: Option<Target>) -> Target {
+    if slot is .Some(u) { return u.clone() }
+    let u = Target { name: g.trie.path_text(p.names, n.space), package: p.packages[n.pkg.to_u64()].name.clone(), line: 0 }
+    slot = .Some(u.clone())
+    u
+}
+
+priv fn check_outside_chains(
+    p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, heads: Map<u32, str>
+    file: bandage.project.File, i: u32, n: bandage.graph.Node
+    mut user: Option<Target>, mut words_buf: Vec<u32>, mut seen: Set<str>, mut sink: bandage.finding.Sink
+) {
+    if heads.len() == 0 { return }
+    file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], mut words_buf, { chain, words =>
+        if !chain.leading() && !chain.bound() && words.len() > 1 {
+            if heads.get_view(words[0]) is .Some(pkg_name) {
+                let u = ensure_user(p, g, n, mut user)
+                let target = Target { name: std.text.join([p.names.text_of(s).to_owned() for s in words], "."), package: pkg_name.to_owned(), line: chain.line() }
+                emit_boundary_if_broken(p, g, config, file, i, n, u, target, mut seen, mut sink)
+            }
+        }
+    })
+}
+
+priv fn emit_boundary_if_broken(
+    p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config
+    file: bandage.project.File, i: u32, n: bandage.graph.Node, user: Target, target: Target
+    mut seen: Set<str>, mut sink: bandage.finding.Sink
+) {
+    let .Some((rule, limit)) = broken(config, user, target) else { return }
+    let name = "${label(p, g, n, i)} -> $limit"
+    if seen.insert(name.clone()) {
+        sink.add_with_owned(.BoundaryViolation, file.path, target.line, target.line, move name, "`${user.name}` uses `${target.name}`: $rule", 1, [])
+    }
 }
 
 /// A definition or namespace, and the package it is in.
@@ -317,30 +676,6 @@ priv fn Target.is_in(t: Target, name: str) -> bool { within(t.name, name) || t.p
 priv fn Target.is_in_any(t: Target, names: Vec<str>) -> bool {
     for name in names { if t.is_in(name) { return true } }
     false
-}
-
-/// What an item uses by name: definitions of the workspace, and paths into `std` or an outside
-/// package, which are known by their first word.
-priv fn targets(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node) -> Vec<Target> {
-    let out: Vec<Target> = []
-    for use in g.uses_of(n) {
-        if use.sure() { out.push(Target { name: g.name_of(p.names, use.node), package: p.packages[g.nodes[use.node.to_u64()].pkg.to_u64()].name.clone(), line: use.line() }) }
-    }
-    let file: view bandage.project.File = p.files[n.file.to_u64()]
-    file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], { chain, words =>
-        // Written as a label or alone, the first word may be a local.
-        if !chain.leading() && !chain.bound() && words.len() > 1 && outside_package(p, g, n.pkg, words[0]) is .Some(package) {
-            out.push(Target { name: std.text.join([p.names.text_of(s).to_owned() for s in words], "."), package, line: chain.line() })
-        }
-    })
-    out
-}
-
-/// `std` or the outside package that names starting with `head` come from.
-priv fn outside_package(p: bandage.project.Project, g: bandage.graph.Graph, pkg: u32, head: u32) -> Option<str> {
-    if g.trie.find(0, head) is .Some(_) { return .None }
-    let text = p.names.text_of(head)
-    if text == "std" { .Some("std") } else { dep_called(p.packages[pkg.to_u64()].manifest.deps, text) }
 }
 
 /// The dependency whose names start with `head`.

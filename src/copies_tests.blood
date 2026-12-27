@@ -7,7 +7,13 @@ fn told(files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { bandage
     // A block is never long enough, so only whole functions are found.
     let config = bandage.config.parse("[duplication]\nmin_tokens = 4000\n")?
     let r = provide { bandage.source.Held(all.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(all), config, [.Duplication])?) }
-    std.text.join(["${f.path}:${f.line} ${f.text("")}" for f in r.findings], "\n")
+    std.text.join(["${f.path}:${f.line} ${finding_text(f)}" for f in r.findings], "\n")
+}
+
+fn finding_text(f: bandage.finding.Finding) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    f.push_text("", mut out)
+    out.into_str_lossy()
 }
 
 /// Whether these two are told to be one function.

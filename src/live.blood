@@ -23,9 +23,35 @@ pub fn Live.open(source: bandage.source.Source, config: bandage.config.Config, g
 
 pub fn Live.report(mut l: Live) -> bandage.check.Report needs { std.tasks.Tasks } { bandage.check.recheck(l.project, mut l.saved) }
 
+/// Reports after a save without recomputing unused config notes.
+pub fn Live.report_update(mut l: Live) -> bandage.check.Report needs { std.tasks.Tasks } { bandage.check.recheck_update(l.project, mut l.saved) }
+
+/// Fast path when only existing `.blood` files in `l.source` were modified on disk (no directory walk or config re-parse).
+pub fn Live.follow_same(mut l: Live, config: bandage.config.Config) -> Vec<str>
+    needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
+    let changed: Vec<str> = [p.clone() for p in l.named.items_view()]
+    changed.sort()
+    if changed.len() == 0 && !l.is_lost { l.named.clear(); return [] }
+    l.again += changed.len()
+    let is_new_layout = for path in changed { if bandage.project.is_any_manifest(path) { break true } } else { false }
+    if l.is_lost || is_new_layout || l.again > std.num.max(l.source.paths.len(), KEEP) {
+        l.is_lost = true
+        l.saved = .None
+        l.project = bandage.project.Project.empty()
+        l.project = bandage.project.build(l.source, config, l.groups)?
+        l.again = 0
+        l.is_lost = false
+    } else {
+        let paths = std.mem.replace(mut l.named, Set.new())
+        bandage.graph.revise(mut l.saved, l.project.update(l.source, paths))
+    }
+    l.named.clear()
+    changed
+}
+
 /// Brings the project in line with the files, and answers which are not as they were. After a failure there is nothing
 /// to report on until a later call works, and what was named stays so.
-pub fn Live.follow(mut l: Live, source: bandage.source.Source, config: bandage.config.Config) -> Vec<str>
+pub fn Live.follow(mut l: Live, move source: bandage.source.Source, config: bandage.config.Config) -> Vec<str>
     needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
     let changed = changes(l.source, source, l.named)
     let is_new_config = source.config != l.source.config
@@ -45,7 +71,7 @@ pub fn Live.follow(mut l: Live, source: bandage.source.Source, config: bandage.c
         for path in changed { paths.insert(path.clone()) }
         bandage.graph.revise(mut l.saved, l.project.update(source, paths))
     }
-    l.source = source.clone()
+    l.source = move source
     l.named.clear()
     if is_new_config { changed.push(bandage.source.CONFIG.clone()) }
     changed
@@ -73,22 +99,33 @@ priv fn changes(was: bandage.source.Source, now: bandage.source.Source, named: S
 
 priv fn is_named(path: str, named: Set<str>) -> bool {
     if named.contains("") || named.contains(path) { return true }
-    for i in 0..path.len() { if path.byte(i) == '/' && named.contains(path[0..i]) { return true } }
+    let bytes: [u8] = path
+    for i in 0..bytes.len() { if bytes[i] == '/' && named.contains_bytes(bytes[0..i]) { return true } }
     false
 }
 
 /// How the findings of one moment differ from those of the moment before.
 pub struct Step { pub new: Vec<bandage.finding.Finding>, pub gone: Vec<bandage.finding.Finding> }
 
-/// A finding that grew is a new one too.
-pub fn step(was: Vec<bandage.finding.Finding>, now: Vec<bandage.finding.Finding>) -> Step {
-    let (before, after) = (bandage.baseline.of(was), bandage.baseline.of(now))
+/// A finding that grew is a new one too. Reuses `before` and returns `after` for the next save.
+pub fn step(was: Vec<bandage.finding.Finding>, before: bandage.baseline.Known, now: Vec<bandage.finding.Finding>) -> (Step, bandage.baseline.Known) {
+    let after = bandage.baseline.of(now)
+    let buf = std.bytes.Bytes.with_capacity(128)
     let new: Vec<bandage.finding.Finding> = []
     for f in now {
-        if before.hides(after, f.id()) { continue }
+        buf.clear()
+        f.push_id(mut buf)
+        let (is_hidden, prev) = before.hides_bytes(after, buf.view_of())
+        if is_hidden { continue }
         let one = f.clone()
-        before.remind(mut one)
+        if prev > 0 { one.was = prev }
         new.push(move one)
     }
-    Step { new, gone: [f.clone() for f in was if !after.has(f.id())] }
+    let gone: Vec<bandage.finding.Finding> = []
+    for f in was {
+        buf.clear()
+        f.push_id(mut buf)
+        if !after.has_bytes(buf.view_of()) { gone.push(f.clone()) }
+    }
+    (Step { new, gone }, after)
 }

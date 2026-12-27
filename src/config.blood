@@ -49,7 +49,7 @@ pub fn Config.new() -> Config {
         severity: [i.default for i in bandage.rules.TABLE]
         is_set: Vec.filled(bandage.rules.COUNT, false)
         min_tokens: 50, min_lines: 5, threshold: .None, include_tests: false
-        max_complexity: 25, layers: []
+        max_complexity: 35, layers: []
         boundaries: []
     }
 }

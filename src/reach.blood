@@ -36,9 +36,11 @@ pub fn start_without(p: bandage.project.Project, g: bandage.graph.Graph, config:
     let w = Walk.new(p, g, libraries(p, g))
     // They look reached, so no walk goes on from them.
     for i in cut { w.reach.state[i.to_u64()] = .Live }
-    for i in 0..n { if is_production_root(p, g, w.reach, config, i.to_u32()) { w.reached(g, i.to_u32(), ROOT) } }
+    let is_public_pkg = public_pkgs(p, w.reach.library, config)
+    let entry_at = match_entries(p, g, config)
+    for i in 0..n { if is_production_root(p, g, is_public_pkg, entry_at, i.to_u32()) { w.reached(g, i.to_u32(), ROOT) } }
     for name in p.entries { reach_name(p, g, mut w, name) }
-    for f in p.files { if f.fault is .Some(_) { reach_words(p, g, mut w, f) } }
+    reach_faults(p, g, mut w)
     interpolators(g, mut w)
     drain(g, mut w)
     w.now = .Export
@@ -69,13 +71,25 @@ pub fn finish_without(g: bandage.graph.Graph, move w: Walk, kept: Vec<u32>) -> R
 
 /// Whether each node is one of `roots` or something they lead to.
 pub fn from(p: bandage.project.Project, g: bandage.graph.Graph, roots: Vec<u32>) -> Vec<bool> needs { std.tasks.Tasks } {
-    let w = Walk.new(p, g, [])
-    w.now = .Test
-    for i in roots { w.reached(g, i, ROOT) }
-    for f in p.files { if f.fault is .Some(_) { reach_words(p, g, mut w, f) } }
-    interpolators(g, mut w)
-    drain(g, mut w)
-    [!(s is .Dead) for s in w.reach.state]
+    from_until(p, g, roots, [])
+}
+
+/// Reachability from `roots` without `why` or `referenced`; stops early once every node in `targets` is reached.
+pub fn from_until(p: bandage.project.Project, g: bandage.graph.Graph, roots: Vec<u32>, targets: Vec<u32>) -> Vec<bool> needs { std.tasks.Tasks } {
+    let n = g.nodes.len()
+    let w = LeanWalk {
+        visited: Vec.filled(n, false), queue: Vec.with_capacity(n), seen: Vec.filled((p.names.len() + 63) / 64, 0)
+        is_target: if targets.len() > 0 { Vec.filled(n, false) } else { [] }, remaining: 0
+    }
+    for t in targets {
+        if !w.is_target[t.to_u64()] { w.is_target[t.to_u64()] = true; w.remaining += 1 }
+    }
+    let has_targets = targets.len() > 0
+    for i in roots { w.mark(i) }
+    reach_faults_lean(p, g, mut w)
+    for sym in [bandage.lex.BEGIN, bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { w.mention(g, sym) }
+    drain_lean(g, mut w, has_targets)
+    w.visited
 }
 
 priv fn Walk.new(p: bandage.project.Project, g: bandage.graph.Graph, move library: Vec<bool>) -> Walk {
@@ -98,14 +112,56 @@ priv fn libraries(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<boo
     out
 }
 
-priv fn is_production_root(p: bandage.project.Project, g: bandage.graph.Graph, reach: Reach, config: bandage.config.Config, i: u32) -> bool {
+priv fn public_pkgs(p: bandage.project.Project, library: Vec<bool>, config: bandage.config.Config) -> Vec<bool> {
+    if config.public_packages.len() == 0 { return Vec.filled(p.packages.len(), false) }
+    [library[k] && config.public_packages.contains(p.packages[k].name) for k in 0..p.packages.len()]
+}
+
+/// Matches `config.entry` directly against `g.trie` using one reused byte buffer (zero per-node allocations).
+priv fn match_entries(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Vec<bool> {
+    let m = g.trie.sym.len()
+    if config.entry.len() == 0 || m <= 1 { return [] }
+    let first_child: Vec<u32> = Vec.filled(m, bandage.graph.NONE)
+    let next_child: Vec<u32> = Vec.filled(m, bandage.graph.NONE)
+    for k in 1..m {
+        let up = g.trie.up[k].to_u64()
+        next_child[k] = first_child[up]
+        first_child[up] = k.to_u32()
+    }
+    let matched: Vec<bool> = Vec.filled(m, false)
+    let buf: Vec<u8> = Vec.with_capacity(256)
+    let stack: Vec<(u32, u64)> = Vec.with_capacity(32)
+    let cur = first_child[0]
+    while cur != bandage.graph.NONE || stack.len() > 0 {
+        if cur == bandage.graph.NONE {
+            if stack.try_pop() is .Some((sib, restore)) { buf.truncate(restore); cur = sib }
+            continue
+        }
+        let restore = buf.len()
+        if restore > 0 { buf.push('.') }
+        let bytes: [u8] = p.names.text_of(g.trie.sym[cur.to_u64()])
+        for b in bytes { buf.push(b) }
+        if g.trie.first_def[cur.to_u64()] != bandage.graph.NONE && is_entry_bytes(config, buf.view_of()) { matched[cur.to_u64()] = true }
+        let sib = next_child[cur.to_u64()]
+        let child = first_child[cur.to_u64()]
+        if child != bandage.graph.NONE { stack.push((sib, restore)); cur = child } else { buf.truncate(restore); cur = sib }
+    }
+    matched
+}
+
+priv fn is_entry_bytes(config: bandage.config.Config, name: [u8]) -> bool {
+    for e in config.entry { if bandage.glob.name_bytes(e, name) { return true } }
+    false
+}
+
+priv fn is_production_root(p: bandage.project.Project, g: bandage.graph.Graph, is_public_pkg: Vec<bool>, entry_at: Vec<bool>, i: u32) -> bool {
     let n = g.nodes[i.to_u64()]
     let file: view bandage.project.File = p.files[n.file.to_u64()]
     if file.in_tests || n.kind is .Test { return false }
     if file.ignored || n.is_root { return true }
     if n.at == bandage.graph.NONE { return false }
-    if !(n.vis is .Priv) && reach.library[n.pkg.to_u64()] && config.public_packages.contains(p.packages[n.pkg.to_u64()].name) { return true }
-    config.entry.len() > 0 && is_entry(config, g.name_of(p.names, i))
+    if !(n.vis is .Priv) && is_public_pkg[n.pkg.to_u64()] { return true }
+    entry_at.len() > 0 && entry_at[n.at.to_u64()]
 }
 
 /// Whether the config says that code outside the project calls it.
@@ -128,32 +184,67 @@ priv fn reach_name(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Wa
     }
 }
 
-/// A file that did not parse has lost its references, so every word in it counts as one.
-priv fn reach_words(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Walk, f: bandage.project.File) {
-    let words: Vec<bool> = Vec.filled(p.names.len(), false)
-    for word in raw_words(f.text) {
-        if p.names.find(word) is .Some(sym) { words[sym.to_u64()] = true }
+/// All files that did not parse have lost their references, so every word in them counts as one.
+priv fn faulty_word_bits(p: bandage.project.Project) -> Option<Vec<u64>> {
+    let any = for f in p.files { if f.fault is .Some(_) { break true } } else { false }
+    if !any { return .None }
+    let bits: Vec<u64> = Vec.filled((p.names.len() + 63) / 64, 0)
+    for f in p.files {
+        if f.fault is .None { continue }
+        each_raw_word(f.text, { word =>
+            if p.names.find(word) is .Some(sym) {
+                let s = sym.to_u64()
+                bits[s >> 6] |= 1u64 << (s & 63)
+            }
+        })
     }
+    .Some(bits)
+}
+
+priv fn reach_faults(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Walk) {
+    let .Some(bits) = faulty_word_bits(p) else { return }
     for i in 0..g.nodes.len() {
         let n = g.nodes[i]
-        if n.at != bandage.graph.NONE && words[g.trie.sym[n.at.to_u64()].to_u64()] { w.reached(g, i.to_u32(), ROOT) }
+        if n.at != bandage.graph.NONE {
+            let s = g.trie.sym[n.at.to_u64()].to_u64()
+            if (bits[s >> 6] & (1u64 << (s & 63))) != 0 { w.reached(g, i.to_u32(), ROOT) }
+        }
     }
 }
 
-pub fn raw_words(text: str) -> Vec<str> {
+priv fn reach_faults_lean(p: bandage.project.Project, g: bandage.graph.Graph, mut w: LeanWalk) {
+    let .Some(bits) = faulty_word_bits(p) else { return }
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.at != bandage.graph.NONE {
+            let s = g.trie.sym[n.at.to_u64()].to_u64()
+            if (bits[s >> 6] & (1u64 << (s & 63))) != 0 { w.mark(i.to_u32()) }
+        }
+    }
+}
+
+pub fn each_raw_word(text: view str, body: |view str| -> ()) {
     let bytes: [u8] = text
-    let out: Vec<str> = []
     let i: u64 = 0
     while i < bytes.len() {
         let from = i
         while i < bytes.len() && bandage.lex.is_word_byte(bytes[i]) { i += 1 }
-        if i > from {
-            let word: view str = text[from..i]
-            out.push(word.to_owned())
-        }
+        if i > from { body(text[from..i]) }
         i += 1
     }
-    out
+}
+
+pub fn has_raw_word(text: str, target: str) -> bool {
+    let bytes: [u8] = text
+    let want: [u8] = target
+    let i: u64 = 0
+    while i < bytes.len() {
+        let from = i
+        while i < bytes.len() && bandage.lex.is_word_byte(bytes[i]) { i += 1 }
+        if i - from == want.len() && bytes[from..i] == want { return true }
+        i += 1
+    }
+    false
 }
 
 @inline
@@ -189,6 +280,14 @@ priv struct Step { by: u32, to: u32, lead: Lead }
 /// Enough nodes to be worth a task.
 priv const PART: u64 = 1024
 
+@inline(always)
+priv fn claim(bits: [std.sync.Atomic<u64>], idx: u64) -> bool {
+    let w = idx >> 6
+    let bit = 1u64 << (idx & 63)
+    if (bits[w].load(.Relaxed) & bit) != 0 { return false }
+    (bits[w].fetch_or(bit, .Relaxed) & bit) == 0
+}
+
 /// First in, first out, so `why` gives a shortest chain. All that are in the queue at a time are one step from it. Tasks
 /// look at what those lead to and leave out what is known already, which is nearly all. That is never unknown again, so
 /// what is left can be taken one after the other as if they had not.
@@ -196,13 +295,44 @@ priv fn drain(g: bandage.graph.Graph, mut w: Walk) needs { std.tasks.Tasks } {
     let from: u64 = 0
     while from < w.queue.len() {
         let to = w.queue.len()
-        let starts = [from + i * PART for i in 0..(to - from + PART - 1) / PART]
-        for some in move std.tasks.par_map_dynamic(starts.view_of(), 1, { at => steps(g, w, w.queue.view_of()[at..std.num.min(at + PART, to)]) }) {
-            for s in some { take(g, mut w, s) }
+        if to - from <= PART * 2 {
+            drain_seq(g, mut w, from, to)
+        } else {
+            drain_par(g, mut w, from, to)
         }
         from = to
     }
     w.queue.clear()
+}
+
+priv fn drain_seq(g: bandage.graph.Graph, mut w: Walk, from: u64, to: u64) {
+    for k in from..to {
+        let i = w.queue[k]
+        let n = g.nodes[i.to_u64()]
+        if n.owner != bandage.graph.NONE { w.reached(g, n.owner, i) }
+        for u in g.uses_of(n) { w.reached(g, u.node, i) }
+        for m in g.methods_named_by(n) { if !w.is_seen(m) { mention(g, mut w, m, i) } }
+        let o = g.first_owned[i.to_u64()]
+        while o != bandage.graph.NONE {
+            let owned = g.nodes[o.to_u64()]
+            if owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()]) { w.reached(g, o, i) }
+            o = g.next_owned[o.to_u64()]
+        }
+    }
+}
+
+priv fn drain_par(g: bandage.graph.Graph, mut w: Walk, from: u64, to: u64) needs { std.tasks.Tasks } {
+    let starts = [from + i * PART for i in 0..(to - from + PART - 1) / PART]
+    for some in move std.tasks.par_map_dynamic(starts.view_of(), 1, { at =>
+        steps(g, w, w.queue.view_of()[at..std.num.min(at + PART, to)])
+    }) {
+        for s in some { take(g, mut w, s) }
+    }
+}
+
+@inline
+priv fn Walk.may_tell(w: Walk, g: bandage.graph.Graph, node: u32, by: u32) -> bool {
+    w.reach.state[node.to_u64()] is .Dead || w.is_news(g, node, by)
 }
 
 /// What `nodes` lead to that may tell something new.
@@ -224,9 +354,6 @@ priv fn steps(g: bandage.graph.Graph, w: Walk, nodes: [u32]) -> Vec<Step> {
 }
 
 @inline
-priv fn Walk.may_tell(w: Walk, g: bandage.graph.Graph, node: u32, by: u32) -> bool { w.reach.state[node.to_u64()] is .Dead || w.is_news(g, node, by) }
-
-@inline
 priv fn take(g: bandage.graph.Graph, mut w: Walk, s: Step) {
     match s.lead {
         .Node => w.reached(g, s.to, s.by)
@@ -238,15 +365,121 @@ priv fn take(g: bandage.graph.Graph, mut w: Walk, s: Step) {
     }
 }
 
-priv fn mention(g: bandage.graph.Graph, mut w: Walk, sym: u32, by: u32) {
+@inline(always)
+priv fn mark_seen_sym(mut seen: Vec<u64>, sym: u32) -> bool {
     let s = sym.to_u64()
     let bit = 1u64 << (s & 63)
-    if (w.seen[s >> 6] & bit) != 0 { return }
-    w.seen[s >> 6] |= bit
-    let d = g.first_named[s]
+    if (seen[s >> 6] & bit) != 0 { return false }
+    seen[s >> 6] |= bit
+    true
+}
+
+priv fn mention(g: bandage.graph.Graph, mut w: Walk, sym: u32, by: u32) {
+    if !mark_seen_sym(mut w.seen, sym) { return }
+    let d = g.first_named[sym.to_u64()]
     while d != bandage.graph.NONE {
         let n = g.nodes[d.to_u64()]
         if n.foreign || (n.owner != bandage.graph.NONE && !(w.reach.state[n.owner.to_u64()] is .Dead)) { w.reached(g, d, by) }
         d = g.next_named[d.to_u64()]
     }
+}
+
+/// Reachability-only BFS state for `from` / `from_until`.
+priv struct LeanWalk {
+    visited: Vec<bool>
+    queue: Vec<u32>
+    seen: Vec<u64>
+    is_target: Vec<bool>
+    remaining: u64
+}
+
+@inline
+priv fn LeanWalk.is_seen(w: LeanWalk, sym: u32) -> bool {
+    let s = sym.to_u64()
+    (w.seen[s >> 6] & (1u64 << (s & 63))) != 0
+}
+
+@inline
+priv fn LeanWalk.mark(mut w: LeanWalk, node: u32) {
+    let i = node.to_u64()
+    if w.visited[i] { return }
+    w.visited[i] = true
+    if w.is_target.len() > 0 && w.is_target[i] { w.remaining -= 1 }
+    w.queue.push(node)
+}
+
+priv fn LeanWalk.mention(mut w: LeanWalk, g: bandage.graph.Graph, sym: u32) {
+    if !mark_seen_sym(mut w.seen, sym) { return }
+    let d = g.first_named[sym.to_u64()]
+    while d != bandage.graph.NONE {
+        let n = g.nodes[d.to_u64()]
+        if n.foreign || (n.owner != bandage.graph.NONE && w.visited[n.owner.to_u64()]) { w.mark(d) }
+        d = g.next_named[d.to_u64()]
+    }
+}
+
+priv fn drain_lean(g: bandage.graph.Graph, mut w: LeanWalk, has_targets: bool) needs { std.tasks.Tasks } {
+    let from: u64 = 0
+    while from < w.queue.len() && (!has_targets || w.remaining > 0) {
+        let to = w.queue.len()
+        if to - from <= PART * 2 {
+            drain_lean_seq(g, mut w, from, to, has_targets)
+        } else {
+            drain_lean_par(g, mut w, from, to)
+        }
+        from = to
+    }
+}
+
+priv fn drain_lean_seq(g: bandage.graph.Graph, mut w: LeanWalk, from: u64, to: u64, has_targets: bool) {
+    for k in from..to {
+        if has_targets && w.remaining == 0 { return }
+        let i = w.queue[k]
+        let n = g.nodes[i.to_u64()]
+        if n.owner != bandage.graph.NONE { w.mark(n.owner) }
+        for u in g.uses_of(n) { w.mark(u.node) }
+        for m in g.methods_named_by(n) { if !w.is_seen(m) { w.mention(g, m) } }
+        let o = g.first_owned[i.to_u64()]
+        while o != bandage.graph.NONE {
+            let owned = g.nodes[o.to_u64()]
+            if owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()]) { w.mark(o) }
+            o = g.next_owned[o.to_u64()]
+        }
+    }
+}
+
+priv fn drain_lean_par(g: bandage.graph.Graph, mut w: LeanWalk, from: u64, to: u64) needs { std.tasks.Tasks } {
+    let claimed_node = Vec.zeroed_atomic_u64((g.nodes.len() + 63) / 64)
+    let claimed_name = Vec.zeroed_atomic_u64(w.seen.len())
+    let starts = [from + i * PART for i in 0..(to - from + PART - 1) / PART]
+    for (nodes, names) in move std.tasks.par_map_dynamic(starts.view_of(), 1, { at =>
+        lean_steps(g, w, w.queue.view_of()[at..std.num.min(at + PART, to)], claimed_node.view_of(), claimed_name.view_of())
+    }) {
+        for node in nodes { w.mark(node) }
+        for sym in names { w.mention(g, sym) }
+    }
+}
+
+priv fn lean_steps(g: bandage.graph.Graph, w: LeanWalk, nodes: [u32], claimed_node: [std.sync.Atomic<u64>], claimed_name: [std.sync.Atomic<u64>]) -> (Vec<u32>, Vec<u32>) {
+    let out_nodes: Vec<u32> = []
+    let out_names: Vec<u32> = []
+    for i in nodes {
+        let n = g.nodes[i.to_u64()]
+        if n.owner != bandage.graph.NONE && !w.visited[n.owner.to_u64()] && claim(claimed_node, n.owner.to_u64()) { out_nodes.push(n.owner) }
+        for u in g.uses_of(n) {
+            if !w.visited[u.node.to_u64()] && claim(claimed_node, u.node.to_u64()) { out_nodes.push(u.node) }
+        }
+        for m in g.methods_named_by(n) {
+            if !w.is_seen(m) && claim(claimed_name, m.to_u64()) { out_names.push(m) }
+        }
+        let o = g.first_owned[i.to_u64()]
+        while o != bandage.graph.NONE {
+            let owned = g.nodes[o.to_u64()]
+            if !w.visited[o.to_u64()] && (owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()])) && claim(claimed_node, o.to_u64()) {
+                out_nodes.push(o)
+            }
+            o = g.next_owned[o.to_u64()]
+        }
+    }
+    (out_nodes, out_names)
 }

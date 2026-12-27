@@ -5,6 +5,8 @@ pub struct Pkg {
     pub name: str
     /// Relative to the root; empty for the root itself.
     pub dir: str
+    /// Effective source directory (`dir` joined with `manifest.src`), precomputed once per package.
+    pub src_dir: str
     pub manifest: bandage.manifest.Package
     /// Index of `package.blood` in `Project.files`.
     pub file: u32
@@ -53,6 +55,10 @@ pub struct Project {
     pub groups: Vec<bandage.rules.Group>
     pub names: bandage.lex.Names
     pub packages: Vec<Pkg>
+    priv pkg_by_name: Map<str, u32>
+    priv pkg_by_dir: Map<str, u32>
+    /// Directories that block ancestor packages from owning files below them: nested workspaces and non-member packages.
+    priv blocked_dirs: Set<str>
     /// The directories below the root that hold a workspace of their own, which no package here reaches into.
     priv nested: Vec<str>
     pub files: Vec<File>
@@ -87,6 +93,7 @@ priv fn Functions.of(files: Vec<File>, config: bandage.config.Config, names: ban
     let out = Functions { same: Map.new(), exact: Set.new(), names: Set.new(), touched: touched.clone() }
     let rest: Vec<u32> = []
     for f in files {
+        if !touched.contains(f.path) { continue }
         // What a file held is not known if it did not parse or was not compared, so nothing in it counts as changed.
         if f.fault is .Some(_) || !f.is_compared(config) { out.touched.remove(f.path); continue }
         for item in f.parsed.items {
@@ -167,14 +174,9 @@ pub fn mix(h: u64, sym: u32) -> u64 {
 
 pub struct Bad { pub message: str }
 
-pub fn Project.empty() -> Project { Project { config: bandage.config.Config.new(), groups: [], names: bandage.lex.Names.new(), packages: [], nested: [], files: [], ids: [], shares: 1, entries: [], incomplete: false, access: [], before: .None } }
+pub fn Project.empty() -> Project { Project { config: bandage.config.Config.new(), groups: [], names: bandage.lex.Names.new(), packages: [], pkg_by_name: Map.new(), pkg_by_dir: Map.new(), blocked_dirs: Set.new(), nested: [], files: [], ids: [], shares: 1, entries: [], incomplete: false, access: [], before: .None } }
 
-pub fn Project.package(p: Project, name: str) -> Option<u32> {
-    for i in 0..p.packages.len() {
-        if p.packages[i].name == name { return .Some(i.to_u32()) }
-    }
-    .None
-}
+pub fn Project.package(p: Project, name: str) -> Option<u32> { p.pkg_by_name.lookup(name) }
 
 /// Reads every file some package loads, keeping of each what the analyses in `groups` ask for.
 pub fn build(source: bandage.source.Source, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Project needs { bandage.source.Files, std.tasks.Tasks } fails { Bad } {
@@ -224,6 +226,7 @@ pub fn finish_raw(move raw: Raw) -> Project needs { std.tasks.Tasks } {
 /// What turns a `now` project into the `old` project in place without re-reading unchanged files.
 pub struct Delta {
     priv packages: Vec<Pkg>
+    priv pkg_by_name: Map<str, u32>
     priv entries: Vec<str>
     priv manifests: Vec<File>
     priv delta_files: Vec<File>
@@ -238,14 +241,19 @@ pub fn finish_pair(
     move raw: Raw, now_src: bandage.source.Source, old_src: bandage.source.Source, move touched: Set<str>, move texts_before: Map<str, str>
 ) -> (Project, Option<Delta>) needs { bandage.source.Files, std.tasks.Tasks } {
     assert tells_all(touched, now_src, old_src, texts_before)
+    let any_manifest = for path in touched.items_view() { if is_any_manifest(path) { break true } } else { false }
     let (old_init, old_res, reuse): (Option<Project>, Vec<(Batch, bandage.names.Part)>, bool) = provide { bandage.source.Swapped(move texts_before) } {
-        let oi: Option<Project> = try { .Some(init_project(old_src, raw.project.config, raw.project.groups)?) } catch { Bad { .. } => .None }
+        let oi: Option<Project> = if !any_manifest {
+            .Some(clone_layout(raw.project))
+        } else {
+            try { .Some(init_project(old_src, raw.project.config, raw.project.groups)?) } catch { Bad { .. } => .None }
+        }
         match move oi {
             .None => (Option<Project>.None, [], false)
             .Some(old_p) => {
                 // Their names go into one table.
                 old_p.shares = raw.project.shares
-                let r = raw.project.nested == old_p.nested && same_layout(now_src, raw.project.packages, old_src, old_p.packages)
+                let r = !any_manifest || (raw.project.nested == old_p.nested && same_layout(now_src, raw.project.packages, old_src, old_p.packages))
                 let old_paths = if r { [path.clone() for path in old_src.paths if touched.contains(path)] } else { old_src.paths.clone() }
                 let res = read_path_list(old_p.context(old_src), old_paths, weigh(old_paths))
                 (.Some(old_p), res, r)
@@ -263,28 +271,55 @@ pub fn finish_pair(
     merge_and_renumber(mut batches, mut parts, mut p)
     let (now_files, old_files, shared_inc, now_inc, old_inc) = unpack_pair_batches(move batches, n_now, touched)
     p.incomplete = shared_inc || now_inc
+    p.files.reserve(now_files.len())
     p.files.append_move(move now_files)
-    let Project { packages: old_pkgs, files: old_manifests, entries: old_entries, access: old_access, .. } = move old_p
-    let before = Before { packages: [k.name.clone() for k in old_pkgs], access: [a.clone() for (_, a) in old_access], orders: [], functions: .None }
-    for f in old_manifests { for o in f.orders { before.orders.push(o.body.clone()) } }
-    if !(p.config.severity_of(.UntestedChange) is .Off) { before.functions = .Some(Functions.of(old_files, p.config, p.names, p.ids, touched)) }
+    let Project { packages: old_pkgs, pkg_by_name: old_pkg_names, files: old_manifests, entries: old_entries, access: old_access, .. } = move old_p
+    let before = make_before(p, old_pkgs, old_access, old_manifests, old_files, touched)
     p.before = .Some(before)
     let delta = Delta {
-        packages: old_pkgs, entries: old_entries, manifests: old_manifests, delta_files: old_files,
+        packages: old_pkgs, pkg_by_name: old_pkg_names, entries: old_entries, manifests: old_manifests, delta_files: old_files,
         incomplete: if reuse { shared_inc || old_inc } else { old_inc }, touched, same_layout: reuse
     }
     (p, .Some(delta))
+}
+
+priv fn make_before(
+    p: Project, old_pkgs: Vec<Pkg>, old_access: Vec<(u32, bandage.manifest.Access)>, old_manifests: Vec<File>, old_files: Vec<File>, touched: Set<str>
+) -> Before {
+    let want_access = !(p.config.severity_of(.NewAccess) is .Off)
+    let packages = if want_access { [k.name.clone() for k in old_pkgs] } else { [] }
+    let access = if want_access { [a.clone() for (_, a) in old_access] } else { [] }
+    let orders: Vec<str> = []
+    if want_access {
+        for f in old_manifests { for o in f.orders { orders.push(o.body.clone()) } }
+    }
+    let functions: Option<Functions> = if !(p.config.severity_of(.UntestedChange) is .Off) { .Some(Functions.of(old_files, p.config, p.names, p.ids, touched)) } else { .None }
+    Before { packages, access, orders, functions }
+}
+
+priv fn clone_layout(p: Project) -> Project {
+    Project {
+        config: p.config.clone(), groups: p.groups.clone(), names: bandage.lex.Names.new()
+        packages: p.packages.clone(), pkg_by_name: p.pkg_by_name.clone(), pkg_by_dir: p.pkg_by_dir.clone(), blocked_dirs: p.blocked_dirs.clone()
+        nested: p.nested.clone(), files: p.files.clone(), ids: [], shares: p.shares, entries: p.entries.clone(), incomplete: false, access: p.access.clone(), before: .None
+    }
 }
 
 /// Whether `touched` has every file that is on one side only or has another text there. One that it lacks would
 /// be taken for unchanged.
 priv fn tells_all(touched: Set<str>, now: bandage.source.Source, old: bandage.source.Source, texts_before: Map<str, str>) -> bool {
     for path in texts_before.keys_view() { if !touched.contains(path) { return false } }
-    let known: Set<str> = Set.new()
-    for path in now.paths { if !touched.contains(path) { known.insert(path.clone()) } }
-    let same: u64 = 0
-    for path in old.paths { if !touched.contains(path) { if !known.contains(path) { return false }; same += 1 } }
-    same == known.len()
+    let (i, j): (u64, u64) = (0, 0)
+    while i < now.paths.len() && j < old.paths.len() {
+        if touched.contains(now.paths[i]) { i += 1; continue }
+        if touched.contains(old.paths[j]) { j += 1; continue }
+        if now.paths[i] != old.paths[j] { return false }
+        i += 1
+        j += 1
+    }
+    while i < now.paths.len() { if !touched.contains(now.paths[i]) { return false }; i += 1 }
+    while j < old.paths.len() { if !touched.contains(old.paths[j]) { return false }; j += 1 }
+    true
 }
 
 /// Which files with items to link were replaced, or nothing if any declaration may have changed.
@@ -318,23 +353,62 @@ priv fn same_declarations(a: bandage.syntax.Parsed, b: bandage.syntax.Parsed) ->
 
 /// Replaces `p`'s packages, manifests and changed files with `delta`'s, moving unchanged files across without cloning.
 pub fn Project.swap_to(mut p: Project, move delta: Delta) -> Option<Vec<u64>> {
-    let Delta { packages, entries, manifests, delta_files, incomplete, touched, same_layout } = move delta
+    let Delta { packages, pkg_by_name, entries, manifests, delta_files, incomplete, touched, same_layout } = move delta
     let changed = if same_layout { p.edits(touched, delta_files) } else { Option<Vec<u64>>.None }
-    let prev = std.mem.replace(mut p.files, manifests)
+    if same_layout && can_replace_in_place(p.files, touched, delta_files) && count_manifests(p.files) == manifests.len() {
+        replace_swap_in_place(mut p.files, touched, move manifests, move delta_files)
+    } else {
+        rebuild_swap_files(mut p.files, same_layout, touched, move manifests, move delta_files)
+    }
+    p.packages = packages
+    p.pkg_by_name = pkg_by_name
+    p.entries = entries
+    p.incomplete = incomplete
+    p.before = .None
+    changed
+}
+
+priv fn replace_swap_in_place(mut files: Vec<File>, touched: Set<str>, move manifests: Vec<File>, move delta_files: Vec<File>) {
+    let rev_m = reverse_files(move manifests)
+    let rev_d = reverse_files(move delta_files)
+    for i in 0..files.len() {
+        if files[i].role is .Manifest {
+            if rev_m.try_pop() is .Some(m) { files[i] = move m }
+        } else if touched.contains(files[i].path) {
+            if rev_d.try_pop() is .Some(d) { files[i] = move d }
+        }
+    }
+}
+
+priv fn rebuild_swap_files(mut files: Vec<File>, same_layout: bool, touched: Set<str>, move manifests: Vec<File>, move delta_files: Vec<File>) {
+    let prev = std.mem.replace(mut files, manifests)
     if same_layout {
         let shared: Vec<File> = Vec.with_capacity(prev.len())
         for f in move prev {
             if f.role is .Code && !touched.contains(f.path) { shared.push(move f) }
         }
-        p.files.append_move(merge_sorted_files(move shared, move delta_files))
+        files.reserve(shared.len() + delta_files.len())
+        files.append_move(merge_sorted_files(move shared, move delta_files))
     } else {
-        p.files.append_move(move delta_files)
+        files.reserve(delta_files.len())
+        files.append_move(move delta_files)
     }
-    p.packages = packages
-    p.entries = entries
-    p.incomplete = incomplete
-    p.before = .None
-    changed
+}
+
+priv fn count_manifests(files: Vec<File>) -> u64 {
+    let n: u64 = 0
+    for f in files { if f.role is .Manifest { n += 1 } else { break } }
+    n
+}
+
+priv fn can_replace_in_place(files: Vec<File>, touched: Set<str>, fresh: Vec<File>) -> bool {
+    let next: u64 = 0
+    for f in files {
+        if !(f.role is .Code) || !touched.contains(f.path) { continue }
+        if next == fresh.len() || f.path != fresh[next].path { return false }
+        next += 1
+    }
+    next == fresh.len()
 }
 
 /// Puts `prefix` before every path, for one who stands elsewhere than at the root. Nothing is to look for a file by its path
@@ -353,7 +427,8 @@ pub fn Project.update(mut p: Project, source: bandage.source.Source, paths: Set<
     let changed = [path.clone() for path in source.paths if paths.contains(path)]
     for (b, part) in move read_path_list(p.context(source), changed, weigh(changed)) { batches.push(move b); parts.push(move part) }
     let first = p.ids.len()
-    if needs_names(p.groups) {
+    let prev_names = p.names.len()
+    if needs_names(p.groups, p.config) {
         let ids = bandage.names.add(mut p.names, parts)
         renumber(mut batches, ids, p.names)
         p.ids.append_move(move ids)
@@ -366,23 +441,40 @@ pub fn Project.update(mut p: Project, source: bandage.source.Source, paths: Set<
         batch += 1
         fresh.append_move(move files)
     }
-    let changed = p.edits(paths, fresh)
+    let edits = p.edits(paths, fresh)
+    apply_updated_files(mut p.files, paths, move fresh)
+    // Only rescan existing files' string literals when new names entered the table.
+    if p.names.len() > prev_names {
+        let files = std.mem.replace(mut p.files, [])
+        std.tasks.par_for_chunks_mut(mut files, LIGHT, { _, mut some => for f in mut some { f.parsed.read_spelled(p.names) } })
+        p.files = move files
+    }
+    p.incomplete = for f in p.files { if f.fault is .Some(_) && f.text == "" { break true } } else { false }
+    edits
+}
+
+priv fn apply_updated_files(mut files: Vec<File>, paths: Set<str>, move fresh: Vec<File>) {
+    if can_replace_in_place(files, paths, fresh) {
+        let rev = reverse_files(move fresh)
+        for i in 0..files.len() {
+            if files[i].role is .Code && paths.contains(files[i].path) {
+                if rev.try_pop() is .Some(f) { files[i] = move f }
+            }
+        }
+        return
+    }
     let manifests: Vec<File> = []
-    let kept: Vec<File> = Vec.with_capacity(p.files.len())
-    for f in move std.mem.replace(mut p.files, []) {
+    let kept: Vec<File> = Vec.with_capacity(files.len())
+    for f in move std.mem.replace(mut files, []) {
         if f.role is .Manifest { manifests.push(move f) } else if !paths.contains(f.path) { kept.push(move f) }
     }
-    let files = move manifests
-    files.append_move(merge_sorted_files(move kept, move fresh))
-    // The new files may use a name that so far stood only in a string.
-    std.tasks.par_for_chunks_mut(mut files, LIGHT, { _, mut some => for f in mut some { f.parsed.read_spelled(p.names) } })
-    p.files = move files
-    p.incomplete = for f in p.files { if f.fault is .Some(_) && f.text == "" { break true } } else { false }
-    changed
+    manifests.reserve(kept.len() + fresh.len())
+    manifests.append_move(merge_sorted_files(move kept, move fresh))
+    files = move manifests
 }
 
 priv fn merge_and_renumber(mut batches: Vec<Batch>, mut parts: Vec<bandage.names.Part>, mut p: Project) needs { std.tasks.Tasks } {
-    if !needs_names(p.groups) { return }
+    if !needs_names(p.groups, p.config) { return }
     let (names, ids) = bandage.names.merge(parts, p.shares)
     parts.clear()
     renumber(mut batches, ids, names)
@@ -393,7 +485,25 @@ priv fn merge_and_renumber(mut batches: Vec<Batch>, mut parts: Vec<bandage.names
 priv fn init_project(source: bandage.source.Source, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Project needs { bandage.source.Files, std.tasks.Tasks } fails { Bad } {
     assert source.is_sorted()
     let p = Project.empty()
-    p.nested = [dir_of(path) for path in source.paths if path.ends_with("/workspace.blood") && bandage.source.is_workspace(bandage.source.Files.read(path).text)]
+    let ws_paths = [path.clone() for path in source.paths if path.ends_with("/workspace.blood")]
+    if ws_paths.len() > 1 {
+        let is_ws = std.tasks.par_map_dynamic(ws_paths.view_of(), 1, { path => bandage.source.is_workspace(bandage.source.Files.read(path).text) })
+        for i in 0..ws_paths.len() {
+            if is_ws[i] {
+                let d = dir_of(ws_paths[i])
+                p.blocked_dirs.insert(d.clone())
+                p.nested.push(move d)
+            }
+        }
+    } else {
+        for path in ws_paths {
+            if bandage.source.is_workspace(bandage.source.Files.read(path).text) {
+                let d = dir_of(path)
+                p.blocked_dirs.insert(d.clone())
+                p.nested.push(move d)
+            }
+        }
+    }
     p.config = config.clone()
     p.groups = groups.clone()
     p.shares = shares(source.paths.len(), std.tasks.Tasks.width())
@@ -438,8 +548,13 @@ priv fn read_path_list(c: Context, paths: Vec<str>, weights: Vec<u64>) -> Vec<(B
 }
 
 priv fn unpack_pair_batches(move batches: Vec<Batch>, n_now: u64, touched: Set<str>) -> (Vec<File>, Vec<File>, bool, bool, bool) {
-    let now_files: Vec<File> = []
-    let old_files: Vec<File> = []
+    let now_count: u64 = 0
+    let old_count: u64 = 0
+    for i in 0..batches.len() {
+        if i < n_now { now_count += batches[i].files.len() } else { old_count += batches[i].files.len() }
+    }
+    let now_files: Vec<File> = Vec.with_capacity(now_count)
+    let old_files: Vec<File> = Vec.with_capacity(old_count)
     let shared_inc = false
     let now_inc = false
     let old_inc = false
@@ -495,9 +610,9 @@ priv fn reverse_files(move xs: Vec<File>) -> Vec<File> {
 }
 
 @derive(Copy)
-priv struct Context { source: view bandage.source.Source, packages: view Vec<Pkg>, nested: view Vec<str>, config: view bandage.config.Config, groups: view Vec<bandage.rules.Group>, shares: u64 }
+priv struct Context { source: view bandage.source.Source, packages: view Vec<Pkg>, pkg_by_dir: view Map<str, u32>, blocked_dirs: view Set<str>, nested: view Vec<str>, config: view bandage.config.Config, groups: view Vec<bandage.rules.Group>, shares: u64 }
 
-priv fn Project.context(p: Project, source: bandage.source.Source) -> Context from { p, source } { Context { source, packages: p.packages, nested: p.nested, config: p.config, groups: p.groups, shares: p.shares } }
+priv fn Project.context(p: Project, source: bandage.source.Source) -> Context from { p, source } { Context { source, packages: p.packages, pkg_by_dir: p.pkg_by_dir, blocked_dirs: p.blocked_dirs, nested: p.nested, config: p.config, groups: p.groups, shares: p.shares } }
 
 /// Neighbouring files read by one task, which numbers the names it meets by itself.
 priv struct Batch {
@@ -565,7 +680,23 @@ priv fn needs_graph(groups: Vec<bandage.rules.Group>) -> bool { groups.contains(
 
 priv fn wanted(groups: Vec<bandage.rules.Group>) -> bandage.syntax.Wanted { if groups.contains(.Dead) { .All } else if needs_graph(groups) { .Uses } else { .Nothing } }
 
-priv fn needs_names(groups: Vec<bandage.rules.Group>) -> bool { needs_graph(groups) || groups.contains(.Duplication) }
+priv fn wants_complexity(groups: Vec<bandage.rules.Group>, config: bandage.config.Config) -> bool {
+    groups.contains(.Complexity) && !(config.severity_of(.HighComplexity) is .Off)
+}
+
+priv fn wants_dupes(groups: Vec<bandage.rules.Group>) -> bool { groups.contains(.Duplication) }
+
+priv fn wants_copies(groups: Vec<bandage.rules.Group>, config: bandage.config.Config) -> bool {
+    groups.contains(.Duplication) && !(config.severity_of(.DuplicateFunction) is .Off)
+}
+
+priv fn wants_code(groups: Vec<bandage.rules.Group>, config: bandage.config.Config) -> bool {
+    wants_dupes(groups) || (groups.contains(.Dead) && !(config.severity_of(.UntestedChange) is .Off))
+}
+
+priv fn needs_names(groups: Vec<bandage.rules.Group>, config: bandage.config.Config) -> bool {
+    needs_graph(groups) || wants_code(groups, config)
+}
 
 /// Makes the heap of this thread large at once. By itself it grows a few KB at a time, and at each step the
 /// thread waits for a lock that all threads share. The first list only teaches the allocator that lists this
@@ -601,6 +732,8 @@ priv fn read_batch(c: Context, paths: [str], from: u64) -> (Batch, bandage.names
     if c.source.paths.len() >= LARGE { grow_heap(4 << 20) }
     let names = bandage.lex.Names.new()
     let said = bandage.syntax.Said.new(wanted(c.groups))
+    said.need_members = needs_graph(c.groups)
+    said.need_funcs = wants_complexity(c.groups, c.config)
     let b = Batch { from, files: [], incomplete: false }
     for path in paths {
         if is_any_manifest(path) && !is_module(c, path) { continue }
@@ -610,7 +743,7 @@ priv fn read_batch(c: Context, paths: [str], from: u64) -> (Batch, bandage.names
         if source.fault is .Some(_) && source.text == "" { b.incomplete = true }
         b.files.push(read_file(c, path, source, pkg, in_tests, mut names, mut said))
     }
-    if !needs_names(c.groups) { return (b, bandage.names.Part.empty()) }
+    if !needs_names(c.groups, c.config) { return (b, bandage.names.Part.empty()) }
     // Most names stand only in tokens that are gone by now.
     let used: Vec<bool> = Vec.filled(names.len(), false)
     for f in b.files {
@@ -622,26 +755,30 @@ priv fn read_batch(c: Context, paths: [str], from: u64) -> (Batch, bandage.names
 
 /// The least of a file's names that the chosen analyses can do with.
 priv fn lex_keep(c: Context, in_tests: bool, ignored: bool) -> bandage.lex.Keep {
-    if c.groups.contains(.Duplication) && !ignored && (!in_tests || c.config.include_tests) { return .All }
+    if wants_code(c.groups, c.config) && !ignored && (!in_tests || c.config.include_tests) { return .All }
     if c.groups.contains(.Dead) { return .DeadNames }
     // What a file defines that is not compared tells what a name in another means.
-    if c.groups.contains(.Architecture) || c.groups.contains(.Duplication) || (c.groups.contains(.Complexity) && !in_tests && !ignored) { return .CodeNames }
+    if c.groups.contains(.Architecture) || wants_copies(c.groups, c.config) || (wants_complexity(c.groups, c.config) && !in_tests && !ignored) { return .CodeNames }
     .Keywords
 }
 
 /// Parses a file and takes from its tokens what will be asked about them, so that they can go: in a
 /// large workspace they would be most of what is in memory.
 priv fn read_file(c: Context, path: str, source: bandage.source.Text, pkg: u32, in_tests: bool, mut names: bandage.lex.Names, mut said: bandage.syntax.Said) -> File {
-    let ignored = is_ignored(c.config, path)
-    let keep = lex_keep(c, in_tests, ignored)
-    let arch_skip = (in_tests || ignored) && !(keep is .All) && !c.groups.contains(.Dead) && !c.groups.contains(.Complexity)
-    let lexed = if keep is .Keywords && !source.text.contains(bandage.orders.WORD) {
-        bandage.lex.lex_shallow(source.text, mut names)
-    } else if arch_skip && !source.text.contains(bandage.orders.WORD) {
-        bandage.lex.lex_shallow_decls(source.text, mut names)
-    } else {
-        bandage.lex.lex_keeping(source.text, mut names, keep)
+    let ignored = is_ignored(c.config, path) || has_generated_header(source.text)
+    if ignored && !needs_graph(c.groups) && !wants_copies(c.groups, c.config) {
+        let fault: Option<bandage.lex.Fault> = match source.fault {
+            .Some(message) => .Some(bandage.lex.Fault { line: 1, message: message.clone() })
+            .None => .None
+        }
+        return File {
+            path: path.clone(), pkg, role: .Code, in_tests, ignored: true, lines: 1 + bandage.lex.lines_in(source.text), code: no_code(), batch: 0
+            turns: bandage.lex.Turns.of([]), parsed: bandage.syntax.Parsed.empty(), orders: [], hard: [], text: "", fault
+        }
     }
+    let keep = lex_keep(c, in_tests, ignored)
+    let arch_skip = (in_tests || ignored) && !(keep is .All) && !c.groups.contains(.Dead) && !wants_complexity(c.groups, c.config)
+    let lexed = lex_source(source.text, keep, arch_skip, mut names)
     said.wanted = if arch_skip { .Nothing } else { wanted(c.groups) }
     let parsed = bandage.syntax.parse(lexed, names, mut said)
     let fault: Option<bandage.lex.Fault> = match source.fault {
@@ -649,14 +786,14 @@ priv fn read_file(c: Context, path: str, source: bandage.source.Text, pkg: u32, 
         .None => parsed.fault.clone()
     }
     let f = File {
-        path: path.clone(), pkg, role: .Code, in_tests, ignored: ignored || is_generated(lexed, source.text), lines: lexed.lines, code: no_code(), batch: 0, turns: bandage.lex.Turns.of([])
-        orders: bandage.orders.read(lexed, source.text), parsed, hard: [], text: if fault is .None { "" } else { source.text.clone() }, fault
+        path: path.clone(), pkg, role: .Code, in_tests, ignored, lines: lexed.lines, code: no_code(), batch: 0, turns: bandage.lex.Turns.of([])
+        orders: if ignored { [] } else { bandage.orders.read(lexed, source.text) }, parsed, hard: [], text: if fault is .None { "" } else { source.text.clone() }, fault
     }
-    if c.groups.contains(.Complexity) && !in_tests && !f.ignored {
+    if wants_complexity(c.groups, c.config) && !in_tests && !f.ignored {
         f.hard = bandage.complexity.over_limit(lexed, f.parsed, names, c.config.max_complexity)
     }
     // What stays is copied to its size, because a list that grew has room for up to as much again.
-    let is_compared = c.groups.contains(.Duplication) && f.is_compared(c.config)
+    let is_compared = wants_code(c.groups, c.config) && f.is_compared(c.config)
     if is_compared {
         f.code = bandage.symbols.Symbols.of(lexed.tokens, names.len())
         f.turns = bandage.lex.Turns.of(lexed.turns)
@@ -667,8 +804,20 @@ priv fn read_file(c: Context, path: str, source: bandage.source.Text, pkg: u32, 
         f.parsed.item_words = f.parsed.item_words.view_of().to_vec()
         f.parsed.members = f.parsed.members.view_of().to_vec()
         f.parsed.pack()
-    } else { f.parsed = if c.groups.contains(.Duplication) { std.mem.replace(mut f.parsed, bandage.syntax.Parsed.empty()).only_items() } else { bandage.syntax.Parsed.empty() } }
+    } else {
+        f.parsed = if wants_copies(c.groups, c.config) { std.mem.replace(mut f.parsed, bandage.syntax.Parsed.empty()).only_items() } else { bandage.syntax.Parsed.empty() }
+    }
     f
+}
+
+priv fn lex_source(text: str, keep: bandage.lex.Keep, arch_skip: bool, mut names: bandage.lex.Names) -> bandage.lex.Lexed {
+    if keep is .Keywords && !text.contains(bandage.orders.WORD) {
+        bandage.lex.lex_shallow(text, mut names)
+    } else if arch_skip && !text.contains(bandage.orders.WORD) {
+        bandage.lex.lex_shallow_decls(text, mut names)
+    } else {
+        bandage.lex.lex_keeping(text, mut names, keep)
+    }
 }
 
 /// Changes the ids each batch was read with to the project's, but for those of its code and chains: they are
@@ -737,7 +886,39 @@ pub fn File.is_compared(f: File, config: bandage.config.Config) -> bool {
     f.role is .Code && !f.ignored && (!f.in_tests || config.include_tests)
 }
 
-priv fn read_packages(source: bandage.source.Source, members: Option<Vec<str>>, mut p: Project) needs { bandage.source.Files } fails { Bad } {
+priv struct ParsedPkg {
+    path: str
+    dir: str
+    member: bool
+    manifest: Option<bandage.manifest.Package>
+    lines: u32
+    ignored: bool
+    orders: Vec<bandage.orders.Order>
+}
+
+priv fn read_one_package(config: bandage.config.Config, path: str, dir: str, member: bool) -> ParsedPkg needs { bandage.source.Files } {
+    let text = bandage.source.Files.read(path).text
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(text, mut names)
+    let manifest = bandage.manifest.read_package(lexed, names)
+    let ignored = is_ignored(config, path) || has_generated_header(text)
+    let orders = if member && !ignored { bandage.orders.read(lexed, text) } else { [] }
+    ParsedPkg { path: path.clone(), dir: dir.clone(), member, manifest, lines: lexed.lines, ignored, orders }
+}
+
+priv fn read_packages(source: bandage.source.Source, members: Option<Vec<str>>, mut p: Project) needs { bandage.source.Files, std.tasks.Tasks } fails { Bad } {
+    let wanted_pkgs = collect_package_paths(source, members, mut p.blocked_dirs)
+    let parsed: Vec<ParsedPkg> = if wanted_pkgs.len() > 1 {
+        let cfg: view bandage.config.Config = p.config
+        std.tasks.par_map_dynamic(wanted_pkgs.view_of(), 1, { x => read_one_package(cfg, x.0, x.1, x.2) })
+    } else {
+        [read_one_package(p.config, x.0, x.1, x.2) for x in wanted_pkgs]
+    }
+    register_packages(move parsed, mut p)?
+}
+
+priv fn collect_package_paths(source: bandage.source.Source, members: Option<Vec<str>>, mut blocked_dirs: Set<str>) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
     for path in source.paths {
         if !is_manifest(path, "package.blood") { continue }
         let dir = dir_of(path)
@@ -745,40 +926,68 @@ priv fn read_packages(source: bandage.source.Source, members: Option<Vec<str>>, 
             .Some(list) => is_member(list, dir)
             .None => dir == ""
         }
-        if !member && dir != "" { continue }
-        let text = bandage.source.Files.read(path).text
-        let lexed = bandage.lex.lex(text, mut p.names)
-        let .Some(manifest) = bandage.manifest.read_package(lexed, p.names) else {
+        if !member && dir != "" { blocked_dirs.insert(dir); continue }
+        out.push((path.clone(), move dir, member))
+    }
+    out
+}
+
+priv fn register_packages(move parsed: Vec<ParsedPkg>, mut p: Project) fails { Bad } {
+    p.pkg_by_name = Map.with_capacity(parsed.len())
+    p.pkg_by_dir = Map.with_capacity(parsed.len())
+    for one in move parsed {
+        let ParsedPkg { path, dir, member, manifest: maybe, lines, ignored, orders } = move one
+        let .Some(manifest) = move maybe else {
             if member { fail Bad { message: "$path: not a package manifest" } }
             continue
         }
         if manifest.entry != "" { p.entries.push(manifest.entry.clone()) }
         // Beside a workspace, a root manifest that is no member names an entry and owns no files.
         if !member { continue }
+        let idx = p.packages.len().to_u32()
         let name = if manifest.name == "" { dir.clone() } else { manifest.name.clone() }
-        let file = add_manifest(path, text, lexed, p.packages.len().to_u32(), manifest.access, mut p)
-        p.packages.push(Pkg { name, dir, manifest, file })
+        let src_dir = if manifest.src == "" || manifest.src == "." { dir.clone() } else { std.path.join(dir, manifest.src) }
+        let file = add_manifest_ready(path, lines, ignored, move orders, idx, manifest.access, mut p)
+        if !p.pkg_by_name.contains_str(name) { p.pkg_by_name.insert(name.clone(), idx) }
+        p.pkg_by_dir.insert(dir.clone(), idx)
+        p.packages.push(Pkg { name, dir, src_dir, manifest, file })
     }
 }
 
 /// Answers its index in `Project.files`.
 priv fn add_manifest(path: str, text: str, lexed: bandage.lex.Lexed, pkg: u32, access: Vec<bandage.manifest.Access>, mut p: Project) -> u32 {
+    let ignored = is_ignored(p.config, path) || has_generated_header(text)
+    let orders = if ignored { [] } else { bandage.orders.read(lexed, text) }
+    add_manifest_ready(path.clone(), lexed.lines, ignored, move orders, pkg, access, mut p)
+}
+
+priv fn add_manifest_ready(move path: str, lines: u32, ignored: bool, move orders: Vec<bandage.orders.Order>, pkg: u32, access: Vec<bandage.manifest.Access>, mut p: Project) -> u32 {
     let file = p.files.len().to_u32()
     p.files.push(File {
-        path: path.clone(), pkg, role: .Manifest, in_tests: false
-        ignored: is_ignored(p.config, path) || is_generated(lexed, text), lines: lexed.lines, code: no_code(), batch: 0, turns: bandage.lex.Turns.of([]), parsed: bandage.syntax.Parsed.empty(), orders: bandage.orders.read(lexed, text), hard: [], fault: .None, text: ""
+        path, pkg, role: .Manifest, in_tests: false
+        ignored, lines, code: no_code(), batch: 0, turns: bandage.lex.Turns.of([]), parsed: bandage.syntax.Parsed.empty(), orders, hard: [], fault: .None, text: ""
     })
     for a in access { p.access.push((file, a.clone())) }
     file
 }
 
 /// A comment above all code says a tool wrote the file, so the fix would be in the tool's input.
-priv fn is_generated(lexed: bandage.lex.Lexed, text: str) -> bool {
-    let first = if lexed.tokens.len() > 0 { lexed.tokens[0].line() } else { std.u32.MAX }
-    for c in lexed.comments {
-        if c.line >= first { return false }
-        let words: view str = text[c.lo.to_u64()..c.hi.to_u64()]
-        if words.contains("@generated") || words.contains("DO NOT EDIT") { return true }
+/// Scans only the leading comment header so generated files are recognized before lexing.
+priv fn has_generated_header(text: str) -> bool {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    let i = bandage.lex.code_start(text)
+    while i < end {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 { i += 1; continue }
+        if b == '/' && i + 1 < end && bytes[i + 1] == '/' {
+            let hi = std.bytes.find_byte2(bytes, i + 2, end, '\n', '\r')
+            let line: view str = text[i..hi]
+            if line.contains("@generated") || line.contains("DO NOT EDIT") { return true }
+            i = hi
+            continue
+        }
+        return false
     }
     false
 }
@@ -810,10 +1019,11 @@ priv fn dir_of(path: str) -> str {
 }
 
 priv fn read_members(source: bandage.source.Source, mut p: Project) -> Option<Vec<str>> needs { bandage.source.Files } fails { Bad } {
-    if !source.paths.contains("workspace.blood") { return .None }
+    if !has_file(source, "workspace.blood") { return .None }
     let text = bandage.source.Files.read("workspace.blood").text
-    let lexed = bandage.lex.lex(text, mut p.names)
-    let .Some((members, access)) = bandage.manifest.read_workspace(lexed, p.names) else { fail Bad { message: "workspace.blood: not a workspace manifest" } }
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(text, mut names)
+    let .Some((members, access)) = bandage.manifest.read_workspace(lexed, names) else { fail Bad { message: "workspace.blood: not a workspace manifest" } }
     // No package owns it, so it counts as a file only when there is something in it to report.
     if access.len() > 0 { let _ = add_manifest("workspace.blood", text, lexed, 0, access, mut p) }
     .Some(members)
@@ -830,21 +1040,16 @@ priv fn is_member(members: Vec<str>, dir: str) -> bool {
 /// The member whose directory is the nearest above `path` to hold a manifest. A nested package that
 /// is no member keeps its files to itself, and so does a nested workspace.
 priv fn owner_of(c: Context, path: str) -> Option<u32> {
-    let best: Option<u32> = .None
-    let best_len: u64 = 0
-    for i in 0..c.packages.len() {
-        let dir = c.packages[i].dir
-        if holds(dir, path) && (best is .None || dir.len() > best_len) {
-            best = .Some(i.to_u32())
-            best_len = dir.len()
-        }
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] != '/' { continue }
+        let dir: [u8] = bytes[0..i]
+        if c.pkg_by_dir.lookup_bytes(dir) is .Some(pkg) { return .Some(pkg) }
+        if c.blocked_dirs.contains_bytes(dir) { return .None }
     }
-    let dir = dir_of(path)
-    while dir.len() > best_len {
-        if has_file(c.source, std.path.join(dir, "package.blood")) || c.nested.contains(dir) { return .None }
-        dir = dir_of(dir)
-    }
-    best
+    c.pkg_by_dir.lookup_bytes("")
 }
 
 priv fn holds(dir: str, path: str) -> bool {
@@ -868,11 +1073,10 @@ priv fn has_file(source: bandage.source.Source, path: str) -> bool {
 /// Whether a package loads `path`, and if so whether as test code.
 priv fn claim(pkg: Pkg, path: str) -> Option<bool> {
     let m = pkg.manifest
-    let src = if m.src == "" || m.src == "." { pkg.dir.clone() } else { std.path.join(pkg.dir, m.src) }
     for spec in m.unloaded { if bandage.glob.spec(spec, path) { return .None } }
     if m.batches.len() == 0 {
-        if !holds(src, path) { return .None }
-        let rel: view str = if src == "" { path } else { path[src.len() + 1..path.len()] }
+        if !holds(pkg.src_dir, path) { return .None }
+        let rel: view str = if pkg.src_dir == "" { path } else { path[pkg.src_dir.len() + 1..path.len()] }
         return .Some(is_test_path(rel))
     }
     for b in m.batches {

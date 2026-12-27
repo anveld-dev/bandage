@@ -2,69 +2,108 @@
 namespace bandage.report.json
 
 pub fn render(r: bandage.report.Run) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("tool", "bandage")
-    w.field_u64("schema_version", 1)
-    w.field_str("command", r.command)
-    w.field_str("root", if r.prefix == "" { "." } else { r.prefix[0..r.prefix.len() - 1] })
-    if r.base is .Some(base) { w.field_str("base", base) }
-    w.key("summary")
-    w.begin_object()
-    w.field_u64("files", r.report.files.to_u64())
-    w.field_u64("lines", r.report.lines)
-    w.field_u64("errors", r.count(.Error).to_u64())
-    w.field_u64("warnings", r.count(.Warn).to_u64())
-    w.field_u64("suppressed", r.report.suppressed.to_u64())
-    w.field_u64("known", r.known.hidden.to_u64())
-    w.field_u64("gone", r.known.gone.to_u64())
-    if r.report.complex is .Some(n) { w.field_u64("complex_functions", n.to_u64()) }
-    w.end_object()
-    if r.report.duplication is .Some(d) {
-        w.key("duplication")
-        w.begin_object()
-        w.key("percent")
-        w.f64(d.percent())
-        w.field_u64("lines", d.lines)
-        w.field_u64("duplicated_lines", d.duplicated)
-        w.key("over_limit")
-        w.bool(r.over is .Some(_))
-        w.end_object()
+    let out = std.bytes.Bytes.with_capacity(512 + r.report.findings.len() * 384)
+    let (errors, warnings) = r.counts()
+    out.push_str("{\"tool\":\"bandage\",\"schema_version\":1,\"command\":")
+    std.json.push_str(mut out, r.command)
+    out.push_str(",\"root\":")
+    let root: view str = if r.prefix == "" { "." } else { r.prefix[0..r.prefix.len() - 1] }
+    std.json.push_str_bytes(mut out, root)
+    if r.base is .Some(base) {
+        out.push_str(",\"base\":")
+        std.json.push_str(mut out, base)
     }
-    w.key("findings")
-    w.begin_array()
-    for f in r.report.findings { finding(mut w, f) }
-    w.end_array()
-    w.end_object()
-    w.newline()
-    w.finish()
+    out.push_str(",\"summary\":{\"files\":")
+    out.push_u64(r.report.files.to_u64())
+    out.push_str(",\"lines\":")
+    out.push_u64(r.report.lines)
+    out.push_str(",\"errors\":")
+    out.push_u64(errors.to_u64())
+    out.push_str(",\"warnings\":")
+    out.push_u64(warnings.to_u64())
+    out.push_str(",\"suppressed\":")
+    out.push_u64(r.report.suppressed.to_u64())
+    out.push_str(",\"known\":")
+    out.push_u64(r.known.hidden.to_u64())
+    out.push_str(",\"gone\":")
+    out.push_u64(r.known.gone.to_u64())
+    if r.report.complex is .Some(n) {
+        out.push_str(",\"complex_functions\":")
+        out.push_u64(n.to_u64())
+    }
+    out.push_byte('}')
+    if r.report.duplication is .Some(d) {
+        out.push_str(",\"duplication\":{\"percent\":")
+        let pct = std.json.Writer.new()
+        pct.f64(d.percent())
+        out.push_str(pct.finish())
+        out.push_str(",\"lines\":")
+        out.push_u64(d.lines)
+        out.push_str(",\"duplicated_lines\":")
+        out.push_u64(d.duplicated)
+        out.push_str(",\"over_limit\":")
+        out.push_str(if r.over is .Some(_) { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str(",\"findings\":[")
+    let rows: [bandage.rules.Info] = bandage.rules.TABLE
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for i in 0..r.report.findings.len() {
+        if i > 0 { out.push_byte(',') }
+        finding(mut out, mut buf, rows, r.report.findings[i])
+    }
+    out.push_str("]}\n")
+    std.json.Writer.from_bytes(move out).finish()
 }
 
-priv fn finding(mut w: std.json.Writer, f: bandage.finding.Finding) {
-    w.begin_object()
-    w.field_str("id", f.id())
-    w.field_str("rule", f.rule.code())
-    w.field_str("severity", f.severity.word())
-    w.field_str("path", f.path)
-    w.field_u64("line", f.line.to_u64())
-    w.field_u64("end_line", f.end_line.to_u64())
-    w.field_str("name", f.name)
-    w.field_str("message", f.text(""))
-    w.field_str("action", f.rule.info().fix)
-    w.field_u64("weight", f.weight.to_u64())
-    if f.was > 0 { w.field_u64("was", f.was.to_u64()) }
-    w.key("related")
-    w.begin_array()
-    for x in f.related {
-        w.begin_object()
-        w.field_str("path", x.path)
-        w.field_u64("line", x.line.to_u64())
-        w.field_u64("end_line", x.end_line.to_u64())
-        w.field_str("note", x.note)
-        w.end_object()
+priv fn finding(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, rows: [bandage.rules.Info], f: bandage.finding.Finding) {
+    out.push_str("{\"id\":")
+    buf.clear()
+    f.push_id(mut buf)
+    std.json.push_str_bytes(mut out, buf.view_of())
+    out.push_str(",\"rule\":\"")
+    out.push_str(f.rule.code())
+    out.push_str("\",\"severity\":\"")
+    out.push_str(f.severity.word())
+    out.push_str("\",\"path\":")
+    std.json.push_str(mut out, f.path)
+    out.push_str(",\"line\":")
+    out.push_u64(f.line.to_u64())
+    out.push_str(",\"end_line\":")
+    out.push_u64(f.end_line.to_u64())
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, f.name)
+    out.push_str(",\"message\":")
+    if f.was == 0 && !f.rule.is_about_copies() {
+        std.json.push_str(mut out, f.message)
+    } else {
+        buf.clear()
+        f.push_text("", mut buf)
+        std.json.push_str_bytes(mut out, buf.view_of())
     }
-    w.end_array()
-    w.end_object()
+    out.push_str(",\"action\":")
+    std.json.push_str(mut out, rows[f.rule.index()].fix)
+    out.push_str(",\"weight\":")
+    out.push_u64(f.weight.to_u64())
+    if f.was > 0 {
+        out.push_str(",\"was\":")
+        out.push_u64(f.was.to_u64())
+    }
+    out.push_str(",\"related\":[")
+    for i in 0..f.related.len() {
+        if i > 0 { out.push_byte(',') }
+        let x: view bandage.finding.Place = f.related[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, x.path)
+        out.push_str(",\"line\":")
+        out.push_u64(x.line.to_u64())
+        out.push_str(",\"end_line\":")
+        out.push_u64(x.end_line.to_u64())
+        out.push_str(",\"note\":")
+        std.json.push_str(mut out, x.note)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
 }
 
 /// What `--format json` prints when there is no report to give.

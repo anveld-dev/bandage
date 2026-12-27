@@ -76,7 +76,7 @@ bandage explain unused-export  # see an example, caveats and a fix
 ### Dead code and dependencies
 
 `bandage dead-code` finds unreachable functions, types, constants, services and files.
-It also flags unread struct fields, definitions used only by tests and exports unused in the workspace.
+It also flags unread struct fields and definitions used only by tests, and can flag exports unused in the workspace when `unused-export` is enabled.
 In manifests, it checks for unused, unlisted and test-only dependencies.
 
 For enum variants, bandage distinguishes two cases.
@@ -101,7 +101,7 @@ another package's `.internal` namespace or breaks your [layer and boundary rules
 
 ### Complexity
 
-`bandage complexity` lists functions over the cognitive complexity limit (25 by default).
+`bandage complexity` lists functions over the cognitive complexity limit (35 by default).
 A plain `bandage` run counts these warnings without listing each function.
 
 <a name="why-is-this-function-still-in-use"></a>
@@ -155,24 +155,23 @@ bandage --baseline bandage-baseline.json       # each run
 
 </details>
 
-### Optional audit rules
+### Audit rules
 
-These rules are off by default. Enable either in [bandage.toml](#configure).
+`new-access` runs by default during `audit` (as a warning). It reports capabilities and C access
+granted by changes to `package.blood` or `workspace.blood`, checking `caps`, `test_caps`,
+`allow_ffi`, `allow_callbacks` and `ffi`. Removing a package's `caps` grants all capabilities. For a
+new workspace package, bandage checks only its external dependencies.
+
+`untested-change` is off by default. Enable it in [bandage.toml](#configure):
 
 ```toml
 [rules]
 untested-change = "warn"
-new-access = "warn"
 ```
 
 `untested-change` flags new or changed functions that no `test` or `prop` reaches, even indirectly.
 It skips `main`, benchmarks and dead code. bandage follows calls by name without running tests.
 It can't see external test scripts or tell whether a test checks the result.
-
-`new-access` reports capabilities and C access granted by changes to `package.blood` or
-`workspace.blood`. It checks `caps`, `test_caps`, `allow_ffi`, `allow_callbacks` and `ffi`.
-Removing a package's `caps` grants all capabilities. For a new workspace package, bandage
-checks only its external dependencies.
 
 ## Configure
 

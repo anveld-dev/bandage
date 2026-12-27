@@ -2,9 +2,14 @@
 namespace bandage.access
 
 pub fn check(p: bandage.project.Project, before: bandage.project.Before, mut sink: bandage.finding.Sink) {
+    if p.config.severity_of(.NewAccess) is .Off || p.access.len() == 0 { return }
+    let before_pkgs: Set<str> = Set.new()
+    for name in before.packages { before_pkgs.insert(name.clone()) }
+    let old_by_who = group_access(before.access)
+    let prod_by_who = group_prod_access(p.access)
     let fresh: Vec<(u32, bandage.manifest.Access)> = []
     for (file, a) in p.access {
-        if p.files[file.to_u64()].ignored || !is_new(p, before, a) { continue }
+        if p.files[file.to_u64()].ignored || !is_new(p, before, before_pkgs, old_by_who, prod_by_who, a) { continue }
         // What several manifests give one dependency is told once.
         let is_told = for (_, b) in fresh { if covers(b, a) { break true } } else { false }
         if !is_told { fresh.push((file, a.clone())) }
@@ -21,12 +26,38 @@ pub fn check(p: bandage.project.Project, before: bandage.project.Before, mut sin
     }
 }
 
+priv fn group_access(all: Vec<bandage.manifest.Access>) -> Map<str, Vec<u32>> {
+    let out: Map<str, Vec<u32>> = Map.with_capacity(all.len())
+    for i in 0..all.len() {
+        let idx = i.to_u32()
+        let _ = out.update_or_insert(all[i].who.clone(), { => [idx] }, { mut v => v.push(idx) })
+    }
+    out
+}
+
+priv fn group_prod_access(all: Vec<(u32, bandage.manifest.Access)>) -> Map<str, Vec<u32>> {
+    let out: Map<str, Vec<u32>> = Map.new()
+    for i in 0..all.len() {
+        if all[i].1.in_tests { continue }
+        let idx = i.to_u32()
+        let _ = out.update_or_insert(all[i].1.who.clone(), { => [idx] }, { mut v => v.push(idx) })
+    }
+    out
+}
+
 /// A package that is new says nothing: its manifest is new as well, and all of it is there to review.
-priv fn is_new(p: bandage.project.Project, before: bandage.project.Before, a: bandage.manifest.Access) -> bool {
-    if p.package(a.who) is .Some(_) && !before.packages.contains(a.who) { return false }
-    for old in before.access { if covers(old, a) { return false } }
+priv fn is_new(
+    p: bandage.project.Project, before: bandage.project.Before, before_pkgs: Set<str>
+    old_by_who: Map<str, Vec<u32>>, prod_by_who: Map<str, Vec<u32>>, a: bandage.manifest.Access
+) -> bool {
+    if p.package(a.who) is .Some(_) && !before_pkgs.contains(a.who) { return false }
+    if old_by_who.get_view(a.who) is .Some(idxs) {
+        for idx in idxs.view_of() { if covers(before.access[idx.to_u64()], a) { return false } }
+    }
     if !a.in_tests { return true }
-    for (_, now) in p.access { if !now.in_tests && covers(now, a) { return false } }
+    if prod_by_who.get_view(a.who) is .Some(idxs) {
+        for idx in idxs.view_of() { if covers(p.access[idx.to_u64()].1, a) { return false } }
+    }
     true
 }
 
@@ -36,7 +67,9 @@ priv fn covers(a: bandage.manifest.Access, b: bandage.manifest.Access) -> bool {
     if a.power != b.power { return a.power is .AnyCap && b.power is .Cap }
     if a.item == b.item { return true }
     // As the compiler has it, `*` stands only at the end and never for `@indirect`.
-    a.power is .Symbol && a.item.ends_with("*") && b.item != "@indirect" && b.item.starts_with(a.item[0..a.item.len() - 1])
+    if !(a.power is .Symbol) || !a.item.ends_with("*") || b.item == "@indirect" { return false }
+    let prefix: view str = a.item[0..a.item.len() - 1]
+    b.item.starts_with(prefix)
 }
 
 priv fn is_alike(a: bandage.manifest.Access, b: bandage.manifest.Access) -> bool {

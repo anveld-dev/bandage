@@ -14,7 +14,7 @@ fn worse(now: Vec<(str, str)>, change: Change) -> str needs { std.tasks.Tasks } 
     let (newer, k) = provide { bandage.source.Held(now.clone()) } {
         let newer = findings(source)?
         let older = provide { bandage.source.Swapped(texts_before(change)) } { findings(before(source, change))? }
-        let k = known(older, newer, source, change)
+        let (k, _) = known(older, newer, source, change)
         (newer, k)
     }
     let _ = bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut newer)
@@ -141,6 +141,9 @@ fn assert_pair_matches_two_builds(now: Vec<(str, str)>, change: Change, config: 
 
 /// What an audit finds on both sides and in the end, reading the project once, and what two builds give.
 fn pair_and_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.config.Config) -> (str, str) needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    // Standalone `project.build` runs have no `before` snapshot and therefore never run pair-only `new-access`.
+    let cfg = config.clone()
+    cfg.severity[bandage.rules.Rule.NewAccess.index()] = .Off
     let groups = bandage.check.EVERYTHING.to_vec()
     let now_src = bandage.source.of(now)
     let old_src = before(now_src, change)
@@ -148,12 +151,12 @@ fn pair_and_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.con
     for p in change.added { touched.insert(p.clone()) }
     for (p, _) in change.before { touched.insert(p.clone()) }
     provide { bandage.source.Held(now.clone()) } {
-        let p_now = bandage.project.build(now_src, config, groups)?
+        let p_now = bandage.project.build(now_src, cfg, groups)?
         let now_ref = bandage.check.run(p_now)
         let old_ref: Option<bandage.check.Report> = provide { bandage.source.Swapped(texts_before(change)) } {
-            try { .Some(bandage.check.run(bandage.project.build(old_src, config, groups)?)) } catch { bandage.project.Bad { .. } => .None }
+            try { .Some(bandage.check.run(bandage.project.build(old_src, cfg, groups)?)) } catch { bandage.project.Bad { .. } => .None }
         }
-        let raw = bandage.project.read_raw(now_src, config, groups)?
+        let raw = bandage.project.read_raw(now_src, cfg, groups)?
         let incomplete = p_now.incomplete
         let (p, delta) = bandage.project.finish_pair(move raw, now_src, old_src, move touched, texts_before(change))
         let got_incomplete = p.incomplete
@@ -164,7 +167,7 @@ fn pair_and_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.con
 
 fn sides(move now: bandage.check.Report, move old: Option<bandage.check.Report>, now_src: bandage.source.Source, change: Change) -> str needs { bandage.source.Files } {
     let newer = now.findings.clone()
-    let k = known(match old { .Some(r) => r.findings.clone(), .None => [] }, newer, now_src, change)
+    let (k, _) = known(match old { .Some(r) => r.findings.clone(), .None => [] }, newer, now_src, change)
     let _ = bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut newer)
     let before = match move old { .Some(r) => bandage.world.told(move r), .None => "none" }
     "now ${bandage.world.told(move now)}\nbefore $before\nnew ${std.text.join([f.id() for f in newer], "\n")}"
@@ -305,7 +308,7 @@ test "a copy is told where the change made it, and an old one is not told again"
         let found = provide { bandage.source.Held(now.clone()) } { findings(bandage.source.of(now))? }
         assert found.len() == 1 && found[0].rule is .DuplicateFunction && found[0].path == "a.blood"
         show_at_change(change, mut found)
-        assert found[0].path == "b.blood" && found[0].line == 2 && found[0].text("") == "the same function as `app.join` at a.blood:2"
+        assert found[0].path == "b.blood" && found[0].line == 2 && finding_text(found[0]) == "the same function as `app.join` at a.blood:2"
         assert worse(now, change)?.starts_with("duplicate-function:")
         // Both copies changed alike.
         let was: Vec<(str, str)> = [("a.blood", now[1].1.replace("push(by)", "add(by)")), ("b.blood", now[2].1.replace("push(by)", "add(by)"))]
@@ -319,6 +322,12 @@ test "a copy is told where the change made it, and an old one is not told again"
         let both = provide { bandage.source.Held(one.clone()) } { findings(bandage.source.of(one))? }
         assert both.len() == 1 && both[0].line == 2
         show_at_change(Change { added: [], before: [("a.blood", "namespace app\n$JOIN")] }, mut both)
-        assert both[0].line == 7 && both[0].text("") == "the same function as `app.join` at a.blood:2"
+        assert both[0].line == 7 && finding_text(both[0]) == "the same function as `app.join` at a.blood:2"
     }
+}
+
+fn finding_text(f: bandage.finding.Finding) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    f.push_text("", mut out)
+    out.into_str_lossy()
 }

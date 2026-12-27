@@ -6,8 +6,10 @@ pub struct Hard { pub name: str, pub score: u32, pub line: u32, pub end_line: u3
 
 pub fn over_limit(lexed: bandage.lex.Lexed, parsed: bandage.syntax.Parsed, names: bandage.lex.Names, limit: u32) -> Vec<Hard> {
     let out: Vec<Hard> = []
+    if parsed.funcs.len() == 0 { return out }
+    let frames: Vec<Frame> = Vec.with_capacity(32)
     for f in parsed.funcs {
-        let score = measure(lexed, f)
+        let score = measure_with(lexed, f, mut frames)
         if score <= limit { continue }
         let tokens: [bandage.lex.Token] = lexed.tokens.view_of()
         out.push(Hard {
@@ -28,63 +30,77 @@ priv fn function_name(parsed: bandage.syntax.Parsed, names: bandage.lex.Names, f
 }
 
 /// What a bracket holds: a control-flow block or a closure nests, anything else does not. `listing` is after the first
-/// `for` of a comprehension.
+/// `for` of a comprehension. `awaiting`: 0 = none, 1 = control block, 2 = match/catch arms block.
 @derive(Copy)
-priv struct Frame { nests: bool, square: bool, listing: bool, awaiting: bool, last_op: u32 }
-
-priv struct Score { total: u32, nesting: u32, frames: Vec<Frame> }
+priv struct Frame { nests: bool, square: bool, listing: bool, has_arms: bool, awaiting: u8, last_op: u32 }
 
 /// Adds `1 + nesting` for each branch and loop, 1 for each `else` but a one-line choice's, and 1 for
 /// each run of one logical operator.
-pub fn measure(lexed: bandage.lex.Lexed, func: bandage.syntax.Func) -> u32 {
+@overflow(wrap)
+priv fn measure_with(lexed: bandage.lex.Lexed, func: bandage.syntax.Func, mut frames: Vec<Frame>) -> u32 {
     let tokens: [bandage.lex.Token] = lexed.tokens.view_of()
-    let s = Score { total: 0, nesting: 0, frames: [Frame { nests: false, square: false, listing: false, awaiting: false, last_op: 0 }] }
+    frames.clear()
+    let total: u32 = 0
+    let nesting: u32 = 0
+    let cur = Frame { nests: false, square: false, listing: false, has_arms: false, awaiting: 0, last_op: 0 }
     for i in func.body.to_u64() + 1..func.to.to_u64() - 1 {
-        if tokens[i].kind() is .Punct { s.punct(lexed, i); continue }
-        let top = s.frames.len() - 1
-        if tokens[i].newline() && !is_op(tokens[i - 1]) { s.frames[top].last_op = 0 }
-        if is_keyword(tokens, i) { s.keyword(lexed, i) }
+        let t = tokens[i]
+        let sym = t.sym
+        if sym > bandage.lex.CATCH {
+            if cur.last_op != 0 && t.newline() && !(t.kind() is .Punct) && !is_op(tokens[i - 1]) { cur.last_op = 0 }
+            continue
+        }
+        if t.kind() is .Punct {
+            punct(lexed, tokens, i, sym, mut total, mut nesting, mut cur, mut frames)
+            continue
+        }
+        if cur.last_op != 0 && t.newline() && !is_op(tokens[i - 1]) { cur.last_op = 0 }
+        if is_control_word(t, sym, tokens, i) { keyword(lexed, tokens, i, sym, mut total, nesting, mut cur) }
     }
-    s.total
+    total
 }
 
 @inline(always)
-priv fn Score.punct(mut s: Score, lexed: bandage.lex.Lexed, i: u64) {
-    let t = lexed.tokens[i]
-    let top = s.frames.len() - 1
-    if bandage.lex.is_open(t.sym) {
-        let brace = t.sym == bandage.lex.LBRACE
-        let block = brace && s.frames[top].awaiting && !is_pattern(lexed, i)
-        if block { s.frames[top].awaiting = false }
-        let nests = block || (brace && is_closure(lexed.tokens.view_of(), i))
-        if nests { s.nesting += 1 }
-        s.frames.push(Frame { nests, square: t.sym == bandage.lex.LBRACKET, listing: false, awaiting: false, last_op: 0 })
-    } else if bandage.lex.is_close(t.sym) {
-        if top > 0 && s.frames.try_pop() is .Some(done) && done.nests { s.nesting -= 1 }
-    } else if is_op(t) {
-        if s.frames[top].last_op != t.sym { s.total += 1 }
-        s.frames[top].last_op = t.sym
-    } else if t.sym == bandage.lex.COMMA || t.sym == bandage.lex.ASSIGN || t.sym == bandage.lex.FAT_ARROW { s.frames[top].last_op = 0 }
+@overflow(wrap)
+priv fn punct(lexed: bandage.lex.Lexed, tokens: [bandage.lex.Token], i: u64, sym: u32, mut total: u32, mut nesting: u32, mut cur: Frame, mut frames: Vec<Frame>) {
+    if bandage.lex.is_open(sym) {
+        let brace = sym == bandage.lex.LBRACE
+        let block = brace && cur.awaiting != 0 && !is_pattern(lexed, i)
+        let arms = block && cur.awaiting == 2
+        if block { cur.awaiting = 0 }
+        let nests = block || (brace && is_closure(tokens, i))
+        if nests { nesting += 1 }
+        frames.push(cur)
+        cur = Frame { nests, square: sym == bandage.lex.LBRACKET, listing: false, has_arms: arms, awaiting: 0, last_op: 0 }
+    } else if bandage.lex.is_close(sym) {
+        if frames.try_pop() is .Some(prev) {
+            if cur.nests { nesting -= 1 }
+            cur = prev
+        }
+    } else if sym == bandage.lex.AND || sym == bandage.lex.OR {
+        if cur.last_op != sym { total += 1 }
+        cur.last_op = sym
+    } else if sym == bandage.lex.COMMA || sym == bandage.lex.ASSIGN || sym == bandage.lex.FAT_ARROW { cur.last_op = 0 }
 }
 
 @inline(always)
-priv fn Score.keyword(mut s: Score, lexed: bandage.lex.Lexed, i: u64) {
-    let top = s.frames.len() - 1
-    let before = lexed.tokens[i - 1]
-    let cost = match lexed.tokens[i].sym {
+@overflow(wrap)
+priv fn keyword(lexed: bandage.lex.Lexed, tokens: [bandage.lex.Token], i: u64, sym: u32, mut total: u32, nesting: u32, mut cur: Frame) {
+    let before = tokens[i - 1]
+    let cost = match sym {
         // `else if` was paid for at the `else`.
         bandage.lex.IF if before.sym == bandage.lex.ELSE => 0
         // A comprehension reads as one line.
-        bandage.lex.FOR if s.frames[top].square && ends_value(before) => { s.frames[top].listing = true; s.frames[top].last_op = 0; return }
-        bandage.lex.IF if s.frames[top].listing && ends_value(before) => { s.frames[top].last_op = 0; return }
-        bandage.lex.IF if is_guard(lexed, i) => { s.frames[top].last_op = 0; s.total += 1; return }
-        bandage.lex.IF | bandage.lex.FOR | bandage.lex.MATCH | bandage.lex.WHILE | bandage.lex.LOOP | bandage.lex.CATCH => 1 + s.nesting
+        bandage.lex.FOR if cur.square && ends_value(before) => { cur.listing = true; cur.last_op = 0; return }
+        bandage.lex.IF if cur.listing && ends_value(before) => { cur.last_op = 0; return }
+        bandage.lex.IF if cur.has_arms && is_guard(lexed, i) => { cur.last_op = 0; total += 1; return }
+        bandage.lex.IF | bandage.lex.FOR | bandage.lex.MATCH | bandage.lex.WHILE | bandage.lex.LOOP | bandage.lex.CATCH => 1 + nesting
         bandage.lex.ELSE => if is_inline(lexed, i) { 0 } else { 1 }
         _ => return
     }
-    s.total += cost
-    s.frames[top].awaiting = true
-    s.frames[top].last_op = 0
+    total += cost
+    cur.awaiting = if sym is bandage.lex.MATCH | bandage.lex.CATCH { 2 } else { 1 }
+    cur.last_op = 0
 }
 
 /// Whether a value may end with the token, so that a `for` or `if` after it does not start one.
@@ -104,11 +120,11 @@ priv fn is_inline(lexed: bandage.lex.Lexed, at: u64) -> bool {
 
 /// Not `x.match`, `r#match` or the label `match:`.
 @inline(always)
-priv fn is_keyword(tokens: [bandage.lex.Token], i: u64) -> bool {
-    if !(tokens[i].kind() is .Word) || tokens[i].raw() { return false }
-    let after_dot = tokens[i - 1].sym == bandage.lex.DOT
-    let label = tokens[i + 1].sym == bandage.lex.COLON
-    !after_dot && !label
+@overflow(wrap)
+priv fn is_control_word(t: bandage.lex.Token, sym: u32, tokens: [bandage.lex.Token], i: u64) -> bool {
+    if !((sym >= bandage.lex.IF && sym <= bandage.lex.WHILE) || sym == bandage.lex.CATCH) { return false }
+    if !(t.kind() is .Word) || t.raw() { return false }
+    tokens[i - 1].sym != bandage.lex.DOT && tokens[i + 1].sym != bandage.lex.COLON
 }
 
 /// `if x is .A { n } && y {`: a condition goes on after a pattern's braces.
@@ -120,6 +136,7 @@ priv fn is_pattern(lexed: bandage.lex.Lexed, open: u64) -> bool {
 
 /// A brace with nothing before it to build: `f({ x => .. })`.
 @inline(always)
+@overflow(wrap)
 priv fn is_closure(tokens: [bandage.lex.Token], open: u64) -> bool {
     tokens[open - 1].sym is bandage.lex.LPAREN | bandage.lex.COMMA
 }
