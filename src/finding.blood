@@ -24,14 +24,46 @@ pub struct Finding {
 /// members, wherever they are.
 pub fn Finding.id(f: Finding) -> str {
     if f.rule is .CodeDuplication { f.name.clone() }
-    else if f.rule is .PackageCycle | .NamespaceCycle { "${f.rule.code()}:${f.name}" } else { "${f.rule.code()}:${f.path}:${f.name}" }
+    else if f.rule is .PackageCycle | .NamespaceCycle | .DuplicateFunction { "${f.rule.code()}:${f.name}" } else { "${f.rule.code()}:${f.path}:${f.name}" }
 }
 
-/// The message, with the copies a clone has left after suppressions and what the weight used to be.
-pub fn Finding.text(f: Finding) -> str {
-    let text = if f.rule is .CodeDuplication { "${f.message} in ${f.related.len()} places" } else { f.message.clone() }
-    if f.was > 0 { "$text (was ${f.was})" } else { text }
+/// Appends `f.id()` to `out`.
+pub fn Finding.push_id(f: Finding, mut out: std.bytes.Bytes) {
+    if f.rule is .CodeDuplication { out.push_str(f.name); return }
+    out.push_str(f.rule.code())
+    out.push_byte(':')
+    if !(f.rule is .PackageCycle | .NamespaceCycle | .DuplicateFunction) { out.push_str(f.path); out.push_byte(':') }
+    out.push_str(f.name)
 }
+
+/// Appends the message, with the copies a clone has left after suppressions and what the weight used to be. `prefix` goes
+/// before a path in it.
+pub fn Finding.push_text(f: Finding, prefix: str, mut out: std.bytes.Bytes) {
+    out.push_str(f.message)
+    match f.rule {
+        .CodeDuplication => { out.push_str(" in "); out.push_u64(f.related.len()); out.push_str(" places") }
+        .DuplicateFunction => {
+            let i: u64 = if f.home() == 0 { 1 } else { 0 }
+            if i < f.related.len() {
+                let x: view Place = f.related[i]
+                out.push_str(" as `"); out.push_str(x.note); out.push_str("` at "); out.push_str(prefix); out.push_str(x.path)
+                out.push_byte(':'); out.push_u64(x.line.to_u64())
+                if f.related.len() > 2 { out.push_str(", and "); out.push_u64(f.related.len() - 2); out.push_str(" more") }
+            }
+        }
+        _ => {}
+    }
+    if f.was > 0 { out.push_str(" (was "); out.push_u64(f.was.to_u64()); out.push_byte(')') }
+}
+
+pub fn Finding.text(f: Finding, prefix: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    f.push_text(prefix, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Which of the copies is the one it is reported at. Another may start on the same line.
+pub fn Finding.home(f: Finding) -> u64 { for i in 0..f.related.len() { if f.related[i].path == f.path && f.related[i].line == f.line { break i } } else { f.related.len() } }
 
 /// Collects findings, dropping the ones whose rule is off.
 pub struct Sink { priv config: bandage.config.Config, pub out: Vec<Finding> }
@@ -60,9 +92,17 @@ pub fn Sink.add_mild(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32
 
 /// Rule order, the errors of a rule first, then path, line and name, so output never depends on how findings were found.
 pub fn sort(mut all: Vec<Finding>) {
-    all.sort_by({ a, b =>
-        a.rule.cmp(b.rule).then((a.severity is .Warn).cmp(b.severity is .Warn)).then(a.path.cmp(b.path)).then(a.line.cmp(b.line)).then(a.name.cmp(b.name))
-    })
+    all.sort_by({ a, b => cmp_finding(a, b) })
+}
+
+priv fn cmp_finding(a: Finding, b: Finding) -> std.Ordering {
+    if a.rule != b.rule { return a.rule.cmp(b.rule) }
+    let (aw, bw) = (a.severity is .Warn, b.severity is .Warn)
+    if aw != bw { return aw.cmp(bw) }
+    let by_path = a.path.cmp(b.path)
+    if !(by_path is .Equal) { return by_path }
+    if a.line != b.line { return a.line.cmp(b.line) }
+    a.name.cmp(b.name)
 }
 
 /// Sixteen hex digits that name a text.

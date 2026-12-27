@@ -2,28 +2,15 @@ namespace bandage.access
 
 /// What an audit says of access when the manifests at `was` become those at `now`.
 fn told(was: Vec<(str, str)>, now: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
-    let here: Set<str> = Set.new()
-    for (path, _) in now { here.insert(path.clone()) }
-    let there: Set<str> = Set.new()
-    for (path, _) in was { there.insert(path.clone()) }
-    let change = bandage.audit.Change { added: [path.clone() for (path, _) in now if !there.contains(path)], before: was.clone() }
-    let touched = here.clone()
-    for path in there.items_view() { touched.insert(path.clone()) }
-    let source = bandage.source.of(now)
-    let config = bandage.config.parse("[rules]\nnew-access = \"warn\"\n")?
-    provide { bandage.source.Held(now.clone()) } {
-        let raw = bandage.project.read_raw(source, config, bandage.check.EVERYTHING.to_vec())?
-        let (p, delta) = bandage.project.finish_pair(move raw, source, bandage.audit.before(source, change), move touched, bandage.audit.texts_before(change))
-        let out = said(bandage.check.run(p))
-        // The older side has nothing to compare with.
-        if move delta is .Some(d) { p.swap_to(move d); assert said(bandage.check.run(p)) == "" }
-        out
-    }
+    let (newer, older) = bandage.audit.compared(was, now, "new-access = \"warn\"")?
+    // The older side has nothing to compare with.
+    assert said(older) == ""
+    said(newer)
 }
 
 fn approved(reason: str, caps: str) -> str { "// bandage-ignore-next-line new-access -- $reason\n    caps: [$caps]" }
 
-fn said(move r: bandage.check.Report) -> str {
+fn said(r: bandage.check.Report) -> str {
     std.text.join(["${f.path}:${f.line} ${f.message}" for f in r.findings if f.rule is .NewAccess | .StaleSuppression], "\n")
 }
 

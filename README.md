@@ -73,6 +73,7 @@ bandage dead-code              # or: architecture, duplication, complexity
 bandage audit                  # only what your change made worse
 bandage watch                  # report what changed after each save
 bandage trace app.parse        # why is this alive?
+bandage trace --cut app.parse  # what breaks, and what else can go, if I delete it?
 bandage explain unused-export  # see an example, caveats and a fix
 ```
 
@@ -94,16 +95,29 @@ function shop.pricing.discount  src/pricing.blood:4
     shop.cart.total  src/cart.blood:12
 ```
 
+Thinking of deleting it? `--cut` shows what would break and what nothing would need any more.
+
+```console
+$ bandage trace --cut shop.cart.total
+cut function shop.cart.total  src/cart.blood:6
+  breaks 1 that use it
+    shop.main  main.blood:5
+  nothing needs 2 more definitions after that, 9 lines in all
+    struct shop.cart.Line  src/cart.blood:2
+    function shop.pricing.discount  src/pricing.blood:4
+```
+
 ## What it finds
 
 | Check | What it reports |
 | --- | --- |
-| 🩸 **Dead code** | Unreachable functions, types, constants, services and files. Unused enum variants, unread struct fields, exports unused in the workspace and definitions only tests reach |
+| 🩸 **Dead code** | Unreachable functions, types, constants, services and files. Enum variants that no code names or none makes, unread struct fields, exports unused in the workspace and definitions only tests reach |
 | 📦 **Dependencies** | Unused, unlisted or test-only dependencies |
 | 🕸️ **Architecture** | Package and namespace cycles, violations of your layer and boundary rules, and use of another package's `.internal` |
-| 👯 **Duplication** | Repeated blocks and whether the share of repeated lines exceeds your limit |
+| 👯 **Duplication** | Repeated blocks, functions you already have under another name, and whether the share of repeated lines exceeds your limit |
 | 🧠 **Complexity** | Functions over your cognitive complexity limit |
 | 🔑 **Access** | In `audit`, if you turn it on: capabilities and C access a change adds to a manifest |
+| 🧪 **Tests** | In `audit`, if you turn it on: new and changed functions no test reaches |
 
 `bandage explain` lists every rule and its default severity.
 
@@ -142,6 +156,14 @@ dependencies are.
 package.blood:4: warn new-access: `app` can now use `.Net`, `.Process`
 ```
 
+**See what no test reaches.** With `untested-change = "warn"`, `audit` reports each new or changed function that no `test`
+or `prop` leads to. It goes by names and runs nothing, so it can't tell whether a test checks the result, and it
+doesn't know about scripts that test the program from outside.
+
+```
+src/fees.blood:12: warn untested-change: `app.fees.fee`: no test reaches this changed function
+```
+
 **Start from a baseline.** Save today's findings once. On later runs, use the baseline to catch
 new or worse findings.
 
@@ -173,7 +195,7 @@ max = 25
 ```
 
 To suppress a finding, give a reason on the line above it. bandage flags comments that no longer
-suppress anything.
+suppress anything, but for those of `untested-change` and `new-access`, which only the audit of that change could use.
 
 ```blood
 // bandage-ignore-next-line unused-function -- called from the generated bindings

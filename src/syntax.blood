@@ -44,7 +44,8 @@ pub fn Chain.leading(c: Chain) -> bool { c.bits & 2 != 0 }
 /// What binds a name does one of the two.
 pub fn Chain.bound(c: Chain) -> bool { c.bits & 1 != 0 }
 
-/// The first word may be a type parameter and so no type of the project: the item declares it in `<..>`.
+/// The first word may be a type parameter or a local, and so no type of the project: the item declares it in `<..>`, or
+/// with `let`.
 pub fn Chain.shadowed(c: Chain) -> bool { c.bits & 4 != 0 }
 
 /// Token positions are indices into the file's `Lexed.tokens`; every range excludes its end. The lines
@@ -79,6 +80,23 @@ pub struct Item {
 /// The name as written, one symbol per segment. Empty for an impl; the quoted name for a test.
 pub fn Parsed.path(p: Parsed, i: Item) -> [u32] from { p } { p.item_words.view_of()[i.words_from.to_u64()..i.path_to.to_u64()] }
 
+/// The namespace and the name. Empty for an impl or a test.
+pub fn Parsed.full_name(p: Parsed, names: bandage.lex.Names, item: Item) -> str {
+    if item.kind is .Impl | .Test { return "" }
+    let path = p.path(item)
+    let first = path[0]
+    let relative = path.len() == 1 || names.is_upper(first) || p.has_type(item.ns, first)
+    let words: Vec<str> = []
+    if relative { for s in p.namespaces[item.ns.to_u64()] { words.push(names.text_of(s).to_owned()) } }
+    for s in path { words.push(names.text_of(s).to_owned()) }
+    std.text.join(words, ".")
+}
+
+priv fn Parsed.has_type(p: Parsed, ns: u32, sym: u32) -> bool {
+    for m in p.items { if m.ns == ns && m.kind.is_type() && p.path(m).len() == 1 && p.path(m)[0] == sym { return true } }
+    false
+}
+
 /// Attribute names.
 pub fn Parsed.attrs(p: Parsed, i: Item) -> [u32] from { p } { p.item_words.view_of()[i.path_to.to_u64()..i.attrs_to.to_u64()] }
 
@@ -96,22 +114,31 @@ pub struct Func { pub item: u32, pub name_at: u32, pub name_to: u32, pub from: u
 
 /// The chains of a file as they are kept, in half the memory: one after the other, the items in their order.
 pub struct Refs {
-    /// For each chain its `bits`, and `SEVERAL` when it has more than one word.
-    priv heads: Vec<u32>
+    /// Each chain's `bits` with an extra low bit for more than one word. Like symbols,
+    /// these fit in half a word in most files (up to line 4095).
+    priv heads: bandage.symbols.Symbols
     /// The words of each, by the numbers of the task that read the file. Several are followed by a semicolon.
     priv words: bandage.symbols.Symbols
     /// By item: where the words of its chains start.
     priv starts: Vec<u32>
 }
 
-priv const SEVERAL: u32 = 0x8000_0000
-
 pub fn Refs.with_capacity(items: u64, chains: u64, words: u64) -> Refs {
-    Refs { heads: Vec.with_capacity(chains), words: bandage.symbols.Symbols.with_capacity(words), starts: Vec.with_capacity(items) }
+    Refs { heads: bandage.symbols.Symbols.with_capacity(chains), words: bandage.symbols.Symbols.with_capacity(words), starts: Vec.with_capacity(items) }
 }
 
 /// How many chains there are.
 pub fn Refs.len(r: Refs) -> u64 { r.heads.len() }
+
+/// Keeps the items and their names, and nothing of what they use.
+pub fn Parsed.only_items(move p: Parsed) -> Parsed {
+    let Parsed { namespaces, items, item_words, .. } = move p
+    Parsed { namespaces, items: items.view_of().to_vec(), item_words: item_words.view_of().to_vec(), members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: [], made: [], fault: .None }
+}
+
+pub fn Parsed.empty() -> Parsed {
+    Parsed { namespaces: [], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: [], made: [], fault: .None }
+}
 
 /// Moves the chains to `refs`.
 pub fn Parsed.pack(mut p: Parsed)
@@ -125,7 +152,7 @@ pub fn Parsed.pack(mut p: Parsed)
             let words = p.words(c)
             for w in words { refs.words.push(w) }
             if words.len() > 1 { refs.words.push(bandage.lex.SEMI) }
-            refs.heads.push(p.chains[c].bits | (if words.len() > 1 { SEVERAL } else { 0 }))
+            refs.heads.push((p.chains[c].bits << 1) | (if words.len() > 1 { 1 } else { 0 }))
         }
     }
     p.refs = move refs
@@ -151,18 +178,18 @@ pub fn Parsed.each_chain(p: Parsed, i: u64, ids: Vec<u32>, body: (Chain, [u32]) 
     let from = p.refs.starts[i].to_u64()
     let words: Vec<u32> = Vec.with_capacity(8)
     for c in item.chains_from.to_u64()..item.chains_to.to_u64() {
-        let head = p.refs.heads[c]
+        let head = p.refs.heads.at(c)
         let at = from + 1
         words.clear()
         words.push(ids[p.refs.words.at(from).to_u64()])
-        if head & SEVERAL != 0 {
+        if head & 1 != 0 {
             while p.refs.words.at(at) != bandage.lex.SEMI {
                 words.push(ids[p.refs.words.at(at).to_u64()])
                 at += 1
             }
             at += 1
         }
-        body(Chain { from: from.to_u32(), bits: head & (SEVERAL - 1) }, words.view_of())
+        body(Chain { from: from.to_u32(), bits: head >> 1 }, words.view_of())
         from = at
     }
 }
@@ -189,8 +216,15 @@ pub struct Parsed {
     pub field_reads: Vec<u32>
     /// Strings that are exactly one word. A derive writes code from such strings.
     pub spelled: Vec<u32>
+    /// The variants that code makes, by name.
+    pub made: Vec<Made>
     pub fault: Option<bandage.lex.Fault>
 }
+
+/// A name like a variant's after a dot, where it is not only matched or compared. `of` is the type before it, or `DOT` if
+/// none is there.
+@derive(Copy)
+pub struct Made { pub of: u32, pub name: u32, pub in_test: bool }
 
 @derive(Copy)
 priv struct Reader { lexed: view bandage.lex.Lexed, names: view bandage.lex.Names }
@@ -208,6 +242,9 @@ priv fn Reader.sym(r: Reader, i: u32) -> u32 {
 
 @inline(always)
 priv fn Reader.is_word(r: Reader, i: u32) -> bool { i < r.len() && r.lexed.tokens[i.to_u64()].kind() is .Word }
+
+@inline(always)
+priv fn Reader.is_upper(r: Reader, i: u32) -> bool { i < r.len() && r.lexed.tokens[i.to_u64()].is_upper() }
 
 /// The name at `i`, which must be a word.
 @inline(always)
@@ -231,10 +268,15 @@ priv fn Reader.after(r: Reader, i: u32) -> u32 { r.lexed.partner[i.to_u64()] + 1
 pub const FOREIGN: u32 = 0xFFFF_FFFE
 priv const NONE: u32 = 0xFFFF_FFFF
 
+/// How much of what an item says is wanted: nothing but its name, the names it uses, or also what it makes and reads.
+@derive(Copy)
+pub enum Wanted { Nothing, Uses, All }
+
 /// What the current item has written so far. One is shared by all files read with the same names.
 pub struct Said {
-    /// Whether chains and what else an item refers to are wanted at all.
-    priv wanted: bool
+    pub wanted: Wanted
+    /// The last dotted chain has a name like a variant's after a dot. Most have methods and fields there.
+    priv has_upper: bool
     /// By symbol: eight times the number of the last item that wrote it alone or as a label, with `CHAINED` if that
     /// gave a chain, `BOUND` if it may have bound the name, and `SHADOWED` if it declares a type parameter of that name.
     priv alone: Vec<u32>
@@ -243,9 +285,12 @@ pub struct Said {
     priv from: u32
     /// Its other chains, each at a place its words are hashed to.
     priv longer: Vec<u32>
+    priv file: u32
+    /// By symbol: what was last put in `Parsed.made` of that name and in which file.
+    priv made: Vec<u64>
 }
 
-pub fn Said.new(wanted: bool) -> Said { Said { wanted, alone: [], item: 0, from: 0, longer: Vec.filled(LONGER, NONE) } }
+pub fn Said.new(wanted: Wanted) -> Said { Said { wanted, has_upper: false, alone: [], item: 0, from: 0, longer: Vec.filled(LONGER, NONE), file: 0, made: [] } }
 
 priv const LONGER: u64 = 1024
 priv const CHAINED: u32 = 1
@@ -254,8 +299,9 @@ priv const SHADOWED: u32 = 4
 
 pub fn parse(lexed: bandage.lex.Lexed, names: bandage.lex.Names, mut said: Said) -> Parsed
     requires is_in_order(lexed.holes) {
-    let out = Parsed { namespaces: [[]], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: if said.wanted { lexed.spelled.clone() } else { [] }, fault: .None }
-    while said.alone.len() < names.len() { said.alone.push(0) }
+    let out = Parsed { namespaces: [[]], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: if said.wanted is .All { lexed.spelled.clone() } else { [] }, made: [], fault: .None }
+    said.file += 1
+    while said.alone.len() < names.len() { said.alone.push(0); said.made.push(0) }
     if lexed.fault is .Some(f) {
         out.fault = .Some(f.clone())
         return out
@@ -278,6 +324,7 @@ pub fn Parsed.mark_used(p: Parsed, mut used: Vec<bool>)
     for i in 0..p.refs.words.len() { used[p.refs.words.at(i).to_u64()] = true }
     mark_syms(p.field_reads, mut used)
     mark_syms(p.spelled, mut used)
+    for m in p.made { used[m.of.to_u64()] = true; used[m.name.to_u64()] = true }
 }
 
 @inline
@@ -292,6 +339,7 @@ pub fn Parsed.remap(mut p: Parsed, own: [u32]) {
     for m in mut p.members { m.name = own[m.name.to_u64()] }
     remap_syms(mut p.field_reads, own)
     remap_syms(mut p.spelled, own)
+    for m in mut p.made { m.of = own[m.of.to_u64()]; m.name = own[m.name.to_u64()] }
 }
 
 @inline
@@ -385,7 +433,7 @@ priv fn read_item(r: Reader, mut out: Parsed, mut said: Said, start: u32) -> u32
     item.to = std.num.min(read_rest(r, mut out, mut item, name_to), r.len())
     item.subject_to = out.item_words.len().to_u32()
     item.members_to = out.members.len().to_u32()
-    if said.wanted { collect(r, mut out, mut said, item, name_to) }
+    if !(said.wanted is .Nothing) { collect(r, mut out, mut said, item, name_to) }
     item.chains_to = out.chains.len().to_u32()
     item.line = r.line(item.name_at)
     let last = r.lexed.tokens[(item.to - 1).to_u64()]
@@ -616,7 +664,8 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
     said.item += 1
     said.from = item.chains_from
     let tokens = r.lexed.tokens.view_of()[..item.to.to_u64()]
-    let check_braces = !(item.kind is .Struct | .Enum)
+    let is_all = said.wanted is .All
+    let check_braces = is_all && !(item.kind is .Struct | .Enum)
     let next_member = item.members_from
     let i = item.from
     while i < item.to {
@@ -627,30 +676,76 @@ priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to:
             continue
         }
         let t = tokens[i.to_u64()]
-        if t.kind() is .Word {
-            i = chain_at(tokens, i.to_u64(), mut out, mut said).to_u32()
-            continue
-        }
-        if t.sym == bandage.lex.DOT {
-            i = chain_at(tokens, i.to_u64(), mut out, mut said).to_u32()
+        if t.sym == bandage.lex.LET && r.is_upper(i + 1) && r.sym(i + 2) is bandage.lex.ASSIGN | bandage.lex.COLON { said.shadow(r.word(i + 1)) }
+        if t.kind() is .Word || t.sym == bandage.lex.DOT {
+            let next = chain_at(tokens, i.to_u64(), mut out, mut said).to_u32()
+            if next > i + 1 && is_all && said.has_upper { note_made(r, mut out, mut said, item, i, next) }
+            i = next
             continue
         }
         if t.sym == bandage.lex.LT { note_params(r, mut said, i, name_to) }
         if check_braces && t.sym == bandage.lex.LBRACE { note_field_reads(r, mut out, i) }
         i += 1
     }
+    collect_holes(r, mut out, mut said, item)
+    for k in item.chains_from.to_u64()..out.chains.len() {
+        out.chains[k].bits |= chain_bits(said.noted(out.chain_syms[out.chains[k].from.to_u64()]))
+    }
+}
+
+priv fn collect_holes(r: Reader, mut out: Parsed, mut said: Said, item: Item) {
     let lexed = r.lexed
     let h = first_hole(lexed.holes, item.from)
     while h < lexed.holes.len() && lexed.holes[h].owner < item.to {
         let hole = lexed.holes[h]
         if !(item.kind is .Test && hole.owner == item.name_at) {
-            hole_chains(lexed.hole_tokens.view_of()[hole.from.to_u64()..hole.to.to_u64()], mut out, mut said)
+            let inner = lexed.hole_tokens.view_of()[hole.from.to_u64()..hole.to.to_u64()]
+            hole_chains(inner, mut out, mut said)
+            if said.wanted is .All { note_made_in_hole(inner, mut out, mut said, item) }
         }
         h += 1
     }
-    for k in item.chains_from.to_u64()..out.chains.len() {
-        out.chains[k].bits |= chain_bits(said.noted(out.chain_syms[out.chains[k].from.to_u64()]))
+}
+
+/// Notes each variant that the chain `from..to` may make.
+@inline(always)
+priv fn note_made(r: Reader, mut out: Parsed, mut said: Said, item: Item, from: u32, to: u32) {
+    // `x is .A` has the `is` in front.
+    let start = if r.sym(from) >= bandage.lex.IS && r.sym(from) < bandage.lex.DERIVE { from + 1 } else { from }
+    let k = if r.sym(start) == bandage.lex.DOT { start + 1 } else { start + 2 }
+    while k < to {
+        if r.is_upper(k) {
+            // `.B` on a line of its own is no part of the `.A` before it.
+            if k > start + 1 && r.newline(k - 1) { start = k - 1 }
+            let is_last = k + 1 >= to || (r.is_upper(k + 2) && r.newline(k + 1))
+            let made = Made { of: if k >= start + 2 && r.is_upper(k - 2) { r.word(k - 2) } else { bandage.lex.DOT }, name: r.word(k), in_test: item.kind is .Test }
+            // What follows is a member of the value. Whether it is matched takes the longest to tell, so that comes last.
+            if !said.has_made(made) && (!is_last || !bandage.pattern.is_matched(r.lexed, start, k + 1)) { said.makes(mut out, made) }
+        }
+        k += 2
     }
+}
+
+/// Holes have no bracket partners, so each variant there counts as made.
+priv fn note_made_in_hole(tokens: [bandage.lex.Token], mut out: Parsed, mut said: Said, item: Item) {
+    for k in 1..tokens.len() {
+        if tokens[k - 1].sym != bandage.lex.DOT || !tokens[k].is_upper() { continue }
+        let made = Made { of: bandage.lex.DOT, name: tokens[k].sym, in_test: item.kind is .Test }
+        if !said.has_made(made) { said.makes(mut out, made) }
+    }
+}
+
+/// What `Said.made` has for a variant that this file makes.
+@inline(always)
+priv fn Said.made_note(s: Said, m: Made) -> u64 { (s.file.to_u64() << 33) | (if m.in_test { 1u64 << 32 } else { 0 }) | m.of.to_u64() }
+
+@inline(always)
+priv fn Said.has_made(s: Said, m: Made) -> bool { s.made[m.name.to_u64()] == s.made_note(m) }
+
+@inline(always)
+priv fn Said.makes(mut s: Said, mut out: Parsed, m: Made) {
+    s.made[m.name.to_u64()] = s.made_note(m)
+    out.made.push(m)
 }
 
 /// What `Chain` holds of the notes on a first word.
@@ -715,7 +810,7 @@ priv fn chain_at(tokens: [bandage.lex.Token], i: u64, mut out: Parsed, mut said:
         // The name an `fn` declares is no use of it.
         if i > 0 && tokens[i - 1].kind() is .Word && tokens[i - 1].sym == bandage.lex.FN { return i + 1 }
         // Most chains are one word, and `Said` knows those by their symbol.
-        if !(punct_at(tokens, i + 1, bandage.lex.DOT) && i + 2 < tokens.len() && tokens[i + 2].kind() is .Word) {
+        if !(punct_at(tokens, i + 1, bandage.lex.DOT) && i + 2 < tokens.len() && tokens[i + 2].kind() is .Word) && !is_tag(tokens, i) {
             // Before a colon it is a label: a field, a parameter, an argument name.
             if punct_at(tokens, i + 1, bandage.lex.COLON) { said.label(t.sym); return i + 2 }
             if !said.again_alone(t.sym, is_called(tokens, i)) {
@@ -738,15 +833,38 @@ priv fn is_called(tokens: [bandage.lex.Token], i: u64) -> bool {
 priv fn dotted_at(tokens: [bandage.lex.Token], at: u64, leading: bool, mut out: Parsed, mut said: Said) -> u64 {
     let j = at
     let from = out.chain_syms.len()
+    let has_upper = leading && tokens[j].is_upper()
     out.chains.push(Chain { from: from.to_u32(), bits: (tokens[j].line() << 3) | (if leading { 2 } else { 0 }) })
     out.chain_syms.push(tokens[j].sym)
     j += 1
     while punct_at(tokens, j, bandage.lex.DOT) && j + 1 < tokens.len() && tokens[j + 1].kind() is .Word {
         out.chain_syms.push(tokens[j + 1].sym)
+        has_upper = has_upper || tokens[j + 1].is_upper()
         j += 2
     }
+    said.has_upper = has_upper
+    let is_tagged = !leading && is_tag(tokens, j - 1)
+    if is_tagged { out.chain_syms.push(bandage.lex.BEGIN) }
     if said.again(out) { out.chain_syms.truncate(from); out.chains.truncate(out.chains.len() - 1) }
+    if is_tagged { for sym in [bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { call_on_it(sym, tokens[j].line(), mut out, mut said) } }
     j
+}
+
+/// Whether the word at `i` is the end of the name before a string, as in `sql"..$x"`: that calls `sql.begin`, and `lit`,
+/// `val` and `finish` on what it returns.
+@inline(always)
+priv fn is_tag(tokens: [bandage.lex.Token], i: u64) -> bool {
+    if i + 1 >= tokens.len() || !tokens[i + 1].is_tagged() { return false }
+    let t = tokens[i]
+    t.raw() || !(t.sym == bandage.lex.TEST || (t.sym >= bandage.lex.IS && t.sym < bandage.lex.DERIVE))
+}
+
+/// Records `.name`.
+priv fn call_on_it(name: u32, line: u32, mut out: Parsed, mut said: Said) {
+    let from = out.chain_syms.len()
+    out.chains.push(Chain { from: from.to_u32(), bits: (line << 3) | 2 })
+    out.chain_syms.push(name)
+    if said.again(out) { out.chain_syms.truncate(from); out.chains.truncate(out.chains.len() - 1) }
 }
 
 /// What the current item has noted of a word: any of `CHAINED`, `BOUND` and `SHADOWED`.
@@ -790,7 +908,7 @@ priv fn Said.again(mut s: Said, out: Parsed) -> bool {
 priv fn note_field_reads(r: Reader, mut out: Parsed, open: u32) {
     if open == 0 || r.newline(open) { return }
     let head = before_generics(r, open)
-    if head == 0 || !r.is_word(head - 1) || !r.names.is_upper(r.word(head - 1)) { return }
+    if head == 0 || !r.is_upper(head - 1) { return }
     let close = r.lexed.partner[open.to_u64()]
     let pattern: Option<bool> = .None
     let i = open + 1

@@ -16,7 +16,18 @@ pub struct Report {
     pub notes: Vec<str>
 }
 
-pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } {
+pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } { recheck(p, mut Option<bandage.graph.Graph>.None) }
+
+/// Runs both sides of an audit with the same graph where the declarations allow it.
+pub fn audit_pair(mut p: bandage.project.Project, move delta: Option<bandage.project.Delta>) -> (Report, Option<Report>) needs { std.tasks.Tasks } {
+    let saved: Option<bandage.graph.Graph> = .None
+    let report = recheck(p, mut saved)
+    let .Some(d) = move delta else { return (report, .None) }
+    bandage.graph.revise(mut saved, p.swap_to(move d))
+    (report, .Some(recheck(p, mut saved)))
+}
+
+pub fn recheck(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>) -> Report needs { std.tasks.Tasks } {
     let sink = bandage.finding.Sink.new(p.config)
     let lines: u64 = 0
     for f in p.files {
@@ -27,7 +38,11 @@ pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } {
     if p.before is .Some(before) { bandage.access.check(p, before, mut sink) }
     // Neither half needs the other, and each has findings of rules the other never reports. The last runs on this
     // thread, which has memory ready for the graph.
-    let ((duplication, copies), (used, notes)) = all { copy_rules(p), graph_rules(p) }
+    let ((duplication, copies), (used, notes)) = scope {
+        let task = fork { copy_rules(p) }
+        let result = graph_rules(p, mut saved)
+        (std.tasks.Task.join_ok(move task), result)
+    }
     sink.out.append_move(move used)
     sink.out.append_move(move copies)
     let suppressed = bandage.suppress.apply(p, mut sink)
@@ -41,24 +56,26 @@ pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } {
 pub fn Report.count_complex(mut r: Report) {
     let kept: Vec<bandage.finding.Finding> = []
     let count: u32 = 0
-    for f in std.mem.replace(mut r.findings, []) {
-        if f.rule is .HighComplexity && f.severity is .Warn { count += 1 } else { kept.push(f.clone()) }
+    for f in move std.mem.replace(mut r.findings, []) {
+        if f.rule is .HighComplexity && f.severity is .Warn { count += 1 } else { kept.push(move f) }
     }
     r.findings = kept
     r.complex = .Some(count)
 }
 
 /// The findings of every analysis that asks who uses what, and the settings that match nothing.
-priv fn graph_rules(p: bandage.project.Project) -> (Vec<bandage.finding.Finding>, Vec<str>) needs { std.tasks.Tasks } {
+priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>) -> (Vec<bandage.finding.Finding>, Vec<str>) needs { std.tasks.Tasks } {
     let config: view bandage.config.Config = p.config
     let dead = p.groups.contains(.Dead)
     let arch = p.groups.contains(.Architecture)
     if !dead && !arch { return (hard_functions(p), []) }
-    let g = bandage.graph.build(p)
+    let g = bandage.graph.refresh(p, saved.take())
     let (found, unlisted, cycles, hard) = all {
         found_by(config, dead, { mut sink =>
-            let r = bandage.reach.run(p, g, config)
-            bandage.dead.check(p, g, r, config, mut sink)
+            // Neither needs the other. The last runs on this thread, and it takes the longest.
+            let (named, r) = all { bandage.dead.Named.of(p, g), bandage.reach.run(p, g, config) }
+            bandage.dead.check(p, g, r, named, config, mut sink)
+            if p.before is .Some(before) && before.functions is .Some(old) { bandage.untested.check(p, g, r, old, mut sink) }
         })
         found_by(config, dead, { mut sink => bandage.deps.check(p, g, config, mut sink) })
         found_by(config, arch, { mut sink => bandage.arch.check(p, g, config, mut sink) })
@@ -67,7 +84,9 @@ priv fn graph_rules(p: bandage.project.Project) -> (Vec<bandage.finding.Finding>
     found.append_move(move unlisted)
     found.append_move(move cycles)
     found.append_move(move hard)
-    (found, unmatched(p, g, config))
+    let notes = unmatched(p, g, config)
+    saved = .Some(move g)
+    (found, notes)
 }
 
 priv fn hard_functions(p: bandage.project.Project) -> Vec<bandage.finding.Finding> {
@@ -90,9 +109,17 @@ priv fn found_by(config: bandage.config.Config, asked: bool, analysis: |mut band
 
 priv fn copy_rules(p: bandage.project.Project) -> (Option<bandage.dupes.Stats>, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
     if !p.groups.contains(.Duplication) { return (.None, []) }
+    let (copies, (stats, found)) = all { bandage.copies.find(p), blocks(p) }
+    let sink = bandage.finding.Sink.new(p.config)
+    sink.out = move found
+    bandage.copies.report(copies, mut sink)
+    (.Some(stats), std.mem.take(mut sink.out))
+}
+
+priv fn blocks(p: bandage.project.Project) -> (bandage.dupes.Stats, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
     let sink = bandage.finding.Sink.new(p.config)
     let stats = bandage.dupes.check(p, mut sink)
-    (.Some(stats), std.mem.take(mut sink.out))
+    (stats, std.mem.take(mut sink.out))
 }
 
 /// A setting that names nothing guards nothing, and is most likely a typo.

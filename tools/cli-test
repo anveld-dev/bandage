@@ -119,6 +119,12 @@ def odd_names():
             check(f"a file name in {form}", ("\x1b" in out, "\n::warning" in out, "31m.blood" in out), (False, False, True))
         check("a file name in trace", "\x1b" in run(d, "trace", "dead").stdout, False)
 
+def from_below():
+    with project({"main.blood": MAIN, "src/a.blood": "namespace app.sub\nfn dead() {}\n"}) as d:
+        below = d + "/src"
+        for args in (["dead-code"], ["trace", "dead"], ["trace", "--cut", "dead"]):
+            check(f"a path below the root in {args}", "../src/a.blood:2" in run(below, *args).stdout, True)
+
 def init():
     with project({}) as d:
         check("init", run(d, "init").returncode, 0)
@@ -149,6 +155,10 @@ def audit():
         write(d, {"package.blood": APP, "bandage.toml": '[rules]\nnew-access = "warn"\n'})
         check("caps removed", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), ["new-access:package.blood:app caps"])
         check("access outside an audit", "new-access" in run(d).stdout, False)
+        write(d, {"bandage.toml": '[rules]\nuntested-change = "warn"\n', "start.blood": MAIN + "fn legacy() {}\n" + 'test "x" {}\n'})
+        check("untested code that did not change", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), [])
+        write(d, {"start.blood": MAIN.replace("fn live() {", "fn live() { let _ = 1 ")})
+        check("untested change", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), ["untested-change:start.blood:app.live"])
         for ref in ("nope", "--output=x"): check(f"base {ref}", run(d, "audit", f"--base={ref}").returncode, 2)
     with tempfile.TemporaryDirectory(prefix="bandage-") as d:
         # The project is a directory of the repository, and its path needs quoting.
@@ -201,7 +211,7 @@ def attempt(test):
     except Exception as e: failures.append(f"{test.__name__}\n  stopped with {e!r}")
 
 # Most of the time goes to waiting for processes.
-tests = (exit_codes, version, places, workspace_module, complexity, typos, broken_pipe, baseline, odd_names, init, audit, watch, formats)
+tests = (exit_codes, version, places, workspace_module, complexity, typos, broken_pipe, baseline, odd_names, from_below, init, audit, watch, formats)
 with concurrent.futures.ThreadPoolExecutor(4) as pool: list(pool.map(attempt, tests))
 print("\n".join(failures) or "ok")
 sys.exit(1 if failures else 0)

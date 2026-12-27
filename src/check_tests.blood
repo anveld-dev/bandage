@@ -41,12 +41,12 @@ test "a warning that becomes an error is worse, for a baseline as for an audit a
     let mild = check(app("let _ = KEY_B", list), config, [.Dead])?.findings
     let worse = check(app("", "const KEY_A: u32 = 1"), config, [.Dead])?.findings
     assert mild.len() == 1 && mild[0].severity is .Warn && worse.len() == 1 && worse[0].severity is .Error && mild[0].id() == worse[0].id()
-    let step = bandage.live.step(mild, worse, [.Dead])
-    assert step.new.len() == 1 && step.gone.len() == 0 && bandage.live.step(worse, mild, [.Dead]).new.len() == 0
+    let step = bandage.live.step(mild, worse)
+    assert step.new.len() == 1 && step.gone.len() == 0 && bandage.live.step(worse, mild).new.len() == 0
     let saved = bandage.baseline.parse(bandage.baseline.render(mild))?
     let left = worse.clone()
     let _ = bandage.baseline.apply(saved, [.Dead], mut left)
-    assert left.len() == 1 && left[0].text() == "nothing uses this const"
+    assert left.len() == 1 && left[0].text("") == "nothing uses this const"
 }
 
 const APP: str = "Package { name: \"app\", entry: \"app.main\" }"
@@ -142,7 +142,8 @@ test "only tests reaching a definition is its own finding, and helpers in test f
 
 test "variants and fields nobody names are found, and a derive that reads them keeps them" {
     want("variant", found(app("let _ = Mode.On", "enum Mode { On, Off }"), [.Dead]), "unused-variant:main.blood:app.Mode.Off")
-    want("matched", found(app("match Mode.On { .On => {}, .Off => {} }", "enum Mode { On, Off }"), [.Dead]), "")
+    want("matched", found(app("match Mode.On { .On => {}, .Off => {} }", "enum Mode { On, Off }"), [.Dead]), "unbuilt-variant:main.blood:app.Mode.Off")
+    want("made", found(app("match Mode.On { .On => {}, .Off => {} }\nlet _ = Mode.Off", "enum Mode { On, Off }"), [.Dead]), "")
     want("field", found(app("let r = Row { a: 1, b: 2 }\nlet _ = r.a", "struct Row { a: u32, b: u32 }"), [.Dead]), "unused-field:main.blood:app.Row.b")
     want("word in a hole", found(app("let r = Row { a: 1, b: 2 }\nlet _ = \"$${if r.a > 1 { \"b\" } else { \"\" }}\"", "struct Row { a: u32, b: u32 }"), [.Dead]), "unused-field:main.blood:app.Row.b")
     want("shown", found(app("let r = Row { a: 1, b: 2 }\nlet _ = r.a", "@derive(Show) struct Row { a: u32, b: u32 }"), [.Dead]), "")
@@ -477,8 +478,33 @@ test "suppressing one of three copies leaves two, and two of three leaves none" 
         let start = "x: u32) -> u32 {\n"
         let two = checked(app("", "${copy("one").replace(start, "$start$hush")}${copy("two")}${copy("three")}"), config, [.Duplication])?
         assert two.findings.len() == 1 && two.findings[0].weight == 2
-        want("message", two.findings[0].text().split(" in ")[1], "2 places")
+        want("message", two.findings[0].text("").split(" in ")[1], "2 places")
         let none = checked(app("", "${copy("one").replace(start, "$start$hush")}${copy("two").replace(start, "$start$hush")}${copy("three")}"), config, [.Duplication])?
         assert none.findings.len() == 0 && none.suppressed == 1
     }
+}
+
+test "a local called as another package is not that package" {
+    let config = bandage.config.parse("[[boundary]]\nfrom = \"app\"\ndeny = [\"std\"]")?
+    for (uses, wanted) in [("let std = Row { fee: 3 }; let _ = std.fee", ""), ("let _ = std.num.min(1u32, 2u32)", "boundary-violation:main.blood:app.main -> std")] {
+        let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\", entry: \"app.main\" }"), ("main.blood", "namespace app\nstruct Row { fee: u32 }\npub fn main() { $uses }")]
+        want(uses, std.text.join([f.id() for f in check(files, config, [.Architecture])?.findings], "\n"), wanted)
+    }
+}
+
+test "a fault may be suppressed as other findings are, but not what is said of a comment" {
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", "// bandage-ignore-file parse-error -- so\nnamespace app\nfn f( {}")]
+    want("fault", found(files, [.Dead]), "")
+    files[1].1 = "// bandage-ignore-file parse-error -- so\nnamespace app\nfn f() {}"
+    want("none", found(files, [.Complexity]), "stale-suppression:main.blood:parse-error")
+    files[1].1 = "// bandage-ignore-file stale-suppression -- so\nnamespace app\nfn f() {}"
+    assert check(files, bandage.config.Config.new(), [.Complexity])?.findings[0].message.contains("cannot be suppressed")
+}
+
+test "a string with a tag uses the package of the tag" {
+    let lib = "namespace lib\npub struct Out { text: str }\n@interpolator\npub fn begin(holes: u64, bytes: u64) -> Out { Out { text: \"\" } }\npub fn Out.lit(mut o: Out, s: str) { o.text.push(s) }\npub fn Out.finish(move o: Out) -> str { o.text }"
+    want("tag", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = lib\"a\" }", lib), [.Dead]), "")
+    want("in a hole", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = \"$${lib\"a\"}\" }", lib), [.Dead]), "")
+    want("none", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = \"a\" }", lib), [.Dead]), "unused-dependency:app/package.blood:lib")
+    want("a blank", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let n = 3; assert \"$$n\" == \"3\" }", lib), [.Dead]), "unused-dependency:app/package.blood:lib")
 }

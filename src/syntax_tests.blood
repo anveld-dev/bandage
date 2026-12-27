@@ -4,7 +4,7 @@ namespace bandage.syntax_tests
 fn shape(src: str) -> str {
     let names = bandage.lex.Names.new()
     let lexed = bandage.lex.lex(src, mut names)
-    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true))
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
     parsed.pack()
     let same = [i.to_u32() for i in 0..names.len()]
     let out = std.text.Builder.new()
@@ -83,7 +83,7 @@ test "spaces do not break a path" {
 fn field_reads(src: str) -> str {
     let names = bandage.lex.Names.new()
     let lexed = bandage.lex.lex(src, mut names)
-    words(names, bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true)).field_reads.view_of())
+    words(names, bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All)).field_reads.view_of())
 }
 
 test "patterns and shorthand read fields, building does not" {
@@ -128,7 +128,7 @@ test "field reads across lines and through generics" {
 test "derives may be split by lines" {
     let names = bandage.lex.Names.new()
     let lexed = bandage.lex.lex("@derive(\n Show\n std.Copy\n my.Eq\n)\nstruct P { x: u8 }", mut names)
-    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true))
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
     let d = parsed.derives(parsed.items[0]).to_vec()
     assert d.len() == 3 && d[0] == bandage.lex.D_SHOW && d[1] == bandage.lex.D_COPY && d[2] == bandage.syntax.FOREIGN
 }

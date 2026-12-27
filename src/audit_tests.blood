@@ -21,10 +21,30 @@ fn worse(now: Vec<(str, str)>, change: Change) -> str needs { std.tasks.Tasks } 
     std.text.join([f.id() for f in newer], "\n")
 }
 
-test "git's listings are read as paths to drop and paths to restore" {
-    let (added, restored) = parse_changes("M\0a b.blood\0A\0new.blood\0D\0old.blood\0", "x.blood\0")
-    assert added == ["new.blood", "x.blood"] && restored == ["a b.blood", "old.blood"]
-    let (none, nothing) = parse_changes("", "")
+/// What is found in `now` with the project at `was` to compare with, and then in `was`, as an audit does it.
+fn compared(was: Vec<(str, str)>, now: Vec<(str, str)>, rules: str) -> (bandage.check.Report, bandage.check.Report) needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
+    let here: Set<str> = Set.new()
+    for (path, _) in now { here.insert(path.clone()) }
+    let there: Set<str> = Set.new()
+    for (path, _) in was { there.insert(path.clone()) }
+    let change = Change { added: [path.clone() for (path, _) in now if !there.contains(path)], before: was.clone() }
+    let touched = here.clone()
+    for path in there.items_view() { touched.insert(path.clone()) }
+    let source = bandage.source.of(now)
+    let config = bandage.config.parse("[rules]\n$rules\n")?
+    provide { bandage.source.Held(now.clone()) } {
+        let raw = bandage.project.read_raw(source, config, bandage.check.EVERYTHING.to_vec())?
+        let (p, delta) = bandage.project.finish_pair(move raw, source, before(source, change), move touched, texts_before(change))
+        let (newer, old) = bandage.check.audit_pair(mut p, move delta)
+        let .Some(older) = move old else { return (newer, bandage.check.run(bandage.project.Project.empty())) }
+        (newer, older)
+    }
+}
+
+test "git's listing is read as paths to drop and paths to restore" {
+    let (added, restored) = parse_diff("M\0a b.blood\0A\0new.blood\0D\0old.blood\0")
+    assert added == ["new.blood"] && restored == ["a b.blood", "old.blood"]
+    let (none, nothing) = parse_diff("")
     assert none.len() == 0 && nothing.len() == 0
 }
 
@@ -136,15 +156,8 @@ fn pair_and_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.con
         let raw = bandage.project.read_raw(now_src, config, groups)?
         let incomplete = p_now.incomplete
         let (p, delta) = bandage.project.finish_pair(move raw, now_src, old_src, move touched, texts_before(change))
-        let now_got = bandage.check.run(p)
         let got_incomplete = p.incomplete
-        let old_got: Option<bandage.check.Report> = match move delta {
-            .Some(d) => {
-                p.swap_to(move d)
-                .Some(bandage.check.run(p))
-            }
-            .None => .None
-        }
+        let (now_got, old_got) = bandage.check.audit_pair(mut p, move delta)
         ("${got_incomplete} ${sides(move now_got, move old_got, now_src, change)}", "$incomplete ${sides(move now_ref, move old_ref, now_src, change)}")
     }
 }
@@ -278,5 +291,34 @@ test "git's answer gives every text whole, and one that is cut short gives none"
         let _ = parse_objects(damaged.view_of(), texts.len() + t.pick(2))
         t.show("texts", texts)
         whole == .Some(texts) && (cut is .None || cut == whole)
+    }
+}
+
+const JOIN: str = "fn join(parts: Vec<str>, by: str) -> str {\n    let out = \"\"\n    for part in parts { if out != \"\" { out.push(by) }; out.push(part) }\n    out\n}\n"
+
+test "a copy is told where the change made it, and an old one is not told again" {
+    provide { std.tasks.PoolTasks } {
+        let main = "namespace app\npub fn main() { let _ = join([], \"\") + b.glue([], \"\") }\n"
+        let glue = "namespace app.b\npub ${JOIN.replace("join", "glue").replace("part", "x")}"
+        let now: Vec<(str, str)> = [("package.blood", MANIFEST), ("a.blood", "namespace app\n$JOIN"), ("b.blood", glue), ("main.blood", main)]
+        let change = Change { added: ["b.blood"], before: [] }
+        let found = provide { bandage.source.Held(now.clone()) } { findings(bandage.source.of(now))? }
+        assert found.len() == 1 && found[0].rule is .DuplicateFunction && found[0].path == "a.blood"
+        show_at_change(change, mut found)
+        assert found[0].path == "b.blood" && found[0].line == 2 && found[0].text("") == "the same function as `app.join` at a.blood:2"
+        assert worse(now, change)?.starts_with("duplicate-function:")
+        // Both copies changed alike.
+        let was: Vec<(str, str)> = [("a.blood", now[1].1.replace("push(by)", "add(by)")), ("b.blood", now[2].1.replace("push(by)", "add(by)"))]
+        assert worse(now, Change { added: [], before: was.clone() })? == ""
+        // One was made to be like the other.
+        assert worse(now, Change { added: [], before: [was[1].clone()] })?.starts_with("duplicate-function:")
+        // One only got another name.
+        assert worse(now, Change { added: [], before: [("b.blood", now[2].1.replace("glue", "paste"))] })? == ""
+        // In one file it is the one that was not there.
+        let one: Vec<(str, str)> = [("package.blood", MANIFEST), ("a.blood", "namespace app\n$JOIN${JOIN.replace("join", "glue")}"), ("main.blood", "namespace app\npub fn main() { let _ = join([], \"\") + glue([], \"\") }\n")]
+        let both = provide { bandage.source.Held(one.clone()) } { findings(bandage.source.of(one))? }
+        assert both.len() == 1 && both[0].line == 2
+        show_at_change(Change { added: [], before: [("a.blood", "namespace app\n$JOIN")] }, mut both)
+        assert both[0].line == 7 && both[0].text("") == "the same function as `app.join` at a.blood:2"
     }
 }

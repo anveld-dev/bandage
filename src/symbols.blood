@@ -60,5 +60,27 @@ pub fn Stretch.at(s: Stretch, i: u64) -> u32 { s.ids[s.all.at(s.from + i).to_u64
 pub fn Stretch.copy_to(s: Stretch, mut out: Vec<u32>) {
     out.clear()
     out.reserve(s.len)
-    for i in 0..s.len { out.push(s.at(i)) }
+    let ids: [u32] = s.ids.view_of()
+    let low: [u16] = s.all.low.view_of()
+    let end = s.from + s.len
+    if s.all.high.len() == 0 {
+        for i in s.from..end { out.push(ids[low[i].to_u64()]) }
+    } else {
+        let high: [u16] = s.all.high.view_of()
+        for i in s.from..end { out.push(ids[(low[i].to_u32() | (high[i].to_u32() << 16)).to_u64()]) }
+    }
+}
+
+/// A hash that is the same for any two whose symbols are, but for each `skip`.
+@overflow(wrap)
+pub fn Stretch.hash_without(s: Stretch, skip: u32) -> u64 {
+    let ids: [u32] = s.ids.view_of()
+    let (low, high): ([u16], [u16]) = (s.all.low.view_of(), s.all.high.view_of())
+    let h: u64 = 0
+    for i in s.from..s.from + s.len {
+        // Few files have so many symbols that `high` is needed.
+        let sym = ids[(if high.len() == 0 { low[i].to_u32() } else { low[i].to_u32() | (high[i].to_u32() << 16) }).to_u64()]
+        if sym != skip { h = (h + sym.to_u64()) * 0x9E37_79B9_7F4A_7C15 }
+    }
+    h ^ (h >> 32)
 }

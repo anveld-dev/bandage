@@ -3,7 +3,7 @@ namespace bandage.complexity_tests
 fn score(body: str) -> u32 {
     let names = bandage.lex.Names.new()
     let lexed = bandage.lex.lex("fn f() {\n$body\n}\n", mut names)
-    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true))
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
     bandage.complexity.measure(lexed, parsed.funcs[0])
 }
 

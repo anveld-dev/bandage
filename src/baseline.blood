@@ -60,6 +60,12 @@ pub fn parse(text: str) -> Known fails { Bad } {
     k
 }
 
+/// Whether the finding was there before and has not grown. `now` has what the findings weigh now.
+pub fn Known.hides(k: Known, now: Known, id: str) -> bool { k.weight.lookup(id) is .Some(was) && (now.weight.lookup(id) ?? 0) <= was }
+
+/// Tells a finding that grew what it weighed before.
+pub fn Known.remind(k: Known, mut f: bandage.finding.Finding) { if k.weight.lookup(f.id()) is .Some(was) { f.was = was } }
+
 /// Removes the findings already known, unless they have grown. Only the rules that ran can tell
 /// that a known finding is gone.
 pub fn apply(k: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.finding.Finding>) -> Tally {
@@ -68,17 +74,10 @@ pub fn apply(k: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.
     let kept: Vec<bandage.finding.Finding> = []
     let all = std.mem.replace(mut findings, [])
     for f in move all {
-        let id = f.id()
-        match k.weight.lookup(id) {
-            .Some(was) => {
-                let is = now.weight.lookup(id) ?? 0
-                if is <= was { hidden += 1; continue }
-                let grown = move f
-                grown.was = was
-                kept.push(move grown)
-            }
-            .None => kept.push(f)
-        }
+        if k.hides(now, f.id()) { hidden += 1; continue }
+        let left = move f
+        k.remind(mut left)
+        kept.push(move left)
     }
     findings = move kept
     let gone: u32 = 0
@@ -86,12 +85,22 @@ pub fn apply(k: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.
         if now.has(id) { continue }
         let rule = if id.starts_with("dup:") { Option.Some(bandage.rules.Rule.CodeDuplication) } else { bandage.rules.find(before_colon(id)) }
         let judged = match rule {
+            .Some(.StaleSuppression) => judges_comment(id, ran)
             .Some(r) => { let group = r.info().group; group is .Meta || ran.contains(group) }
             .None => true
         }
         if judged { gone += 1 }
     }
     Tally { hidden, gone }
+}
+
+/// Whether a run can tell that a comment suppresses nothing, which it ends in the name of: that of a rule, or all.
+priv fn judges_comment(id: str, ran: Vec<bandage.rules.Group>) -> bool {
+    let words = id.split(":")
+    let name = words[words.len() - 1].clone()
+    if name == "all rules" { return ran.len() >= bandage.check.EVERYTHING.len() }
+    let .Some(rule) = bandage.rules.find(name) else { return true }
+    rule.info().group is .Meta || ran.contains(rule.info().group)
 }
 
 priv fn before_colon(id: str) -> str {

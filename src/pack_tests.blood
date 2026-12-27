@@ -19,7 +19,7 @@ priv fn draw_word(mut t: std.Tape) -> u32 {
 priv fn parsed_of(items: Vec<Vec<Written>>) -> Parsed {
     let src = "fn f() {}\n".repeat(items.len())
     let names = bandage.lex.Names.new()
-    let p = parse(bandage.lex.lex(src, mut names), names, mut Said.new(true))
+    let p = parse(bandage.lex.lex(src, mut names), names, mut Said.new(.All))
     p.chains = []
     p.chain_syms = []
     for i in 0..items.len() {

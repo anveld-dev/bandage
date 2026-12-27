@@ -18,7 +18,7 @@ pub fn Severity.parse(s: str) -> Option<Severity> {
 }
 
 @derive(Copy, Eq)
-pub enum Group { Dead, Architecture, Duplication, Complexity, Access, Meta }
+pub enum Group { Dead, Architecture, Duplication, Complexity, Access, Tests, Meta }
 
 pub fn Group.title(g: Group) -> str {
     match g {
@@ -27,6 +27,7 @@ pub fn Group.title(g: Group) -> str {
         .Duplication => "duplication"
         .Complexity => "complexity"
         .Access => "access"
+        .Tests => "tests"
         .Meta => "bandage"
     }
 }
@@ -34,12 +35,12 @@ pub fn Group.title(g: Group) -> str {
 /// In the order of `TABLE`, which is also the order reports use.
 @derive(Copy, Eq, Ord)
 pub enum Rule {
-    UnusedFile, UnusedFunction, UnusedType, UnusedConst, UnusedService, UnusedExport, TestOnlyDefinition, UnusedVariant, UnusedField,
+    UnusedFile, UnusedFunction, UnusedType, UnusedConst, UnusedService, UnusedExport, TestOnlyDefinition, UnusedVariant, UnbuiltVariant, UnusedField,
     UnusedDependency, UnlistedDependency, TestOnlyDependency,
     PackageCycle, NamespaceCycle, BoundaryViolation, InternalUse,
-    CodeDuplication,
+    CodeDuplication, DuplicateFunction,
     HighComplexity,
-    NewAccess,
+    NewAccess, UntestedChange,
     ParseError, StaleSuppression, MissingReason,
 }
 
@@ -57,9 +58,9 @@ pub struct Info {
     pub problems: str
 }
 
-pub const COUNT: u64 = 22
+pub const COUNT: u64 = 25
 
-pub const TABLE: [Info; 22] = [
+pub const TABLE: [Info; 25] = [
     Info {
         rule: .UnusedFile, code: "unused-file", group: .Dead, default: .Error
         finds: "A file where no definition is reachable."
@@ -123,6 +124,14 @@ pub const TABLE: [Info; 22] = [
         fix: "Delete the variant."
         example: "enum State { Open, Closed, Lost }     // nothing says `Lost`"
         problems: "The value comes from outside by number or by name, such as from a file format."
+    },
+    Info {
+        rule: .UnbuiltVariant, code: "unbuilt-variant", group: .Dead, default: .Warn
+        finds: "A variant whose name is used, but that nothing outside tests makes."
+        why: "Every branch for it is dead, and readers have to think about a case that never happens."
+        fix: "Delete the variant with its branches, or make it where it was meant to happen."
+        example: "enum State { Open, Lost }     // no code makes a `.Lost`\nmatch state { .Open => go(), .Lost => retry() }"
+        problems: "The value comes from outside, such as from C or a file, in a way the code does not show. Or the code that will make it is still to come."
     },
     Info {
         rule: .UnusedField, code: "unused-field", group: .Dead, default: .Warn
@@ -197,6 +206,14 @@ pub const TABLE: [Info; 22] = [
         problems: "The copies only look alike today and will change for different reasons."
     },
     Info {
+        rule: .DuplicateFunction, code: "duplicate-function", group: .Duplication, default: .Warn
+        finds: "A function that is there already, often under another name."
+        why: "Someone, or an agent, wrote it again without knowing of the first. A fix made in one is easily missed in the other."
+        fix: "Keep one, call it from both places and delete the other."
+        example: "fn text.join(parts: Vec<str>) -> str { .. }\nfn page.concat(items: Vec<str>) -> str { .. }     // the same but for the names of its locals"
+        problems: "The two are the same today and will change for different reasons, or their packages should not depend on each other."
+    },
+    Info {
         rule: .HighComplexity, code: "high-complexity", group: .Complexity, default: .Warn
         finds: "A function whose cognitive complexity is over the limit (25)."
         why: "Nested and tangled control flow is where readers lose track and bugs hide."
@@ -211,6 +228,14 @@ pub const TABLE: [Info; 22] = [
         fix: "Take it out if the code can do without it, or suppress with the reason it is needed."
         example: "// package.blood, where the base had `caps: [.Net]`\ndeps: [Dep { name: \"http\", source: .Blood, caps: [.Net, .Process] }]"
         problems: "Most new access is there because the code needs it. A comment approves only the change that adds it, so later access needs a new reason."
+    },
+    Info {
+        rule: .UntestedChange, code: "untested-change", group: .Tests, default: .Off
+        finds: "A function that is new or changed, and that no test reaches. Only `audit` looks for it, when turned on."
+        why: "Nothing would notice if the change were wrong."
+        fix: "Write a test that calls it, by itself or through the code that uses it."
+        example: "fn fee(sum: u32) -> u32 { sum / 50 }     // changed, and no `test` leads here"
+        problems: "Something other than a `test` or `prop` checks it, such as a script that runs the program."
     },
     Info {
         rule: .ParseError, code: "parse-error", group: .Meta, default: .Error
@@ -246,6 +271,12 @@ pub fn Rule.index(r: Rule) -> u64 {
     }
     0
 }
+
+/// Whether its findings are about several like places, which `related` has all of.
+pub fn Rule.is_about_copies(r: Rule) -> bool { r is .CodeDuplication | .DuplicateFunction }
+
+/// Whether a comment may suppress it. One about comments would only be about itself.
+pub fn Rule.can_ignore(r: Rule) -> bool { !(r is .StaleSuppression | .MissingReason) }
 
 pub fn Rule.info(r: Rule) -> Info {
     let rows: [Info] = TABLE

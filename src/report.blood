@@ -39,20 +39,26 @@ pub fn render(r: Run, format: Format, top: u32, color: bool) -> str {
 /// The text with what a terminal would obey written out: control characters, and those that turn the direction of
 /// writing. A file name may hold any of them.
 pub fn plain(text: str) -> str {
-    let bytes: [u8] = text
-    let out = std.text.Builder.new()
-    // What is before it is in `out`.
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    push_plain(mut out, text)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Appends what `plain` makes of `bytes`.
+priv fn push_plain(mut out: std.bytes.Bytes, bytes: [u8]) {
     let done: u64 = 0
     for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= ' ' && b < 0x7F { continue }
         let len = obeyed(bytes, i)
         if len == 0 { continue }
-        out.push_str(text[done..i])
-        for b in bytes[i..i + len] { out.push_str(if b == '\n' { "\\n" } else { "\\x${std.text.fmt_hex_u64(b.to_u64(), 2)}" }) }
+        if i > done { out.push_bytes(bytes[done..i]) }
+        for c in bytes[i..i + len] {
+            if c == '\n' { out.push_str("\\n") } else { out.push_str("\\x"); out.push_hex(c.to_u64(), 2, .Lower) }
+        }
         done = i + len
     }
-    if done == 0 { return text.clone() }
-    out.push_str(text[done..text.len()])
-    out.finish()
+    if done < bytes.len() { out.push_bytes(bytes[done..bytes.len()]) }
 }
 
 /// How long the character at `i` is, if it is one of those, and else 0.
@@ -66,38 +72,84 @@ priv fn obeyed(bytes: [u8], i: u64) -> u64 {
 
 /// One line for each finding, for grep and editors.
 priv fn compact(r: Run) -> str {
-    let out = std.text.Builder.new()
+    let out = std.bytes.Bytes.with_capacity(r.report.findings.len() * 112)
+    let buf = std.bytes.Bytes.with_capacity(256)
     for f in r.report.findings {
-        out.push_str(plain("${r.prefix}${f.path}:${f.line}: ${f.severity.word()} ${f.rule.code()}: ${subject(f)}${f.text()}"))
-        out.push_str("\n")
+        if r.prefix.len() > 0 { push_plain(mut out, r.prefix) }
+        push_plain(mut out, f.path)
+        out.push_byte(':')
+        out.push_u64(f.line.to_u64())
+        out.push_str(": ")
+        out.push_str(f.severity.word())
+        out.push_byte(' ')
+        out.push_str(f.rule.code())
+        out.push_str(": ")
+        if has_name(f.rule) { out.push_byte('`'); push_plain(mut out, f.name); out.push_str("`: ") }
+        buf.clear()
+        f.push_text(r.prefix, mut buf)
+        push_plain(mut out, buf.view_of())
+        out.push_byte('\n')
     }
-    out.finish()
+    std.json.Writer.from_bytes(move out).finish()
 }
 
 /// Workflow commands, which GitHub shows as annotations on the lines of a pull request.
 priv fn github(r: Run) -> str {
-    let out = std.text.Builder.new()
+    let out = std.bytes.Bytes.with_capacity(r.report.findings.len() * 144)
+    let buf = std.bytes.Bytes.with_capacity(256)
     for f in r.report.findings {
-        let level = if f.severity is .Error { "error" } else { "warning" }
-        let place = "file=${property(r.prefix)}${property(f.path)},line=${f.line},endLine=${f.end_line}"
-        out.push_str(plain("::$level $place,title=${property("bandage: ${f.rule.code()}")}::${data("${subject(f)}${f.text()}")}"))
-        out.push_str("\n")
+        out.push_str(if f.severity is .Error { "::error file=" } else { "::warning file=" })
+        if r.prefix.len() > 0 { push_gh(mut out, r.prefix, true) }
+        push_gh(mut out, f.path, true)
+        out.push_str(",line=")
+        out.push_u64(f.line.to_u64())
+        out.push_str(",endLine=")
+        out.push_u64(f.end_line.to_u64())
+        out.push_str(",title=bandage%3A ")
+        out.push_str(f.rule.code())
+        out.push_str("::")
+        if has_name(f.rule) { out.push_byte('`'); push_gh(mut out, f.name, false); out.push_str("`: ") }
+        buf.clear()
+        f.push_text(r.prefix, mut buf)
+        push_gh(mut out, buf.view_of(), false)
+        out.push_byte('\n')
     }
-    out.finish()
+    std.json.Writer.from_bytes(move out).finish()
 }
 
-priv fn data(s: str) -> str { s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") }
+/// Appends `bytes` with GitHub workflow command escaping (`%`, `\r`, `\n`, and `:`/`,` in properties)
+/// followed by `plain` escaping for remaining control or direction-changing characters.
+priv fn push_gh(mut out: std.bytes.Bytes, bytes: [u8], is_prop: bool) {
+    let done: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= ' ' && b < 0x7F && b != '%' && (!is_prop || (b != ':' && b != ',')) { continue }
+        let esc = gh_escape(b, is_prop)
+        if esc != "" {
+            if i > done { out.push_bytes(bytes[done..i]) }
+            out.push_str(esc)
+            done = i + 1
+            continue
+        }
+        let len = obeyed(bytes, i)
+        if len == 0 { continue }
+        if i > done { out.push_bytes(bytes[done..i]) }
+        for c in bytes[i..i + len] { out.push_str("\\x"); out.push_hex(c.to_u64(), 2, .Lower) }
+        done = i + len
+    }
+    if done < bytes.len() { out.push_bytes(bytes[done..bytes.len()]) }
+}
 
-priv fn property(s: str) -> str { data(s).replace(":", "%3A").replace(",", "%2C") }
-
-/// The name ahead of a message that does not give it.
-pub fn subject(f: bandage.finding.Finding) -> str { if has_name(f.rule) { "`${f.name}`: " } else { "" } }
+priv fn gh_escape(b: u8, is_prop: bool) -> str {
+    if b == '%' { "%25" } else if b == '\r' { "%0D" } else if b == '\n' { "%0A" }
+    else if is_prop && b == ':' { "%3A" } else if is_prop && b == ',' { "%2C" } else { "" }
+}
 
 /// Whether a rule's findings are about one definition, field or variant.
 pub fn has_name(rule: bandage.rules.Rule) -> bool {
     match rule {
-        .UnusedFunction | .UnusedType | .UnusedConst | .UnusedService | .UnusedExport | .TestOnlyDefinition | .UnusedVariant | .UnusedField
-        | .HighComplexity => true
+        .UnusedFunction | .UnusedType | .UnusedConst | .UnusedService | .UnusedExport | .TestOnlyDefinition | .UnusedVariant | .UnbuiltVariant | .UnusedField
+        | .HighComplexity | .UntestedChange => true
         _ => false
     }
 }

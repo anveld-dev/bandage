@@ -1,0 +1,87 @@
+namespace bandage.untested
+
+/// What an audit says when a program of the text `was` becomes one of the text `now`, and others are added to it.
+fn told(was: str, now: str, added: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
+    let manifest: (str, str) = ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+    let here: Vec<(str, str)> = [manifest.clone(), ("main.blood", "namespace app\n$now")]
+    here.append_move(added.clone())
+    let (newer, _) = bandage.audit.compared([manifest, ("main.blood", "namespace app\n$was")], here, "untested-change = \"warn\"")?
+    std.text.join(["${f.path}:${f.line} ${f.name} ${f.message}" for f in newer.findings if f.rule is .UntestedChange], "\n")
+}
+
+const MAIN: str = "pub fn main() { fee(1); let _ = rate(2) }\n"
+
+test "a function that is new or changed and that no test reaches is told" {
+    provide { std.tasks.PoolTasks } {
+        let was = "${MAIN}fn fee(n: u32) { let _ = n }\nfn rate(n: u32) -> u32 { n }\n"
+        assert told(was, was, [])? == ""
+        // Layout and comments change nothing.
+        assert told(was, was.replace("{ let _ = n }", "{\n    // so\n    let _ = n\n}"), [])? == ""
+        assert told(was, was.replace("-> u32 { n }", "-> u32 { n + 1 }"), [])? == "main.blood:4 app.rate no test reaches this changed function"
+        assert told(was, "${was.replace("{ n }", "{ half(n) }")}fn half(n: u32) -> u32 { n / 2 }\n", [("rate_tests.blood", "namespace app\ntest \"half\" { assert half(4) == 2 }")])? == "main.blood:4 app.rate no test reaches this changed function"
+        assert told(was, was.replace("rate(", "cost("), [])? == "main.blood:4 app.cost no test reaches this new function"
+        // What it does also depends on what stands before it, but not on who may use it.
+        assert told(was, was.replace("fn rate", "@overflow(wrap) fn rate"), [])? == "main.blood:4 app.rate no test reaches this changed function"
+        assert told(was, was.replace("fn rate", "@inline(always) pub fn rate"), [])? == ""
+        // `-1` after a `;` is another statement.
+        let less = was.replace("-> u32 { n }", "-> u32 { let k = n; k - 1 }")
+        assert told(less, less.replace("k - 1", "k; -1"), [])? == "main.blood:4 app.rate no test reaches this changed function"
+        for (one, other) in [("a (b)", "a, (b)"), ("a [b]", "a\n[b]"), ("a.B", "a\n.B")] {
+            let list = was.replace("-> u32 { n }", "-> u32 { go([$one]) }")
+            assert told(list, list.replace("[$one]", "[$other]"), [])? == "main.blood:4 app.rate no test reaches this changed function"
+        }
+    }
+}
+
+test "another copy of a function is new, and one that moves is not" {
+    provide { std.tasks.PoolTasks } {
+        let was = "pub fn main() { let _ = one.cost(1) + two.cost(2) }\nnamespace app.one\nfn cost(n: u32) -> u32 { n + 1 }\n"
+        let two = "namespace app.two\nfn cost(n: u32) -> u32 { n + 1 }\n"
+        assert told(was, "$was$two", [])? == "main.blood:6 app.two.cost no test reaches this new function"
+        assert told("$was${two.replace("+ 1", "+ 2")}", "$was$two", [])? == "main.blood:6 app.two.cost no test reaches this changed function"
+        assert told(was, was.replace("app.one", "app.two"), [])? == ""
+    }
+}
+
+test "a test that calls a method on a local with the name of a type reaches it" {
+    provide { std.tasks.PoolTasks } {
+        let was = "struct T { x: u32 }\nfn T.label(m: T) -> u32 { m.x }\nstruct R { y: u32 }\nfn R.label(m: R) -> u32 { m.y + 1 }\npub fn main() { let _ = R.label(R { y: 7 }) }\ntest \"label\" { let T = R { y: 7 }; assert T.label() == 7 }\n"
+        assert told(was, was.replace("m.y + 1", "m.y"), [])? == ""
+    }
+}
+
+test "a test may reach a function by way of others" {
+    provide { std.tasks.PoolTasks } {
+        let was = "${MAIN}fn fee(n: u32) { let _ = rate(n) }\nfn rate(n: u32) -> u32 { n }\ntest \"fee\" { fee(1) }\n"
+        assert told(was, was.replace("{ n }", "{ n + 1 }"), [])? == ""
+    }
+}
+
+test "what moves is not new, what nothing uses is told as that, and main needs no test" {
+    provide { std.tasks.PoolTasks } {
+        let rate = "fn rate(n: u32) -> u32 { n }\n"
+        let was = "${MAIN}fn fee(n: u32) { let _ = n }\n$rate"
+        assert told(was, was.replace(rate, ""), [("rate.blood", "namespace app\n\n$rate")])? == ""
+        assert told(was, "${was}fn spare(n: u32) -> u32 { n }\n", [])? == ""
+        assert told(was, was.replace("rate(2)", "rate(3)"), [])? == ""
+    }
+}
+
+test "a test may reach an impl for a type from elsewhere that nothing names" {
+    provide { std.tasks.PoolTasks } {
+        let was = "pub fn main() { let _ = total(\"abc\") }\ntrait Shape { fn area(s: Self) -> u64 }\nimpl Shape for str { fn area(s: str) -> u64 { measure(s) } }\nfn measure(n: str) -> u64 { n.len() }\nfn total<T: Shape>(s: T) -> u64 { s.area() }\ntest \"area\" { assert total(\"abc\") == 3 }\n"
+        assert told(was, was.replace("n.len()", "n.len() + 1"), [])? == ""
+    }
+}
+
+test "a function that is only laid out anew has not changed" {
+    provide { std.tasks.PoolTasks } {
+        let was = "pub fn main() { let _ = rate(2) }\nfn rate(n: u32) -> u32 { let a = n; let b = [n, 1]; a * b[0] }\n"
+        assert told(was, was.replace("{ let a = n; let b = [n, 1]; a * b[0] }", "{\n    let a = n\n    let b = [\n        n,\n        1,\n    ]\n    a * b[0]\n}"), [])? == ""
+        // A comma is a new line, too.
+        for (one, other) in [("P { n: 1, m: 2 }", "P {\n n: 1\n m: 2\n }"), ("match n { 1 => 2, .A => 3 }", "match n {\n1 => 2\n.A => 3\n}"), ("[(1, 2), (3, 4)]", "[\n(1, 2)\n(3, 4)\n]"), ("go(1, 2)", "go(\n1,\n2)")] {
+            let list = "pub fn main() { let _ = rate(2) }\nfn rate(n: u32) -> u32 { let k = $one; n }\n"
+            assert told(list, list.replace(one, other), [])? == ""
+        }
+    }
+}

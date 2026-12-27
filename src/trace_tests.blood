@@ -4,7 +4,7 @@ namespace bandage.trace
 fn told(text: str, name: str) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, NotFound } {
     let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\", entry: \"app.main\" }"), ("main.blood", "namespace app\n$text")]
     let source = bandage.source.of(files)
-    provide { bandage.source.Held(move files) } { run(source, bandage.config.Config.new(), name)? }
+    provide { bandage.source.Held(move files) } { run(bandage.project.build(source, bandage.config.Config.new(), [.Dead])?, name)? }
 }
 
 const FONTS: str = "struct Tray { n: u64 }
@@ -92,5 +92,37 @@ test "a long way keeps its root and its end" {
         let lines = ["fn hop$i() { hop${i + 1}() }" for i in 0..90]
         let out = told("${std.text.join(lines, "\n")}\nfn hop90() {}\npub fn main() { hop0() }", "hop90")?
         assert out.contains("root app.main  main.blood:93\n    .. 28 more\n    -> app.hop28  main.blood:30\n") && out.contains("-> app.hop90  main.blood:92\n")
+    }
+}
+
+/// What `trace` and `trace --cut` say of `app.old` where `other.blood` holds that text.
+fn both(other: str, prefix: str) -> (str, str) needs { std.tasks.Tasks } fails { bandage.project.Bad, NotFound } {
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\", entry: \"app.main\" }"), ("main.blood", "namespace app\npub fn main() {}\nfn old() {}"), ("other.blood", other.clone())]
+    let source = bandage.source.of(files)
+    let p = provide { bandage.source.Held(move files) } { bandage.project.build(source, bandage.config.Config.new(), [.Dead])? }
+    p.show_from(prefix)
+    (run(p, "old")?, bandage.cut.run(p, "old")?)
+}
+
+test "a file that could not be read may use anything it names" {
+    provide { std.tasks.PoolTasks } {
+        let (traced, cut) = both("namespace app\nfn f( { old() }", "../")?
+        assert traced.contains("  perhaps used by ../other.blood too, which could not be read\n")
+        assert cut.contains("cut function app.old  ../main.blood:3\n  may break ../other.blood, which could not be read\n  breaks nothing else\n")
+        for text in ["namespace app\nfn f( { older() }", "namespace app\nfn f() {}"] {
+            let (fine, none) = both(text, "")?
+            assert !fine.contains("could not be read") && none.contains("  breaks nothing\n")
+        }
+    }
+}
+
+test "a string with a tag uses what the tag names" {
+    provide { std.tasks.PoolTasks } {
+        let text = "pub fn main() { let n: u64 = 3; let _ = geo\"a$${n}b\" }\nnamespace geo\npub struct Out { text: str }\n@interpolator\npub fn begin(holes: u64, bytes: u64) -> Out { Out { text: \"\" } }\npub fn Out.lit(mut o: Out, s: str) { o.text.push(s) }\npub fn Out.val(mut o: Out, n: u64) { o.text.push(\"$$n\") }\npub fn Out.finish(move o: Out) -> str { o.text }\n"
+        assert told(text, "geo.begin")?.contains("\n  used by 1\n    app.main  main.blood:2\n")
+        for name in ["lit", "val", "finish"] { assert told(text, name)?.contains("used by 1, where some `$name` is named") }
+        // The name of a test is no such string, and nor is what a new line parts from it.
+        assert told(text.replace("geo\"a", "geo\n\"a"), "geo.begin")?.contains("used by nothing directly")
+        assert told(text.replace("geo\"a", "geo \"a"), "geo.begin")?.contains("used by nothing directly")
     }
 }

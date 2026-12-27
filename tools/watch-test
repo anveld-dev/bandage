@@ -10,7 +10,7 @@ each `+` line and taking away each `-` line, have to be those of a new process. 
 import argparse, concurrent.futures, json, os, pathlib, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BANDAGE = pathlib.Path(__file__).resolve().parent.parent / "bandage"
-NAMED = {"unused-function", "unused-type", "unused-const", "unused-service", "unused-export", "test-only-definition", "unused-variant", "unused-field", "high-complexity"}
+NAMED = {"unused-function", "unused-type", "unused-const", "unused-service", "unused-export", "test-only-definition", "unused-variant", "unbuilt-variant", "unused-field", "high-complexity"}
 TOTALS = re.compile(r": (?:(\d+) errors?, (\d+) warnings?|no findings)(?:, (\d+) functions? over the complexity limit)? \(\d+ ms\)$")
 STEP = re.compile(r"^  ([+-]) (.*):\d+  (?:error|warn) (\S+)  (\S+)")
 

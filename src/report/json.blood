@@ -49,7 +49,7 @@ priv fn finding(mut w: std.json.Writer, f: bandage.finding.Finding) {
     w.field_u64("line", f.line.to_u64())
     w.field_u64("end_line", f.end_line.to_u64())
     w.field_str("name", f.name)
-    w.field_str("message", f.text())
+    w.field_str("message", f.text(""))
     w.field_str("action", f.rule.info().fix)
     w.field_u64("weight", f.weight.to_u64())
     if f.was > 0 { w.field_u64("was", f.was.to_u64()) }

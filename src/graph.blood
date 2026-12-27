@@ -24,14 +24,24 @@ pub struct Node {
     priv uses_from: u32
     priv uses_to: u32
     priv mentions_from: u32
+    /// The names of methods are the first of its mentions, up to here.
+    priv methods_to: u32
     priv mentions_to: u32
 }
 
-/// A path that resolved to a definition. `sure` is false when its first word may be a local.
+/// A path that resolved to a definition. The line comes from a Chain, where it already
+/// shares a word with three flags, so there is room beside it for one.
 @derive(Copy)
-pub struct Use { pub node: u32, pub line: u32, pub sure: bool }
+pub struct Use { pub node: u32, priv bits: u32 }
+
+pub fn Use.line(u: Use) -> u32 { u.bits >> 1 }
+
+/// False when the first word may be a local.
+pub fn Use.sure(u: Use) -> bool { u.bits & 1 != 0 }
 
 pub struct Graph {
+    /// Whether dead code is looked for. If not, the owners of methods and what is mentioned are left out.
+    priv for_dead: bool
     pub nodes: Vec<Node>
     /// Index of a file's first node.
     pub first: Vec<u32>
@@ -39,7 +49,7 @@ pub struct Graph {
     /// `(enum node, variant name)` pairs seen as `Enum.Variant`.
     pub variants: Set<u64>
     /// By symbol: some enum has a variant of that name.
-    priv is_variant: Vec<bool>
+    pub is_variant: Vec<bool>
     /// Owned methods and impls by owner: `next_owned` chains from `first_owned`.
     pub first_owned: Vec<u32>
     pub next_owned: Vec<u32>
@@ -117,11 +127,14 @@ pub fn Trie.path_text(t: Trie, names: bandage.lex.Names, at: u32) -> str {
     std.text.join(parts, ".")
 }
 
-/// The namespace a definition belongs to by name: the deepest declared one above it.
-pub fn Trie.space_of(t: Trie, at: u32) -> u32 {
-    let n = t.up[at.to_u64()]
-    while !t.space[n.to_u64()] { n = t.up[n.to_u64()] }
-    n
+/// The node that `words` lead from to `at`, if they are the last of its name.
+pub fn Trie.above(t: Trie, at: u32, words: Vec<u32>) -> Option<u32> {
+    let n = at
+    for k in 1..words.len() + 1 {
+        if n == 0 || n == NONE || t.sym[n.to_u64()] != words[words.len() - k] { return .None }
+        n = t.up[n.to_u64()]
+    }
+    .Some(n)
 }
 
 /// Whether `n` is `above` or lies under it.
@@ -139,7 +152,7 @@ priv fn declared(p: bandage.project.Project) -> Graph {
     let items: u64 = 0
     for f in p.files { items += f.parsed.items.len() }
     let g = Graph {
-        nodes: Vec.with_capacity(items), first: Vec.with_capacity(p.files.len()), links: [], variants: Set.new(), is_variant: Vec.filled(p.names.len(), false)
+        for_dead: p.groups.contains(.Dead), nodes: Vec.with_capacity(items), first: Vec.with_capacity(p.files.len()), links: [], variants: Set.new(), is_variant: Vec.filled(p.names.len(), false)
         first_owned: [], next_owned: [], first_named: Vec.filled(p.names.len(), NONE), next_named: []
         used_pkgs: Vec.filled(p.packages.len(), false), trie: Trie.with_capacity(items)
     }
@@ -151,20 +164,57 @@ priv fn declared(p: bandage.project.Project) -> Graph {
 
 pub fn build(p: bandage.project.Project) -> Graph needs { std.tasks.Tasks } {
     // The last runs on this thread: see `bandage.project.warm_heap`.
-    let (derived, g) = all { derived_names(p.names), declared(p) }
+    let (derived, g) = all { if p.groups.contains(.Dead) { derived_names(p.names) } else { Map<u32, u32>.new() }, declared(p) }
     let count = g.nodes.len()
     g.first_owned = Vec.filled(count, NONE)
     g.next_owned = Vec.filled(count, NONE)
     g.next_named = Vec.filled(count, NONE)
     let r = Resolver { hits: [] }
-    for f in 0..p.files.len() { own(p, f.to_u32(), mut g, mut r) }
+    if g.for_dead { for f in 0..p.files.len() { own(p, f.to_u32(), mut g, mut r) } }
     let links = std.tasks.par_map_dynamic(batches(p).view_of(), 1, { b => link_files(p, g, derived, b.0, b.1) })
+    g.join_links(move links)
+    g
+}
+
+priv fn Graph.join_links(mut g: Graph, move links: Vec<Links>) {
     for i in 0..links.len() { join(mut g, links[i], i.to_u32()) }
-    g.links = links
+    g.links = move links
+}
+
+/// Without any new or changed declarations, old node numbers and resolutions are still good.
+/// Only batches containing edited files need new links.
+pub fn revise(mut saved: Option<Graph>, changes: Option<Vec<u64>>) {
+    let .Some(g) = saved.take() else { return }
+    let .Some(files) = changes else { return }
+    for i in files {
+        let part = g.nodes[g.first[i].to_u64()].part
+        g.links[part.to_u64()].dirty = true
+    }
+    saved = .Some(move g)
+}
+
+/// Brings links and the totals across them up to date before the next walk.
+pub fn refresh(p: bandage.project.Project, move saved: Option<Graph>) -> Graph needs { std.tasks.Tasks } {
+    let .Some(g) = move saved else { return build(p) }
+    // Watch keeps adding names. New ones cannot name a declared method or variant.
+    let names = p.names.len()
+    while g.first_named.len() < names { g.first_named.push(NONE); g.is_variant.push(false) }
+    let derived = derived_names(p.names)
+    let dirty = [i for i in 0..g.links.len() if g.links[i].dirty]
+    let links = std.tasks.par_map_dynamic(dirty.view_of(), 1, { i => link_files(p, g, derived, g.links[i].from, g.links[i].to) })
+    let at: u64 = 0
+    for l in move links { g.links[dirty[at]] = move l; at += 1 }
+    g.variants.clear()
+    g.used_pkgs = Vec.filled(p.packages.len(), false)
+    let all_links = std.mem.take(mut g.links)
+    g.join_links(move all_links)
     g
 }
 
 pub fn Graph.uses_of(g: Graph, n: Node) -> [Use] from { g } { g.links[n.part.to_u64()].uses.view_of()[n.uses_from.to_u64()..n.uses_to.to_u64()] }
+
+/// The mentions that some method is called like. Only those can lead to a definition, and most mentions are others.
+pub fn Graph.methods_named_by(g: Graph, n: Node) -> [u32] from { g } { g.links[n.part.to_u64()].mentions.view_of()[n.mentions_from.to_u64()..n.methods_to.to_u64()] }
 
 pub fn Graph.mentions_of(g: Graph, n: Node) -> [u32] from { g } { g.links[n.part.to_u64()].mentions.view_of()[n.mentions_from.to_u64()..n.mentions_to.to_u64()] }
 
@@ -189,24 +239,46 @@ pub struct Links {
     priv uses: Vec<Use>
     /// Names that follow a value or stand alone unresolved: a method, field or variant of anything.
     pub mentions: Vec<u32>
+    /// Those of the item at hand that no method is called like. They follow the others when it ends.
+    priv rest: Vec<u32>
     priv variants: Set<u64>
     priv used_pkgs: Vec<bool>
+    priv from: u32
+    priv to: u32
+    priv dirty: bool
     priv first: u32
-    /// For each node from `first` on, where its uses and its mentions end, and whether it is a root.
-    priv ends: Vec<(u32, u32, bool)>
+    /// For each node from `first` on.
+    priv ends: Vec<Ends>
+}
+
+/// Where the uses and the mentions of a node end, and whether it is a root.
+@derive(Copy)
+priv struct Ends { uses: u32, methods: u32, mentions: u32, is_root: bool }
+
+priv fn Links.mention(mut l: Links, g: Graph, name: u32) {
+    if !g.for_dead { return }
+    if g.first_named[name.to_u64()] != NONE { l.mentions.push(name) } else { l.rest.push(name) }
+}
+
+priv fn Links.end(mut l: Links, is_root: bool) {
+    let methods = l.mentions.len().to_u32()
+    l.mentions.append_copy(l.rest)
+    l.rest.clear()
+    l.ends.push(Ends { uses: l.uses.len().to_u32(), methods, mentions: l.mentions.len().to_u32(), is_root })
 }
 
 priv fn join(mut g: Graph, links: Links, part: u32) {
-    let from: (u32, u32, bool) = (0, 0, false)
+    let from = Ends { uses: 0, methods: 0, mentions: 0, is_root: false }
     for i in 0..links.ends.len() {
         let node = links.first.to_u64() + i
         let to = links.ends[i]
-        g.nodes[node].is_root = to.2
+        g.nodes[node].is_root = to.is_root
         g.nodes[node].part = part
-        g.nodes[node].uses_from = from.0
-        g.nodes[node].uses_to = to.0
-        g.nodes[node].mentions_from = from.1
-        g.nodes[node].mentions_to = to.1
+        g.nodes[node].uses_from = from.uses
+        g.nodes[node].uses_to = to.uses
+        g.nodes[node].mentions_from = from.mentions
+        g.nodes[node].methods_to = to.methods
+        g.nodes[node].mentions_to = to.mentions
         from = to
     }
     for v in links.variants.items_view() { g.variants.insert(v) }
@@ -244,7 +316,7 @@ priv fn declare(p: bandage.project.Project, f: u32, mut g: Graph, mut spaces: Ve
         } else { g.trie.next_def.push(NONE) }
         g.nodes.push(Node {
             file: f, item: i.to_u32(), pkg: p.files[f.to_u64()].pkg, kind: item.kind, vis: item.vis
-            at, space: spaces[item.ns.to_u64()], owner: NONE, foreign: false, is_root: false, part: 0, uses_from: 0, uses_to: 0, mentions_from: 0, mentions_to: 0
+            at, space: spaces[item.ns.to_u64()], owner: NONE, foreign: false, is_root: false, part: 0, uses_from: 0, uses_to: 0, mentions_from: 0, methods_to: 0, mentions_to: 0
         })
     }
 }
@@ -355,14 +427,14 @@ priv fn walk(g: Graph, chain: [u32], start: u32, pkg: u32, mut hits: Vec<Hit>) {
 
 /// Records what every item of the files `from..to` uses and mentions.
 priv fn link_files(p: bandage.project.Project, g: Graph, derived: Map<u32, u32>, from: u32, to: u32) -> Links {
-    let out = Links { uses: [], mentions: [], variants: Set.new(), used_pkgs: Vec.filled(p.packages.len(), false), first: g.first[from.to_u64()], ends: [] }
+    let out = Links { uses: [], mentions: [], rest: [], variants: Set.new(), used_pkgs: Vec.filled(p.packages.len(), false), from, to, dirty: false, first: g.first[from.to_u64()], ends: [] }
     let r = Resolver { hits: [] }
     for f in from..to {
         let parsed: view bandage.syntax.Parsed = p.files[f.to_u64()].parsed
         for i in 0..parsed.items.len() {
             let node = g.first[f.to_u64()] + i.to_u32()
             link(p, g, derived, p.files[f.to_u64()], i, node, mut r, mut out)
-            out.ends.push((out.uses.len().to_u32(), out.mentions.len().to_u32(), is_root(p, g, parsed, parsed.items[i], g.nodes[node.to_u64()])))
+            out.end(is_root(p, g, parsed, parsed.items[i], g.nodes[node.to_u64()]))
         }
     }
     out
@@ -380,14 +452,14 @@ priv fn is_root(p: bandage.project.Project, g: Graph, parsed: bandage.syntax.Par
 
 priv fn link(p: bandage.project.Project, g: Graph, derived: Map<u32, u32>, file: bandage.project.File, item: u64, node: u32, mut r: Resolver, mut out: Links) {
     file.parsed.each_chain(item, p.ids[file.batch.to_u64()], { chain, words =>
-        link_derived(g, derived, mut r, node, words, chain.line(), mut out)
-        if chain.leading() { for w in words { out.mentions.push(w) } }
+        if g.for_dead { link_derived(g, derived, mut r, node, words, chain.line(), mut out) }
+        if chain.leading() { for w in words { out.mention(g, w) } }
         else { link_chain(p, g, mut r, node, words, chain, mut out) }
     })
 }
 
 priv fn record_use(g: Graph, from_pkg: u32, mut out: Links, target: u32, line: u32, sure: bool) {
-    out.uses.push(Use { node: target, line, sure })
+    out.uses.push(Use { node: target, bits: (line << 1) | (if sure { 1 } else { 0 }) })
     let to = g.nodes[target.to_u64()].pkg
     if to != from_pkg { out.used_pkgs[to.to_u64()] = true }
 }
@@ -411,7 +483,7 @@ priv fn link_chain(p: bandage.project.Project, g: Graph, mut r: Resolver, node: 
     let used: u64 = if r.hits.len() == 0 { 0 } else { r.hits[0].used.to_u64() }
     // A type is no local, even where it is also written alone. Its name may be a type parameter's, or that of a variant,
     // which a pattern may write alone: `Row(w) =>`. A declared type has no patterns.
-    let other = used == 1 && (chain.shadowed() || (words.len() == 1 && g.is_variant[words[0].to_u64()] && !n.kind.is_type()))
+    let other = chain.shadowed() || (used == 1 && (words.len() == 1 && g.is_variant[words[0].to_u64()] && !n.kind.is_type()))
     let sure = !other && (!chain.bound() || (used == 1 && p.names.is_upper(words[0])))
     let rest = used
     for h in r.hits {
@@ -425,11 +497,11 @@ priv fn link_chain(p: bandage.project.Project, g: Graph, mut r: Resolver, node: 
     if used == 0 && (words.len() > 1 || !p.names.is_upper(words[0])) { rest = 1 }
     // Where it may be a local, what follows may be its members, even if the whole names a definition. A type that is
     // also written alone is no local.
-    if chain.bound() && words.len() > 1 && !p.names.is_upper(words[0]) { rest = 1 }
-    for k in rest..words.len() { out.mentions.push(words[k]) }
+    if words.len() > 1 && (chain.shadowed() || (chain.bound() && !p.names.is_upper(words[0]))) { rest = 1 }
+    for k in rest..words.len() { out.mention(g, words[k]) }
     // A type and a variant may share a name.
     let last = words[words.len() - 1]
-    if rest == words.len() && used > 0 && p.names.is_upper(last) { out.mentions.push(last) }
+    if rest == words.len() && used > 0 && p.names.is_upper(last) { out.mention(g, last) }
 }
 
 /// Whether `d` is an enum with the variant `name`.

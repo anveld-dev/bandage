@@ -13,7 +13,11 @@ pub struct Text { pub text: str, pub fault: Option<str> }
 
 /// Files are read where they are needed and not all at once: together they would be the most of what is
 /// in memory.
-pub shareable service Files { fn read(path: str) -> Text; }
+pub shareable service Files {
+    fn read(path: str) -> Text;
+    /// About how many bytes it has, to share out the work by.
+    fn size(path: str) -> u64 { Files.read(path).text.len() }
+}
 
 pub const CONFIG: str = "bandage.toml"
 
@@ -119,6 +123,7 @@ pub layer OnDisk(move root: str): Files needs { std.sys.Fs } {
             std.sys.IoError { .. } => Text { text: "", fault: .Some("could not read the file") }
         }
     }
+    fn size(path: str) -> u64 { try { std.sys.Fs.stat(std.path.join(root, path))?.len } catch { std.sys.IoError { .. } => 0 } }
 }
 
 /// Reads files as they are elsewhere, except those whose text is given here.
@@ -129,4 +134,5 @@ pub layer Swapped(move texts: Map<str, str>): Files needs { Files } {
             .None => Files.read(path)
         }
     }
+    fn size(path: str) -> u64 { match texts.lookup(path) { .Some(text) => text.len(), .None => Files.size(path) } }
 }

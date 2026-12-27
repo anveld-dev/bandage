@@ -1,0 +1,109 @@
+namespace bandage.cut
+
+fn told(text: str, name: str) -> str needs { std.tasks.Tasks } { told_of("name: \"app\", entry: \"app.main\"", "", text, name) }
+
+fn told_of(package: str, config: str, text: str, name: str) -> str needs { std.tasks.Tasks } {
+    let files: Vec<(str, str)> = [("package.blood", "Package { $package }"), ("main.blood", "namespace app\n$text")]
+    let source = bandage.source.of(files)
+    provide { bandage.source.Held(move files) } {
+        try { run(bandage.project.build(source, bandage.config.parse(config)?, [.Dead])?, name)? }
+        catch { bandage.trace.NotFound { message } => message, bandage.project.Bad { message } => message, bandage.config.Bad { message } => message }
+    }
+}
+
+const SHOP: str = "pub fn main() { let _ = total(1) + tax(2) }
+fn total(n: u32) -> u32 { let c = Cart { n }
+c.sum() + round(n) }
+fn tax(n: u32) -> u32 { round(n) + RATE }
+const RATE: u32 = 3
+struct Cart { n: u32 }
+fn Cart.sum(c: Cart) -> u32 { c.n + only(c.n) }
+fn only(n: u32) -> u32 { n }
+fn round(n: u32) -> u32 { n }
+fn checked(n: u32) -> u32 { n }
+test \"total\" { assert total(checked(1)) == 1 }
+"
+
+test "a cut tells what breaks and what nothing needs after it" {
+    provide { std.tasks.PoolTasks } {
+        std.test.assert_eq_str("total", told(SHOP, "total"), "cut function app.total  main.blood:3
+  breaks 2 that use it
+    app.main  main.blood:2
+    test \"total\"  main.blood:12
+  nothing needs 2 more definitions after that, 3 lines in all
+    struct app.Cart  main.blood:7
+    function app.only  main.blood:9
+")
+        std.test.assert_eq_str("round", told(SHOP, "round"), "cut function app.round  main.blood:10
+  breaks 2 that use it
+    app.total  main.blood:4
+    app.tax  main.blood:5
+  nothing else goes with it
+")
+    }
+}
+
+test "a type is cut with its methods, and what only tests use then is told" {
+    provide { std.tasks.PoolTasks } {
+        std.test.assert_eq_str("type", told("${SHOP}test \"only\" { assert only(1) == 1 }\n", "app.Cart"), "cut struct app.Cart  main.blood:7
+  breaks 1 that use it
+    app.total  main.blood:3
+  nothing else goes with it
+  leaves 1 definition to tests alone
+    function app.only  main.blood:9
+")
+    }
+}
+
+test "dead code goes with what kept it only as long as nothing else dead needs it" {
+    provide { std.tasks.PoolTasks } {
+        let text = "pub fn main() {}\nfn old() { step(); shared() }\nfn step() { step2() }\nfn step2() { step() }\nfn shared() {}\n"
+        std.test.assert_eq_str("old", told(text, "old"), "cut function app.old  main.blood:3  (dead)
+  breaks nothing
+  nothing needs 3 more definitions after that, 3 lines in all
+    function app.step  main.blood:4
+    function app.step2  main.blood:5
+    function app.shared  main.blood:6
+")
+        assert told("${text}fn older() { shared() }\n", "old").contains("2 more definitions")
+    }
+}
+
+test "a name that could be several is not cut" {
+    provide { std.tasks.PoolTasks } {
+        let text = "pub fn main() { let _ = A { n: 1 }.go() + B { n: 1 }.go() }\nstruct A { n: u32 }\nfn A.go(a: A) -> u32 { a.n }\nstruct B { n: u32 }\nfn B.go(b: B) -> u32 { b.n }\n"
+        assert told(text, "go") == "`go` may be `app.A.go`, `app.B.go`; give more of the name"
+        assert told(text, "A.go").starts_with("cut function app.A.go  main.blood:4\n  perhaps breaks 1, where something of that name is used\n    app.main  main.blood:2\n")
+        assert told(text, "nope") == "nothing here is called `nope`"
+    }
+}
+
+test "a cut is sure only of what is sure" {
+    provide { std.tasks.PoolTasks } {
+        // A parameter or a local of that name is no use of it.
+        let local = "pub fn main() { let _ = a(1) + b(2) }\nfn size() -> u32 { 3 }\nfn a(size: u32) -> u32 { size + 1 }\nfn b(n: u32) -> u32 { let size = n * 2; size + 1 }\n"
+        assert told(local, "size").contains("\n  perhaps breaks 2, where something of that name is used\n") && !told(local, "size").contains("  breaks")
+        // Nor is a field.
+        let field = "pub fn main() { let r = Row { total: 1 }; let _ = r.total }\nstruct Row { total: u32 }\nfn Row.total(r: Row) -> u32 { r.total * 2 }\n"
+        assert told(field, "Row.total").contains("\n  perhaps breaks 1,")
+        // A variant and a const have methods as other values do.
+        for value in ["Mode.On", "FIRST", "X", "Second"] {
+            let text = "pub fn main() { let _ = $value.label() }\nenum Mode { On, Off }\nconst ${if value == "Mode.On" { "FIRST" } else { value }}: Mode = .On\nfn Mode.label(m: Mode) -> u32 { if m is .On { 1 } else { 2 } }\n"
+            assert told(text, "label").contains("breaks 1") && !told(text, "label").contains("breaks nothing")
+        }
+        // This `T` is a local, so its method may be that of any type.
+        let hidden = "pub fn main() { let T = R { y: 7 }; let _ = T.label() }\nstruct T { x: u32 }\nfn T.label(m: T) -> u32 { m.x }\nstruct R { y: u32 }\nfn R.label(m: R) -> u32 { m.y }\n"
+        assert told(hidden, "R.label").contains("\n  perhaps breaks 1,")
+    }
+}
+
+test "a cut tells of what is used from outside" {
+    provide { std.tasks.PoolTasks } {
+        assert told("pub fn main() {}\n", "main") == "cut function app.main  main.blood:2\n  breaks the program that starts there\n  breaks nothing else\n  nothing else goes with it\n"
+        assert told("pub fn main() {}\n@export(\"go\")\npub fn go() {}\n", "go").contains("\n  may break what is outside, which can call it by its name\n  breaks nothing else\n")
+        assert told_of("name: \"app\", entry: \"app.main\"", "entry = [\"app.go*\"]", "pub fn main() {}\nfn gone() {}\n", "gone").contains("\n  may break what is outside, which can call it by its name\n")
+        // All of a library is for others but for what is `priv`.
+        let lib = "fn go() {}\npriv fn stay() {}\n"
+        assert told_of("name: \"app\"", "", lib, "go").contains("\n  may break what is outside: it is public in `app`\n") && told_of("name: \"app\"", "", lib, "stay").contains("  breaks nothing\n")
+    }
+}

@@ -18,6 +18,11 @@ test "a rule that did not run cannot say a known finding is gone" {
     let now: Vec<bandage.finding.Finding> = []
     assert apply(k, [.Complexity], mut now).gone == 0
     assert apply(k, [.Dead], mut now).gone == 1
+    // Nor that a comment suppresses something again.
+    for (name, by_other, by_same) in [("unused-const", 0u32, 1u32), ("all rules", 0, 0), ("no-such-rule", 1, 1)] {
+        let known = of([at(.StaleSuppression, "a.blood", name, 1)])
+        assert apply(known, [.Complexity], mut now).gone == by_other && apply(known, [.Dead], mut now).gone == by_same && apply(known, bandage.check.EVERYTHING.to_vec(), mut now).gone == 1
+    }
 }
 
 test "only a bandage baseline is accepted" {

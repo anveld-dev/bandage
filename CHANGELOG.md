@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `duplicate-function` finds a function that is there already, whatever it and its locals are called. `code-duplication`
+  misses most of these, since it compares text of at least five lines.
+- `unbuilt-variant` finds an enum variant that code names and none makes, or only tests do.
+- `trace --cut NAME` tells what breaks if you delete a definition, and what nothing needs any more after that.
+- `untested-change`, off by default: `audit` reports new and changed functions that no `test` or `prop` reaches.
+- In an audit, copies are reported where the change made them, and not at the first of them by path.
+- A string with a tag, as in `sql"select $x"`, counts as a use of the tag's package and of its `begin`, `lit`, `val` and
+  `finish`. A package used only this way no longer causes a false `unused-dependency`.
+- `trace` says so where a file it could not read may use the definition, and no longer calls that one dead.
+- `explain` no longer suggests a comment for the two rules that no comment can suppress.
+- Faster on large projects, even with the new checks: a full run takes about 10% less time on one of 6,000 files and
+  nearly 30% less on one of 1,000 large ones. On the first, `audit` takes 12% less, `duplication` on its own 11%,
+  `architecture` 37%, and `trace` about half.
+
 ## 0.1.2 (2026-12-25)
 
 - `trace` lists the callers that may reach a method through a value, as in `w.fonts.wrap()`, where it used to say

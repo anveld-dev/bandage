@@ -1,0 +1,308 @@
+namespace bandage.copies
+
+/// Where a function is said to be there already, one finding to a line, with the text of each file.
+fn told(files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
+    let all = files.clone()
+    all.push(("package.blood", "Package { name: \"a\", entry: \"a.main\" }"))
+    // A block is never long enough, so only whole functions are found.
+    let config = bandage.config.parse("[duplication]\nmin_tokens = 4000\n")?
+    let r = provide { bandage.source.Held(all.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(all), config, [.Duplication])?) }
+    std.text.join(["${f.path}:${f.line} ${f.text("")}" for f in r.findings], "\n")
+}
+
+/// Whether these two are told to be one function.
+fn same(a: str, b: str) -> bool needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
+    told([("a.blood", "namespace a\n$a\n"), ("b.blood", "namespace a\n$b\n")])? != ""
+}
+
+const JOIN: str = "fn join(parts: Vec<str>, by: str) -> str {
+    let out = \"\"
+    for part in parts { if out != \"\" { out.push(by) }; out.push(part) }
+    out
+}"
+const CONCAT: str = "pub fn concat(items: Vec<str>, sep: str) -> str {
+    let s = \"\"
+    for x in items {
+        if s != \"\" { s.push(sep) }
+        s.push(x)
+    }
+    s
+}"
+
+test "a function with other names for itself and its locals is there already" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("a.blood", "namespace a.text\n$JOIN"), ("b.blood", "namespace a.page\n\n$CONCAT")]
+        std.test.assert_eq_str("two", told(files)?, "a.blood:2 the same function as `a.page.concat` at b.blood:3")
+        files.push(("c.blood", "namespace a.c\n${JOIN.replace("join", "glue")}"))
+        std.test.assert_eq_str("three", told(files)?, "a.blood:2 the same function as `a.page.concat` at b.blood:3, and 1 more")
+        assert !same(JOIN, CONCAT.replace("s != ", "s == "))?
+        assert !same(JOIN, CONCAT.replace("s.push(x)", "s.push(sep)"))?
+        assert !same(JOIN, CONCAT.replace("Vec<str>", "[str]"))?
+    }
+}
+
+test "a small function is alike by chance" {
+    provide { std.tasks.PoolTasks } { assert !same("fn one(a: u32) -> u32 { a + 1 }", "fn two(b: u32) -> u32 { b + 1 }")? }
+}
+
+test "a name that two namespaces define for themselves means two things" {
+    provide { std.tasks.PoolTasks } {
+        let body = "(a: u32) -> u32 { let n = weigh(a); if n > 3 { n * 2 + 1 } else { n + weigh(a) + 7 } }"
+        let (one, two) = ("namespace a.x\nfn cost$body\n", "namespace a.y\nfn price$body\n")
+        assert told([("a.blood", "${one}fn weigh(a: u32) -> u32 { a }"), ("b.blood", "${two}fn weigh(a: u32) -> u32 { a * 9 }")])? == ""
+        // Here it is one and the same.
+        assert told([("a.blood", one), ("b.blood", two)])? != ""
+    }
+}
+
+test "what a label, a shorthand, a member or a string says is no name of a local" {
+    provide { std.tasks.PoolTasks } {
+        let made = "fn make(a: u32, b: u32) -> Box { let w = a * 2 + b; let h = b * 2 + a; Box { WHAT } }"
+        let other = "fn build(c: u32, d: u32) -> Box { let i = c * 2 + d; let j = d * 2 + c; Box { WHAT } }"
+        assert same(made.replace("WHAT", "wide: w, high: h"), other.replace("WHAT", "wide: i, high: j"))?
+        assert !same(made.replace("WHAT", "wide: w, high: h"), other.replace("WHAT", "high: i, wide: j"))?
+        assert !same(made.replace("WHAT", "w, h"), other.replace("WHAT", "i, j"))?
+        let say = "fn say(a: Row, b: u32) -> str { let n = a.x + b * 2 + a.y * 3 + a.z * 5; \"$$n of WHAT\" }"
+        let tell = "fn tell(r: Row, k: u32) -> str { let m = r.x + k * 2 + r.y * 3 + r.z * 5; \"$$m of WHAT\" }"
+        assert same(say.replace("WHAT", "$$b"), tell.replace("WHAT", "$$k"))?
+        assert !same(say.replace("WHAT", "$$b"), tell.replace("WHAT", "$$m"))?
+        assert !same(say.replace("WHAT", "$$b"), tell.replace("WHAT", "$$k").replace("r.y", "r.w"))?
+        assert same(say.replace("WHAT", "$${b + 1}!"), tell.replace("WHAT", "$${k + 1}!"))?
+        assert !same(say.replace("WHAT", "$${b + 1}!"), tell.replace("WHAT", "$${k + 1}?"))?
+        assert !same(say.replace("WHAT", "$$$$b"), tell.replace("WHAT", "$$$$k"))?
+        assert !same(say.replace("WHAT", "$${if b > 1 { \"b\" } else { \"\" }}"), tell.replace("WHAT", "$${if k > 1 { \"k\" } else { \"\" }}"))?
+    }
+}
+
+test "a local called like the function it comes from does not hide which one that is" {
+    provide { std.tasks.PoolTasks } {
+        let one = "fn fit(x: Row) -> u32 { let width = width(x); if width > 3 { width * 2 } else { width + 9 } }"
+        assert same(one, one.replace("fit", "suit").replace("x", "row"))?
+        assert !same(one, "fn suit(x: Row) -> u32 { let height = height(x); if height > 3 { height * 2 } else { height + 9 } }")?
+    }
+}
+
+test "names that patterns and closures bind are locals too" {
+    provide { std.tasks.PoolTasks } {
+        let one = "fn pick(all: Vec<Row>, k: u32) -> u32 { let .Some(row) = all.find({ it => it.id == k }) else { return 0 }
+            match row.kind { .Big(n) => n + k, .Pair { a, b } => a * b, _ => { let (p, q) = row.ends(); p + q } } }"
+        let two = "fn seek(rows: Vec<Row>, id: u32) -> u32 { let .Some(found) = rows.find({ r => r.id == id }) else { return 0 }
+            match found.kind { .Big(size) => size + id, .Pair { a, b } => a * b, _ => { let (x, y) = found.ends(); x + y } } }"
+        assert same(one, two)?
+        assert !same(one, two.replace("size + id", "id + size"))?
+    }
+}
+
+test "functions that others find by their name, and what a repeated block tells, are left alone" {
+    provide { std.tasks.PoolTasks } {
+        assert !same("@export(\"a\") $JOIN", CONCAT)?
+        let files: Vec<(str, str)> = [("package.blood", "Package { name: \"a\", entry: \"a.main\" }"), ("a.blood", "namespace a\n$JOIN"), ("b.blood", "namespace a.b\n$JOIN")]
+        let config = bandage.config.parse("[duplication]\nmin_tokens = 30\nmin_lines = 3\n")?
+        let r = provide { bandage.source.Held(files.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(files), config, [.Duplication])?) }
+        assert r.findings.len() == 1 && r.findings[0].rule is .CodeDuplication
+    }
+}
+
+test "copies are found whatever number their names have among many" {
+    provide { std.tasks.PoolTasks } {
+        // Names are numbered in the order they are met, so those of the copies come last.
+        let many = std.text.Builder.new()
+        many.push_str("namespace a\n")
+        for i in 0..40_000 { many.push_str("const N$i: u32 = 1\n") }
+        let files: Vec<(str, str)> = [("a.blood", many.finish()), ("b.blood", "namespace a.text\n$JOIN"), ("c.blood", "namespace a.page\n$CONCAT")]
+        std.test.assert_eq_str("many", told(files)?, "b.blood:2 the same function as `a.page.concat` at c.blood:2")
+    }
+}
+
+test "two on one line are told apart" {
+    provide { std.tasks.PoolTasks } {
+        let line = "fn NAME(x: u32) -> u32 { let a = x + 1; let b = a * 2; let c = b + 3; let d = c * 4; d + a + b }"
+        std.test.assert_eq_str("one line", told([("a.blood", "namespace a\n${line.replace("NAME", "one")} ${line.replace("NAME", "two")}\n")])?, "a.blood:2 the same function as `a.two` at a.blood:2")
+    }
+}
+
+fn long(name: str, n: u64, last: u64) -> str {
+    let lets = ["let $name${i + 1} = $name$i + f$i($name${i / 2})" for i in 0..n]
+    "fn $name(${name}0: u32) -> u32 {\n${std.text.join(lets, "\n")}\n$name$last\n}"
+}
+
+test "a function with many locals is read like a short one" {
+    provide { std.tasks.PoolTasks } {
+        // Around as many as are looked through one by one, and far more.
+        for n in [31u64, 32, 33, 34, 200] {
+            assert same(long("x", n, n), long("y", n, n))?
+            assert !same(long("x", n, n), long("y", n, n - 1))?
+        }
+    }
+}
+
+test "each set of copies among functions of one shape is told" {
+    provide { std.tasks.PoolTasks } {
+        // Every `weigh` is another function, and two functions call each of them.
+        let body = "(a: u32) -> u32 { let n = weigh(a); if n > 3 { n * 2 + 1 } else { n + weigh(a) + 7 } }"
+        let files: Vec<(str, str)> = [("f$i.blood", "namespace a.n$i\nfn weigh(a: u32) -> u32 { a }\nfn one$body\nfn two$body\n") for i in 10..40]
+        std.test.assert_eq_str("sets", told(files)?, std.text.join(["f$i.blood:3 the same function as `a.n$i.two` at f$i.blood:4" for i in 10..40], "\n"))
+    }
+}
+
+/// Whether `text` with `one` for each `X` is told to be the same function as with `other`.
+fn same_with(text: str, one: str, other: str) -> bool needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
+    same(text.replace("X", one), text.replace("X", other))?
+}
+
+const REST: str = "* 2 + 1; if n > 3 { n * 4 } else { n + 7 - 1 * 2 } }"
+
+test "a local that shares its name with something else does not hide which" {
+    provide { std.tasks.PoolTasks } {
+        for (text, one, other) in [
+            ("fn f(X: X.Shape) -> u64 { let n = X.size() $REST", "geo", "art"), ("fn f(x: u64) -> u64 { let X = X.size(x); let n = X $REST", "geo", "art")
+            ("fn f(X: u64, k: u64 = pad(X: 3)) -> u64 { let n = k + X $REST", "wide", "high")
+            ("fn half() {}\nfn third() {}\nfn f(all: Vec<u64>) -> u64 { let m = all.map(X); let X = m.len(); let n = X $REST", "half", "third")
+            ("fn f(X: u64) -> str { let n = X * 2 + 1; let m = n * 3 + X; let k = m + n * 2 + X; \"$$k $${pad(n, X: 4)} of it and $${m + n}\" }", "wide", "high")
+            ("fn f(x: u64) -> str { let y = \"$${X(x)} is all\"; let X = x * 2 + 1; let m = X * 3; let k = m + x; \"$$k is $${m + X} or $${y}\" }", "wide", "high")
+        ] {
+            assert !same_with(text, one, other)?
+            assert same_with(text, one, one)?
+        }
+    }
+}
+
+test "a name is told apart by the namespace below its own" {
+    provide { std.tasks.PoolTasks } {
+        let body = "(x: u64) -> u64 { let n = util.weigh(x) $REST"
+        let files: Vec<(str, str)> = [("a.blood", "namespace a.x\nfn f$body\nnamespace a.x.util\nfn weigh(x: u64) -> u64 { x }\n"), ("b.blood", "namespace a.y\nfn g$body\nnamespace a.y.util\nfn weigh(x: u64) -> u64 { x * 9 }\n")]
+        assert told(files)? == ""
+        let one = "fn f(all: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for X in all { if X != \"\" { out.push(X.clone()) } }; out }\nfn entry() {}\nfn part() {}"
+        // Here it is plain that the local is meant.
+        assert same_with(one, "entry", "part")?
+    }
+}
+
+test "attributes, fields and tuples make another function" {
+    provide { std.tasks.PoolTasks } {
+        let text = "fn f(x: u64) -> u64 { let n = x * 0x9E37 + 1; if n > 3 { n * x } else { n + 7 - 1 * 2 } }"
+        assert !same("@overflow(wrap)\n$text", text)? && !same("@overflow(wrap)\n$text", "@overflow(trap)\n$text")?
+        assert same("@inline\n@cold\npub $text", "@inline(always) $text")? && same("@overflow(wrap)\n$text", "@overflow(wrap) $text")?
+        for made in [".{ W, H }", "Box<u64> { W, H }", "Box { W, H }"] {
+            let area = "fn f(a: u64, b: u64) -> u64 { let W = a * 2 + b; let H = b * 3 + a; area($made) + W + H * 2 }"
+            assert !same(area.replace("W", "w").replace("H", "h"), area.replace("W", "h").replace("H", "w"))?
+        }
+        assert !same(text.replace("+ 1;", "+ 1; let t = (x,);"), text.replace("+ 1;", "+ 1; let t = (x);"))?
+    }
+}
+
+test "a new line parts two statements and is layout elsewhere" {
+    provide { std.tasks.PoolTasks } {
+        let text = "fn f(x: i64) -> i64 {\nlet n = x * 2 + 1\nif n > 3 { return n * 4 }\nlet k = if x > 0 { 5 } else { 7 }\nk + nX(x)\n}"
+        assert !same_with(text, "\n-", " -")? && !same_with(text, "\n", "")?
+        // Where a line begins with `-`, the space after it decides whether that goes on with the line before.
+        assert !same_with(text, "\n-", "; -")? && !same_with(text, "\n-", "\n- ")?
+        assert same_with(text, "; -", "; - ")? && same_with(text, "\n| ", " | ")? && same_with(text, " |\n", " | ")?
+        assert same(text.replace("X", " - "), text.replace("X", " - ").replace("(x: i64)", "(\nx: i64,\n)"))?
+        assert same_with(text, " - go(x) - ", " - go(\nx,\n) - ")?
+    }
+}
+
+test "copies of two sets that differ in what their names mean are two findings" {
+    provide { std.tasks.PoolTasks } {
+        let body = "(a: u32) -> u32 { let n = weigh(a); if n > 3 { n * 2 + 1 } else { n + weigh(a) + 7 } }"
+        let files: Vec<(str, str)> = [("package.blood", "Package { name: \"a\", entry: \"a.main\" }")]
+        for i in 0..2 { files.push(("f$i.blood", "namespace a.n$i\nfn weigh(a: u32) -> u32 { a }\nfn one$body\nfn two$body\n")) }
+        let r = provide { bandage.source.Held(files.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(files), bandage.config.Config.new(), [.Duplication])?) }
+        assert r.findings.len() == 2 && r.findings[0].id() != r.findings[1].id()
+    }
+}
+
+test "a value in a pattern, a const in a block and a char in a hole are no locals" {
+    provide { std.tasks.PoolTasks } {
+        for (made, one, other) in [
+            ("match x { WHAT => 1, _ => 2 }", "true", "false"), ("if x is .Some(WHAT) { 1 } else { 2 }", "true", "false"), ("if x is WHAT { 1 } else { 2 }", "true", "false")
+            ("if x is .None { WHAT + 1 } else { 2 }", "up", "down"), ("\"$${code('WHAT')}\".len()", "a", "c"), ("\"$${'WHAT' == a}\".len()", "a", "c")
+        ] {
+            let text = "fn f(a: u32, x: Option<bool>) -> u32 { let b = a * 2; let n = $made; n + a * 3 + b + 4 + 5 }"
+            // The char is spelled as the parameter is, whose name differs as well.
+            let (here, there) = (text.replace("WHAT", one), text.replace("WHAT", other))
+            assert same(here, here)? && !same(here, there)? && !same(here, there.replace("(a:", "(c:").replace(" a ", " c "))?
+        }
+        // What a pattern binds in braces is one.
+        let row = "fn f(x: Shape) -> u32 { let n = if x is .Box { w, h } { w * 2 + h } else { 2 }; n + 1 + 2 + 3 + 4 }"
+        assert same(row, row)?
+    }
+}
+
+test "what an ignored file defines still tells two functions apart" {
+    provide { std.tasks.PoolTasks } {
+        let body = "() -> u32 { let a = fee(); if a > 3 { a * 2 + 1 } else { a + fee() + 7 } }"
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"a\", entry: \"a.main\" }"), ("a.blood", "namespace a.x\nfn sum$body\nnamespace a.y\nfn total$body\n")
+            ("cost.blood", "namespace a.x\nfn fee() -> u32 { 1 }\nnamespace a.y\nfn fee() -> u32 { 9 }\n")
+        ]
+        let config = bandage.config.parse("ignore = [\"cost.blood\"]\n")?
+        let r = provide { bandage.source.Held(files.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(files), config, [.Duplication])?) }
+        assert r.findings.len() == 0
+    }
+}
+
+test "what two patterns of one condition bind is told apart" {
+    provide { std.tasks.PoolTasks } {
+        let text = "fn f(x: Option<u32>, y: Option<u32>) -> u32 { if x is .Some(a) && y is .Some(b) && a > 3 { a * 2 + b * 3 + 4 } else { 5 } }"
+        assert same(text, text.replace("a)", "one)").replace("a >", "one >").replace("a *", "one *"))?
+        assert !same(text, text.replace("a * 2 + b * 3", "b * 2 + a * 3"))?
+        // After the block the names mean something else.
+        let after = "const a: u32 = 4\nconst c: u32 = 9\nfn f(x: Option<u32>, y: u32) -> u32 { if x is .Some(a) && a > y { return a * 2 + y * 3 + 4 }; y + a }"
+        assert !same(after, after.replace("; y + a }", "; y + c }"))? && !same(after, after.replace(".Some(a) && a > y { return a *", ".Some(c) && c > y { return c *"))?
+    }
+}
+
+test "one parameter or local of many is told from the others" {
+    provide { std.tasks.PoolTasks } {
+        let params = std.text.join(["a$i: u32" for i in 0..300], ", ")
+        let text = "fn f($params) -> u32 {\nlet b = a7 * 2\nlet c = b + 1\nlet d = c * 3 - b * 5 + 4\nb + c * d + a299 }"
+        assert same(text, text)? && !same(text, text.replace("a299 }", "a298 }"))?
+    }
+}
+
+test "what a closure, a loop and a guard bind is their own" {
+    provide { std.tasks.PoolTasks } {
+        // `m` is the closure's here and the function's there, so the two do not do the same.
+        for body in [
+            "go(xs, { (IN: u64) -> u64 => USE * 2 + 1 })", "go(xs, { IN: u64 => USE * 2 + 1 })", "go(xs, { (IN: u64, i: u64) => USE * i + 1 })"
+            "go(xs, |IN: u64| -> u64 { USE * 2 + 1 })", "go(xs, |mut IN: u64, i: Vec<u64>| { USE * i.len() + 1 })", "go(xs, |i, IN| { USE * i + 1 })"
+            "loop (IN: u64 = 0) { if USE > 7 { break USE }; continue(USE + 1) }", "loop (IN = 0) { if USE > 7 { break USE }; continue(USE + 1) }"
+        ] {
+            let text = "fn f(OUT: u64, xs: Vec<u64>) -> u64 { let ys = ${body}; let n = OUT * 3 + 1; n * OUT }"
+            let (one, other) = (text.replace("IN", "m").replace("OUT", "m").replace("USE", "m"), text.replace("IN", "m").replace("OUT", "k").replace("USE", "k"))
+            assert !same(one, other)?
+            assert same(text.replace("IN", "a").replace("OUT", "m").replace("USE", "a"), text.replace("IN", "b").replace("OUT", "k").replace("USE", "b"))?
+        }
+        let shown = "fn f(OUT: u64) -> str { let s = \"\"; loop (m: u64 = 0) { if m > 7 { break }; s.push(\"x $$USE\"); continue(m + 1) }; let n = OUT * 3; s }"
+        assert !same(shown.replace("OUT", "m").replace("USE", "m"), shown.replace("OUT", "k").replace("USE", "k"))?
+        // The type is part of what it does.
+        let typed = "fn f(xs: Vec<u64>) -> u64 { let ys = go(xs, { m: u64 => m * 2 + 1 }); let zs = go(ys, { (m) -> u64 => m + 3 }); ys.len() + zs.len() }"
+        assert same(typed, typed)? && !same(typed, typed.replace("m: u64", "m: u32"))? && !same(typed, typed.replace("(m) -> u64", "(m) -> u32"))?
+        // What takes a closure says so by its type, which binds nothing.
+        let taker = "fn f(xs: Vec<u64>, body: |mut Vec<u64>, u64| -> ()) { let n = xs.len() * 2 + 1; for x in xs { if x > n { body(mut xs, x) } } }"
+        assert same(taker, taker.replace("body", "each").replace("x in", "y in").replace("x > n", "y > n").replace(", x)", ", y)"))? && !same(taker, taker.replace(", u64|", ", u32|"))?
+        // How far this one reaches is not known.
+        let bare = "fn f(xs: Vec<u64>) -> u64 { let ys = go(xs, |m| m * 2 + 1); let n = ys[0] + ys[1]; if n > 3 { n * 4 } else { n } }"
+        assert !same(bare, bare)?
+        // A guard asks for names and binds none.
+        for guard in ["n > WHAT", "WHAT", "is_ok(n, WHAT)", "n > 2 && is_ok(WHAT)"] {
+            let text = "fn f(x: Option<u64>) -> u64 { let a = match x { .Some(n) if $guard => n * 2, _ => 1 }; a * 3 + 1 + a }"
+            assert !same(text.replace("WHAT", "up"), text.replace("WHAT", "down"))? && same(text, text.replace("n >", "k >").replace("(n)", "(k)").replace("(n,", "(k,").replace("n *", "k *"))?
+        }
+        // The `if` of the arm before is no guard.
+        let arms = "fn f(x: u64) -> u64 { let a = match x { 1 => if x > 2 { 3 } else { 4 }\n y => y * 2 + 7 }; a * 3 + 1 + a }"
+        assert same(arms, arms.replace("y", "z"))?
+    }
+}
+
+test "a local after a range in a hole is one" {
+    provide { std.tasks.PoolTasks } {
+        for hole in ["v[0..n].len()", "v[..n].len()", "[a for a in 0..n].len()", "c == '}' || n > 3"] {
+            let text = "fn f(SIG, v: Vec<u64>, c: u8) -> str { let k: u64 = 3; let z = k * k + 5; let w = z * 2 + k; \"$$w $${$hole}\" }"
+            let (one, other) = (text.replace("SIG", "n: u64, m: u64"), text.replace("SIG", "m: u64, n: u64"))
+            assert same(one, one)? && !same(one, other)?
+        }
+    }
+}

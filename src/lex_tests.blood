@@ -25,6 +25,8 @@ test "every named symbol has the spelling its constant claims" {
     assert names.text_of(ENSURES) == "ensures" && names.text_of(DERIVE) == "derive" && names.text_of(REPR) == "repr"
     assert names.text_of(MAIN) == "main" && names.text_of(D_SHOW) == "Show"
     assert names.text_of(INTERIOR_MUT) == "interior_mut" && names.text_of(FINISH) == "finish"
+    assert names.text_of(EQUAL) == "==" && names.text_of(UNEQUAL) == "!=" && names.text_of(BLANK) == "_"
+    assert names.text_of(MOVE) == "move" && names.text_of(MUT) == "mut" && names.text_of(SELF_TYPE) == "Self"
 }
 
 test "a byte order mark and a `#!` line come before the code" {
@@ -133,4 +135,11 @@ test "symbols taken from tokens keep both halves" {
     let s = bandage.symbols.Symbols.of(tokens, 70_001)
     assert s.len() == 3 && s.at(0) == 5 && s.at(1) == 65_535 && s.at(2) == 70_000
     assert bandage.symbols.Symbols.of([tokens[0], tokens[1]], 65_536).at(1) == 65_535
+}
+
+test "turns keep the token, line and flag on both sides of the packing limit" {
+    for last in [Turn { at: 65535, bits: 65535 }, Turn { at: 65536, bits: 65535 }, Turn { at: 65535, bits: 65536 }] {
+        let turns = Turns.of([Turn { at: 0, bits: 2 }, last])
+        assert turns.len() == 2 && turns.get(0).bits == 2 && turns.get(1).at == last.at && turns.get(1).bits == last.bits
+    }
 }

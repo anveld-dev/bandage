@@ -1,0 +1,129 @@
+/// Where a variant is matched or compared and not made: `x is .A`, `.A(n) =>`, `let .A(n) =`, `x == .A`.
+namespace bandage.pattern
+
+/// Whether the variant that `from..to` names is only looked for there. Leans to no, since a wrong yes would call a variant
+/// that some code makes one that none does.
+pub fn is_matched(lexed: bandage.lex.Lexed, from: u32, to: u32) -> bool {
+    let c = Code { lexed }
+    if from == 0 { return false }
+    let next = c.sym(c.past_payload(to))
+    if next is bandage.lex.EQUAL | bandage.lex.UNEQUAL { return true }
+    // `1 == .A(1).size()` makes one to ask for its size.
+    if c.sym(from - 1) is bandage.lex.EQUAL | bandage.lex.UNEQUAL { return !(next is bandage.lex.DOT | bandage.lex.LBRACKET) || c.starts_line(c.past_payload(to)) }
+    c.is_pattern(from, to, 0)
+}
+
+@derive(Copy)
+priv struct Code { lexed: view bandage.lex.Lexed }
+
+/// The symbol at `i`, or that of a blank past the end.
+priv fn Code.sym(c: Code, i: u32) -> u32 { if i.to_u64() < c.lexed.tokens.len() { c.lexed.tokens[i.to_u64()].sym } else { bandage.lex.BLANK } }
+
+priv fn Code.is_word(c: Code, i: u32) -> bool { i.to_u64() < c.lexed.tokens.len() && c.lexed.tokens[i.to_u64()].kind() is .Word }
+
+priv fn Code.is_upper(c: Code, i: u32) -> bool { i.to_u64() < c.lexed.tokens.len() && c.lexed.tokens[i.to_u64()].is_upper() }
+
+/// Past what a variant that ends before `at` holds: `(..)` or `{ .. }` on its line.
+priv fn Code.past_payload(c: Code, at: u32) -> u32 {
+    if at.to_u64() < c.lexed.tokens.len() && !c.lexed.tokens[at.to_u64()].newline() && c.sym(at) is bandage.lex.LPAREN | bandage.lex.LBRACE { c.lexed.partner[at.to_u64()] + 1 } else { at }
+}
+
+/// Where the dotted name that ends before `at` begins.
+priv fn Code.path_start(c: Code, at: u32) -> u32 {
+    let i = at
+    while i > 0 && c.is_word(i - 1) {
+        i -= 1
+        if i == 0 || c.sym(i - 1) != bandage.lex.DOT { return i }
+        i -= 1
+        // `is .A`, and not `a.b.A`.
+        if i == 0 || !c.is_word(i - 1) || c.sym(i - 1) is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR { return i }
+    }
+    i
+}
+
+/// As far as one looks around a variant. No pattern is this long, and many looks as long as a list would take too long.
+priv const FAR: u32 = 1000
+
+/// Where the first of the alternatives before `from` begins: `.A | .B`. It is 0 if that is too far.
+priv fn Code.first_choice(c: Code, from: u32) -> u32 {
+    let i = from
+    while i > 1 && c.sym(i - 1) == bandage.lex.PIPE {
+        if from - i > FAR { return 0 }
+        let end = i - 1
+        if c.sym(end - 1) is bandage.lex.RPAREN | bandage.lex.RBRACE { end = c.lexed.partner[(end - 1).to_u64()] }
+        let start = c.path_start(end)
+        // Something else than names, as in `(1, _) | .A`.
+        if start == end { return if end < i - 1 { end } else { i } }
+        i = start
+    }
+    i
+}
+
+/// Past the last of the alternatives, where `at` is past one, or past all if that is too far.
+priv fn Code.past_choices(c: Code, at: u32) -> u32 {
+    let i = at
+    while c.sym(i) == bandage.lex.PIPE {
+        if i - at > FAR { return c.lexed.tokens.len().to_u32() }
+        i += 1
+        if c.sym(i) == bandage.lex.DOT { i += 1 }
+        while c.is_word(i) && c.sym(i + 1) == bandage.lex.DOT { i += 2 }
+        if c.is_word(i) { i += 1 }
+        i = c.past_payload(i)
+    }
+    i
+}
+
+/// Whether the name at `from..to`, with what it holds, is a pattern or part of one.
+priv fn Code.is_pattern(c: Code, from: u32, to: u32, depth: u32) -> bool {
+    let start = c.first_choice(from)
+    if start == 0 || depth > 8 { return false }
+    let before = c.sym(start - 1)
+    if before is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR { return true }
+    let end = c.past_choices(c.past_payload(to))
+    if c.sym(end) == bandage.lex.FAT_ARROW { return true }
+    if c.sym(end) == bandage.lex.IF && c.is_guard(end) { return true }
+    // Only a whole part of a group is a pattern where the group is one.
+    let ends = c.sym(end) is bandage.lex.COMMA | bandage.lex.RPAREN | bandage.lex.RBRACE || c.starts_line(end)
+    let begins = before is bandage.lex.COMMA | bandage.lex.LPAREN | bandage.lex.COLON || c.starts_line(start)
+    if !ends || !begins { return false }
+    let open = c.group_around(start)
+    if open == bandage.lex.NO_ID || open == 0 { return false }
+    // Every part of `.A { side: .B }` has a label, and `if x is .A { .B }` is a block.
+    if c.sym(open) == bandage.lex.LBRACE && before != bandage.lex.COLON { return false }
+    if c.is_upper(open - 1) { return c.is_pattern(c.path_start(open), open, depth + 1) }
+    // `(.A, _) =>`, and not `f(.A)`.
+    if c.sym(open) != bandage.lex.LPAREN || c.ends_value(open - 1) { return false }
+    c.is_pattern(open, c.lexed.partner[open.to_u64()] + 1, depth + 1)
+}
+
+priv fn Code.starts_line(c: Code, i: u32) -> bool { i.to_u64() < c.lexed.tokens.len() && c.lexed.tokens[i.to_u64()].newline() }
+
+/// Whether the token at `i` can be the last of a value, so that a group after it is its arguments. `is (.A, 1)` has none.
+priv fn Code.ends_value(c: Code, i: u32) -> bool {
+    if c.is_word(i) { return !(c.sym(i) is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR) }
+    c.sym(i) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.GT
+}
+
+/// The bracket that opens the group `i` stands in, or `NO_ID` if it is too far.
+priv fn Code.group_around(c: Code, i: u32) -> u32 {
+    let k = i
+    for _ in 0..FAR {
+        if k == 0 { break }
+        k -= 1
+        if bandage.lex.is_open(c.sym(k)) { return k }
+        if bandage.lex.is_close(c.sym(k)) { k = c.lexed.partner[k.to_u64()] }
+    }
+    bandage.lex.NO_ID
+}
+
+/// Whether the `if` at `i` is a match arm's: it meets `=>` before any brace.
+priv fn Code.is_guard(c: Code, at: u32) -> bool {
+    let i = at + 1
+    while i.to_u64() < c.lexed.tokens.len() {
+        let s = c.sym(i)
+        if s == bandage.lex.FAT_ARROW { return true }
+        if s is bandage.lex.LBRACE | bandage.lex.RBRACE { return false }
+        i = if bandage.lex.is_open(s) { c.lexed.partner[i.to_u64()] + 1 } else { i + 1 }
+    }
+    false
+}

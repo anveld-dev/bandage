@@ -24,8 +24,8 @@ priv fn uses(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<Seen> {
             if to == n.pkg { continue }
             // Production before tests, sure before unsure: keep the strongest evidence.
             let key = (bandage.graph.key(n.pkg, to) << 1) | (if in_tests { 1 } else { 0 })
-            if at.lookup(key) is .Some(k) && (out[k].sure || !use.sure) { continue }
-            let s = Seen { from: n.pkg, to, path: file.path.clone(), line: use.line, name: g.name_of(p.names, use.node), in_tests, sure: use.sure }
+            if at.lookup(key) is .Some(k) && (out[k].sure || !use.sure()) { continue }
+            let s = Seen { from: n.pkg, to, path: file.path.clone(), line: use.line(), name: g.name_of(p.names, use.node), in_tests, sure: use.sure() }
             if at.lookup(key) is .Some(k) { out[k] = move s } else {
                 at.insert(key, out.len())
                 out.push(move s)

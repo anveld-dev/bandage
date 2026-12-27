@@ -197,7 +197,7 @@ priv fn opened(d: Disk) -> Option<Live> needs { std.tasks.Tasks } {
     }
 }
 
-priv fn told(l: Live) -> str { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { bandage.world.told(l.report()) } }
+priv fn told(mut l: Live) -> str { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { bandage.world.told(l.report()) } }
 
 /// The real thing. What changes on the disk is the model's word; what is known and shown is not.
 priv struct Real {
@@ -241,7 +241,7 @@ impl verify.Sut<State, Act> for Real {
                 let is_read = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files_of(r.at.disk)) } {
                     try { let _ = r.live.follow(source, bandage.config.parse(source.config ?? "")?)?; true } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => false }
                 }
-                next.shown = if is_read { r.disks.lookup(told(r.live)) } else { .None }
+                next.shown = if is_read { r.disks.lookup(told(mut r.live)) } else { .None }
             }
             _ => {}
         }

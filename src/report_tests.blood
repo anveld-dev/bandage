@@ -35,6 +35,15 @@ test "human groups by rule, lists the other copies, and says what was left out" 
     assert !render(many, .Human, 0, false).contains("more;")
 }
 
+test "a function that is there already is named with the way to it, though it starts on the same line" {
+    let r = sample()
+    let places: Vec<bandage.finding.Place> = [bandage.finding.Place { path: "c.blood", line: 5, end_line: 5, note: "app.g" }, bandage.finding.Place { path: "c.blood", line: 5, end_line: 5, note: "app.h" }]
+    r.report.findings = [bandage.finding.Finding { rule: .DuplicateFunction, severity: .Warn, path: "c.blood", line: 5, end_line: 5, name: "00", message: "the same function", weight: 2, was: 0, related: places }]
+    std.test.assert_eq_str("compact", render(r, .Compact, 20, false), "sub/c.blood:5: warn duplicate-function: the same function as `app.h` at sub/c.blood:5\n")
+    assert render(r, .Human, 20, false).contains("  sub/c.blood:5-5  the same function as `app.h` at sub/c.blood:5\n    sub/c.blood:5  app.h\n")
+    assert render(r, .Sarif, 20, false).contains("at sub/c.blood:5") && render(r, .Json, 20, false).contains("at c.blood:5")
+}
+
 test "json and sarif are single documents that agree with the report" {
     let doc = std.json.Value.parse(render(sample(), .Json, 20, false))?
     let findings = doc.get("findings")?

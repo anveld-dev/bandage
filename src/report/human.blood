@@ -41,9 +41,11 @@ priv fn section(mut p: Page, r: bandage.report.Run, from: u64, to: u64, top: u32
         let f = all[k]
         let at = place(r, f)
         let gap = std.text.repeat(" ", if at.len() < width { width - at.len() + 2 } else { 2 })
-        p.out.push_str("  $at$gap${what(p, f)}\n")
-        for x in f.related {
-            if f.rule is .CodeDuplication && x.path == f.path && x.line == f.line { continue }
+        p.out.push_str("  $at$gap${what(p, r, f)}\n")
+        let home = if f.rule.is_about_copies() { f.home() } else { f.related.len() }
+        for i in 0..f.related.len() {
+            if i == home { continue }
+            let x: view bandage.finding.Place = f.related[i]
             let lines = if x.end_line > x.line { "-${x.end_line}" } else { "" }
             let note = if x.note == "copy" { "" } else { "  ${x.note}" }
             p.out.push_str(p.paint(DIM, "    ${r.prefix}${x.path}:${x.line}$lines$note"))
@@ -55,15 +57,15 @@ priv fn section(mut p: Page, r: bandage.report.Run, from: u64, to: u64, top: u32
 }
 
 priv fn place(r: bandage.report.Run, f: bandage.finding.Finding) -> str {
-    let last = if f.rule is .CodeDuplication { "-${f.end_line}" } else { "" }
+    let last = if f.rule.is_about_copies() { "-${f.end_line}" } else { "" }
     bandage.report.plain("${r.prefix}${f.path}:${f.line}$last")
 }
 
 /// The rule's own line already says what is wrong with an unused definition, so its name is enough.
-priv fn what(p: Page, f: bandage.finding.Finding) -> str {
-    if !bandage.report.has_name(f.rule) { return bandage.report.plain(f.text()) }
+priv fn what(p: Page, r: bandage.report.Run, f: bandage.finding.Finding) -> str {
+    if !bandage.report.has_name(f.rule) { return bandage.report.plain(f.text(r.prefix)) }
     let name = bandage.report.plain(f.name)
-    if f.rule is .HighComplexity { "$name  ${p.paint(DIM, f.text())}" } else { name }
+    if f.rule is .HighComplexity { "$name  ${p.paint(DIM, f.text(r.prefix))}" } else { name }
 }
 
 priv fn summary(mut p: Page, r: bandage.report.Run) {
@@ -105,7 +107,7 @@ priv fn marked(mut p: Page, r: bandage.report.Run, all: Vec<bandage.finding.Find
     let end = if top == 0 { all.len() } else { std.num.min(all.len(), top.to_u64()) }
     for f in all.view_of()[0..end] {
         let color = if sign == "-" { GREEN } else if f.severity is .Error { RED } else { YELLOW }
-        p.out.push_str("  ${p.paint(color, sign)} ${place(r, f)}  ${f.severity.word()} ${p.paint(BOLD, f.rule.code())}  ${what(p, f)}\n")
+        p.out.push_str("  ${p.paint(color, sign)} ${place(r, f)}  ${f.severity.word()} ${p.paint(BOLD, f.rule.code())}  ${what(p, r, f)}\n")
     }
     if end < all.len() { p.out.push_str("  $sign ${p.paint(DIM, "and ${all.len() - end} more")}\n") }
 }

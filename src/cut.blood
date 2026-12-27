@@ -1,0 +1,177 @@
+/// What deleting a definition does to the rest: what breaks, and what nothing needs any more.
+namespace bandage.cut
+
+/// Explains the end of everything called `name`, given in full or as the last words of one name.
+pub fn run(p: bandage.project.Project, name: str) -> str needs { std.tasks.Tasks } fails { bandage.trace.NotFound } {
+    assert p.groups.contains(.Dead)
+    let g = bandage.graph.build(p)
+    let found = bandage.trace.find(p, g, name)?
+    one_name(p, g, found, name)?
+    let cut = found.clone()
+    // Its methods and impls are no use without a type.
+    for i in found { cut.append_move(owned_by(g, i)) }
+    // Three walks and a look at every node, and none needs another; only the small `kept` drain waits for `was` and `led_to`.
+    let (was, led_to, users, after_walk) = all {
+        bandage.reach.run(p, g, p.config)
+        bandage.reach.from(p, g, cut)
+        users_of(p, g, cut)
+        bandage.reach.start_without(p, g, p.config, cut)
+    }
+    // Dead code that the cut does not lead to is there still, and what it uses has to stay.
+    let kept = [i for i in 0..g.nodes.len().to_u32() if was.state[i.to_u64()] is .Dead && !led_to[i.to_u64()]]
+    let after = bandage.reach.finish_without(g, move after_walk, kept)
+    let out = std.text.Builder.new()
+    for i in found {
+        let n = g.nodes[i.to_u64()]
+        let dead = if was.state[i.to_u64()] is .Dead && !p.incomplete { "  (dead)" } else { "" }
+        out.push_str("cut ${n.kind.noun()} ${g.name_of(p.names, i)}  ${bandage.trace.place(p, n)}$dead\n")
+    }
+    let before = outside(p, g, was, cut)
+    for note in before { out.push_str("  $note\n") }
+    broken(p, g, was, users, before.len() > 0, mut out)
+    let is_cut: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    for i in cut { is_cut[i.to_u64()] = true }
+    let gone = [i for i in 0..g.nodes.len().to_u32() if !is_cut[i.to_u64()] && after.state[i.to_u64()] is .Dead]
+    gone_too(p, g, gone, mut out)
+    let left = [i for i in 0..g.nodes.len().to_u32() if !is_cut[i.to_u64()] && after.state[i.to_u64()] is .Test && !(was.state[i.to_u64()] is .Test | .Dead) && g.nodes[i.to_u64()].at != bandage.graph.NONE]
+    if left.len() > 0 { out.push_str("  leaves ${count(left.len(), "definition")} to tests alone\n"); show(p, g, left, mut out) }
+    out.finish()
+}
+
+/// Longer than in a trace, since each line is something to look at before the cut.
+priv const LIMIT: u64 = 40
+
+/// Cutting two things because their names end alike would be a mistake.
+priv fn one_name(p: bandage.project.Project, g: bandage.graph.Graph, found: Vec<u32>, name: str) fails { bandage.trace.NotFound } {
+    let names: Vec<str> = []
+    for i in found { let full = g.name_of(p.names, i); if !names.contains(full) { names.push(full) } }
+    if names.len() == 1 { return }
+    let some = std.text.join(["`$n`" for n in names.view_of()[0..std.num.min(names.len(), 5)]], ", ")
+    let more = if names.len() > 5 { " and ${names.len() - 5} more" } else { "" }
+    fail bandage.trace.NotFound { message: "`$name` may be $some$more; give more of the name" }
+}
+
+priv fn owned_by(g: bandage.graph.Graph, i: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let o = g.first_owned[i.to_u64()]
+    while o != bandage.graph.NONE { out.push(o); o = g.next_owned[o.to_u64()] }
+    out
+}
+
+/// What may need any of `cut` without a word of it in the code here.
+priv fn outside(p: bandage.project.Project, g: bandage.graph.Graph, was: bandage.reach.Reach, cut: Vec<u32>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in cut {
+        let n = g.nodes[i.to_u64()]
+        if n.at == bandage.graph.NONE { continue }
+        let note = if p.entries.contains(g.name_of(p.names, i)) { "breaks the program that starts there" }
+            else if n.is_root || bandage.reach.is_entry(p.config, g.name_of(p.names, i)) { "may break what is outside, which can call it by its name" }
+            else if !(n.vis is .Priv) && was.library[n.pkg.to_u64()] && !p.files[n.file.to_u64()].in_tests { "may break what is outside: it is public in `${bandage.report.plain(p.packages[n.pkg.to_u64()].name)}`" } else { continue }
+        if !out.contains(note) { out.push(note) }
+    }
+    let unread: Vec<str> = []
+    for i in cut {
+        let n = g.nodes[i.to_u64()]
+        if n.at == bandage.graph.NONE { continue }
+        for path in bandage.trace.unread(p, p.names.text_of(g.trie.sym[n.at.to_u64()])) { if !unread.contains(path) { unread.push(path.clone()) } }
+    }
+    if unread.len() > 0 { out.push("may break ${bandage.trace.some_of(unread)}, which could not be read") }
+    out
+}
+
+priv fn broken(p: bandage.project.Project, g: bandage.graph.Graph, was: bandage.reach.Reach, u: bandage.trace.Users, is_noted: bool, mut out: std.text.Builder) {
+    if u.sure.len() + u.likely.len() + u.others.len() == 0 { out.push_str(if is_noted { "  breaks nothing else\n" } else { "  breaks nothing\n" }); return }
+    if u.sure.len() > 0 { out.push_str("  breaks ${u.sure.len()} that use it\n") }
+    bandage.trace.list(p, g, was, u.sure, LIMIT, mut out)
+    if u.likely.len() > 0 { out.push_str("  likely breaks ${u.likely.len()}, where a method of that name is called and the type is near\n") }
+    bandage.trace.list(p, g, was, u.likely, LIMIT, mut out)
+    if u.others.len() > 0 { out.push_str("  perhaps breaks ${u.others.len()}, where something of that name is used\n") }
+    if u.others.len() <= LIMIT / 4 { bandage.trace.list(p, g, was, u.others, LIMIT, mut out) }
+}
+
+/// The users of any of `cut`, but for those that are cut too.
+priv fn users_of(p: bandage.project.Project, g: bandage.graph.Graph, cut: Vec<u32>) -> bandage.trace.Users {
+    let out = bandage.trace.Users { sure: [], likely: [], others: [] }
+    let is_cut: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    for i in cut { is_cut[i.to_u64()] = true }
+    let named = [(i, g.trie.sym[g.nodes[i.to_u64()].at.to_u64()]) for i in cut if g.nodes[i.to_u64()].at != bandage.graph.NONE]
+    let methods = [(i, sym) for (i, sym) in named if bandage.trace.is_method(g, sym, i)]
+    let has_methods = methods.len() > 0
+    let bits: Vec<u64> = if has_methods { Vec.filled((p.names.len() + 63) / 64, 0) } else { [] }
+    for (_, sym) in methods { let s = sym.to_u64(); bits[s >> 6] |= 1u64 << (s & 63) }
+    let near = if has_methods { bandage.trace.Near.new(g) } else { bandage.trace.Near.empty() }
+    let matched: Vec<u32> = []
+    for k in 0..g.nodes.len().to_u32() {
+        if is_cut[k.to_u64()] { continue }
+        let (sure, direct_other) = direct_use(g, is_cut, k)
+        if sure > 0 { out.sure.push((k, sure)); continue }
+        let (called, is_likely) = if has_methods { call_in(p, g, mut near, k, methods, bits.view_of(), mut matched) } else { (0u32, false) }
+        let line = if called == 0 { direct_other } else { called }
+        if is_likely { out.likely.push((k, line)) } else if line > 0 { out.others.push((k, line)) }
+    }
+    out
+}
+
+/// First direct sure use of `cut` in `k`, and first shadowed direct use (or 0 for either).
+priv fn direct_use(g: bandage.graph.Graph, is_cut: Vec<bool>, k: u32) -> (u32, u32) {
+    let other: u32 = 0
+    for use in g.uses_of(g.nodes[k.to_u64()]) {
+        if !is_cut[use.node.to_u64()] { continue }
+        // `T.go` is a method, even where `T` may be a local's name.
+        if use.sure() || g.nodes[use.node.to_u64()].owner != bandage.graph.NONE { return (use.line(), 0) }
+        if other == 0 { other = use.line() }
+    }
+    (0, other)
+}
+
+/// The line where `user` calls something like one of the `methods`, or 0, and whether that one is likely meant.
+priv fn call_in(p: bandage.project.Project, g: bandage.graph.Graph, mut near: bandage.trace.Near, user: u32, methods: Vec<(u32, u32)>, bits: [u64], mut matched: Vec<u32>) -> (u32, bool) {
+    let n = g.nodes[user.to_u64()]
+    matched.clear()
+    for m in g.methods_named_by(n) {
+        let s = m.to_u64()
+        if (bits[s >> 6] & (1u64 << (s & 63))) != 0 { matched.push(m) }
+    }
+    if matched.len() == 0 { return (0, false) }
+    let at: u32 = 0
+    for (i, sym) in methods {
+        if !matched.contains(sym) { continue }
+        let line = near.line_of(p, n, sym)
+        if line == 0 { continue }
+        // It may read the field of that name.
+        if near.meant(g, user, sym) == i && !has_field(p, g.nodes[g.nodes[i.to_u64()].owner.to_u64()], sym) { return (line, true) }
+        if at == 0 { at = line }
+    }
+    (at, false)
+}
+
+priv fn has_field(p: bandage.project.Project, of: bandage.graph.Node, name: u32) -> bool {
+    let parsed: view bandage.syntax.Parsed = p.files[of.file.to_u64()].parsed
+    for m in parsed.members_of(parsed.items[of.item.to_u64()]) { if m.name == name { return true } }
+    false
+}
+
+priv fn gone_too(p: bandage.project.Project, g: bandage.graph.Graph, gone: Vec<u32>, mut out: std.text.Builder) {
+    let is_gone: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let lines: u64 = 0
+    for i in gone {
+        is_gone[i.to_u64()] = true
+        let (from, to) = bandage.dead.span(p, g.nodes[i.to_u64()])
+        lines += (to + 1 - from).to_u64()
+    }
+    // A type speaks for its methods and impls.
+    let named = [i for i in gone if g.nodes[i.to_u64()].at != bandage.graph.NONE && !(g.nodes[i.to_u64()].owner != bandage.graph.NONE && is_gone[g.nodes[i.to_u64()].owner.to_u64()])]
+    if named.len() == 0 { out.push_str("  nothing else goes with it\n"); return }
+    out.push_str("  nothing needs ${count(named.len(), "more definition")} after that, ${count(lines, "line")} in all\n")
+    show(p, g, named, mut out)
+}
+
+priv fn show(p: bandage.project.Project, g: bandage.graph.Graph, some: Vec<u32>, mut out: std.text.Builder) {
+    for k in 0..std.num.min(some.len(), LIMIT) {
+        let n = g.nodes[some[k].to_u64()]
+        out.push_str("    ${n.kind.noun()} ${g.name_of(p.names, some[k])}  ${bandage.trace.place(p, n)}\n")
+    }
+    if some.len() > LIMIT { out.push_str("    and ${some.len() - LIMIT} more\n") }
+}
+
+priv fn count(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }

@@ -1,0 +1,50 @@
+/// New and changed functions that no test reaches. Only an audit knows which those are.
+namespace bandage.untested
+
+pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, old: bandage.project.Functions, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
+    // A test in a file that could not be read may be the one.
+    if p.incomplete { return }
+    let asked = candidates(p, g, r, old)
+    if asked.len() == 0 { return }
+    let is_reached = bandage.reach.from(p, g, tests(p, g))
+    for i in asked {
+        if is_reached[i.to_u64()] { continue }
+        let n = g.nodes[i.to_u64()]
+        let file: view bandage.project.File = p.files[n.file.to_u64()]
+        let item: view bandage.syntax.Item = file.parsed.items[n.item.to_u64()]
+        let what = if old.names.contains(file.full_name(item)) { "changed" } else { "new" }
+        sink.add(.UntestedChange, file.path, item.line, item.end_line, g.name_of(p.names, i), "no test reaches this $what function")
+    }
+}
+
+/// The new and changed functions that a test could reach.
+priv fn candidates(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, old: bandage.project.Functions) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let found: Vec<(u64, u64)> = []
+    let nodes: Vec<u32> = []
+    let rest: Vec<u32> = []
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        let file: view bandage.project.File = p.files[n.file.to_u64()]
+        if !(n.kind is .Fn) || file.in_tests || file.ignored || file.fault is .Some(_) || !old.touched.contains(file.path) { continue }
+        let item: view bandage.syntax.Item = file.parsed.items[n.item.to_u64()]
+        found.push((file.content(item, p.names, p.ids, mut rest), file.full_name(item)))
+        nodes.push(i.to_u32())
+    }
+    let is_old = old.has(found)
+    for k in 0..nodes.len() {
+        let n = g.nodes[nodes[k].to_u64()]
+        if is_old[k] || n.is_root || r.state[nodes[k].to_u64()] is .Dead | .Test { continue }
+        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+        if !is_bench(p, parsed.path(parsed.items[n.item.to_u64()])) { out.push(nodes[k]) }
+    }
+    out
+}
+
+/// The tests, and the impls for types from elsewhere: any code may call those without a word of it.
+priv fn tests(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<u32> {
+    [i for i in 0..g.nodes.len().to_u32() if g.nodes[i.to_u64()].kind is .Test || (g.nodes[i.to_u64()].kind is .Impl && g.nodes[i.to_u64()].is_root) || (p.files[g.nodes[i.to_u64()].file.to_u64()].in_tests && g.nodes[i.to_u64()].is_root)]
+}
+
+/// `blood bench` runs these.
+priv fn is_bench(p: bandage.project.Project, path: [u32]) -> bool { p.names.text_of(path[path.len() - 1]).starts_with("bench_") }

@@ -1,0 +1,48 @@
+namespace bandage.pattern
+
+/// What is said of the variants of `Mode { On, Off(u32) }` in a program whose `main` holds `uses`.
+fn told(uses: str) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+        ("main.blood", "namespace app\nenum Mode { On, Off(u32) }\nfn next(m: Mode) -> Mode { m }\npub fn main() {\nlet m = next(Mode.On)\n$uses\n}\n")
+    ]
+    let r = provide { bandage.source.Held(files.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(files), bandage.config.Config.new(), [.Dead])?) }
+    std.text.join(["${f.rule.code()} ${f.name}: ${f.message}" for f in r.findings], "\n")
+}
+
+test "a variant that code only looks for is never made" {
+    provide { std.tasks.PoolTasks } {
+        for uses in [
+            "match m { .On => {}, .Off(n) => use(n) }", "if m is .Off(_) { go() }", "let .Off(n) = m else { return }", "match m { .On | .Off(_) => {} }"
+            "if m == .Off(1) { go() }", "if Mode.Off(1) != m { go() }", "match (m, 1) { (.Off(_), _) => {}, _ => {} }", "while m is Mode.Off(n) && n > 1 { go() }"
+            "match m { .Off(n) if n > 2 => {}, _ => {} }", "match some(m) { .Some(.Off(n)) => use(n), _ => {} }", "match row { Row { mode: .Off(n), .. } => use(n), _ => {} }"
+        ] {
+            std.test.assert_eq_str(uses, told(uses)?, "unbuilt-variant app.Mode.Off: code names this variant, but none makes it")
+        }
+    }
+}
+
+test "a variant that code makes anywhere is no finding" {
+    provide { std.tasks.PoolTasks } {
+        for uses in [
+            "let _ = next(.Off(1))", "let x = Mode.Off(2)", "m = .Off(3)", "let r = Row { mode: .Off(4) }", "return .Off(5)", "let x = if m is .On { .Off(6) } else { m }"
+            "let f = Mode.Off\nmatch m { .Off(_) => {}, _ => {} }", "let all: Vec<Mode> = [.On, .Off(7)]", "let x = match m { .On => .Off(8), .Off(n) => .On }", "let s = \"$${show(.Off(9))}\""
+            "let was = m is .On\n.Off(1)", "let was = m == .On\n.Off(1)", "match m { .On => Mode.Off(1)\n.Off(_) => m }"
+            "assert 1 == Mode.Off(1).size()", "assert 1 != Mode.Off(1).sizes()[0]"
+        ] { std.test.assert_eq_str(uses, told(uses)?, "") }
+    }
+}
+
+test "a pattern too long to look through is no finding" {
+    provide { std.tasks.PoolTasks } {
+        let long = std.text.join([".On" for _ in 0..1000], " | ")
+        std.test.assert_eq_str("before", told("match m { $long | .Off(_) => {} }")?, "")
+        std.test.assert_eq_str("after", told("match m { .Off(_) | $long => {} }")?, "")
+    }
+}
+
+test "a variant that only tests make is told apart" {
+    provide { std.tasks.PoolTasks } {
+        std.test.assert_eq_str("tests", told("if m is .Off(_) { go() }\n}\ntest \"off\" {\nlet _ = next(.Off(1))")?, "unbuilt-variant app.Mode.Off: only tests make this variant")
+    }
+}

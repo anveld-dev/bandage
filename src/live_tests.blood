@@ -85,3 +85,49 @@ test "a project that follows its files says what a fresh run does" {
         ok
     })
 }
+
+fn hard(name: str, weight: u32, was: u32) -> bandage.finding.Finding {
+    bandage.finding.Finding { rule: .HighComplexity, severity: .Warn, path: "a.blood", line: 1, end_line: 2, name: name.clone(), message: "", weight, was, related: [] }
+}
+
+test "a step tells what a finding weighed before, and leaves alone what a baseline said of a new one" {
+    let s = step([hard("app.a", 20, 0), hard("app.b", 20, 0), hard("app.c", 20, 0)], [hard("app.a", 25, 0), hard("app.b", 20, 0), hard("app.d", 30, 18)])
+    assert [f.name.clone() for f in s.new] == ["app.a", "app.d"] && [f.was for f in s.new] == [20, 18]
+    assert [f.name.clone() for f in s.gone] == ["app.c"]
+}
+
+test "relinking a saved project sees new uses and roots, and a changed declaration can affect untouched files" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }"),
+            ("main.blood", "namespace app\npub fn main() { helper(); take(Color.Red) }"),
+            ("lib.blood", "namespace app\nenum Color { Red, Blue }\nfn helper() {}\nfn other() {}")
+        ]
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.check.EVERYTHING.to_vec())? }
+        assert bandage.world.told(l.report()) == told_afresh(files)
+        for (path, body) in [
+            ("main.blood", "pub fn main() { other(); new_name(); take(Color.Blue) }"),
+            ("lib.blood", "enum Color { Red, Blue }\n@export fn helper() {}\nfn other() {}"),
+            ("lib.blood", "enum Color { Red, Green }\nfn helper() {}\nfn other() {}"),
+            ("lib.blood", "enum Color { Red, Green }\nfn new_name() {}\nfn other() {}")
+        ] {
+            put(mut files, path, "namespace app\n$body")
+            l.named.insert(path.clone())
+            assert told_live(mut l, files) == told_afresh(files)
+        }
+    }
+}
+
+test "watching duplication alone does not need the members of an enum" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("color.blood", "namespace app\nenum Color { Red, Blue }")]
+        let source = bandage.source.of(files)
+        let config = bandage.config.Config.new()
+        provide { bandage.source.Held(files.clone()) } {
+            let l = Live.open(source, config, [.Duplication])?
+            l.named.insert("color.blood")
+            let changed = l.follow(source, config)?
+            assert changed.len() == 1 && l.report().findings.len() == 0
+        }
+    }
+}

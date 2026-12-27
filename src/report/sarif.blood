@@ -2,54 +2,36 @@
 namespace bandage.report.sarif
 
 pub fn render(r: bandage.report.Run) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("$$schema", "https://json.schemastore.org/sarif-2.1.0.json")
-    w.field_str("version", "2.1.0")
-    w.key("runs")
-    w.begin_array()
-    w.begin_object()
-    w.key("tool")
-    w.begin_object()
-    w.key("driver")
-    w.begin_object()
-    w.field_str("name", "bandage")
-    w.field_str("version", bandage.report.VERSION)
-    w.key("rules")
-    w.begin_array()
-    for info in bandage.rules.TABLE { rule(mut w, info) }
-    w.end_array()
-    w.end_object()
-    w.end_object()
-    w.key("results")
-    w.begin_array()
-    for f in r.report.findings { result(mut w, r.prefix, f) }
-    w.end_array()
-    w.end_object()
-    w.end_array()
-    w.end_object()
-    w.newline()
-    w.finish()
+    let out = std.bytes.Bytes.with_capacity(8192 + r.report.findings.len() * 512)
+    out.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"bandage\",\"version\":\"")
+    out.push_str(bandage.report.VERSION)
+    out.push_str("\",\"rules\":[")
+    for i in 0..bandage.rules.TABLE.len() {
+        if i > 0 { out.push_byte(',') }
+        rule(mut out, bandage.rules.TABLE[i])
+    }
+    out.push_str("]}},\"results\":[")
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for i in 0..r.report.findings.len() {
+        if i > 0 { out.push_byte(',') }
+        result(mut out, mut buf, r.prefix, r.report.findings[i])
+    }
+    out.push_str("]}]}\n")
+    std.json.Writer.from_bytes(move out).finish()
 }
 
-priv fn text(mut w: std.json.Writer, key: str, s: str) {
-    w.key(key)
-    w.begin_object()
-    w.field_str("text", s)
-    w.end_object()
-}
-
-priv fn rule(mut w: std.json.Writer, info: bandage.rules.Info) {
-    w.begin_object()
-    w.field_str("id", info.code)
-    text(mut w, "shortDescription", info.finds)
-    text(mut w, "fullDescription", info.why)
-    text(mut w, "help", info.fix)
-    w.key("defaultConfiguration")
-    w.begin_object()
-    w.field_str("level", level(info.default))
-    w.end_object()
-    w.end_object()
+priv fn rule(mut out: std.bytes.Bytes, info: bandage.rules.Info) {
+    out.push_str("{\"id\":\"")
+    out.push_str(info.code)
+    out.push_str("\",\"shortDescription\":{\"text\":")
+    std.json.push_str(mut out, info.finds)
+    out.push_str("},\"fullDescription\":{\"text\":")
+    std.json.push_str(mut out, info.why)
+    out.push_str("},\"help\":{\"text\":")
+    std.json.push_str(mut out, info.fix)
+    out.push_str("},\"defaultConfiguration\":{\"level\":\"")
+    out.push_str(level(info.default))
+    out.push_str("\"}}")
 }
 
 priv fn level(s: bandage.rules.Severity) -> str {
@@ -60,56 +42,63 @@ priv fn level(s: bandage.rules.Severity) -> str {
     }
 }
 
-priv fn result(mut w: std.json.Writer, prefix: str, f: bandage.finding.Finding) {
-    w.begin_object()
-    w.field_str("ruleId", f.rule.code())
-    w.field_u64("ruleIndex", f.rule.index())
-    w.field_str("level", level(f.severity))
-    text(mut w, "message", "${bandage.report.subject(f)}${f.text()}")
-    w.key("locations")
-    w.begin_array()
-    place(mut w, prefix, f.path, f.line, f.end_line, "")
-    w.end_array()
+priv fn result(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, prefix: str, f: bandage.finding.Finding) {
+    out.push_str("{\"ruleId\":\"")
+    out.push_str(f.rule.code())
+    out.push_str("\",\"ruleIndex\":")
+    out.push_u64(f.rule.index())
+    out.push_str(",\"level\":\"")
+    out.push_str(level(f.severity))
+    out.push_str("\",\"message\":{\"text\":")
+    buf.clear()
+    if bandage.report.has_name(f.rule) { buf.push_byte('`'); buf.push_str(f.name); buf.push_str("`: ") }
+    f.push_text(prefix, mut buf)
+    std.json.push_str_bytes(mut out, buf.view_of())
+    out.push_str("},\"locations\":[")
+    place(mut out, prefix, f.path, f.line, f.end_line, "")
+    out.push_byte(']')
     if f.related.len() > 0 {
-        w.key("relatedLocations")
-        w.begin_array()
-        for x in f.related { place(mut w, prefix, x.path, x.line, x.end_line, x.note) }
-        w.end_array()
+        out.push_str(",\"relatedLocations\":[")
+        for i in 0..f.related.len() {
+            if i > 0 { out.push_byte(',') }
+            let x: view bandage.finding.Place = f.related[i]
+            place(mut out, prefix, x.path, x.line, x.end_line, x.note)
+        }
+        out.push_byte(']')
     }
-    w.key("partialFingerprints")
-    w.begin_object()
-    w.field_str("bandage/v1", f.id())
-    w.end_object()
-    w.end_object()
+    out.push_str(",\"partialFingerprints\":{\"bandage/v1\":")
+    buf.clear()
+    f.push_id(mut buf)
+    std.json.push_str_bytes(mut out, buf.view_of())
+    out.push_str("}}")
 }
 
-priv fn place(mut w: std.json.Writer, prefix: str, path: str, line: u32, end_line: u32, note: str) {
-    w.begin_object()
-    w.key("physicalLocation")
-    w.begin_object()
-    w.key("artifactLocation")
-    w.begin_object()
-    w.field_str("uri", uri("$prefix$path"))
-    w.end_object()
-    w.key("region")
-    w.begin_object()
-    w.field_u64("startLine", line.to_u64())
-    w.field_u64("endLine", end_line.to_u64())
-    w.end_object()
-    w.end_object()
-    if note != "" { text(mut w, "message", note) }
-    w.end_object()
+priv fn place(mut out: std.bytes.Bytes, prefix: str, path: str, line: u32, end_line: u32, note: str) {
+    out.push_str("{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"")
+    // Every byte a URI keeps or percent-encodes is safe in a JSON string without escaping.
+    if prefix.len() > 0 { push_uri(mut out, prefix) }
+    push_uri(mut out, path)
+    out.push_str("\"},\"region\":{\"startLine\":")
+    out.push_u64(line.to_u64())
+    out.push_str(",\"endLine\":")
+    out.push_u64(end_line.to_u64())
+    out.push_str("}}")
+    if note != "" { out.push_str(",\"message\":{\"text\":"); std.json.push_str(mut out, note); out.push_byte('}') }
+    out.push_byte('}')
 }
 
-/// A path as a URI reference: everything but unreserved characters and `/` is percent-encoded.
-priv fn uri(path: str) -> str {
-    let out = std.bytes.Bytes.new()
+/// Appends `path` as a URI reference: unreserved characters and `/` copy in runs, everything else is percent-encoded.
+priv fn push_uri(mut out: std.bytes.Bytes, path: str) {
     let bytes: [u8] = path
-    for b in bytes {
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { out.push_byte(b); continue }
-        out.push_str("%")
+    let done: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { continue }
+        if i > done { out.push_bytes(bytes[done..i]) }
+        out.push_byte('%')
         out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
         out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+        done = i + 1
     }
-    std.text.from_utf8_lossy(out.view_of())
+    if done < bytes.len() { out.push_bytes(bytes[done..bytes.len()]) }
 }

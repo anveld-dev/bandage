@@ -7,6 +7,7 @@ pub struct Live {
     /// The paths something happened to since then: a file, or a directory, which stands for all in it. The empty path is
     /// the root.
     pub named: Set<str>
+    priv saved: Option<bandage.graph.Graph>
     priv project: bandage.project.Project
     priv groups: Vec<bandage.rules.Group>
     /// Files read since the whole project was.
@@ -17,10 +18,10 @@ pub struct Live {
 
 pub fn Live.open(source: bandage.source.Source, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Live
     needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
-    Live { source: source.clone(), named: Set.new(), project: bandage.project.build(source, config, groups)?, groups: groups.clone(), again: 0, is_lost: false }
+    Live { saved: .None, source: source.clone(), named: Set.new(), project: bandage.project.build(source, config, groups)?, groups: groups.clone(), again: 0, is_lost: false }
 }
 
-pub fn Live.report(l: Live) -> bandage.check.Report needs { std.tasks.Tasks } { bandage.check.run(l.project) }
+pub fn Live.report(mut l: Live) -> bandage.check.Report needs { std.tasks.Tasks } { bandage.check.recheck(l.project, mut l.saved) }
 
 /// Brings the project in line with the files, and answers which are not as they were. After a failure there is nothing
 /// to report on until a later call works, and what was named stays so.
@@ -34,6 +35,7 @@ pub fn Live.follow(mut l: Live, source: bandage.source.Source, config: bandage.c
     if l.is_lost || is_new_config || is_new_layout || l.again > std.num.max(l.source.paths.len(), KEEP) {
         // The old one goes first, since a large project twice in memory is a lot.
         l.is_lost = true
+        l.saved = .None
         l.project = bandage.project.Project.empty()
         l.project = bandage.project.build(source, config, l.groups)?
         l.again = 0
@@ -41,7 +43,7 @@ pub fn Live.follow(mut l: Live, source: bandage.source.Source, config: bandage.c
     } else {
         let paths: Set<str> = Set.new()
         for path in changed { paths.insert(path.clone()) }
-        l.project.update(source, paths)
+        bandage.graph.revise(mut l.saved, l.project.update(source, paths))
     }
     l.source = source.clone()
     l.named.clear()
@@ -79,9 +81,14 @@ priv fn is_named(path: str, named: Set<str>) -> bool {
 pub struct Step { pub new: Vec<bandage.finding.Finding>, pub gone: Vec<bandage.finding.Finding> }
 
 /// A finding that grew is a new one too.
-pub fn step(was: Vec<bandage.finding.Finding>, now: Vec<bandage.finding.Finding>, groups: Vec<bandage.rules.Group>) -> Step {
-    let new = now.clone()
-    let _ = bandage.baseline.apply(bandage.baseline.of(was), groups, mut new)
-    let left = bandage.baseline.of(now)
-    Step { new, gone: [f.clone() for f in was if !left.has(f.id())] }
+pub fn step(was: Vec<bandage.finding.Finding>, now: Vec<bandage.finding.Finding>) -> Step {
+    let (before, after) = (bandage.baseline.of(was), bandage.baseline.of(now))
+    let new: Vec<bandage.finding.Finding> = []
+    for f in now {
+        if before.hides(after, f.id()) { continue }
+        let one = f.clone()
+        before.remind(mut one)
+        new.push(move one)
+    }
+    Step { new, gone: [f.clone() for f in was if !after.has(f.id())] }
 }

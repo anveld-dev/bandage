@@ -63,6 +63,7 @@ enum Cli {
     Trace {
         @cli.Command(positional: true, value_name: "NAME", help: "Full name, or the end of one") name: str
         @cli.Command(positional: true, value_name: "PATH", help: "Project (default: the current directory)") path: Option<str>
+        @cli.Command(help: "Show what breaks and what else can go if it is deleted") cut: bool
         @cli.Command(value_name: "FILE", help: "Use FILE instead of bandage.toml at the project root") config: Option<str>
     }
     @cli.Command(help: "What a rule means and how to fix it, or a list of all rules")
@@ -131,12 +132,11 @@ fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Pro
         .Complexity { common, accepted, max } => check("complexity", [.Complexity], common, accepted, no_copies(), max)?
         .Audit { common, base } => audit(common, base ?? "")?
         .Watch { watched } => watch_files(watched)?
-        .Trace { name, path, config } => {
+        .Trace { name, path, cut, config } => {
             let project = open(path, config)?
-            write(try { provide { bandage.source.OnDisk(project.root.clone()) } { bandage.trace.run(project.source, project.config, name)? } } catch {
-                bandage.project.Bad { message } => fail Stop { message }
-                bandage.trace.NotFound { message } => fail Stop { message }
-            })
+            let p = read(project, [.Dead])?
+            p.show_from(project.prefix)
+            leave(write(try { if cut { bandage.cut.run(p, name)? } else { bandage.trace.run(p, name)? } } catch { bandage.trace.NotFound { message } => fail Stop { message } }), p)
         }
         .Explain { rule } => explain(rule)?
         .Init { path } => init(path)?
@@ -250,6 +250,7 @@ priv fn audit(common: Common, asked: str) -> u8
     for note in report.notes { say(note) }
     let known = provide { bandage.source.OnDisk(project.root.clone()) } { bandage.audit.known(older, report.findings, project.source, change) }
     let tally = bandage.baseline.apply(known, everything, mut report.findings)
+    bandage.audit.show_at_change(change, mut report.findings)
     narrow(project.part, mut report)
     leave(finish(bandage.report.Run { command: "audit", prefix: project.prefix, report, known: tally, base: .Some(base.label), over: .None }, common), p)
 }
@@ -277,7 +278,7 @@ priv fn watch_files(o: Watched) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     }
     let known: Option<bandage.baseline.Known> = match o.baseline { .Some(file) => .Some(read_baseline(file)?), .None => .None }
     let color = is_colored(o.color)
-    let (report, tally) = watched_report(live, first, known)
+    let (report, tally) = watched_report(mut live, first, known)
     let was = report.findings.clone()
     for note in report.notes { say(note) }
     report.count_complex()
@@ -302,8 +303,8 @@ priv fn watch_files(o: Watched) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         }
         trouble = ""
         if changed.len() == 0 { continue }
-        let (next, hidden) = watched_report(live, first, known)
-        let step = bandage.live.step(was, next.findings, everything)
+        let (next, hidden) = watched_report(mut live, first, known)
+        let step = bandage.live.step(was, next.findings)
         was = next.findings.clone()
         next.count_complex()
         let r = bandage.report.Run { command: "watch", prefix: prefix.clone(), report: next, known: hidden, base: .None, over: .None }
@@ -320,7 +321,7 @@ priv fn catch_up(mut live: bandage.live.Live, root: str, part: str, prefix: str,
 }
 
 /// The findings to show, which are those in the watched part that no baseline hides.
-priv fn watched_report(live: bandage.live.Live, project: Opened, known: Option<bandage.baseline.Known>) -> (bandage.check.Report, bandage.baseline.Tally) needs { std.tasks.Tasks } {
+priv fn watched_report(mut live: bandage.live.Live, project: Opened, known: Option<bandage.baseline.Known>) -> (bandage.check.Report, bandage.baseline.Tally) needs { std.tasks.Tasks } {
     let report = live.report()
     let tally = match known {
         .Some(k) => bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut report.findings)
@@ -370,14 +371,8 @@ priv fn run_audit_pair(project: Opened, move raw: bandage.project.Raw, change: b
     let (p, delta) = provide { bandage.source.OnDisk(project.root.clone()) } {
         bandage.project.finish_pair(move raw, project.source, older_src, move touched, bandage.audit.texts_before(change))
     }
-    let report = bandage.check.run(p)
-    let older: Vec<bandage.finding.Finding> = match move delta {
-        .Some(d) => {
-            p.swap_to(move d)
-            bandage.check.run(p).findings
-        }
-        .None => []
-    }
+    let (report, was) = bandage.check.audit_pair(mut p, move delta)
+    let older: Vec<bandage.finding.Finding> = match move was { .Some(r) => r.findings, .None => [] }
     (p, report, older)
 }
 
@@ -410,12 +405,8 @@ priv fn load_opened(root: str, part: str, prefix: str, config: Option<str>) -> R
     } catch { Stop { message } => .Err(message) }
 }
 
-priv fn load_git(repo: bandage.audit.Repo, wanted: str) -> Result<(bandage.audit.Base, bandage.audit.Change), str> needs { std.sys.Process } {
-    try {
-        let b = bandage.audit.find_base(repo, wanted)?
-        let c = bandage.audit.read_change(repo, b)?
-        .Ok((b, c))
-    } catch { bandage.audit.Bad { message } => .Err(message) }
+priv fn load_git(repo: bandage.audit.Repo, wanted: str) -> Result<(bandage.audit.Base, bandage.audit.Change), str> needs { std.sys.Process, std.tasks.Tasks } {
+    try { .Ok(bandage.audit.load(repo, wanted)?) } catch { bandage.audit.Bad { message } => .Err(message) }
 }
 
 priv fn touched_paths(change: bandage.audit.Change) -> Set<str> {
@@ -436,7 +427,7 @@ priv fn narrow(part: str, mut report: bandage.check.Report) {
     if part == "" { return }
     let kept: Vec<bandage.finding.Finding> = []
     for f in report.findings {
-        let is_here = is_under(f.path, part) || (f.rule is .CodeDuplication && for x in f.related { if is_under(x.path, part) { break true } } else { false })
+        let is_here = is_under(f.path, part) || (f.rule.is_about_copies() && for x in f.related { if is_under(x.path, part) { break true } } else { false })
         if is_here { kept.push(f.clone()) }
     }
     report.findings = kept
@@ -498,7 +489,7 @@ priv fn explain(rule: Option<str>) -> u8 needs { std.sys.Stdio } fails { Stop } 
             ${info.problems}
 
         Fix:      ${info.fix}
-        Suppress: // bandage-ignore-next-line ${info.code} -- reason
+        Suppress: ${if found.can_ignore() { "// bandage-ignore-next-line ${info.code} -- reason" } else { "not by a comment" }}
         Turn off: [rules] ${info.code} = "off" in bandage.toml
 
         """)

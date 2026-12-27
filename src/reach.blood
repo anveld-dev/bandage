@@ -20,33 +20,73 @@ pub struct Reach {
 
 pub const ROOT: u32 = 0xFFFF_FFFF
 
-priv struct Walk { reach: Reach, queue: Vec<u32>, seen: Vec<u64>, now: State, pkg: Vec<u32> }
+pub struct Walk { priv reach: Reach, priv queue: Vec<u32>, priv seen: Vec<u64>, priv now: State }
 
-pub fn run(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Reach {
+pub fn run(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Reach needs { std.tasks.Tasks } { without(p, g, config, [], []) }
+
+/// As if the definitions in `cut` were gone. What is dead anyway but stays there is in `kept`.
+pub fn without(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, cut: Vec<u32>, kept: Vec<u32>) -> Reach needs { std.tasks.Tasks } {
+    let w = start_without(p, g, config, cut)
+    finish_without(g, move w, kept)
+}
+
+/// The walks from what is live, exported and a test. They do not ask what is `kept`, so they can go on beside `run`.
+pub fn start_without(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, cut: Vec<u32>) -> Walk needs { std.tasks.Tasks } {
     let n = g.nodes.len()
-    let library = libraries(p, g)
-    let reach = Reach { state: Vec.filled(n, State.Dead), why: Vec.filled(n, ROOT), referenced: Vec.filled(n, false), library, used: g.used_pkgs.clone() }
-    let w = Walk { reach, queue: Vec.with_capacity(n), seen: Vec.filled((p.names.len() + 63) / 64, 0), now: .Live, pkg: [x.pkg for x in g.nodes] }
-    for i in 0..n { if is_production_root(p, g, w.reach, config, i.to_u32()) { w.reached(i.to_u32(), ROOT) } }
+    let w = Walk.new(p, g, libraries(p, g))
+    // They look reached, so no walk goes on from them.
+    for i in cut { w.reach.state[i.to_u64()] = .Live }
+    for i in 0..n { if is_production_root(p, g, w.reach, config, i.to_u32()) { w.reached(g, i.to_u32(), ROOT) } }
     for name in p.entries { reach_name(p, g, mut w, name) }
     for f in p.files { if f.fault is .Some(_) { reach_words(p, g, mut w, f) } }
-    // `Tag"..$x"` calls these on what the interpolator's `begin` returns.
-    for sym in [bandage.lex.BEGIN, bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { mention(g, mut w, sym, ROOT) }
+    interpolators(g, mut w)
     drain(g, mut w)
     w.now = .Export
     for i in 0..n {
         let node = g.nodes[i]
-        if !(node.vis is .Priv) && node.at != bandage.graph.NONE && w.reach.library[node.pkg.to_u64()] && !p.files[node.file.to_u64()].in_tests { w.reached(i.to_u32(), ROOT) }
+        if !(node.vis is .Priv) && node.at != bandage.graph.NONE && w.reach.library[node.pkg.to_u64()] && !p.files[node.file.to_u64()].in_tests { w.reached(g, i.to_u32(), ROOT) }
     }
     drain(g, mut w)
     w.now = .Test
     for i in 0..n {
         let node = g.nodes[i]
-        if node.kind is .Test || (p.files[node.file.to_u64()].in_tests && node.is_root) { w.reached(i.to_u32(), ROOT) }
+        if node.kind is .Test || (p.files[node.file.to_u64()].in_tests && node.is_root) { w.reached(g, i.to_u32(), ROOT) }
     }
     drain(g, mut w)
+    w
+}
+
+/// Goes on from what is dead and `kept`.
+pub fn finish_without(g: bandage.graph.Graph, move w: Walk, kept: Vec<u32>) -> Reach needs { std.tasks.Tasks } {
+    if kept.len() > 0 {
+        w.now = .Export
+        for i in kept { w.reached(g, i, ROOT) }
+        drain(g, mut w)
+    }
     let Walk { reach: out, .. } = move w
     out
+}
+
+/// Whether each node is one of `roots` or something they lead to.
+pub fn from(p: bandage.project.Project, g: bandage.graph.Graph, roots: Vec<u32>) -> Vec<bool> needs { std.tasks.Tasks } {
+    let w = Walk.new(p, g, [])
+    w.now = .Test
+    for i in roots { w.reached(g, i, ROOT) }
+    for f in p.files { if f.fault is .Some(_) { reach_words(p, g, mut w, f) } }
+    interpolators(g, mut w)
+    drain(g, mut w)
+    [!(s is .Dead) for s in w.reach.state]
+}
+
+priv fn Walk.new(p: bandage.project.Project, g: bandage.graph.Graph, move library: Vec<bool>) -> Walk {
+    let n = g.nodes.len()
+    let reach = Reach { state: Vec.filled(n, State.Dead), why: Vec.filled(n, ROOT), referenced: Vec.filled(n, false), library, used: g.used_pkgs.clone() }
+    Walk { reach, queue: Vec.with_capacity(n), seen: Vec.filled((p.names.len() + 63) / 64, 0), now: .Live }
+}
+
+/// `Tag"..$x"` calls these on what the interpolator's `begin` returns.
+priv fn interpolators(g: bandage.graph.Graph, mut w: Walk) {
+    for sym in [bandage.lex.BEGIN, bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { mention(g, mut w, sym, ROOT) }
 }
 
 /// No entry and no `main`: something others build on.
@@ -65,8 +105,11 @@ priv fn is_production_root(p: bandage.project.Project, g: bandage.graph.Graph, r
     if file.ignored || n.is_root { return true }
     if n.at == bandage.graph.NONE { return false }
     if !(n.vis is .Priv) && reach.library[n.pkg.to_u64()] && config.public_packages.contains(p.packages[n.pkg.to_u64()].name) { return true }
-    if config.entry.len() == 0 { return false }
-    let name = g.name_of(p.names, i)
+    config.entry.len() > 0 && is_entry(config, g.name_of(p.names, i))
+}
+
+/// Whether the config says that code outside the project calls it.
+pub fn is_entry(config: bandage.config.Config, name: str) -> bool {
     for e in config.entry { if bandage.glob.name(e, name) { return true } }
     false
 }
@@ -80,7 +123,7 @@ priv fn reach_name(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Wa
     }
     let d = g.trie.first_def[at.to_u64()]
     while d != bandage.graph.NONE {
-        w.reached(d, ROOT)
+        w.reached(g, d, ROOT)
         d = g.trie.next_def[d.to_u64()]
     }
 }
@@ -93,7 +136,7 @@ priv fn reach_words(p: bandage.project.Project, g: bandage.graph.Graph, mut w: W
     }
     for i in 0..g.nodes.len() {
         let n = g.nodes[i]
-        if n.at != bandage.graph.NONE && words[g.trie.sym[n.at.to_u64()].to_u64()] { w.reached(i.to_u32(), ROOT) }
+        if n.at != bandage.graph.NONE && words[g.trie.sym[n.at.to_u64()].to_u64()] { w.reached(g, i.to_u32(), ROOT) }
     }
 }
 
@@ -120,34 +163,79 @@ priv fn Walk.is_seen(w: Walk, sym: u32) -> bool {
 }
 
 @inline
-priv fn Walk.reached(mut w: Walk, node: u32, by: u32) {
+priv fn Walk.reached(mut w: Walk, g: bandage.graph.Graph, node: u32, by: u32) {
     let i = node.to_u64()
-    if by != ROOT && by != node && !(w.now is .Test && w.pkg[i] == w.pkg[by.to_u64()]) { w.reach.referenced[i] = true }
+    if by != ROOT && w.is_news(g, node, by) { w.reach.referenced[i] = true }
     if !(w.reach.state[i] is .Dead) { return }
     w.reach.state[i] = w.now
     w.reach.why[i] = by
     w.queue.push(node)
 }
 
-priv fn drain(g: bandage.graph.Graph, mut w: Walk) {
-    // First in, first out, so `why` gives a shortest chain.
-    let next: u64 = 0
-    while next < w.queue.len() {
-        let i = w.queue[next]
-        next += 1
+/// Whether nothing is known to refer to `node` yet, and `by` does.
+@inline
+priv fn Walk.is_news(w: Walk, g: bandage.graph.Graph, node: u32, by: u32) -> bool {
+    // Most are known to be referenced by then.
+    !w.reach.referenced[node.to_u64()] && by != node && !(w.now is .Test && g.nodes[node.to_u64()].pkg == g.nodes[by.to_u64()].pkg)
+}
+
+/// What a node leads to: another node, one of its own that counts only if live code mentions its name, or a name.
+@derive(Copy)
+priv enum Lead { Node, Owned, Name }
+
+@derive(Copy)
+priv struct Step { by: u32, to: u32, lead: Lead }
+
+/// Enough nodes to be worth a task.
+priv const PART: u64 = 1024
+
+/// First in, first out, so `why` gives a shortest chain. All that are in the queue at a time are one step from it. Tasks
+/// look at what those lead to and leave out what is known already, which is nearly all. That is never unknown again, so
+/// what is left can be taken one after the other as if they had not.
+priv fn drain(g: bandage.graph.Graph, mut w: Walk) needs { std.tasks.Tasks } {
+    let from: u64 = 0
+    while from < w.queue.len() {
+        let to = w.queue.len()
+        let starts = [from + i * PART for i in 0..(to - from + PART - 1) / PART]
+        for some in move std.tasks.par_map_dynamic(starts.view_of(), 1, { at => steps(g, w, w.queue.view_of()[at..std.num.min(at + PART, to)]) }) {
+            for s in some { take(g, mut w, s) }
+        }
+        from = to
+    }
+    w.queue.clear()
+}
+
+/// What `nodes` lead to that may tell something new.
+priv fn steps(g: bandage.graph.Graph, w: Walk, nodes: [u32]) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in nodes {
         let n = g.nodes[i.to_u64()]
-        if n.owner != bandage.graph.NONE { w.reached(n.owner, i) }
-        for u in g.uses_of(n) { w.reached(u.node, i) }
-        for m in g.mentions_of(n) { if !w.is_seen(m) { mention(g, mut w, m, i) } }
+        if n.owner != bandage.graph.NONE && w.may_tell(g, n.owner, i) { out.push(Step { by: i, to: n.owner, lead: .Node }) }
+        for u in g.uses_of(n) { if w.may_tell(g, u.node, i) { out.push(Step { by: i, to: u.node, lead: .Node }) } }
+        for m in g.methods_named_by(n) { if !w.is_seen(m) { out.push(Step { by: i, to: m, lead: .Name }) } }
         // A type brings its impls, and those of its methods whose name live code mentions.
         let o = g.first_owned[i.to_u64()]
         while o != bandage.graph.NONE {
-            let owned = g.nodes[o.to_u64()]
-            if owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()]) { w.reached(o, i) }
+            if w.may_tell(g, o, i) { out.push(Step { by: i, to: o, lead: .Owned }) }
             o = g.next_owned[o.to_u64()]
         }
     }
-    w.queue.clear()
+    out
+}
+
+@inline
+priv fn Walk.may_tell(w: Walk, g: bandage.graph.Graph, node: u32, by: u32) -> bool { w.reach.state[node.to_u64()] is .Dead || w.is_news(g, node, by) }
+
+@inline
+priv fn take(g: bandage.graph.Graph, mut w: Walk, s: Step) {
+    match s.lead {
+        .Node => w.reached(g, s.to, s.by)
+        .Name => mention(g, mut w, s.to, s.by)
+        .Owned => {
+            let owned = g.nodes[s.to.to_u64()]
+            if owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()]) { w.reached(g, s.to, s.by) }
+        }
+    }
 }
 
 priv fn mention(g: bandage.graph.Graph, mut w: Walk, sym: u32, by: u32) {
@@ -158,7 +246,7 @@ priv fn mention(g: bandage.graph.Graph, mut w: Walk, sym: u32, by: u32) {
     let d = g.first_named[s]
     while d != bandage.graph.NONE {
         let n = g.nodes[d.to_u64()]
-        if n.foreign || (n.owner != bandage.graph.NONE && !(w.reach.state[n.owner.to_u64()] is .Dead)) { w.reached(d, by) }
+        if n.foreign || (n.owner != bandage.graph.NONE && !(w.reach.state[n.owner.to_u64()] is .Dead)) { w.reached(g, d, by) }
         d = g.next_named[d.to_u64()]
     }
 }

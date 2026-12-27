@@ -1,0 +1,1018 @@
+/// Functions that are there twice, whatever they and their locals are called. Every local is replaced by the number of the
+/// place that binds it. What is left is compared word by word, so a hash collision cannot make a copy.
+namespace bandage.copies
+
+/// The smallest body worth a report, in tokens with its braces. Below it many functions are alike by chance.
+priv const SMALLEST: u64 = 25
+
+/// What the first letter of a name tells about it. `Holed` is a string with a `$` in it.
+@derive(Copy, Eq)
+priv enum Letter { Lower, Upper, None, Holed }
+
+priv struct Code {
+    files: view Vec<bandage.project.File>
+    ids: view Vec<Vec<u32>>
+    names: view bandage.lex.Names
+    /// By symbol.
+    letters: Vec<Letter>
+}
+
+/// The shape of a symbol is itself, but for these. Names may be locals, and strings with a `$` hold them. A `;` is no
+/// different from a new line, nor a list with a comma at its end from one without.
+priv const NAME: u32 = 0xFFFF_FFFF
+priv const TEXT: u32 = 0xFFFF_FFFE
+priv const NOTHING: u32 = 0xFFFF_FFFD
+
+@derive(Copy)
+priv struct Function { file: u32, item: u32, hash: u64 }
+
+/// One function, the places it is in and a name for what it does.
+pub struct Copies { places: Vec<bandage.finding.Place>, name: str }
+
+/// Every function that is there more than once.
+pub fn find(p: bandage.project.Project) -> Vec<Copies> needs { std.tasks.Tasks } {
+    if p.config.severity_of(.DuplicateFunction) is .Off { return [] }
+    let c = Code { files: p.files, ids: p.ids, names: p.names, letters: letters(p.names) }
+    let found: Vec<Function> = []
+    for some in std.tasks.par_map_dynamic(parts(p.files).view_of(), 1, { part => functions(c, p.config, part.0, part.1) }) { found.append_copy(some) }
+    let likely = alike(mut twice(found))
+    // Few functions have the shape of another, and only those are read in full.
+    let read: Vec<Function> = []
+    let nothing = Known { scopes: Set.new(), names: Set.new() }
+    for some in std.tasks.par_map_dynamic(likely.view_of(), 16, { group => read_in_full(c, nothing, group) }) { read.append_copy(some) }
+    let groups = alike(mut read)
+    if groups.len() == 0 { return [] }
+    let known = Known.new(c, groups)
+    let out: Vec<Copies> = []
+    for some in move std.tasks.par_map_dynamic(groups.view_of(), 16, { group => [places(c, known, same) for same in apart(c, known, group)] }) { out.append_move(move some) }
+    out
+}
+
+/// Those whose hash another one may share. Nearly all go here, which is faster than to sort them.
+priv fn twice(found: Vec<Function>) -> Vec<Function> {
+    let slots: u64 = 1024
+    while slots < found.len() * 8 { slots *= 2 }
+    // Two bits for each slot: whether a hash fell there, and whether another one did.
+    let seen: Vec<u64> = Vec.filled(slots / 32, 0)
+    for f in found {
+        let (word, once) = f.slot(slots)
+        seen[word] |= if seen[word] & once != 0 { once << 1 } else { once }
+    }
+    let out: Vec<Function> = []
+    for f in found {
+        let (word, once) = f.slot(slots)
+        if seen[word] & (once << 1) != 0 { out.push(f) }
+    }
+    out
+}
+
+priv fn Function.slot(f: Function, slots: u64) -> (u64, u64) { ((f.hash & (slots - 1)) >> 5, 1u64 << ((f.hash & 31) * 2)) }
+
+/// Enough files to be worth a task.
+priv const FILES: u64 = 64
+
+/// Runs of files that share their batches with no other run where that can be, since each batch takes a table of its own.
+priv fn parts(files: Vec<bandage.project.File>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for to in 1..files.len() + 1 {
+        if to == files.len() || (to - from >= FILES && files[to].batch != files[to - 1].batch) { out.push((from, to)); from = to }
+    }
+    out
+}
+
+/// Enough names to be worth a task.
+priv const CHUNK: u64 = 16_384
+
+priv fn letters(names: bandage.lex.Names) -> Vec<Letter> needs { std.tasks.Tasks } {
+    let out: Vec<Letter> = Vec.filled(names.len(), Letter.None)
+    std.tasks.par_for_chunks_mut(mut out, CHUNK, { chunk, mut some =>
+        for i in 0..some.len() {
+            let text: [u8] = names.text_of((chunk * CHUNK + i).to_u32())
+            if text.len() == 0 { continue }
+            let b = text[0]
+            if (b >= 'a' && b <= 'z') || (b == '_' && text.len() > 1) || b >= 128 { some[i] = .Lower } else if b >= 'A' && b <= 'Z' { some[i] = .Upper } else if b == '"' && std.bytes.find_byte(text, 0, text.len(), '$') < text.len() { some[i] = .Holed }
+        }
+    })
+    out
+}
+
+priv fn Code.shape_of(c: Code, sym: u32) -> u32 {
+    match sym {
+        bandage.lex.SEMI | bandage.lex.COMMA => NOTHING
+        bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.IN | bandage.lex.IS | bandage.lex.IF | bandage.lex.ELSE | bandage.lex.MATCH => sym
+        _ => match c.letters[sym.to_u64()] { .None => sym, .Holed => TEXT, .Lower | .Upper => NAME }
+    }
+}
+
+/// The shapes of a batch's own symbols. There are few enough of them to stay in the cache, unlike those of a project.
+priv fn Code.shapes(c: Code, batch: u32) -> Vec<u32> {
+    // One that no code has may stand for nothing in the project.
+    [if id.to_u64() < c.letters.len() { c.shape_of(id) } else { NOTHING } for id in c.ids[batch.to_u64()]]
+}
+
+priv fn functions(c: Code, config: bandage.config.Config, from: u64, to: u64) -> Vec<Function> {
+    let out: Vec<Function> = []
+    // Those of no batch yet.
+    let (batch, shapes): (u32, Vec<u32>) = (bandage.lex.NO_ID, [])
+    for f in from..to {
+        let file: view bandage.project.File = c.files[f]
+        if !file.is_compared(config) || file.fault is .Some(_) { continue }
+        if file.batch != batch { batch = file.batch; shapes = c.shapes(batch) }
+        for i in 0..file.parsed.items.len() {
+            let item: view bandage.syntax.Item = file.parsed.items[i]
+            if !is_plain(file.parsed, item) { continue }
+            let code = file.rest_of(item, shapes)
+            if code.len >= SMALLEST { out.push(Function { file: f.to_u32(), item: i.to_u32(), hash: code.hash_without(NOTHING) }) }
+        }
+    }
+    out
+}
+
+/// Without what the project defines, the words of two functions may be alike that mean something else, and never the other
+/// way round.
+priv fn read_in_full(c: Code, nothing: Known, group: Vec<Function>) -> Vec<Function> {
+    let out: Vec<Function> = []
+    let r = Reader.new()
+    for f in group {
+        r.read(c, nothing, f)
+        if r.body_len() >= SMALLEST { out.push(Function { file: f.file, item: f.item, hash: hash(r.words) }) }
+    }
+    out
+}
+
+/// Whether the item is a function that another could stand in for. One that something else finds by its name has to be there.
+priv fn is_plain(parsed: bandage.syntax.Parsed, item: bandage.syntax.Item) -> bool {
+    if !(item.kind is .Fn) { return false }
+    for a in parsed.attrs(item) { if a is bandage.lex.EXPORT | bandage.lex.C_FN | bandage.lex.DERIVER | bandage.lex.LANG | bandage.lex.INTERPOLATOR { return false } }
+    let path = parsed.path(item)
+    path[path.len() - 1] != bandage.lex.MAIN
+}
+
+/// Those with equal hashes, each group in the order of the files.
+priv fn alike(mut found: Vec<Function>) -> Vec<Vec<Function>> {
+    found.sort_by({ a, b => a.hash.cmp(b.hash).then(a.file.cmp(b.file)).then(a.item.cmp(b.item)) })
+    let out: Vec<Vec<Function>> = []
+    let i: u64 = 0
+    while i < found.len() {
+        let j = i + 1
+        while j < found.len() && found[j].hash == found[i].hash { j += 1 }
+        if j - i > 1 { out.push(found.view_of()[i..j].to_vec()) }
+        i = j
+    }
+    out
+}
+
+/// A local stands in `Reader.words` as `LOCAL` and its number, and a call of the function by itself as `ITSELF`.
+priv const LOCAL: u32 = 0x8000_0000
+priv const ITSELF: u32 = 0xFFFF_FFFF
+
+/// Where one statement ends and the next could be read as more of it: `a` and `-b` on two lines are no `a - b`.
+priv const APART: u32 = 0xFFFF_FFFE
+
+/// A piece of a string stands there as two of these, each with 30 bits of its hash.
+priv const PIECE: u32 = 0xC000_0000
+
+/// One function at a time, with what it is made of.
+priv struct Reader {
+    /// Its tokens after its name.
+    tokens: Vec<u32>
+    /// Which of them begin a line, and where the group ends that each stands in.
+    fresh: Vec<bool>
+    ends: Vec<u64>
+    /// Where the group begins that each stands in, which for a bracket that closes one is that group. It is the end if there is none.
+    starts: Vec<u64>
+    /// From where a pattern was looked at last and up to where its names were found to mean it.
+    held: (u64, u64)
+    body: u64
+    /// Where the parameters end.
+    header: u64
+    /// The locals in the order they are bound, the parameters first, and how many of them those are.
+    bound: Symbols
+    /// Where each is bound the first time, and all places that bind one.
+    since: Vec<u64>
+    spans: Vec<Span>
+    /// Where a closure or a loop binds a name that a colon follows.
+    typed: Set<u64>
+    /// The last span of each.
+    last: Vec<u32>
+    params: u64
+    /// The tokens again, without the names of locals.
+    words: Vec<u32>
+    /// The other names that a dot does not follow after, each once.
+    free: Symbols
+    scopes: Scopes
+    /// A line begins with `-`, where it depends on the space after it, which is not known here, whether that goes on with the
+    /// line before. Or there is a closure between `|`.
+    is_unclear_line: bool
+}
+
+/// The name at the token `at` means a local there and in `since..until`. `before` is the span that the same name had
+/// before, or `NO_ID`.
+@derive(Copy)
+priv struct Span { at: u64, since: u64, until: u64, before: u32 }
+
+/// Symbols in the order they came, each once.
+priv struct Symbols {
+    all: Vec<u32>
+    /// The place of each in `all`, kept once there are more than `FEW`.
+    at: Map<u32, u32>
+}
+
+/// So many are looked through faster than a table is asked.
+priv const FEW: u64 = 32
+
+priv fn Symbols.new() -> Symbols { Symbols { all: [], at: Map.new() } }
+
+priv fn Symbols.clear(mut s: Symbols) {
+    if s.all.len() > FEW { s.at = Map.new() }
+    s.all.clear()
+}
+
+/// The number of `sym`.
+priv fn Symbols.find(s: Symbols, sym: u32) -> Option<u32> {
+    if s.all.len() > FEW { return s.at.lookup(sym) }
+    for i in 0..s.all.len() { if s.all[i] == sym { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Whether it was not there yet.
+priv fn Symbols.add(mut s: Symbols, sym: u32) -> bool {
+    if s.find(sym) is .Some(_) { return false }
+    s.all.push(sym)
+    let n = s.all.len()
+    // The first time all of them go in, and then each new one.
+    if n > FEW { for i in (if n == FEW + 1 { 0 } else { n - 1 })..n { s.at.insert(s.all[i], i.to_u32()) } }
+    true
+}
+
+priv fn Reader.new() -> Reader { Reader { tokens: [], fresh: [], ends: [], starts: [], held: (0, 0), body: 0, header: 0, bound: Symbols.new(), since: [], spans: [], typed: Set.new(), last: [], params: 0, words: [], free: Symbols.new(), scopes: Scopes { space: 0, owner: 0, open_space: 0, open_owner: 0 }, is_unclear_line: false } }
+
+priv fn Reader.body_len(r: Reader) -> u64 { r.tokens.len() - r.body }
+
+priv fn Reader.read(mut r: Reader, c: Code, known: Known, f: Function) {
+    let file: view bandage.project.File = c.files[f.file.to_u64()]
+    let item: view bandage.syntax.Item = file.parsed.items[f.item.to_u64()]
+    let path = file.parsed.path(item)
+    r.bound.clear()
+    r.since.clear()
+    r.spans.clear()
+    r.last.clear()
+    r.typed.clear()
+    r.words.clear()
+    r.free.clear()
+    file.after_name(item, c.ids, mut r.tokens)
+    r.body = r.find_body()
+    if r.body_len() < SMALLEST { return }
+    r.scopes = scopes_of(c, f.file, f.item)
+    r.find_lines(file, item)
+    r.find_ends()
+    r.held = (0, 0)
+    r.is_unclear_line = false
+    r.bind_params(c)
+    r.params = r.bound.all.len()
+    r.bind_locals(c)
+    let itself = if path.len() == 1 { path[0] } else { bandage.lex.NO_ID }
+    // `@overflow(wrap)` makes another function.
+    r.words.append_copy(file.modifiers(item, c.names, c.ids))
+    for k in 0..r.tokens.len() { r.add(c, known, k, itself) }
+    // Then no other is the same.
+    if r.is_unclear_line { r.words.push(f.file); r.words.push(f.item) }
+}
+
+priv fn Reader.find_lines(mut r: Reader, file: bandage.project.File, item: bandage.syntax.Item) {
+    r.fresh = Vec.filled(r.tokens.len(), false)
+    let from = item.to.to_u64() - r.tokens.len()
+    for t in file.turn_after(from.to_u32())..file.turns.len() {
+        let at = file.turns.get(t).at.to_u64()
+        if at >= item.to.to_u64() { return }
+        if file.turns.get(t).starts_line() { r.fresh[at - from] = true }
+    }
+}
+
+priv fn Reader.find_ends(mut r: Reader) {
+    r.ends = Vec.filled(r.tokens.len(), r.tokens.len())
+    let around: Vec<u64> = [r.tokens.len()]
+    let k = r.tokens.len()
+    while k > 0 {
+        k -= 1
+        if bandage.lex.is_open(r.tokens[k]) && around.len() > 1 { around.truncate(around.len() - 1) }
+        r.ends[k] = around[around.len() - 1]
+        if bandage.lex.is_close(r.tokens[k]) { around.push(k) }
+    }
+    r.starts = Vec.with_capacity(r.tokens.len())
+    around.truncate(1)
+    for i in 0..r.tokens.len() {
+        r.starts.push(around[around.len() - 1])
+        if bandage.lex.is_open(r.tokens[i]) { around.push(i) }
+        if bandage.lex.is_close(r.tokens[i]) && around.len() > 1 { around.truncate(around.len() - 1) }
+    }
+}
+
+/// Past the group that the token at `k` opens, or `k + 1` if it opens none.
+priv fn Reader.after(r: Reader, k: u64) -> u64 {
+    if !bandage.lex.is_open(r.tokens[k]) || k + 1 >= r.tokens.len() { return k + 1 }
+    if bandage.lex.is_close(r.tokens[k + 1]) { k + 2 } else { std.num.min(r.ends[k + 1] + 1, r.tokens.len()) }
+}
+
+/// Where the body opens: the bracket that the last token closes. Without a body it is the end.
+priv fn Reader.find_body(r: Reader) -> u64 {
+    let end = r.tokens.len()
+    let open = if end > 0 && r.tokens[end - 1] == bandage.lex.RBRACE { r.group_start(end - 1) } else { 0 }
+    // The parameters stand before any body.
+    if open == 0 { end } else { open }
+}
+
+@inline
+priv fn Reader.at(r: Reader, k: u64) -> u32 { if k < r.tokens.len() { r.tokens[k] } else { bandage.lex.BLANK } }
+
+priv fn is_no_name(text: str) -> bool { text == "view" || text == "true" || text == "false" }
+
+/// Binds the name at `at` in `since..until`.
+priv fn Reader.bind(mut r: Reader, c: Code, at: u64, since: u64, until: u64) {
+    let sym = r.tokens[at]
+    if sym is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.IN | bandage.lex.IS | bandage.lex.IF | bandage.lex.ELSE | bandage.lex.MATCH || is_no_name(c.names.text_of(sym)) { return }
+    let n = r.spans.len().to_u32()
+    if r.bound.add(sym) { r.since.push(since); r.last.push(bandage.lex.NO_ID) }
+    let .Some(i) = r.bound.find(sym) else { return }
+    r.spans.push(Span { at, since, until, before: r.last[i.to_u64()] })
+    r.last[i.to_u64()] = n
+}
+
+/// The names between `<` and `>` and those of the parameters.
+priv fn Reader.bind_params(mut r: Reader, c: Code) {
+    let k: u64 = 0
+    if r.at(0) == bandage.lex.LT {
+        while k < r.body && r.tokens[k] != bandage.lex.LPAREN {
+            let begins = k > 0 && r.tokens[k - 1] is bandage.lex.LT | bandage.lex.COMMA
+            if begins && c.letters[r.tokens[k].to_u64()] is .Upper { r.bind(c, k, 0, r.tokens.len()) }
+            k += 1
+        }
+    }
+    let depth: u64 = 0
+    while k < r.body {
+        let t = r.tokens[k]
+        if bandage.lex.is_open(t) { depth += 1 }
+        else if bandage.lex.is_close(t) { depth -= 1; if depth == 0 { break } }
+        else if depth == 1 && r.at(k + 1) == bandage.lex.COLON && c.letters[t.to_u64()] is .Lower { r.bind(c, k, 0, r.tokens.len()) }
+        k += 1
+    }
+    r.header = k
+}
+
+/// The names that `let`, `for`, `loop`, a pattern after `is` and what stands before `=>` bind.
+priv fn Reader.bind_locals(mut r: Reader, c: Code) {
+    for k in 0..r.tokens.len() {
+        match r.tokens[k] {
+            bandage.lex.LET => r.bind_until(c, k + 1, bandage.lex.ASSIGN)
+            bandage.lex.FOR => r.bind_until(c, k + 1, bandage.lex.IN)
+            bandage.lex.IS => r.bind_held(c, k + 1)
+            bandage.lex.FAT_ARROW => r.bind_before(c, k)
+            bandage.lex.LBRACE => r.bind_typed(c, k)
+            bandage.lex.LOOP => r.bind_loop(c, k + 1)
+            bandage.lex.PIPE => if k >= r.body && r.begins_closure(c, k) && !r.bind_piped(c, k + 1) { r.is_unclear_line = true }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the name at `k` can be one that a pattern binds: no member, no label, no call and no path.
+priv fn Reader.is_binder(r: Reader, c: Code, k: u64) -> bool {
+    c.letters[r.tokens[k].to_u64()] is .Lower && !(k > 0 && r.tokens[k - 1] == bandage.lex.DOT) && !(r.at(k + 1) is bandage.lex.DOT | bandage.lex.COLON | bandage.lex.LPAREN)
+}
+
+/// All that the pattern from `from` to the first `end` binds. A type after it, as in `let x: u32 =`, binds nothing.
+priv fn Reader.bind_until(mut r: Reader, c: Code, from: u64, end: u32) {
+    let since = r.bound_from(c, from, end)
+    let until = if end == bandage.lex.IN && since < r.tokens.len() { r.after(since) } else { r.ends[from - 1] }
+    let depth: u64 = 0
+    let k = from
+    while k < r.tokens.len() && r.tokens[k] != end {
+        let t = r.tokens[k]
+        if bandage.lex.is_open(t) { depth += 1 }
+        else if bandage.lex.is_close(t) { if depth == 0 { return }; depth -= 1 }
+        else if t == bandage.lex.COLON && depth == 0 { return }
+        else if r.is_binder(c, k) || (depth == 0 && r.at(k + 1) == bandage.lex.COLON && c.letters[t.to_u64()] is .Lower) { r.bind(c, k, since, until) }
+        k += 1
+    }
+}
+
+/// From where on that pattern's names are bound: the end of the value after `end`, as in `let csv = csv.cells(text)`, or
+/// the block of a `for`.
+priv fn Reader.bound_from(r: Reader, c: Code, from: u64, end: u32) -> u64 {
+    let is_value = false
+    let k = from
+    while k < r.tokens.len() {
+        let t = r.tokens[k]
+        if t == bandage.lex.SEMI || bandage.lex.is_close(t) || (is_value && r.fresh[k] && !c.goes_on(t)) { return k }
+        if is_value && end == bandage.lex.IN && t == bandage.lex.LBRACE { return k }
+        if t == end { is_value = true }
+        k = r.after(k)
+    }
+    k
+}
+
+/// Where what `x is .Some(n)` binds in its brackets, which end before `from`, is out of sight: after the block of the `if`.
+priv fn Reader.held_until(mut r: Reader, c: Code, from: u64) -> u64 {
+    // In `a is .Some(x) && b is .Some(y)` both end at the same place.
+    if from >= r.held.0 && from < r.held.1 && r.ends[from] == r.ends[r.held.0] { return r.held_past(r.held.1) }
+    let k = r.held_to(c, from)
+    r.held = (from, k)
+    r.held_past(k)
+}
+
+/// Past the block at `k`, if it is one.
+priv fn Reader.held_past(r: Reader, k: u64) -> u64 { if r.at(k) == bandage.lex.LBRACE { r.after(k) } else { k } }
+
+priv fn Reader.held_to(r: Reader, c: Code, from: u64) -> u64 {
+    let k = from
+    while k < r.tokens.len() {
+        let t = r.tokens[k]
+        if t == bandage.lex.LBRACE { return k }
+        if t == bandage.lex.SEMI || bandage.lex.is_close(t) || (r.fresh[k] && !c.goes_on(t)) { return k }
+        k = r.after(k)
+    }
+    k
+}
+
+/// The same for the arm or the closure whose `=>` is at `arrow`: at the next one beside it, or where the block ends.
+priv fn Reader.arm_until(r: Reader, arrow: u64) -> u64 {
+    let k = arrow + 1
+    while k < r.ends[arrow] && k < r.tokens.len() && r.tokens[k] != bandage.lex.FAT_ARROW { k = r.after(k) }
+    k
+}
+
+/// What the pattern at `from` binds in its brackets: `is .Some(x)`, `is Row { id, name: n }`.
+priv fn Reader.bind_held(mut r: Reader, c: Code, from: u64) {
+    let k = from
+    while r.at(k) == bandage.lex.DOT || !(c.letters[r.at(k).to_u64()] is .None) { k += 1 }
+    // `if x is .None { .. }` has a block there.
+    if r.at(k) == bandage.lex.LPAREN || (r.at(k) == bandage.lex.LBRACE && r.has_fields(k)) { r.bind_group(c, k, r.held_until(c, r.after(k))) }
+}
+
+/// Whether the braces at `open` hold a comma or a colon, as `{ id, name: n }` does and no block.
+priv fn Reader.has_fields(r: Reader, open: u64) -> bool {
+    let end = r.after(open) - 1
+    let k = open + 1
+    while k < end {
+        if r.tokens[k] is bandage.lex.COMMA | bandage.lex.COLON { return true }
+        k = r.after(k)
+    }
+    false
+}
+
+/// Binds the names in the group that opens at `open`, up to `until`, when it holds nothing but a pattern.
+priv fn Reader.bind_group(mut r: Reader, c: Code, open: u64, until: u64) {
+    let end = r.after(open) - 1
+    for i in open + 1..end { if r.tokens[i] is bandage.lex.ASSIGN | bandage.lex.SEMI | bandage.lex.LET | bandage.lex.RETURN | bandage.lex.FAT_ARROW { return } }
+    for i in open + 1..end { if r.is_binder(c, i) { r.bind(c, i, i, until) } }
+}
+
+/// What the arm or the closure binds whose `=>` is at `arrow`: `.Some(x) =>`, `{ a, (b, c) =>`.
+priv fn Reader.bind_before(mut r: Reader, c: Code, arrow: u64) {
+    let k = r.guard_of(arrow) ?? arrow
+    let until = r.arm_until(arrow)
+    while k > 0 {
+        k -= 1
+        let open = r.starts[k]
+        if bandage.lex.is_close(r.tokens[k]) {
+            // What is called in a guard has a name in front, and binds nothing.
+            let is_named = open > 0 && c.letters[r.tokens[open - 1].to_u64()] is .Upper
+            if open >= k || !(is_named || r.may_bind(open)) { return }
+            k = open
+            r.bind_group(c, k, until)
+            // The group belongs to a variant or a type, and that is a whole pattern.
+            if is_named { return }
+        } else if r.is_binder(c, k) && r.may_bind(k) { r.bind(c, k, k, until) } else { return }
+        while k > 0 && r.tokens[k - 1] is bandage.lex.MUT | bandage.lex.MOVE { k -= 1 }
+        if k == 0 || r.tokens[k - 1] != bandage.lex.COMMA { return }
+        k -= 1
+    }
+}
+
+/// Whether a pattern may begin at `k`, going by what is before it.
+priv fn Reader.may_bind(r: Reader, k: u64) -> bool {
+    k == 0 || r.fresh[k] || r.tokens[k - 1] is bandage.lex.LBRACE | bandage.lex.LPAREN | bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.PIPE | bandage.lex.MUT | bandage.lex.MOVE
+}
+
+/// The `if` of the arm whose `=>` is at `arrow`: `.Some(x) if x > 2 =>`.
+priv fn Reader.guard_of(r: Reader, arrow: u64) -> Option<u64> {
+    let k = arrow
+    while k > 0 {
+        k -= 1
+        if r.tokens[k] == bandage.lex.IF { return .Some(k) }
+        // The `if` of the arm before would have its block here.
+        if r.tokens[k] == bandage.lex.FAT_ARROW || r.tokens[k] == bandage.lex.RBRACE || bandage.lex.is_open(r.tokens[k]) { return .None }
+        if bandage.lex.is_close(r.tokens[k]) { if r.starts[k] >= k { return .None }; k = r.starts[k] }
+    }
+    .None
+}
+
+/// What a closure binds that says the types: `{ (a: u64, b: u64) -> u64 =>`, `{ a: u64, b =>`.
+priv fn Reader.bind_typed(mut r: Reader, c: Code, open: u64) {
+    if !(c.letters[r.at(open + 1).to_u64()] is .Lower) && !(r.at(open + 1) is bandage.lex.LPAREN | bandage.lex.MUT | bandage.lex.MOVE) { return }
+    let arrow = open + 1
+    while r.at(arrow) != bandage.lex.FAT_ARROW {
+        if arrow >= r.tokens.len() || bandage.lex.is_close(r.tokens[arrow]) || r.tokens[arrow] is bandage.lex.SEMI | bandage.lex.ASSIGN | bandage.lex.LET | bandage.lex.RETURN | bandage.lex.IF { return }
+        arrow = r.after(arrow)
+    }
+    let (from, to) = if r.at(open + 1) == bandage.lex.LPAREN { (open + 2, r.after(open + 1) - 1) } else { (open + 1, arrow) }
+    r.bind_state(c, from, to, arrow, r.arm_until(arrow))
+}
+
+priv fn Reader.begins_closure(r: Reader, c: Code, k: u64) -> bool {
+    !(c.letters[r.at(k + 1).to_u64()] is .None) && (bandage.lex.is_open(r.tokens[k - 1]) || r.tokens[k - 1] is bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.ASSIGN | bandage.lex.RETURN)
+}
+
+/// Binds the names of `|a, mut b: u64| -> u64 { .. }`, from the first of them on. False where it cannot tell how far they
+/// reach, as in `|a| a + 1`.
+priv fn Reader.bind_piped(mut r: Reader, c: Code, from: u64) -> bool {
+    let .Some(to) = r.piped_until(from) else { return false }
+    let .Some(open) = r.block_after(c, to + 1) else { return false }
+    let k = from
+    while k < to {
+        let names = c.letters[r.tokens[k].to_u64()] is .Lower && r.at(k + 1) is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.PIPE && r.may_bind(k)
+        if names { r.bind(c, k, open, r.after(open)); r.typed.insert(k) }
+        k = r.after(k)
+    }
+    true
+}
+
+/// The `|` that ends the names from `from` on, but not where one has the type of a closure, which holds more of them.
+priv fn Reader.piped_until(r: Reader, from: u64) -> Option<u64> {
+    let to = from
+    while r.at(to) != bandage.lex.PIPE {
+        if to >= r.tokens.len() || bandage.lex.is_close(r.tokens[to]) || r.tokens[to] == bandage.lex.SEMI { return .None }
+        to = r.after(to)
+    }
+    if r.tokens[to - 1] == bandage.lex.COLON { .None } else { .Some(to) }
+}
+
+/// The `{` at `from`, or after the type there: `-> u64 {`.
+priv fn Reader.block_after(r: Reader, c: Code, from: u64) -> Option<u64> {
+    let open = from
+    if c.names.text_of(r.at(open)) == "->" {
+        while r.at(open) != bandage.lex.LBRACE {
+            if open >= r.tokens.len() || r.fresh[open] || bandage.lex.is_close(r.tokens[open]) || r.tokens[open] is bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.PIPE | bandage.lex.ASSIGN { return .None }
+            open = r.after(open)
+        }
+    }
+    if r.at(open) == bandage.lex.LBRACE { .Some(open) } else { .None }
+}
+
+/// Binds each name in `from..to` that a type or a value follows, as in `a: u64, b = 1`, in `since..until`.
+priv fn Reader.bind_state(mut r: Reader, c: Code, from: u64, to: u64, since: u64, until: u64) {
+    let k = from
+    while k < to {
+        if c.letters[r.tokens[k].to_u64()] is .Lower && r.at(k + 1) is bandage.lex.COLON | bandage.lex.ASSIGN && r.may_bind(k) { r.bind(c, k, since, until); r.typed.insert(k) }
+        k = r.after(k)
+    }
+}
+
+/// `loop (i: u64 = 0, n = 1) { .. }`.
+priv fn Reader.bind_loop(mut r: Reader, c: Code, open: u64) {
+    if r.at(open) != bandage.lex.LPAREN { return }
+    let end = r.after(open)
+    if end < r.tokens.len() { r.bind_state(c, open + 1, end - 1, end, r.after(end)) }
+}
+
+priv fn Reader.group_start(r: Reader, close: u64) -> u64 {
+    let depth: u64 = 0
+    let k = close + 1
+    while k > 0 {
+        k -= 1
+        if bandage.lex.is_close(r.tokens[k]) { depth += 1 } else if bandage.lex.is_open(r.tokens[k]) { depth -= 1; if depth == 0 { return k } }
+    }
+    0
+}
+
+/// Adds the token at `k` to `words`.
+priv fn Reader.add(mut r: Reader, c: Code, known: Known, k: u64, itself: u32) {
+    let t = r.tokens[k]
+    let next = r.at(k + 1)
+    // How a list is broken into lines is no difference.
+    if t == bandage.lex.SEMI || (t == bandage.lex.COMMA && bandage.lex.is_close(next) && !r.is_tuple(c, k)) { return }
+    if k > 0 && (r.fresh[k] || r.tokens[k - 1] == bandage.lex.SEMI) && r.is_apart(c, k) {
+        r.words.push(APART)
+        if r.tokens[k - 1] != bandage.lex.SEMI && c.names.text_of(t) == "-" { r.is_unclear_line = true }
+    }
+    if c.letters[t.to_u64()] is .Holed { r.add_text(c, known, k, c.names.text_of(t)); return }
+    if c.letters[t.to_u64()] is .None || (k > 0 && r.tokens[k - 1] == bandage.lex.DOT) { r.words.push(t); return }
+    if t == itself && next == bandage.lex.LPAREN { r.words.push(ITSELF); return }
+    // A label says which field or parameter is meant, and a field's shorthand both that and the local.
+    let is_label = r.is_label(k)
+    let .Some(i) = r.bound.find(t) else {
+        r.words.push(t)
+        if !is_label { let _ = r.free.add(t) }
+        return
+    }
+    if is_label || (k > 0 && r.is_shorthand(c, k)) { r.words.push(t) }
+    if !is_label { r.add_local(c, known, k, i) }
+}
+
+/// Adds the name at `k` of the local `i`, with the name itself where it may mean something else.
+priv fn Reader.add_local(mut r: Reader, c: Code, known: Known, k: u64, i: u32) {
+    let (t, next) = (r.tokens[k], r.at(k + 1))
+    // A type in the parameters is none of them: `geo: geo.Shape`.
+    let is_type = c.letters[t.to_u64()] is .Lower && ((k < r.header && next != bandage.lex.COLON) || r.is_in_type(c, k))
+    if is_type || r.is_doubtful(known, k, i, t, next) { r.words.push(t); let _ = r.free.add(t) }
+    if !is_type { r.words.push(LOCAL | i) }
+}
+
+/// Whether the name at `k` is the one before a colon of a field or of an argument.
+priv fn Reader.is_label(r: Reader, k: u64) -> bool {
+    if r.at(k + 1) != bandage.lex.COLON { return false }
+    if k < r.header { return !r.is_param(k) }
+    k >= r.body && !(k > 0 && r.tokens[k - 1] is bandage.lex.LET | bandage.lex.MUT) && !r.typed.contains(k)
+}
+
+/// Whether a parameter is bound at `k`.
+priv fn Reader.is_param(r: Reader, k: u64) -> bool {
+    // The first of `spans` are the parameters, in the order they stand.
+    let (lo, hi): (u64, u64) = (0, r.spans.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.spans[mid].since == 0 && r.spans[mid].at < k { lo = mid + 1 } else { hi = mid }
+    }
+    lo < r.spans.len() && r.spans[lo].at == k
+}
+
+/// Whether the comma at `k`, the last in its group, makes a tuple of it: `(x,)`, and not `f(x,)`.
+priv fn Reader.is_tuple(r: Reader, c: Code, k: u64) -> bool {
+    if r.at(k + 1) != bandage.lex.RPAREN || k + 1 == r.header { return false }
+    let open = r.starts[k + 1]
+    if open == 0 || open > k { return true }
+    let before = r.tokens[open - 1]
+    // Keywords have the first numbers.
+    before.to_u64() < bandage.lex.SEEDS || !(c.letters[before.to_u64()] is .Lower | .Upper)
+}
+
+/// Whether the token at `k`, which begins a statement, could go on with the one before as well.
+priv fn Reader.is_apart(r: Reader, c: Code, k: u64) -> bool {
+    let at = k - 1
+    while at > 0 && r.tokens[at] == bandage.lex.SEMI { at -= 1 }
+    let before = r.tokens[at]
+    if before == bandage.lex.COMMA || bandage.lex.is_open(before) || bandage.lex.is_close(r.tokens[k]) || c.wants_more(before) { return false }
+    if before is bandage.lex.RETURN | bandage.lex.BREAK { return true }
+    match r.tokens[k] {
+        bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LBRACE => true
+        bandage.lex.DOT => c.letters[r.at(k + 1).to_u64()] is .Upper
+        // `|`, `*` and the like go on with it.
+        t => c.names.text_of(t) == "-"
+    }
+}
+
+/// Whether the lower name at `k` leads to a type: `geo.Shape`.
+priv fn Reader.is_in_type(r: Reader, c: Code, k: u64) -> bool {
+    let i = k
+    while r.at(i + 1) == bandage.lex.DOT {
+        i += 2
+        match c.letters[r.at(i).to_u64()] { .Upper => return true, .Lower => {}, _ => return false }
+    }
+    false
+}
+
+/// Whether the name at `k` of the local `i` may mean something that the project or another package defines. `next` comes
+/// after it. A parameter is one from the start to the end.
+priv fn Reader.is_doubtful(r: Reader, known: Known, k: u64, i: u32, sym: u32, next: u32) -> bool {
+    if i.to_u64() < r.params { return false }
+    // `let width = width(x)` calls the function of that name.
+    if next == bandage.lex.LPAREN || (next == bandage.lex.DOT && k < r.since[i.to_u64()]) { return true }
+    if known.scope_of(r.scopes, sym) == 0 && !(next == bandage.lex.DOT && known.names.contains(bandage.project.mix(0, sym))) { return false }
+    let at = r.last[i.to_u64()]
+    for _ in 0..FAR {
+        if at == bandage.lex.NO_ID { break }
+        let s = r.spans[at.to_u64()]
+        if s.at == k || (s.since <= k && k < s.until) { return false }
+        at = s.before
+    }
+    true
+}
+
+/// Adds a string whose holes may name locals: `"$a"` is the same as `"$b"` where `a` and `b` are the same local.
+priv fn Reader.add_text(mut r: Reader, c: Code, known: Known, k: u64, text: str) {
+    let bytes: [u8] = text
+    // What is before `from` has been added.
+    let (from, i): (u64, u64) = (0, 0)
+    while i + 1 < bytes.len() {
+        i += 1
+        if bytes[i - 1] != '$' { continue }
+        match bytes[i] {
+            // Two of them are one that opens nothing.
+            '$' => i += 1
+            '{' => {
+                let end = hole_end(bytes, i)
+                // Where a word may be no local, or is in a string of its own, the text stays, and what its words would
+                // mean is added.
+                if end == i || r.is_unclear(c, known, k, bytes[i + 1..end]) { r.add_piece(text[from..text.len()]); r.add_meanings(c, text[i..text.len()]); return }
+                from = r.add_hole(c, text, from, i, end)
+                i = end
+            }
+            _ => {
+                let end = i
+                while end < bytes.len() && bandage.lex.is_word_byte(bytes[end]) { end += 1 }
+                from = r.add_hole(c, text, from, i, end)
+            }
+        }
+    }
+    r.add_piece(text[from..text.len()])
+}
+
+/// Adds the text from `from` to the last local in the hole `at..to`, and answers where that ends.
+priv fn Reader.add_hole(mut r: Reader, c: Code, text: str, from: u64, at: u64, to: u64) -> u64 {
+    let bytes: [u8] = text
+    let (done, i) = (from, at)
+    while i < to {
+        let start = i
+        while i < to && bandage.lex.is_word_byte(bytes[i]) { i += 1 }
+        if i == start { i += 1; continue }
+        if is_member(bytes, start) { continue }
+        let .Some(sym) = c.names.find(text[start..i]) else { continue }
+        if r.bound.find(sym) is .Some(n) { r.add_piece(text[done..start]); r.words.push(LOCAL | n); done = i }
+        else if c.letters[sym.to_u64()] is .Lower | .Upper { let _ = r.free.add(sym) }
+    }
+    done
+}
+
+/// Whether the local names in a hole may stand for something else as well: a label, a field, a function, a namespace.
+priv fn Reader.is_unclear(r: Reader, c: Code, known: Known, k: u64, hole: [u8]) -> bool {
+    let i: u64 = 0
+    while i < hole.len() {
+        let start = i
+        while i < hole.len() && bandage.lex.is_word_byte(hole[i]) { i += 1 }
+        if i == start { if hole[i] == '{' || hole[i] == '\'' { return true }; i += 1; continue }
+        if is_member(hole, start) { continue }
+        let .Some(sym) = c.names.find(std.text.from_utf8_lossy(hole[start..i])) else { continue }
+        let .Some(n) = r.bound.find(sym) else { continue }
+        let next = after_word(hole, i)
+        if next == bandage.lex.COLON || next == bandage.lex.LPAREN || r.is_doubtful(known, k, n, sym, next) { return true }
+    }
+    false
+}
+
+/// `n` is one in `a.n`, but not in `0..n`.
+priv fn is_member(bytes: [u8], at: u64) -> bool { at > 0 && bytes[at - 1] == '.' && !(at > 1 && bytes[at - 2] == '.') }
+
+/// What comes after the word that ends before `at`, as far as it matters. A type is no member of a local: `geo.Shape`.
+priv fn after_word(hole: [u8], at: u64) -> u32 {
+    let i = at
+    while i < hole.len() && hole[i] <= ' ' { i += 1 }
+    if i == hole.len() { return bandage.lex.BLANK }
+    match hole[i] {
+        ':' => bandage.lex.COLON
+        '(' => bandage.lex.LPAREN
+        '.' => if i + 1 < hole.len() && hole[i + 1] >= 'A' && hole[i + 1] <= 'Z' { bandage.lex.COLON } else { bandage.lex.DOT }
+        _ => bandage.lex.BLANK
+    }
+}
+
+priv fn Reader.add_meanings(mut r: Reader, c: Code, text: str) {
+    for word in bandage.reach.raw_words(text) {
+        let .Some(sym) = c.names.find(word) else { continue }
+        if r.bound.find(sym) is .Some(n) { r.words.push(LOCAL | n) } else if c.letters[sym.to_u64()] is .Lower | .Upper { let _ = r.free.add(sym) }
+    }
+}
+
+priv fn Reader.add_piece(mut r: Reader, text: str) {
+    let h = std.hash.fnv1a(text)
+    r.words.push(PIECE | ((h >> 30) & 0x3FFF_FFFF).to_u32())
+    r.words.push(PIECE | (h & 0x3FFF_FFFF).to_u32())
+}
+
+/// Where the hole ends that opens at `at`, or `at` if it has a string in it.
+priv fn hole_end(bytes: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..bytes.len() {
+        match bytes[i] {
+            '{' => depth += 1
+            '}' => { depth -= 1; if depth == 0 { return i } }
+            '"' => return at
+            _ => {}
+        }
+    }
+    at
+}
+
+/// So many names of one local are looked through for the one that is meant.
+priv const FAR: u64 = 256
+
+/// Whether the symbol joins what is before it with what is after: a dot, a colon or an operator.
+priv fn Code.goes_on(c: Code, sym: u32) -> bool {
+    let text: [u8] = c.names.text_of(sym)
+    if text.len() == 0 { return false }
+    match text[0] { '.' | ':' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | '=' | '!' | '&' | '|' | '^' | '?' | '(' | '[' => true, _ => false }
+}
+
+/// Whether no statement can end in the symbol: an operator, but for `>`, which may close a type, and `?`.
+priv fn Code.wants_more(c: Code, sym: u32) -> bool {
+    let text: [u8] = c.names.text_of(sym)
+    if text.len() == 0 { return false }
+    match text[0] { '.' | ':' | '+' | '-' | '*' | '/' | '%' | '<' | '=' | '!' | '&' | '|' | '^' => true, _ => false }
+}
+
+/// Whether the name at `k` stands alone in the braces of a type, where it is the field's as well.
+priv fn Reader.is_shorthand(r: Reader, c: Code, k: u64) -> bool {
+    // A new line may separate two fields as well as a comma, and lines are not known here.
+    if c.goes_on(r.tokens[k - 1]) || c.goes_on(r.at(k + 1)) { return false }
+    // `Box { w }`, `Box<u64> { w }` and `.{ w }`, but not the body after `-> Box`.
+    let i = r.starts[k]
+    i > 0 && i < k && i != r.body && r.tokens[i] == bandage.lex.LBRACE && (c.letters[r.tokens[i - 1].to_u64()] is .Upper || r.tokens[i - 1] is bandage.lex.GT | bandage.lex.SHR | bandage.lex.DOT | bandage.lex.LET)
+}
+
+@overflow(wrap)
+priv fn hash(words: Vec<u32>) -> u64 {
+    let h: u64 = 0
+    for w in words { h = (h ^ w.to_u64()) * 0x9E37_79B9_7F4A_7C15; h = h ^ (h >> 32) }
+    h
+}
+
+/// What the namespaces and types of some functions define, to tell whether a name means the same for two of them.
+priv struct Known { scopes: Set<u64>, names: Set<u64> }
+
+/// The namespace that the names in an item are looked up in first, and what the item itself hangs off: the same, or a type.
+/// Each is there twice: for what its own package has there, which may be private, and as `open_` for what any has.
+@derive(Copy)
+priv struct Scopes { space: u64, owner: u64, open_space: u64, open_owner: u64 }
+
+priv fn Known.new(c: Code, groups: Vec<Vec<Function>>) -> Known needs { std.tasks.Tasks } {
+    let k = Known { scopes: Set.new(), names: Set.new() }
+    // What stands below no namespace.
+    k.scopes.insert(0)
+    for group in groups { for f in group { let s = scopes_of(c, f.file, f.item); for scope in [s.space, s.owner, s.open_space, s.open_owner] { k.scopes.insert(scope) } } }
+    let named = std.tasks.par_map_dynamic(parts(c.files).view_of(), 1, { part => names_in(c, k.scopes, part.0, part.1) })
+    for some in named { for name in some { k.names.insert(name) } }
+    k
+}
+
+/// The names that the files `from..to` define in any of the `scopes`.
+priv fn names_in(c: Code, scopes: Set<u64>, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in from..to {
+        let parsed: view bandage.syntax.Parsed = c.files[f].parsed
+        // `util.weigh` in `app.one` may be what `app.one.util` has.
+        for space in parsed.namespaces { let above: u64 = 0; for s in space { define(mut out, scopes, above, s); above = bandage.project.mix(above, s) } }
+        for i in 0..parsed.items.len() {
+            if parsed.items[i].kind is .Impl | .Test { continue }
+            let s = scopes_of(c, f.to_u32(), i.to_u32())
+            let path = parsed.path(parsed.items[i])
+            define(mut out, scopes, s.owner, path[path.len() - 1])
+            // `fn calc.scale` in `app.one` makes a `calc` there. `fn ui.View.draw` is for a type from elsewhere.
+            if path.len() > 1 && !(c.letters[path[path.len() - 2].to_u64()] is .Upper) { define(mut out, scopes, s.space, path[0]); define(mut out, scopes, s.open_space, path[0]) }
+            if !(parsed.items[i].vis is .Priv) { define(mut out, scopes, s.open_owner, path[path.len() - 1]) }
+        }
+    }
+    out
+}
+
+priv fn define(mut names: Vec<u64>, scopes: Set<u64>, scope: u64, name: u32) { if scopes.contains(scope) { names.push(bandage.project.mix(scope, name)) } }
+
+/// Which of `s` the name is looked up in with success, or 0. It means the same everywhere then.
+priv fn Known.scope_of(k: Known, s: Scopes, sym: u32) -> u64 {
+    if sym == bandage.lex.SELF_TYPE { return s.owner }
+    if k.names.contains(bandage.project.mix(s.space, sym)) || k.names.contains(bandage.project.mix(s.open_space, sym)) { return s.space }
+    if k.names.contains(bandage.project.mix(s.owner, sym)) || k.names.contains(bandage.project.mix(s.open_owner, sym)) { return s.owner }
+    0
+}
+
+priv fn scopes_of(c: Code, f: u32, i: u32) -> Scopes {
+    let (space, owner) = scopes_below(c, f, i, bandage.project.mix(0, c.files[f.to_u64()].pkg))
+    let (open_space, open_owner) = scopes_below(c, f, i, 0)
+    Scopes { space, owner, open_space, open_owner }
+}
+
+priv fn scopes_below(c: Code, f: u32, i: u32, root: u64) -> (u64, u64) {
+    let parsed: view bandage.syntax.Parsed = c.files[f.to_u64()].parsed
+    let item: view bandage.syntax.Item = parsed.items[i.to_u64()]
+    let path = parsed.path(item)
+    let space = root
+    for s in parsed.namespaces[item.ns.to_u64()] { space = bandage.project.mix(space, s) }
+    let owner = if path.len() == 1 || c.letters[path[0].to_u64()] is .Upper { space } else { root }
+    for s in path[0..path.len() - 1] { owner = bandage.project.mix(owner, s) }
+    (space, owner)
+}
+
+/// The function's words, and after them what tells the free names of one namespace from those of another.
+priv fn Reader.told_apart(mut r: Reader, c: Code, known: Known, f: Function) -> Vec<u32> {
+    r.read(c, known, f)
+    let out = r.words.clone()
+    for sym in r.free.all {
+        let scope = known.scope_of(r.scopes, sym)
+        out.push((scope >> 32).to_u32())
+        out.push((scope & 0xFFFF_FFFF).to_u32())
+    }
+    out
+}
+
+priv const NO_SET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The sets of a group that are the same function.
+priv fn apart(c: Code, known: Known, group: Vec<Function>) -> Vec<Vec<Function>> {
+    let words: Vec<Vec<u32>> = []
+    let sets: Vec<Vec<Function>> = []
+    // The last set with the hash of its words, and the one before each set that has the same. A group may have thousands.
+    let last: Map<u64, u64> = Map.new()
+    let before: Vec<u64> = []
+    let r = Reader.new()
+    for f in group {
+        let own = r.told_apart(c, known, f)
+        let h = hash(own)
+        let first = last.lookup(h) ?? words.len()
+        let at = first
+        while at < words.len() && words[at] != own { at = before[at] }
+        if at < words.len() { sets[at].push(f); continue }
+        // Past the end stands for none, also once there are more.
+        before.push(if first == words.len() { NO_SET } else { first })
+        last.insert(h, words.len())
+        words.push(move own)
+        sets.push([f])
+    }
+    [all.clone() for all in sets if all.len() > 1]
+}
+
+/// Where the repeated blocks are that are reported already.
+priv struct Clones { by_path: Map<str, u32>, blocks: Vec<Blocks> }
+
+/// Those of one file in the order they begin, and how many lines the longest has.
+priv struct Blocks { all: Vec<Block>, longest: u32 }
+
+@derive(Copy)
+priv struct Block { clone: u32, first: u32, last: u32 }
+
+priv fn Clones.of(findings: Vec<bandage.finding.Finding>) -> Clones {
+    let out = Clones { by_path: Map.new(), blocks: [] }
+    for i in 0..findings.len() {
+        for x in findings[i].related {
+            let at = out.by_path.lookup(x.path) ?? out.blocks.len().to_u32()
+            if at.to_u64() == out.blocks.len() { out.by_path.insert(x.path.clone(), at); out.blocks.push(Blocks { all: [], longest: 0 }) }
+            out.blocks[at.to_u64()].all.push(Block { clone: i.to_u32(), first: x.line, last: x.end_line })
+            out.blocks[at.to_u64()].longest = std.num.max(out.blocks[at.to_u64()].longest, x.end_line - x.line)
+        }
+    }
+    for b in mut out.blocks { b.all.sort_by({ a, b => a.first.cmp(b.first) }) }
+    out
+}
+
+/// The clones that have at least half of the lines `first..=last`.
+priv fn Clones.over(c: Clones, path: str, first: u32, last: u32) -> Vec<u32> {
+    let .Some(at) = c.by_path.lookup(path) else { return [] }
+    let blocks: view Blocks = c.blocks[at.to_u64()]
+    let (lo, hi): (u64, u64) = (0, blocks.all.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks.all[mid].first + blocks.longest < first { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<u32> = []
+    for i in lo..blocks.all.len() {
+        let b = blocks.all[i]
+        if b.first > last { break }
+        if b.last >= first && (std.num.min(b.last, last) + 1 - std.num.max(b.first, first)) * 2 > last - first { out.push(b.clone) }
+    }
+    out
+}
+
+/// Reports those that no repeated block in `sink` tells of already.
+pub fn report(found: Vec<Copies>, mut sink: bandage.finding.Sink) {
+    let clones = Clones.of(sink.out)
+    for one in found {
+        let home = one.places[0].clone()
+        let known = clones.over(home.path, home.line, home.end_line)
+        for x in one.places {
+            let here = clones.over(x.path, x.line, x.end_line)
+            known = [k for k in known if here.contains(k)]
+        }
+        if known.len() == 0 { sink.add_with(.DuplicateFunction, home.path, home.line, home.end_line, one.name, "the same function", one.places.len().to_u32(), one.places.clone()) }
+    }
+}
+
+priv fn places(c: Code, known: Known, same: Vec<Function>) -> Copies {
+    let out = Copies { places: [], name: name_of(c, known, same[0]) }
+    for f in same {
+        let file: view bandage.project.File = c.files[f.file.to_u64()]
+        let item: view bandage.syntax.Item = file.parsed.items[f.item.to_u64()]
+        out.places.push(bandage.finding.Place { path: file.path.clone(), line: item.line, end_line: item.end_line, note: file.parsed.full_name(c.names, item) })
+    }
+    out
+}
+
+/// A name for what the function does, the same in any place where its names mean the same.
+priv fn name_of(c: Code, known: Known, f: Function) -> str {
+    let r = Reader.new()
+    r.read(c, known, f)
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for w in r.words {
+        h = std.hash.fnv1a_from(h, if w == ITSELF { "=" } else if w & LOCAL != 0 { "#${w & (LOCAL - 1)}" } else { c.names.text_of(w).to_owned() })
+        h = std.hash.fnv1a_from(h, " ")
+    }
+    // Two functions of one name each may be all that tells two groups of copies from each other.
+    let parsed: view bandage.syntax.Parsed = c.files[f.file.to_u64()].parsed
+    let item: view bandage.syntax.Item = parsed.items[f.item.to_u64()]
+    let space = std.text.join([c.names.text_of(s).to_owned() for s in parsed.namespaces[item.ns.to_u64()]], ".")
+    let full = parsed.full_name(c.names, item)
+    let own = c.names.text_of(parsed.path(item)[parsed.path(item).len() - 1]).len()
+    for sym in r.free.all {
+        let scope = known.scope_of(r.scopes, sym)
+        let of: view str = if scope == 0 { "" } else if scope == r.scopes.space { space } else { full[0..full.len() - own] }
+        h = std.hash.fnv1a_from(h, "$of ")
+    }
+    bandage.finding.hex(h)
+}

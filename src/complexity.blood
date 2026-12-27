@@ -21,26 +21,10 @@ pub fn over_limit(lexed: bandage.lex.Lexed, parsed: bandage.syntax.Parsed, names
 /// `ns.f`, or for an operation the name of what holds it and its own.
 priv fn function_name(parsed: bandage.syntax.Parsed, names: bandage.lex.Names, func: bandage.syntax.Func, own: u32) -> str {
     let item: view bandage.syntax.Item = parsed.items[func.item.to_u64()]
-    if item.kind is .Fn { return item_name(parsed, names, item) }
+    if item.kind is .Fn { return parsed.full_name(names, item) }
     let tail = names.text_of(own)
     if item.kind is .Impl { return "${std.text.join([names.text_of(s).to_owned() for s in parsed.subject(item)], ".")}.$tail" }
-    "${item_name(parsed, names, item)}.$tail"
-}
-
-priv fn item_name(parsed: bandage.syntax.Parsed, names: bandage.lex.Names, item: bandage.syntax.Item) -> str {
-    if item.kind is .Impl | .Test { return "" }
-    let path = parsed.path(item)
-    let first = path[0]
-    let relative = path.len() == 1 || names.is_upper(first) || has_type(parsed, item.ns, first)
-    let words: Vec<str> = []
-    if relative { for s in parsed.namespaces[item.ns.to_u64()] { words.push(names.text_of(s).to_owned()) } }
-    for s in path { words.push(names.text_of(s).to_owned()) }
-    std.text.join(words, ".")
-}
-
-priv fn has_type(parsed: bandage.syntax.Parsed, ns: u32, sym: u32) -> bool {
-    for m in parsed.items { if m.ns == ns && m.kind.is_type() && parsed.path(m).len() == 1 && parsed.path(m)[0] == sym { return true } }
-    false
+    "${parsed.full_name(names, item)}.$tail"
 }
 
 /// What a bracket holds: a control-flow block or a closure nests, anything else does not. `listing` is after the first

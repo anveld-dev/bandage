@@ -26,46 +26,68 @@ pub struct Change {
     pub before: Vec<(str, str)>
 }
 
+/// What git knows of the change. A small project is read in less time than it takes to start a few processes, so
+/// none is started that can be done without, and none waits for another that it needs nothing of.
+pub fn load(repo: Repo, wanted: str) -> (Base, Change) needs { std.sys.Process, std.tasks.Tasks } fails { Bad } {
+    let (tracked, others) = all {
+        read_tracked(repo, wanted)
+        git(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", "*.blood"])
+    }
+    let Tracked { base, added, before } = match move tracked { .Ok(t) => t, .Err(message) => fail Bad { message } }
+    let .Some(untracked) = others else { fail Bad { message: "audit: `git ls-files` failed" } }
+    for path in untracked.split("\0") { if path != "" { added.push(path.clone()) } }
+    (base, Change { added, before })
+}
+
+priv struct Tracked { base: Base, added: Vec<str>, before: Vec<(str, str)> }
+
+/// The base, and how the files that git tracks differ from it.
+priv fn read_tracked(repo: Repo, wanted: str) -> Result<Tracked, str> needs { std.sys.Process, std.tasks.Tasks } {
+    try {
+        let base = find_base(repo, wanted)?
+        let .Some(diff) = git(repo, ["diff", "--name-status", "--no-renames", "--no-ext-diff", "--relative", "-z", base.commit.clone(), "--", "*.blood"]) else {
+            fail Bad { message: "audit: `git diff` failed" }
+        }
+        let (added, restored) = parse_diff(diff)
+        let before = texts(repo, base, restored)?
+        .Ok(Tracked { base, added, before })
+    } catch { Bad { message } => .Err(message) }
+}
+
 /// The merge base of `HEAD` and what this work will be merged into. On the main branch that is
 /// `HEAD` itself, so the change is what is not committed yet.
-pub fn find_base(repo: Repo, wanted: str) -> Base needs { std.sys.Process } fails { Bad } {
-    if git(repo, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) is .None {
-        fail Bad { message: "audit needs a git repository with at least one commit" }
+priv fn find_base(repo: Repo, wanted: str) -> Base needs { std.sys.Process, std.tasks.Tasks } fails { Bad } {
+    let names: Vec<str> = if wanted == "" { [name.clone() for name in MAIN] } else { [wanted.clone()] }
+    // Where there is a merge base there is all that is looked for below, to go on or to tell what is missing.
+    if !is_option(names[0]) && merge_base(repo, names[0]) is .Some(base) { return base }
+    let (has_commits, are_commits) = all { is_commit(repo, "HEAD"), std.tasks.par_map_dynamic(names.view_of(), 1, { name => is_commit(repo, name) }) }
+    if !has_commits { fail Bad { message: "audit needs a git repository with at least one commit" } }
+    for i in 0..names.len() {
+        if !are_commits[i] { continue }
+        let .Some(base) = merge_base(repo, names[i]) else { fail Bad { message: "audit: HEAD and `${names[i]}` share no commit; a shallow clone needs more history" } }
+        return base
     }
-    if wanted != "" {
-        // A name that git would take as an option is no commit.
-        if wanted.starts_with("-") || git(repo, ["rev-parse", "--verify", "--quiet", "$wanted^{commit}"]) is .None {
-            fail Bad { message: "audit: git knows no commit `$wanted`; it may need to be fetched" }
-        }
-        return merge_base(repo, wanted)?
-    }
-    for name in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
-        if git(repo, ["rev-parse", "--verify", "--quiet", "$name^{commit}"]) is .Some(_) { return merge_base(repo, name)? }
-    }
-    fail Bad { message: "audit: no main branch to compare with; pass --base REF" }
+    fail Bad { message: if wanted == "" { "audit: no main branch to compare with; pass --base REF" } else { "audit: git knows no commit `$wanted`; it may need to be fetched" } }
 }
 
-priv fn merge_base(repo: Repo, name: str) -> Base needs { std.sys.Process } fails { Bad } {
-    let .Some(out) = git(repo, ["merge-base", "HEAD", name.clone()]) else {
-        fail Bad { message: "audit: HEAD and `$name` share no commit; a shallow clone needs more history" }
-    }
+/// Whether git would take the name as an option.
+priv fn is_option(name: str) -> bool { name.starts_with("-") }
+
+/// What a main branch may be called, the most likely first.
+priv const MAIN: [str; 5] = ["origin/HEAD", "origin/main", "origin/master", "main", "master"]
+
+priv fn is_commit(repo: Repo, name: str) -> bool needs { std.sys.Process } {
+    !is_option(name) && git(repo, ["rev-parse", "--verify", "--quiet", "$name^{commit}"]) is .Some(_)
+}
+
+priv fn merge_base(repo: Repo, name: str) -> Option<Base> needs { std.sys.Process } {
+    let .Some(out) = git(repo, ["merge-base", "HEAD", name.clone()]) else { return .None }
     let commit = std.text.trim(out)
-    Base { label: "${commit[0..std.num.min(commit.len(), 10)]} ($name)", commit }
-}
-
-pub fn read_change(repo: Repo, base: Base) -> Change needs { std.sys.Process } fails { Bad } {
-    let .Some(diff) = git(repo, ["diff", "--name-status", "--no-renames", "--no-ext-diff", "--relative", "-z", base.commit.clone(), "--", "*.blood"]) else {
-        fail Bad { message: "audit: `git diff` failed" }
-    }
-    let .Some(others) = git(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", "*.blood"]) else {
-        fail Bad { message: "audit: `git ls-files` failed" }
-    }
-    let (added, restored) = parse_changes(diff, others)
-    Change { added, before: texts(repo, base, restored)? }
+    .Some(Base { label: "${commit[0..std.num.min(commit.len(), 10)]} ($name)", commit })
 }
 
 /// Paths to leave out of the older version, and paths to restore in it.
-pub fn parse_changes(diff: str, others: str) -> (Vec<str>, Vec<str>) {
+pub fn parse_diff(diff: str) -> (Vec<str>, Vec<str>) {
     let added: Vec<str> = []
     let restored: Vec<str> = []
     let parts = diff.split("\0")
@@ -74,7 +96,6 @@ pub fn parse_changes(diff: str, others: str) -> (Vec<str>, Vec<str>) {
         if parts[i] == "A" { added.push(parts[i + 1].clone()) } else { restored.push(parts[i + 1].clone()) }
         i += 2
     }
-    for path in others.split("\0") { if path != "" { added.push(path.clone()) } }
     (added, restored)
 }
 
@@ -187,9 +208,37 @@ pub fn known(older: Vec<bandage.finding.Finding>, newer: Vec<bandage.finding.Fin
             let was = id_at(f, path)
             if k.has(was) { k.rename(was, id); continue }
         }
-        if f.rule is .CodeDuplication && (is_old_text(f, change) || is_edited_together(f, older, current)) { k.accept(f) }
+        if f.rule.is_about_copies() && (is_old_text(f, change) || is_edited_together(f, older, current)) { k.accept(f) }
     }
     k
+}
+
+/// Copies are reported at the first of them. In an audit that is the first the change made or touched, which is where
+/// someone can still use the other one.
+pub fn show_at_change(change: Change, mut findings: Vec<bandage.finding.Finding>) {
+    let added = added(change)
+    let edited: Set<str> = Set.new()
+    for (path, _) in change.before { edited.insert(path.clone()) }
+    for f in mut findings {
+        if !f.rule.is_about_copies() || f.related.len() == 0 { continue }
+        let home = for i in 0..f.related.len() { if added.contains(f.related[i].path) || (f.rule is .DuplicateFunction && is_new(f.related[i], change)) { break i } } else {
+            for i in 0..f.related.len() { if edited.contains(f.related[i].path) { break i } } else { continue }
+        }
+        f.path = f.related[home].path.clone()
+        f.line = f.related[home].line
+        f.end_line = f.related[home].end_line
+    }
+    bandage.finding.sort(mut findings)
+}
+
+/// Whether the change made a function of that name in a file that was there.
+priv fn is_new(place: bandage.finding.Place, change: Change) -> bool {
+    let words = place.note.split(".")
+    let name = words[words.len() - 1].clone()
+    for (path, text) in change.before {
+        if path == place.path { return !(text.contains(" $name(") || text.contains(".$name(") || text.contains(" $name<") || text.contains(".$name<")) }
+    }
+    false
 }
 
 /// Whether the changed files held at least as many copies of the clone before the change. Copies in
@@ -229,7 +278,7 @@ priv const GROWTH: u32 = 5
 /// of its copies alike, which is what a clone asks for.
 priv fn is_edited_together(f: bandage.finding.Finding, older: Vec<bandage.finding.Finding>, current: bandage.baseline.Known) -> bool {
     for o in older {
-        if !(o.rule is .CodeDuplication) || o.related.len() != f.related.len() || current.has(o.id()) { continue }
+        if o.rule != f.rule || o.related.len() != f.related.len() || current.has(o.id()) { continue }
         let same = for i in 0..o.related.len() { if o.related[i].path != f.related[i].path { break false } } else { true }
         if same && f.end_line - f.line < o.end_line - o.line + GROWTH { return true }
     }
