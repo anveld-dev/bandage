@@ -9,10 +9,10 @@
 
 **Stop the bleeding in your Blood codebase.**
 
-A code analyzer for [Blood](https://blood-lang.org), written in Blood. Finds dead code, unused dependencies,<br>
-import cycles, repeated code and hard-to-follow functions.
+A code analyzer for [Blood](https://blood-lang.org), written in Blood.<br>
+Find dead code, unused dependencies, import cycles and duplicate functions without a build.
 
-[Quickstart](#quickstart) · [What it finds](#what-it-finds) · [CI](#in-ci) · [Configure](#configure)
+[Quickstart](#quickstart) · [What it finds](#what-it-finds) · [Trace](#trace) · [CI](#in-ci) · [Configure](#configure) · [Compiler comparison](#can-i-trust-it)
 
 [![CI](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml/badge.svg)](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml)
 ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)
@@ -27,34 +27,31 @@ import cycles, repeated code and hard-to-follow functions.
 
 </div>
 
-The project above passes `blood check`. It still has two unused functions, an unused dependency
-and an import cycle.
+The shop above passes `blood check`. bandage still finds two unused functions, an unused dependency
+and an import cycle. Each rule suggests a fix. When bandage can't tell whether something is used, it stays quiet.
 
-- **Fast.** All 4.2 million lines of Blood's own repository in about 0.2 seconds, on a 16-core desktop.
-  There's no cache to warm up.
-- **No build required.** bandage works offline, even with type errors. If it can't read a file,
-  it reports the problem and keeps going.
-- **Conservative by design.** If bandage can't tell whether a definition is used, it stays quiet.
-  [See how it did against the compiler](#can-i-trust-it).
-- **Repeatable results.** Findings have stable IDs and every rule suggests a fix. Get the same
-  results as text, JSON, SARIF or GitHub annotations.
+On a 16-core desktop, bandage checks all 4.2 million lines of Blood's repository in about 0.2 seconds.
+There's no cache to warm up. It works offline, even with type errors. If it can't read a file,
+it reports the problem and keeps going.
 
 ## Quickstart
 
-Download a [release](https://github.com/anveld-dev/bandage/releases) for `linux-x86_64`, `linux-arm64`
-or `macos-arm64`. It runs without Blood or Clang.
+On Linux x86-64 with AVX2, run this at the root of a Blood project.
 
 ```sh
 curl -fsSL https://github.com/anveld-dev/bandage/releases/latest/download/bandage-linux-x86_64.tar.gz | tar xz bandage
+./bandage
 ```
 
-Linux needs glibc 2.34 or newer, as in Ubuntu 22.04, and an x86-64 processor needs AVX2.
+[Releases](https://github.com/anveld-dev/bandage/releases) also include `linux-arm64` (Armv8.2-A
+with dot product) and `macos-arm64` (macOS 15+). Neither Blood nor Clang is required.
+Linux needs glibc 2.36 or newer, as in Debian 12 and Ubuntu 24.04. Ubuntu 22.04 and RHEL 9 are too old.
 
 <details>
-<summary>Build it yourself</summary>
+<summary>Build from source</summary>
 
-You need Blood 0.0.23, Clang 16 or newer and lld. Install Clang and lld with
-`sudo apt install clang lld`. Set `BLOOD_CC` to select a different Clang.
+You need Blood 0.0.23, Clang 16+ and lld (`sudo apt install clang lld` on Ubuntu).
+Set `BLOOD_CC` to select a different Clang.
 
 ```sh
 git clone https://github.com/anveld-dev/bandage.git && cd bandage
@@ -64,38 +61,61 @@ blood build --release          # writes ./bandage
 
 </details>
 
-Put `./bandage` on your `PATH`. From a Blood project, try any of these commands.
+Put `bandage` on your `PATH` for the examples below.
 
 ```sh
-bandage                        # run all checks, count complex functions
 bandage src/app                # report only findings under src/app
-bandage dead-code              # or: architecture, duplication, complexity
-bandage audit                  # only what your change made worse
-bandage watch                  # report what changed after each save
-bandage trace app.parse        # why is this alive?
-bandage trace --cut app.parse  # what breaks, and what else can go, if I delete it?
+bandage watch                  # check once, then report changes after each save
 bandage explain unused-export  # see an example, caveats and a fix
 ```
 
-By default, bandage exits with `0` for no errors, `1` for one or more errors and `2` if it couldn't run.
+## What it finds
 
-### Why is this function still in use?
+`bandage` runs all four checks. `bandage explain` lists each rule and its default severity.
 
-`bandage trace` shows how an entry point reaches a definition, or tells you there's no path. It reads names, not types,
-so when a call like `x.close()` fits several methods, `~>` and "likely" mark the probable one and "perhaps" the others.
+### Dead code and dependencies
 
-```console
-$ bandage trace shop.pricing.discount
-function shop.pricing.discount  src/pricing.blood:4
-  live: production code reaches it
-  root shop.main  main.blood:4
-    -> shop.cart.total  src/cart.blood:6
-    -> shop.pricing.discount  src/pricing.blood:4
-  used by 1
-    shop.cart.total  src/cart.blood:12
-```
+`bandage dead-code` finds unreachable functions, types, constants, services and files.
+It also flags unread struct fields, definitions used only by tests and exports unused in the workspace.
+In manifests, it checks for unused, unlisted and test-only dependencies.
 
-Thinking of deleting it? `--cut` shows what would break and what nothing would need any more.
+For enum variants, bandage distinguishes two cases.
+
+- `unused-variant` means nothing names the variant.
+- `unbuilt-variant` means code names the variant but no production code creates it. For example,
+  a `match` handles `.Lost` but only tests ever set a parcel's state to `.Lost`.
+
+### Duplication
+
+`bandage duplication` compares functions and blocks, skipping tests by default.
+
+- `duplicate-function` catches the same function written under different names, even with
+  renamed parameters and locals. It compares bodies of 25 tokens or more.
+- `code-duplication` finds repeated blocks of at least 50 tokens and 5 lines by default.
+  Use `--threshold PERCENT` to fail when the percentage of repeated lines exceeds your limit.
+
+### Architecture
+
+`bandage architecture` finds cycles between packages or namespaces. It also flags code that uses
+another package's `.internal` namespace or breaks your [layer and boundary rules](#configure).
+
+### Complexity
+
+`bandage complexity` lists functions over the cognitive complexity limit (25 by default).
+A plain `bandage` run counts these warnings without listing each function.
+
+<a name="why-is-this-function-still-in-use"></a>
+
+## Trace
+
+**Who calls `discount`?** In the shop example, `bandage trace shop.pricing.discount` shows the path
+from `shop.main` through `shop.cart.total` to `discount`. If there's no path, `trace` says so.
+
+bandage follows names without resolving types. For ambiguous calls like `x.close()`,
+`~>` and `likely` mark a probable match. `perhaps` marks other possibilities.
+
+**What if I delete `total`?** `trace --cut` shows which callers would break and which other
+definitions would become unused. It doesn't edit any files.
 
 ```console
 $ bandage trace --cut shop.cart.total
@@ -107,77 +127,57 @@ cut function shop.cart.total  src/cart.blood:6
     function shop.pricing.discount  src/pricing.blood:4
 ```
 
-## What it finds
-
-| Check | What it reports |
-| --- | --- |
-| 🩸 **Dead code** | Unreachable functions, types, constants, services and files. Enum variants that no code names or none makes, unread struct fields, exports unused in the workspace and definitions only tests reach |
-| 📦 **Dependencies** | Unused, unlisted or test-only dependencies |
-| 🕸️ **Architecture** | Package and namespace cycles, violations of your layer and boundary rules, and use of another package's `.internal` |
-| 👯 **Duplication** | Repeated blocks, functions you already have under another name, and whether the share of repeated lines exceeds your limit |
-| 🧠 **Complexity** | Functions over your cognitive complexity limit |
-| 🔑 **Access** | In `audit`, if you turn it on: capabilities and C access a change adds to a manifest |
-| 🧪 **Tests** | In `audit`, if you turn it on: new and changed functions no test reaches |
-
-`bandage explain` lists every rule and its default severity.
-
-**What about `blood lint --dead`?** Run both. Use bandage on every save and pull request,
-and the compiler for occasional cleanups.
-
-If five functions are called `parse`, the compiler knows which one a call means. bandage mostly goes by
-name, so one live call can keep all five alive. On Blood's own repository at 0.0.23, the compiler listed 1,237
-dead definitions. bandage marked 107 as dead, flagged 246 more as unused exports or test-only,
-and missed 884. The compiler agreed on [all 1,476 definitions](#can-i-trust-it) that bandage
-marked dead or test-only.
-
-| | bandage | `blood lint --dead` |
-| --- | --- | --- |
-| Unused struct fields, enum variants and dependencies | Checks all three | No |
-| Code with type errors | Works | Has to compile first |
-| Report only what got worse | `bandage audit` | No |
-| Time on Blood's repository | About 0.2 s, every run | As fast when nothing changed, minutes on a first run or after a change |
-
 ## In CI
 
-**Check a pull request.** `audit` compares the whole project before and after your change. Delete
-the last call to a function and it reports the newly dead function, even in a file you didn't touch.
-Check out the full Git history so `audit` can find the merge base.
+For pull requests targeting `main`, check out the full Git history so `audit` can find the merge base.
 
 ```sh
 bandage audit --base origin/main --format github
 ```
 
-**See new access.** With `new-access = "warn"` under `[rules]`, `audit` also reports what a change to
-`package.blood` or `workspace.blood` newly allows: `caps`, `test_caps`, `allow_ffi`, `allow_callbacks` and `ffi`. A package
-without `caps` may use them all, so removing the line is reported too. A new package isn't, but its outside
-dependencies are.
+`audit` checks the whole project and reports only what got worse. Delete the last call to a function
+and bandage flags it as dead, even in a file you didn't touch.
 
-```
-package.blood:4: warn new-access: `app` can now use `.Net`, `.Process`
-```
+- **Exit codes.** By default, `0` means no errors, `1` means errors and `2` means bandage couldn't run.
+  Add `--fail-on warn` to fail on warnings too.
+- **Output.** Use `--format github` for GitHub annotations, `--format sarif` for code scanning
+  or `--format json` for scripts.
 
-**See what no test reaches.** With `untested-change = "warn"`, `audit` reports each new or changed function that no `test`
-or `prop` leads to. It goes by names and runs nothing, so it can't tell whether a test checks the result, and it
-doesn't know about scripts that test the program from outside.
+<details>
+<summary>Compare against a saved baseline</summary>
 
-```
-src/fees.blood:12: warn untested-change: `app.fees.fee`: no test reaches this changed function
-```
-
-**Start from a baseline.** Save today's findings once. On later runs, use the baseline to catch
-new or worse findings.
+Findings have stable IDs, so you can check for new or worse findings without Git.
 
 ```sh
-bandage --save-baseline bandage-baseline.json
-bandage --baseline bandage-baseline.json
+bandage --save-baseline bandage-baseline.json  # once
+bandage --baseline bandage-baseline.json       # each run
 ```
 
-Use `--format sarif` for code scanning or `--format json` for scripts.
+</details>
+
+### Optional audit rules
+
+These rules are off by default. Enable either in [bandage.toml](#configure).
+
+```toml
+[rules]
+untested-change = "warn"
+new-access = "warn"
+```
+
+`untested-change` flags new or changed functions that no `test` or `prop` reaches, even indirectly.
+It skips `main`, benchmarks and dead code. bandage follows calls by name without running tests.
+It can't see external test scripts or tell whether a test checks the result.
+
+`new-access` reports capabilities and C access granted by changes to `package.blood` or
+`workspace.blood`. It checks `caps`, `test_caps`, `allow_ffi`, `allow_callbacks` and `ffi`.
+Removing a package's `caps` grants all capabilities. For a new workspace package, bandage
+checks only its external dependencies.
 
 ## Configure
 
-Configuration is optional. Run `bandage init` to write a `bandage.toml` with the defaults commented
-out. This example limits use of `bsqlite` to `app.store` and treats unused variants as errors.
+Configuration is optional. `bandage init` writes `bandage.toml` at the project root with the defaults
+commented out. This example restricts `bsqlite` to `app.store` and treats unused variants as errors.
 
 ```toml
 layers = ["app.view", "app.logic", "app.store"]   # each may use only the ones after it
@@ -194,18 +194,37 @@ unused-variant = "error"
 max = 25
 ```
 
-To suppress a finding, give a reason on the line above it. bandage flags comments that no longer
-suppress anything, but for those of `untested-change` and `new-access`, which only the audit of that change could use.
+To suppress a finding, give a reason on the line above it.
 
 ```blood
 // bandage-ignore-next-line unused-function -- called from the generated bindings
 pub fn on_load() { }
 ```
 
+bandage warns about comments that no longer suppress anything. It skips this check for
+`untested-change` and `new-access` because those findings depend on the change under review.
+
 ## Can I trust it?
 
-We checked bandage's findings against the compiler across Blood's 152 packages, 5,806 files
-and 4.2 million lines.
+Use `bandage watch` while editing, `bandage audit` on pull requests and `blood lint --dead` for a deeper check.
+
+If five functions are called `parse`, the compiler can tell which one a call means. When bandage
+can't tell, it stays quiet. One call can keep all five alive.
+
+We compared both tools on Blood's own repository at version 0.0.23, with 152 packages,
+5,806 files and 4.2 million lines.
+
+| | bandage | `blood lint --dead` |
+| --- | --- | --- |
+| Unused struct fields, enum variants and dependencies | Checks all three | No |
+| Code with type errors | Works | Has to compile first |
+| Report only what got worse | `bandage audit` | No |
+| Time on Blood's repository | About 0.2 s, every run | As fast when nothing changed, minutes on a first run or after a change |
+
+The compiler listed 1,237 dead definitions. bandage marked 107 as dead,
+flagged 246 more as unused exports or test-only, and missed 884.
+
+The compiler agreed on all 1,476 definitions bandage marked dead or test-only.
 
 | Finding | Count | Compiler disagreed |
 | --- | ---: | ---: |
@@ -213,28 +232,30 @@ and 4.2 million lines.
 | Only tests use it | 1,369 | **0** |
 | Export unused in the workspace (warning) | 2,628 | 22 |
 
-The compiler generates code that uses those 22 exports. Check for generated code and callers outside
-your workspace before removing a public export.
-
-Run `tools/oracle WORKSPACE` to check your own workspace.
+The compiler generates code that uses those 22 exports. Before deleting a public export,
+check for generated code and callers outside your workspace.
 
 ## Develop
 
+<details>
+<summary>Tests, compiler comparisons and releases</summary>
+
 ```sh
-blood test && blood lint && ./bandage   # yes, it runs on itself
-tools/cli-test                          # the built binary, end to end
-tools/compare OLD NEW WORKSPACE         # what two builds disagree on
-tools/watch-test WORKSPACE              # `watch` against fresh runs
-tools/lexer WORKSPACE                   # the lexer against a slow, plain one
+blood test && blood lint && ./bandage
+tools/cli-test                    # test the built binary end to end
+tools/oracle WORKSPACE            # compare findings with the compiler
+tools/compare OLD NEW WORKSPACE   # compare two builds
+tools/watch-test WORKSPACE        # compare watch with fresh runs
+tools/lexer WORKSPACE             # compare the lexer with a reference implementation
 ```
 
-**When Blood has a new version,** run `tools/update-blood`. It moves the pin, runs every check and shows
-what changed on Blood's own source.
+`tools/update-blood` updates the Blood pin, runs the checks and compares both builds on Blood's source.
 
-**To release,** note what changed under `Unreleased` in [the changelog](CHANGELOG.md), run
-`tools/release 0.2.0`, then commit and push to `main`. [The workflow](.github/workflows/release.yml) tests
-all three platforms, then tags and publishes. If one fails, nothing is published, and the next push tries
-again.
+To release, add notes under `Unreleased` in the [changelog](CHANGELOG.md), run
+`tools/release VERSION`, then commit and push to `main`. The [workflow](.github/workflows/release.yml)
+tags and publishes only after all three platforms pass. If a check fails, the next push retries it.
+
+</details>
 
 ## License
 
