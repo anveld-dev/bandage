@@ -18,6 +18,16 @@ test "manifest specs name files, directories and patterns" {
     assert bandage.glob.spec("compiler/*_tests.blood", "compiler/asm/x/y_tests.blood")
 }
 
+test "a segment of two stars in a manifest is any number of directories" {
+    assert bandage.glob.spec("src/**/*.blood", "src/a.blood") && bandage.glob.spec("src/**/*.blood", "src/x/y/a.blood")
+    assert !bandage.glob.spec("src/**/*.blood", "src2/a.blood") && !bandage.glob.spec("src/**/*.blood", "src/a.txt")
+    assert bandage.glob.spec("**/foo.blood", "foo.blood") && bandage.glob.spec("**/foo.blood", "a/b/foo.blood")
+    assert !bandage.glob.spec("**/foo.blood", "a/xfoo.blood") && !bandage.glob.spec("a/**/foo/b.blood", "a/xfoo/b.blood")
+    assert bandage.glob.spec("a/**/**/b/**/c.blood", "a/x/b/y/z/c.blood") && !bandage.glob.spec("a/**/**/b/**/c.blood", "a/xb/c.blood")
+    assert bandage.glob.spec("a/**/", "a/b/") && !bandage.glob.spec("a/**/", "a/b") && bandage.glob.spec("a/**b.blood", "a/xb.blood")
+    assert !bandage.glob.spec("a**/b.blood", "ab.blood") && !bandage.glob.spec("a/***/b.blood", "a/b.blood")
+}
+
 test "many stars stay fast" {
     let long = "a".repeat(4000)
     assert !bandage.glob.name("*a*a*a*a*a*a*a*a*a*b", long) && !bandage.glob.path("**/*a*a*a*a*a*b/**", long)
