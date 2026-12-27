@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.1 (2026-12-27)
+
+- Built with Blood 0.0.25.
+- `**/` in the `include`, `exclude` and `unloaded` of a manifest is any number of directories, none included, as in
+  Blood 0.0.24. bandage used to miss `src/main.blood` under `src/**/*.blood`, and to call what only it uses dead.
+
 ## 0.2.0 (2026-12-26)
 
 - `duplicate-function` finds a function that is there already, whatever it and its locals are called. `code-duplication`
