@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 (2026-12-26)
+
 - `duplicate-function` finds a function that is there already, whatever it and its locals are called. `code-duplication`
   misses most of these, since it compares text of at least five lines.
 - `unbuilt-variant` finds an enum variant that code names and none makes, or only tests do.
