@@ -67,7 +67,9 @@ def blood_pair(source, commands, env, i, samples):
         cache = pathlib.Path(tmp) / "cache"
         cache.mkdir()
         env = dict(env, BLOOD_CACHE_DIR=str(cache))
-        order = commands[::-1] if i % 2 else commands
+        # Reverse the starting tool on the next visit to the same file.
+        cycle, slot = divmod(i, len(BLOOD_CHANGES))
+        order = commands[::-1] if (cycle + slot) % 2 else commands
 
         def record(exe, case):
             ms, findings = measure(root, exe, env)
