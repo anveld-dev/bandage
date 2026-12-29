@@ -1,50 +1,36 @@
-# Whenever the version in package.blood is not released yet, a push to main does that, once every platform
-# passes. Nothing is tagged before. Started by hand, it does everything but publish.
+# Whenever the version in package.blood is not released yet, CI on main calls this workflow to build,
+# verify, and publish it once every platform passes. Nothing is tagged before. Started by hand, it
+# builds and verifies everything but never publishes.
 name: Release
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
+    inputs:
+      version:
+        description: Expected version in package.blood
+        type: string
+        required: true
+      publish:
+        description: Whether to tag and publish the GitHub release after all targets pass
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: release
-
 jobs:
-  version:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      version: ${{ steps.read.outputs.version }}
-      is_new: ${{ steps.read.outputs.is_new }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: read
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
-          if gh release view "v$version" > /dev/null 2>&1; then is_new=false; else is_new=true; tools/release --notes; fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "is_new=$is_new" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: version
-    if: needs.version.outputs.is_new == 'true' || github.event_name == 'workflow_dispatch'
     name: ${{ matrix.target }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, target: linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: linux-arm64 }
           - { os: macos-15, target: macos-arm64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,10 +49,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [version, build]
-    if: github.event_name == 'push' && needs.version.outputs.is_new == 'true'
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -80,10 +69,17 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+          pending=$(tools/release --pending)
+          if [[ -z "$pending" || "$pending" != "$VERSION" ]]; then
+            echo "::error::v$VERSION is no longer pending"
+            exit 1
+          fi
           tools/release --notes > notes.md
           cd dist
-          sha256sum -- *.tar.gz > SHA256SUMS
+          archives=(bandage-{linux-arm64,linux-x86_64,macos-arm64}.tar.gz)
+          sha256sum -- "${archives[@]}" > SHA256SUMS
           cat SHA256SUMS
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "bandage $VERSION" --notes-file ../notes.md -- *.tar.gz SHA256SUMS
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "bandage $VERSION" --notes-file ../notes.md -- "${archives[@]}" SHA256SUMS

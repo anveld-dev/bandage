@@ -9,26 +9,35 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install Clang and lld
+    - name: Use LLVM 18
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
       run: |
-        sudo apt-get update -q
-        sudo apt-get install -yq --no-install-recommends clang lld
-
-    - name: Install what profiles need
-      if: runner.os == 'Linux' && inputs.profile == 'true'
-      shell: bash
-      run: sudo apt-get install -yq --no-install-recommends llvm libclang-rt-18-dev
+        # Ubuntu runners normally have the versioned packages but not the unversioned aliases.
+        packages=(clang-18 lld-18)
+        if [[ "$PROFILE" == true ]]; then packages+=(llvm-18 libclang-rt-18-dev); fi
+        for package in "${packages[@]}"; do
+          if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)" != 'install ok installed' ]]; then
+            sudo apt-get update -q
+            sudo apt-get install -yq --no-install-recommends "${packages[@]}"
+            break
+          fi
+        done
+        echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
 
     - name: Install Blood
+      id: toolchain
       shell: bash
       run: |
         BLOOD_VERSION=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)
+        [[ "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Blood toolchain version" >&2; exit 1; }
         export BLOOD_VERSION
         curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
         sh "$RUNNER_TEMP/install.sh"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        echo "version=$BLOOD_VERSION" >> "$GITHUB_OUTPUT"
 
     - name: Fetch packages
       shell: bash
@@ -57,15 +66,22 @@ runs:
     - name: Build with a profile
       if: inputs.profile == 'true'
       shell: bash
+      env:
+        BLOOD_VERSION: ${{ steps.toolchain.outputs.version }}
       run: |
-        BLOOD_VERSION=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)
-        git -c advice.detachedHead=false clone -q --depth 1 --branch "v$BLOOD_VERSION" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood-source"
-        tools/pgo "$RUNNER_TEMP/blood-source"
+        src_dir=$(mktemp -d "$RUNNER_TEMP/blood-source.XXXXXXXX")
+        curl -fsSL --retry 3 -o "$src_dir.tar.gz" "https://github.com/anomalyco/blood/archive/refs/tags/v$BLOOD_VERSION.tar.gz"
+        tar -xzf "$src_dir.tar.gz" -C "$src_dir" --strip-components=1
+        tools/pgo "$src_dir"
+
+    - name: Smoke test the binary
+      shell: bash
+      run: ./bandage --version
 
     - name: Start it with glibc 2.34, the oldest we support
       if: runner.os == 'Linux'
       shell: bash
-      run: docker run --rm -v "$PWD/bandage:/bandage:ro" almalinux:9 /bandage --version
+      run: docker run --rm -v "$PWD/bandage:/bandage:ro" almalinux:9-minimal /bandage --version
 
     - name: Test the binary
       shell: bash

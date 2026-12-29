@@ -510,8 +510,11 @@ apply. For example, an `entry` can keep a function that only tests call in the w
 against the new compiler. It also compares both builds on Blood's source.
 
 To release, add notes under `Unreleased` in the [changelog](CHANGELOG.md), run
-`tools/release VERSION`, then commit and push to `main`. The [workflow](.github/workflows/release.yml)
-tags and publishes only after all three platforms pass. If a check fails, the next push retries it.
+`tools/release VERSION`, then commit and push to `main`. For an unpublished version,
+[CI](.github/workflows/ci.yml) runs the suite once per platform and tests the profile-guided
+binaries it will ship. The [release workflow](.github/workflows/release.yml) tags and publishes
+only after all three platforms pass. A failed build retries on the next push. Running Release
+by hand creates the same archives without publishing.
 
 </details>
 

@@ -13,7 +13,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # On main, decide once whether this push is a new release so tests run only once per OS.
+  version:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(tools/release --pending)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: version
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' ||
+      (needs.version.result == 'success' && needs.version.outputs.version == ''))
     name: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,11 +43,11 @@ jobs:
         # A pull request gets the fast answer. Every platform we release for runs on main.
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # `audit` needs the base commit
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }} # `audit` needs the base commit on PRs
           persist-credentials: false
       - uses: ./.github/actions/verify
       - name: Audit the change
@@ -33,3 +55,14 @@ jobs:
         env:
           BASE: origin/${{ github.base_ref }}
         run: ./bandage audit --base "$BASE" --format github --fail-on warn
+
+  release:
+    name: Release
+    needs: version
+    if: needs.version.outputs.version != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      publish: true
