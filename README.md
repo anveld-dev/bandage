@@ -15,7 +15,7 @@ Find dead code, unused dependencies, import cycles and duplicate functions witho
 [Quickstart](#quickstart) · [What it finds](#what-it-finds) · [Trace](#trace) · [CI](#in-ci) · [Configure](#configure) · [Compiler comparison](#can-i-trust-it)
 
 [![CI](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml/badge.svg)](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml)
-![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-dc1f3a)
+![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-dc1f3a)
 [![License: MIT](https://img.shields.io/badge/license-MIT-dc1f3a)](LICENSE)
 
 <br>
@@ -50,7 +50,7 @@ Linux needs glibc 2.36 or newer, as in Debian 12 and Ubuntu 24.04. Ubuntu 22.04 
 <details>
 <summary>Build from source</summary>
 
-You need Blood 0.0.25, Clang 16+ and lld (`sudo apt install clang lld` on Ubuntu).
+You need Blood 0.0.26, Clang 16+ and lld (`sudo apt install clang lld` on Ubuntu).
 Set `BLOOD_CC` to select a different Clang.
 
 ```sh
@@ -211,8 +211,8 @@ Use `bandage watch` while editing, `bandage audit` on pull requests and `blood l
 If five functions are called `parse`, the compiler can tell which one a call means. When bandage
 can't tell, it stays quiet. One call can keep all five alive.
 
-We compared both tools on Blood's own repository at version 0.0.25, with 152 packages,
-5,916 files and 4.3 million lines. The compiler refuses one test-only service in there, so we took that out first.
+We compared both tools on Blood's own repository at version 0.0.26, with 155 packages,
+6,122 files and 4.5 million lines.
 
 | | bandage | `blood lint --dead` |
 | --- | --- | --- |
@@ -221,18 +221,18 @@ We compared both tools on Blood's own repository at version 0.0.25, with 152 pac
 | Report only what got worse | `bandage audit` | No |
 | Time on Blood's repository | About 0.2 s, every run | As fast when nothing changed, minutes on a first run or after a change |
 
-The compiler listed 1,368 dead definitions. bandage marked 97 as dead,
-flagged 235 more as unused exports or test-only, and missed 1,036.
+The compiler listed 1,272 dead definitions. bandage marked 86 as dead,
+flagged 229 more as unused exports or test-only, and missed 957.
 
-The compiler agreed on all 1,131 definitions bandage marked dead or test-only.
+The compiler agreed on all 827 definitions bandage marked dead or test-only.
 
 | Finding | Count | Compiler disagreed |
 | --- | ---: | ---: |
-| Dead function, type, const or service | 97 | **0** |
-| Only tests use it | 1,034 | **0** |
-| Export unused in the workspace (warning) | 2,518 | 22 |
+| Dead function, type, const or service | 86 | **0** |
+| Only tests use it | 741 | **0** |
+| Export unused in the workspace (warning) | 2,505 | 28 |
 
-The compiler generates code that uses those 22 exports. Before deleting a public export,
+The compiler generates code that uses those 28 exports. Before deleting a public export,
 check for generated code and callers outside your workspace.
 
 ## Develop

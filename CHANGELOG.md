@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Built with Blood 0.0.26.
+- Reads source files that end in `.🩸`, as Blood 0.0.26 does, also in `audit` and `watch`. bandage used to pass over
+  them, and to call what only they use dead.
+- A member of a workspace may be written as `./app`, `./*` or `app/`. bandage used to miss such packages.
+
 ## 0.2.1 (2026-12-27)
 
 - Built with Blood 0.0.25.

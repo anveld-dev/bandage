@@ -2,7 +2,7 @@
 namespace bandage.world
 
 /// Like `verify.property`, but a failure is told in full: the test runner cuts long messages short.
-pub fn hold(proof: verify.Proof<()>) needs { std.test.Asserts } {
+pub fn assert_holds(proof: verify.Proof<()>) needs { std.test.Asserts } {
     if proof is .Violated { detail, .. } { let _ = dbg(detail.clone()) }
     proof.assert_ok()
 }

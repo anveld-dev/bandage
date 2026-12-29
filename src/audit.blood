@@ -19,7 +19,7 @@ pub fn Repo.at(root: str) -> Repo needs { std.sys.Env } {
 
 pub struct Base { pub commit: str, pub label: str }
 
-/// How `.blood` files differ from the base. Paths are relative to the project root.
+/// How Blood files differ from the base. Paths are relative to the project root.
 pub struct Change {
     pub added: Vec<str>
     /// Changed or deleted files, with the text they had.
@@ -31,12 +31,18 @@ pub struct Change {
 pub fn load(repo: Repo, wanted: str) -> (Base, Change) needs { std.sys.Process, std.tasks.Tasks } fails { Bad } {
     let (tracked, others) = all {
         read_tracked(repo, wanted)
-        git(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", "*.blood"])
+        git(repo, with_files(["ls-files", "--others", "--exclude-standard", "-z", "--"]))
     }
     let Tracked { base, added, before } = match move tracked { .Ok(t) => t, .Err(message) => fail Bad { message } }
     let .Some(untracked) = others else { fail Bad { message: "audit: `git ls-files` failed" } }
     for path in untracked.split("\0") { if path != "" { added.push(path.clone()) } }
     (base, Change { added, before })
+}
+
+/// The arguments, and patterns for all Blood files after them.
+priv fn with_files(move args: Vec<str>) -> Vec<str> {
+    for end in bandage.source.ENDINGS { args.push("*$end") }
+    args
 }
 
 priv struct Tracked { base: Base, added: Vec<str>, before: Vec<(str, str)> }
@@ -45,7 +51,7 @@ priv struct Tracked { base: Base, added: Vec<str>, before: Vec<(str, str)> }
 priv fn read_tracked(repo: Repo, wanted: str) -> Result<Tracked, str> needs { std.sys.Process, std.tasks.Tasks } {
     try {
         let base = find_base(repo, wanted)?
-        let .Some(diff) = git(repo, ["diff", "--name-status", "--no-renames", "--no-ext-diff", "--relative", "-z", base.commit.clone(), "--", "*.blood"]) else {
+        let .Some(diff) = git(repo, with_files(["diff", "--name-status", "--no-renames", "--no-ext-diff", "--relative", "-z", base.commit.clone(), "--"])) else {
             fail Bad { message: "audit: `git diff` failed" }
         }
         let (added, restored) = parse_diff(diff)

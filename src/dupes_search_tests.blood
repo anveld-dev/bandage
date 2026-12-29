@@ -75,7 +75,7 @@ priv fn text_of(parts: [u64]) -> str { std.text.join([WORDS[p].clone() for p in 
 priv fn listed(groups: Vec<Group>) -> str { std.text.join(["${g.len} at ${g.places}" for g in groups], "; ") }
 
 test "clones are the ones a search without hashes finds" {
-    bandage.world.hold(verify.check(.{ name: "clones", trials: 3000, shrink_replays: 3000 }) { mut t =>
+    bandage.world.assert_holds(verify.check(.{ name: "clones", trials: 3000, shrink_replays: 3000 }) { mut t =>
         let files = draw_files(mut t)
         let config = bandage.config.Config.new()
         config.min_tokens = bandage.config.Tokens(10 + t.pick(6).to_u32())

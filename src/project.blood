@@ -816,7 +816,8 @@ priv fn read_members(source: bandage.source.Source, mut p: Project) -> Option<Ve
     let .Some((members, access)) = bandage.manifest.read_workspace(lexed, p.names) else { fail Bad { message: "workspace.blood: not a workspace manifest" } }
     // No package owns it, so it counts as a file only when there is something in it to report.
     if access.len() > 0 { let _ = add_manifest("workspace.blood", text, lexed, 0, access, mut p) }
-    .Some(members)
+    // `./a` and `a/` are `a`.
+    .Some([std.path.normalize(m) for m in members])
 }
 
 priv fn is_member(members: Vec<str>, dir: str) -> bool {
@@ -885,6 +886,7 @@ priv fn claim(pkg: Pkg, path: str) -> Option<bool> {
 
 /// The compiler's test names: `*_tests`, `*_test`, `*_spec`, `*_fixtures`, `tests`, or anything under `tests/`.
 priv fn is_test_path(rel: view str) -> bool {
-    rel.ends_with("_tests.blood") || rel.ends_with("_test.blood") || rel.ends_with("_spec.blood") || rel.ends_with("_fixtures.blood")
-        || rel == "tests.blood" || rel.ends_with("/tests.blood") || rel.starts_with("tests/") || rel.contains("/tests/")
+    let name: view str = bandage.source.stem(rel) ?? rel
+    name.ends_with("_tests") || name.ends_with("_test") || name.ends_with("_spec") || name.ends_with("_fixtures")
+        || name == "tests" || name.ends_with("/tests") || rel.starts_with("tests/") || rel.contains("/tests/")
 }

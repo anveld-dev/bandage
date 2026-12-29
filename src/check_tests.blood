@@ -82,6 +82,20 @@ test "a workspace.blood below the root is a module, or keeps its directory to it
     want("manifest", found(with_space("Workspace { members: [] }"), [.Dead]), "unused-function:say.blood:app.say")
 }
 
+test "a file may end in a drop of blood, one with tests too" {
+    let files: Vec<(str, str)> = [("package.blood", APP), ("main.blood", "namespace app\npub fn main() { app.x.go() }"), ("x.\u{1FA78}", "namespace app.x\npub fn go() { app.y.help() }\nfn dead() {}"),
+        ("y.blood", "namespace app.y\npub fn help() {}\nfn tested() {}"), ("y_tests.\u{1FA78}", "namespace app.y\npub fn bench_t() { tested() }")]
+    want("drop", found(files, [.Dead]), "unused-function:x.\u{1FA78}:app.x.dead\ntest-only-definition:y.blood:app.y.tested")
+}
+
+test "a member of a workspace may be written with a dot or a slash more" {
+    for members in ["\"./app\", \"./lib\"", "\"./*\"", "\"app/\", \"lib//\""] {
+        let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.go() }", "namespace lib\npub fn go() {}\npriv fn dead() {}")
+        files[0] = ("workspace.blood", "Workspace { members: [$members] }")
+        want(members, found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
+    }
+}
+
 test "a public bench is a root" {
     want("bench", found(app("", "pub fn bench_a() {}\npriv fn bench_b() {}"), [.Dead]), "unused-function:main.blood:app.bench_b")
 }
