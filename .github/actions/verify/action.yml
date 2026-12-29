@@ -38,7 +38,14 @@ runs:
 
     - name: Build
       shell: bash
+      env:
+        BLOOD_NO_RELR: 1 # packed relocations need glibc 2.36
       run: blood build --release
+
+    - name: Start it with glibc 2.34, the oldest we support
+      if: runner.os == 'Linux'
+      shell: bash
+      run: docker run --rm -v "$PWD/bandage:/bandage:ro" almalinux:9 /bandage --version
 
     - name: Test the binary
       shell: bash
