@@ -64,7 +64,7 @@ priv fn edit(mut t: std.Tape, mut files: Vec<(str, str)>, mut named: Set<str>) {
 }
 
 test "a project that follows its files says what a fresh run does" {
-    bandage.world.hold(verify.check(.{ name: "live", trials: 1500, shrink_replays: 2000 }) { mut t =>
+    bandage.world.assert_holds(verify.check(.{ name: "live", trials: 1500, shrink_replays: 2000 }) { mut t =>
         let files = bandage.world.draw_files(mut t)
         let ok = true
         provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {

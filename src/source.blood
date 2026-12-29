@@ -35,6 +35,15 @@ pub shareable service Files {
 
 pub const CONFIG: str = "bandage.toml"
 
+/// What the names of Blood files end in. A manifest always has the first.
+pub const ENDINGS: [str; 2] = [".blood", ".\u{1FA78}"]
+
+/// The path of a Blood file without its ending.
+pub fn stem(path: view str) -> Option<view str> from { path } {
+    for end in ENDINGS { if path.ends_with(end) { return .Some(path[0..path.len() - end.len()]) } }
+    .None
+}
+
 pub const WORKSPACE: str = "workspace.blood"
 
 /// Whether a file with that name is a manifest. The compiler goes by how it begins, since a module may have the name too.
@@ -78,7 +87,7 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-/// Lists every `.blood` file under `root`. Names starting with a dot and links are skipped.
+/// Lists every Blood file under `root`. Names starting with a dot and links are skipped.
 pub fn load(root: str, config: Option<str>) -> Source needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let paths: Vec<str> = []
     let dirs: Vec<str> = [""]
@@ -114,7 +123,7 @@ priv fn list(root: str, dir: str) -> Listed needs { std.sys.Fs } {
         if entry.name.starts_with(".") { continue }
         match entry.kind {
             .Dir => out.dirs.push(std.path.join(dir, entry.name))
-            .File => { if entry.name.ends_with(".blood") { out.files.push(std.path.join(dir, entry.name)) } }
+            .File => { if stem(entry.name) is .Some(_) { out.files.push(std.path.join(dir, entry.name)) } }
             .Symlink | .Other => {}
         }
     }

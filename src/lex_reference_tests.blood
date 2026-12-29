@@ -26,7 +26,7 @@ fn draw_text(mut t: std.Tape) -> str {
 }
 
 test "the lexer says what the plain one does" {
-    bandage.world.hold(verify.check(.{ name: "lexer", trials: 12000, shrink_replays: 2000 }) { mut t =>
+    bandage.world.assert_holds(verify.check(.{ name: "lexer", trials: 12000, shrink_replays: 2000 }) { mut t =>
         let text = draw_text(mut t)
         let found = bandage.lex_reference.difference(text)
         t.show("text", std.json.encode(text))

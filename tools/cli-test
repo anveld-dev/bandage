@@ -171,6 +171,14 @@ def audit():
         check("caller deleted, project below the repository", ids(run(root, "audit", "--format", "json")), ["unused-function:b é.blood:app.b.go"])
         os.remove(root + "/b é.blood")
         check("deleted file", ids(run(root, "audit", "--format", "json")), [])
+    # Git has to be asked for both endings that a Blood file may have.
+    with project({"main.blood": "namespace app\npub fn main() { app.x.go() }\n", "x.🩸": "namespace app.x\npub fn go() { app.y.help() }\n", "y.blood": "namespace app.y\npub fn help() {}\n"}) as d:
+        git(d, "init", "-q", "-b", "main"); git(d, "add", "."); git(d, "commit", "-qm", "one")
+        write(d, {"x.🩸": "namespace app.x\npub fn go() {}\n"})
+        check("caller deleted in a drop of blood", ids(run(d, "audit", "--format", "json")), ["unused-function:y.blood:app.y.help"])
+        git(d, "add", "."); git(d, "commit", "-qm", "two")
+        write(d, {"new.🩸": "namespace app.new\nfn spare() {}\n"})
+        check("untracked drop of blood", ids(run(d, "audit", "--format", "json")), ["unused-function:new.🩸:app.new.spare"])
 
 def watch():
     with project({}) as d:

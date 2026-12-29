@@ -152,7 +152,7 @@ pub const TABLE: [Info; 25] = [
     Info {
         rule: .UnlistedDependency, code: "unlisted-dependency", group: .Dead, default: .Error
         finds: "A workspace package used with no `Dep` for it."
-        why: "`blood check` accepts it inside the workspace, but the manifest no longer tells the truth and the package cannot be published or moved."
+        why: "Since Blood 0.0.26 `blood check` refuses it. Before that the manifest does not tell the truth, and the package cannot be published or moved."
         fix: "Add a `Dep` to the package's manifest."
         example: "// package.blood has no Dep for `lib`\nnamespace app\npub fn main() { lib.go() }"
         problems: "None: the use is in the code, and the finding points at it."

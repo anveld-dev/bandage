@@ -48,7 +48,8 @@ def main():
         run("git", "clone", "-q", "--depth", "1", "--branch", f"v{now}", REPO, str(blood))
         print("Comparing on Blood's own source. The compiler takes some minutes.", flush=True)
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            truth = pool.submit(quietly, "blood", "lint", "--dead", cwd=blood)
+            # Its manifests pin no version, and the default may be an older one.
+            truth = pool.submit(quietly, "env", f"BLOOD_TOOLCHAIN={now}", "blood", "lint", "--dead", cwd=blood)
             others = [pool.submit(quietly, *c) for c in (["tools/compare", old, "./bandage", blood], ["tools/compare", old, "./bandage", blood, "--random", "100"], ["tools/lexer", blood])]
             results = [f.result() for f in others]
             dead.write_text(truth.result()[1])

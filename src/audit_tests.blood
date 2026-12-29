@@ -174,7 +174,7 @@ fn sides(move now: bandage.check.Report, move old: Option<bandage.check.Report>,
 }
 
 test "one read gives what two builds give, however the project changed" {
-    bandage.world.hold(verify.check(.{ name: "pair", trials: 1500, shrink_replays: 2000 }) { mut t =>
+    bandage.world.assert_holds(verify.check(.{ name: "pair", trials: 1500, shrink_replays: 2000 }) { mut t =>
         let now = bandage.world.draw_files(mut t)
         let change = Change { added: [], before: [] }
         for path in bandage.world.PATHS {
