@@ -353,8 +353,10 @@ def attempt(test):
     try: test()
     except Exception as e: failures.append(f"{test.__name__}\n  stopped with {e!r}")
 
-# Most of the time goes to waiting for processes.
-tests = (exit_codes, version, places, workspace_module, complexity, bugs, typos, broken_pipe, baseline, odd_names, from_below, init, closed_world, oracle, audit, watch, formats)
+# A concurrent fork can hold a fixture's write descriptor until exec. On Linux
+# its late close then appears as a second save in the first watch batch.
+attempt(watch)
+tests = (exit_codes, version, places, workspace_module, complexity, bugs, typos, broken_pipe, baseline, odd_names, from_below, init, closed_world, oracle, audit, formats)
 with concurrent.futures.ThreadPoolExecutor(4) as pool: list(pool.map(attempt, tests))
 print("\n".join(failures) or "ok")
 sys.exit(1 if failures else 0)
