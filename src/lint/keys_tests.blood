@@ -538,21 +538,45 @@ test "code that is cut off or makes no sense is read to its end" {
         "fn f() { blood.hash_from_bytes(h.finish( }", "fn f() { blood.hash_from_bytes(h.finish() }"
     ]
     for src in broken { assert found_in_broken("namespace demo\n$src") < 3 && found_in_broken(src) < 3 }
-    // Nesting takes no stack.
+}
+
+test "cache keys in deeply parenthesized expressions" {
     let deep: u64 = 20_000
     let (open, close) = (std.text.repeat("(", deep), std.text.repeat(")", deep))
     assert found_in_broken("fn f() { ${open}hex[0..8]$close }") == 1
     assert found_in_broken("fn f() { let h = begin(); blood.hash_from_bytes(${open}h.finish()$close) }") == 0
+    assert found_in_broken("fn f() { if ${open}x is .Some(v)$close { v.pack(mut out) } }") == 1
+}
+
+test "cache keys in nested pattern matches and long conditions" {
+    let deep: u64 = 20_000
     assert found_in_broken("fn f() { ${std.text.repeat("if x is .Some(v) { ", deep)}v.pack(mut out)${std.text.repeat("}", deep)} }") == deep
     assert found_in_broken("fn f() { if ${std.text.repeat("on && ", deep)}x is .Some(v) { v.pack(mut out) } }") == 1
-    assert found_in_broken("fn f() { if ${open}x is .Some(v)$close { v.pack(mut out) } }") == 1
-    // Neither does a long row of calls, bars or branches, nor much time.
+}
+
+test "cache keys at the end of long call and index chains" {
+    let deep: u64 = 20_000
     let typed = "namespace demo\nfn f(h: std.hash.Blake3, on: bool, row: Row)"
     assert found_in_broken("$typed { h${std.text.repeat(".clone()", deep)} }") == 0
     assert found_in_broken("$typed { h${std.text.repeat(".update(1)", deep)} }") == 1
     assert found_in_broken("$typed { h${std.text.repeat("[0]", deep)}.update(1) }") == 0
+}
+
+test "cache key bindings in nested closures and shadowed scopes" {
+    let deep: u64 = 20_000
+    let typed = "namespace demo\nfn f(h: std.hash.Blake3, on: bool, row: Row)"
     assert found_in_broken("$typed { ${std.text.repeat("|a| ", deep)}h.update(1) }") == 1
-    assert found_in_broken("$typed { let x = ${std.text.repeat("if on { ", deep)}h${std.text.repeat(" } else { h }", deep)}\nx.update(1) }") == 1
-    assert found_in_broken("$typed { let x = ${std.text.repeat("match on { _ => ", deep)}h${std.text.repeat(" }", deep)}\nx.update(1) }") == 1
     assert found_in_broken("$typed { ${std.text.repeat("if row is .Some(h) { ", deep)}h.update(1)${std.text.repeat(" }", deep)}\nh.update(1) }") == 1
+}
+
+test "cache keys in deeply nested conditional values" {
+    let deep: u64 = 20_000
+    let typed = "namespace demo\nfn f(h: std.hash.Blake3, on: bool, row: Row)"
+    assert found_in_broken("$typed { let x = ${std.text.repeat("if on { ", deep)}h${std.text.repeat(" } else { h }", deep)}\nx.update(1) }") == 1
+}
+
+test "cache keys in deeply nested match values" {
+    let deep: u64 = 20_000
+    let typed = "namespace demo\nfn f(h: std.hash.Blake3, on: bool, row: Row)"
+    assert found_in_broken("$typed { let x = ${std.text.repeat("match on { _ => ", deep)}h${std.text.repeat(" }", deep)}\nx.update(1) }") == 1
 }

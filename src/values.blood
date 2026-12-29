@@ -2696,20 +2696,26 @@ priv fn Code.past_if(c: Code, i: u32) -> u32 {
 }
 
 priv fn Code.arm_end(c: Code, arrow: u32, close: u32) -> u32 {
-    if arrow + 1 >= close { return close }
-    // The result can start on the next line, including with a leading-dot variant.
-    let end = c.statement_end(arrow + 1, close)
-    // An arm binding is still in scope inside the body of a multiline if.
-    if c.key(arrow + 1) == bandage.lex.IF && end < close && c.key(end) == bandage.lex.LBRACE {
-        end = c.statement_end(end, close)
+    let start = arrow + 1
+    if start >= close { return close }
+    // Stop at the first separator. Looking for the statement end first rescans
+    // every remaining arm when a match uses commas on one line.
+    let allow_body = c.key(start) == bandage.lex.IF
+    let types_to = start
+    let i = start
+    while i < close {
+        // The result may start on a new line, as may the body of its leading `if`.
+        if i != start && c.ends_before(i) {
+            if !allow_body || c.key(i) != bandage.lex.LBRACE { return i }
+            allow_body = false
+        }
+        if i >= types_to {
+            if c.key(i) == bandage.lex.COMMA { return i }
+            if c.key(i) == bandage.lex.LT { types_to = bandage.calls.after_types(c.tokens, i.to_u64()).to_u32() }
+        }
+        i = c.past(i)
     }
-    let i = arrow + 1
-    while i < end {
-        if c.key(i) == bandage.lex.COMMA { return i }
-        let after = if c.key(i) == bandage.lex.LT { bandage.calls.after_types(c.tokens, i.to_u64()).to_u32() } else { i }
-        i = if after > i { after } else { c.past(i) }
-    }
-    end
+    close
 }
 
 /// `pattern => ..`, whose arrow is at `i`.

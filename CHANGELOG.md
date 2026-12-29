@@ -50,6 +50,8 @@ The same checks now run in `bandage`, `watch` and `audit`.
 ### Speed and compatibility
 
 - Release binaries use profile-guided optimization and retain Linux support down to glibc 2.34.
+- Bandage stops at the first separator in a `match` arm, avoiding repeated scans of the
+  remaining arms in large comma-separated tables.
 - `watch` relinks fewer files and tracks inputs to custom derives. It also catches strings
   naming a field or variant introduced by a later edit. `watch` and `audit` reuse duplicate
   search fingerprints while still checking which copies match across the workspace.

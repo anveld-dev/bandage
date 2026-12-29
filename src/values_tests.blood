@@ -125,6 +125,15 @@ test "an escaped word is a name and nothing begins with it" {
     ])
 }
 
+test "match bindings end at arm separators and stay visible inside the result" {
+    all_told([
+        ("match b() { x => x.go(), _ => x.go() }", "go < call b")
+        ("match b() { x =>\n  f<A, B>(0, x.go()), _ => x.go() }", "go < call b")
+        ("match b() { x => if ready\n  { x.go() } else { 0 }, _ => x.go() }", "go < call b")
+        ("match b() { x => x.go()\n  y => y.run() }", "go < call b; run < call b")
+    ])
+}
+
 test "a value is settled before what comes next is read, even if that is only a name" {
     all_told([
         ("let x = b() + c()\nx.go()", "go < number < number < call b")

@@ -504,22 +504,31 @@ test "nothing here needs the source to be right" {
 
 priv fn deep(open: str, inside: str, close: str) -> str { "${open.repeat(4000)}$inside${close.repeat(4000)}" }
 
-test "deep and long source takes no more than a moment" {
-    for body in [
-        "${deep("(", "return 1", ")")} + x"
-        deep("{ ", "return 1", " } + 1")
-        deep("match x { 1 => ", "2", " }")
-        "match x { ${deep("(", "1", ")")} => 1 }"
-        "let assert ${deep("(a, ", "b", ")")} = x"
-        deep("let a = false; for x in xs { ", "a = true; break", " }")
-        "match ".repeat(4000)
-        "match x { 1 => ${"a |\n".repeat(20000)} a }"
-        "match x { 1 => ${"a if b\n".repeat(20000)} a }"
-        "match x { ${std.text.join(["$i => $i" for i in 0..20000], ", ")}, _ => 1 }"
-        "if x is ${"(".repeat(2000)}${")".repeat(2000)} {}"
-    ] {
-        // The `let` is always found, unless the source did not get here at all.
-        let hits = bandage.lint.sample("namespace app\nfn f() {\nlet assert y = 1\n$body\n}", { c, mut out => scan(c, mut out) })
-        assert hits.len() > 0 && hits[0].rule is .IrrefutableLetAssert && hits[0].line == 3
-    }
+/// An earlier finding confirms the scanner processed the file even with a large trailing expression.
+priv fn reports_leading_assert(body: str) -> bool {
+    let hits = bandage.lint.sample("namespace app\nfn f() {\nlet assert y = 1\n$body\n}", { c, mut out => scan(c, mut out) })
+    return hits.len() > 0 && hits[0].rule is .IrrefutableLetAssert && hits[0].line == 3
+}
+
+test "flow handles deeply nested expressions and patterns" {
+    assert reports_leading_assert("${deep("(", "return 1", ")")} + x")
+    assert reports_leading_assert(deep("{ ", "return 1", " } + 1"))
+    assert reports_leading_assert(deep("match x { 1 => ", "2", " }"))
+    assert reports_leading_assert("match x { ${deep("(", "1", ")")} => 1 }")
+    assert reports_leading_assert("let assert ${deep("(a, ", "b", ")")} = x")
+    assert reports_leading_assert("if x is ${"(".repeat(2000)}${")".repeat(2000)} {}")
+}
+
+test "flow handles deeply nested loops and incomplete matches" {
+    assert reports_leading_assert(deep("let a = false; for x in xs { ", "a = true; break", " }"))
+    assert reports_leading_assert("match ".repeat(4000))
+}
+
+test "flow handles long match alternatives and guards" {
+    assert reports_leading_assert("match x { 1 => ${"a |\n".repeat(20000)} a }")
+    assert reports_leading_assert("match x { 1 => ${"a if b\n".repeat(20000)} a }")
+}
+
+test "flow handles a match with 20000 arms" {
+    assert reports_leading_assert("match x { ${std.text.join(["$i => $i" for i in 0..20000], ", ")}, _ => 1 }")
 }
