@@ -1,0 +1,704 @@
+namespace bandage.lint.types
+
+/// What can be told by the file alone.
+priv fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) { collect(c, mut out, mut Layouts.new()) }
+
+/// The declarations that `rule` reports in `src`, in order.
+priv fn named(rule: bandage.rules.Rule, src: str, path: str = "main.blood") -> str {
+    let hits = bandage.lint.sample("namespace app\n$src", { c, mut out => scan(c, mut out) }, path)
+    std.text.join([h.name.replace("app.", "") for h in hits if h.rule == rule], " ")
+}
+
+/// What it says about them.
+priv fn said(rule: bandage.rules.Rule, src: str) -> Vec<str> {
+    let hits = bandage.lint.sample("namespace app\n$src", { c, mut out => scan(c, mut out) })
+    ["${h.line} ${h.message}" for h in hits if h.rule == rule]
+}
+
+/// The size of each type in `src`, named `A`, `B` and so on: what a struct with a thousand of them is said to take.
+priv fn sizes(src: str) -> str {
+    let out: Vec<str> = []
+    for letter in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M"] {
+        if !src.contains(" $letter {") { break }
+        let size = "0"
+        let hits = bandage.lint.sample("namespace app\n$src\n@derive(Copy) struct Thousand { a: [$letter; 1000] }", { c, mut found => scan(c, mut found) })
+        for h in hits { if h.name == "app.Thousand" { size = h.message.replace("`Thousand` takes ", "").split("000 bytes")[0].clone() } }
+        out.push(size)
+    }
+    std.text.join(out, " ")
+}
+
+// BoolParamFlag, SwappableStrParams
+
+test "flags that can be swapped are found in visible functions" {
+    let src = "pub fn a1(a: bool, b: bool) {}
+pub fn a2(a: bool, n: u8, b: bool) {}
+fn a3(a: bool, b: view bool) {}
+pub fn a4(mut a: bool, mut b: bool) {}
+pub fn a5(a: bool = false, b: bool = false) {}
+pub fn a6<T: Eq>(a: bool, t: T, b: bool) {}
+struct Pt { p: Vec<u8> }
+pub fn Pt.a7(p: Pt, a: bool, b: bool) {}
+pub fn b1(a: bool) {}
+priv fn b2(a: bool, b: bool) {}
+pub fn b3(a: bool, mut b: bool) {}
+pub fn b4(a: Option<bool>, b: [bool], c: bool) {}
+pub fn b5(f: |bool, bool| -> bool, b: bool) {}
+pub fn b6(a: Map<bool, bool>, b: (bool, bool), c: other.bool) {}"
+    assert named(.BoolParamFlag, src) == "a1 a2 a3 a4 a5 a6 Pt.a7"
+    assert named(.BoolParamFlag, src, "app_tests.blood") == "a1 a2 a3 a4 a5 a6 Pt.a7"
+    assert said(.BoolParamFlag, "pub fn a(\n    x: bool, y: bool, z: bool\n) {}")[0].starts_with("2 3 `bool` parameters")
+}
+
+test "four texts in a row are found where there is a body" {
+    let src = "fn a1(a: str, b: str, c: str, d: str) {}
+priv fn a2(a: str, b: view str, c: str, d: view str) {}
+fn a3(n: u8, a: str, b: str, c: str, d: str, e: str) {}
+fn a4(move a: str, move b: str, move c: str, move d: str) {}
+fn a5(a: str = \"\", b: str = \"\", c: str = \"\", d: str = \"\") {}
+fn a6(a: str, b: str, c: str, d: str) -> str fails { Bad } { a }
+fn b1(a: str, b: str, c: str) {}
+fn b2(a: str, b: str, n: u8, c: str, d: str) {}
+fn b3(a: str, b: str, mut c: str, d: str, e: str) {}
+fn b4(a: [str], b: str, c: str, d: str) {}
+fn b5(a: str, b: str, c: str, d: str) = @intrinsic(\"x\")
+fn b6(a: str, b: str, c: str, d: str) fails { Bad }"
+    assert named(.SwappableStrParams, src) == "a1 a2 a3 a4 a5 a6"
+    assert named(.SwappableStrParams, src, "tests/app.blood") == ""
+    assert said(.SwappableStrParams, "fn a(a: str, b: str, c: str, d: str, e: str) {}")[0].starts_with("2 5 `str` parameters")
+}
+
+// UnmarkedCopy
+
+test "types that hold only what can be copied are found" {
+    let src = "struct A1 { a: u8 }
+struct A2 { a: view str, b: [u8] }
+@derive(Copy) struct Id { a: u8 }
+struct A3 { a: Id, b: Option<Id> }
+enum A4 { A, B }
+enum A5 { A, B(u64) }
+struct A6 { a: [u64; 8] }
+struct A7<T> { a: T, b: Option<T>, c: [T; 400] }
+struct A8 { a: Option<fn(u8) -> u8> }
+struct A9 { a: (u8, bool), b: simd<u8, 32> }
+struct B0 {}
+@derive(Eq, Hash) struct B1 { a: u8 }
+type Small = u8 where self < 10
+struct B2 { a: Small, b: std.Ordering, c: std.Result<u8, u8> }
+struct B3<T> { a: view Vec<T> }
+enum B4 { Empty, Full { a: [u8; 63] } }
+struct B5 { a: view fn(u8) -> u8, b: Option<view fn(u8) -> str> }"
+    let all = "A1 A2 A3 A4 A5 A6 A7 A8 A9 B0 B1 B2 B3 B4 B5"
+    assert named(.UnmarkedCopy, src) == all && named(.UnmarkedCopy, src, "app_tests.blood") == all
+    assert said(.UnmarkedCopy, "@derive(Eq)\nstruct Row { id: u8 }")[0].starts_with("3 Everything in `Row` can be copied")
+}
+
+test "types that own something, are large or are unknown are left alone" {
+    assert named(.UnmarkedCopy, "@derive(Copy) struct Done { a: u8 }
+copy struct Old { a: u8 }
+struct A1 { a: str }
+struct A2 { a: Vec<u8> }
+struct A3 { a: Moves }
+struct Moves { a: A1 }
+enum A4 { A, B { s: str } }
+struct A5 { a: [u64; 9] }
+struct A6<T> { a: Vec<T> }
+struct A7 { a: (u8, str), b: u8 }
+struct A8 { a: other.Thing }
+struct A9 { a: Thing<u8> }
+struct B1 { a: |u8| -> u8 }
+struct B2 { a: u8 -> u8 }
+struct B3 { a: Option<Result<u8, str>> }
+type Name = str where self.len() > 0
+struct B4 { a: Name }
+struct B5 { a: std.ffi.Ptr }
+struct B6 { a: Option<(u8, std.ffi.MutPtr)> }
+struct B7 { a: Box<B7> }
+@align(128) struct B8 { a: u8 }
+enum B9 { Empty, Full { a: [u8; 64] } }
+linear struct C1 { a: u8 }
+shareable struct C2 { a: u8 }
+@interior_mut struct C3 { a: u8 }
+@thread_pinned struct C4 { a: u8 }
+@derive(Copy) struct Holds<T> { a: T }
+struct C5 { a: Holds<str> }
+struct C6 { a: Holds }
+struct C7 { a: buf<u8>, b: mut u8 }
+struct C8 { a: view |u8| -> u8 }") == ""
+}
+
+test "a consuming method alone does not make a type move-only" {
+    let kept = "struct Token { id: u64 }\nfn Token.spend(move t: Token) {}"
+    assert named(.UnmarkedCopy, kept) == "Token"
+    assert named(.UnmarkedCopy, kept.replace("move t", "t")) == "Token"
+    assert named(.UnmarkedCopy, "struct Token { id: u64 }\nfn Other.spend(move t: Token) {}") == "Token"
+}
+
+/// Which of two types is reported when these are listed.
+priv fn not_listed(names: [str]) -> str {
+    let hits = bandage.lint.sample("namespace app.io\nstruct Cursor { at: u64 }\nstruct Mark { at: u64 }", { c, mut out =>
+        let config = bandage.config.Config.new()
+        config.affine = names.to_vec()
+        scan(bandage.lint.Code { config, ..c }, mut out)
+    })
+    std.text.join([h.name.clone() for h in hits], " ")
+}
+
+test "the types listed under affine are left alone" {
+    assert not_listed([]) == "app.io.Cursor app.io.Mark"
+    assert not_listed(["app.io.Cursor"]) == "app.io.Mark"
+    // Only the whole name counts.
+    assert not_listed(["Cursor", "io.Cursor", "app.Cursor", "app.io.Curs"]) == "app.io.Cursor app.io.Mark"
+    assert not_listed(["app.io.Mark", "app.io.Cursor"]) == ""
+}
+
+test "a name is that of the type in the same namespace" {
+    // `Id` could be either, as with one for each `@target`.
+    assert named(.UnmarkedCopy, "@derive(Copy) struct Id { a: u8 }\n@derive(Copy) struct Id { a: u64 }\nstruct A { a: Id }") == ""
+    let two = "@derive(Copy) struct Id { a: u8 }\nnamespace app.b\nstruct A { a: NAME }"
+    assert named(.UnmarkedCopy, two.replace("NAME", "Id")) == ""
+    assert named(.UnmarkedCopy, two.replace("NAME", "app.Id")) == "b.A"
+    assert named(.UnmarkedCopy, two.replace("NAME", "app.c.Id")) == ""
+    // A type parameter hides a type of its name.
+    assert named(.UnmarkedCopy, "struct T { a: str }\nstruct A<T> { a: T }") == "A"
+}
+
+// LargeCopyStruct
+
+test "structs that copy more than 64 bytes are found with their size" {
+    let src = "@derive(Copy) struct A1 { a: [u64; 9] }
+@derive(Copy) struct A2 { a: [u64; 8], b: u8 }
+@derive(Copy) struct Part { a: [u64; 8] }
+@derive(Copy) struct A3 { a: Part, b: Part }
+@derive(Copy) @align(128) struct A4 { a: u8 }
+@derive(Copy) struct Many<T> { a: [T; 100] }
+@derive(Copy) struct A5 { a: Many<u8> }
+@derive(Copy) @repr(C, union) struct A6 { a: [u64; 9], b: u8 }
+copy struct A7 { a: [u64; 9] }
+@derive(Copy) struct A8 { a: simd<u8, N>, b: [u64; 9] }
+@derive(Copy) struct B1 { a: simd<u8, N>, b: [u64; 8] }
+@derive(Copy) @align(1048576) struct A9 { a: u8 }
+@derive(Copy) enum B2 { A, B([u64; 20]) }
+struct B3 { a: [u64; 20], b: str }
+@derive(Copy) struct B4 { a: view Many<u64>, b: [u64] }"
+    assert named(.LargeCopyStruct, src) == "A1 A2 A3 A4 A5 A6 A7 A8 A9"
+    let messages = said(.LargeCopyStruct, src)
+    let told = ["72", "72", "128", "128", "100", "72", "72", "at least 72", "1048576"]
+    for i in 0..told.len() { assert messages[i].contains(" takes ${told[i]} bytes,") }
+}
+
+test "sizes are those of the compiler" {
+    assert sizes("@derive(Copy) struct A { a: u8, b: u32, c: u8 }
+@derive(Copy) @repr(C) struct B { a: u8, b: u32, c: u8 }
+@derive(Copy) struct C { a: view str, b: view A, c: [u8] }
+@derive(Copy) struct D { a: (u8, u32, u8), b: (u16,) }
+@derive(Copy) struct E { a: simd<f32, 4>, b: u8 }
+@derive(Copy) struct F { a: simd<u8, 32>, b: u8 }
+@derive(Copy) struct G { a: simd<f32, 3>, b: u8 }
+@derive(Copy) struct H { @align(16) a: u8, b: u8 }
+@derive(Copy) struct I { a: fn(u8) -> u8, b: bool }
+@derive(Copy) struct J { a: f16, b: i8, c: i16, d: f64 }
+@derive(Copy) struct K {}
+@derive(Copy) struct L { a: K, b: u8, c: () }") == "8 12 40 16 32 33 16 16 24 16 0 1"
+    // Tags, and variants that need none, as `bool` and other enums have values to spare.
+    assert sizes("@derive(Copy) enum A { X, Y, Z }
+@derive(Copy) enum B { X, Y { a: u8, b: u32, c: u8 } }
+@derive(Copy) enum C { X, Y { a: bool } }
+@derive(Copy) enum D { X, Y { a: A }, Z }
+@derive(Copy) @repr(C, u32) enum E { X, Y { a: u8 }, Z { b: u64 } }
+@derive(Copy) @repr(C, u8) enum F { X, Y { a: u16, b: u8 }, Z { b: u8 } }
+@derive(Copy) enum G { X { a: u8, b: u8 }, Y { a: u32 } }
+@derive(Copy) struct H { a: Option<A>, b: Option<Option<bool>>, c: Option<C> }
+@derive(Copy) struct I { a: Option<(bool, u8)>, b: Option<(bool,)>, c: Option<[bool; 1]> }
+@derive(Copy) struct J { a: Option<Result<bool, bool>>, b: Result<(), bool>, c: Result<bool, ()> }
+@derive(Copy) @align(128) enum K { X, Y }
+@derive(Copy) struct L { a: Option<view u8>, b: Option<fn(u8) -> u8>, c: Option<f32> }
+@derive(Copy) struct M { a: Result<u8, u16>, b: std.Ordering }") == "1 16 1 1 16 6 8 3 7 7 128 40 6"
+    // Nothing takes no room, but may still have to begin at a certain place. A view of a text or a slice has a length.
+    assert sizes("@derive(Copy) @align(16) struct A {}
+@derive(Copy) struct B { a: A, b: u8 }
+@derive(Copy) struct C { a: view fn(u8) -> u8, b: view (u8, u8), c: view [u8; 3], d: view Vec<u8>, e: view buf<u8>, f: view view str }
+@derive(Copy) struct D { a: view Text, b: view Few, c: view (str) }
+type Text = str where self.len() > 0
+type Few = u8 where self < 9") == "0 16 48 40"
+    // `>>` closes two lists of types at once.
+    assert sizes("@derive(Copy) struct Two<T> { a: T, b: u8 }
+@derive(Copy) struct A { a: Two<u64>, b: Two<Two<u32>>, c: Two<[u8; 3]> }
+@derive(Copy) struct B { a: [Two<u16>; 0x5], b: Option<Option<Two<Two<u8>>>> }") == "32 26"
+    // What is not known is at least as large as the rest.
+    assert sizes("@derive(Copy) struct A { a: simd<u8, N>, b: u64 }\n@derive(Copy) enum B { X, Y(simd<u8, N>), Z(u32) }\n@derive(Copy) @repr(packed) struct C { a: u8 }") == "at least 8 at least 8 0"
+}
+
+// UncheckedHashMul
+
+/// The functions `f1`, `f2` and so on, one for each of these bodies.
+priv fn hashed(bodies: [str], signature: str = "(h: u64, k: u32) -> u64") -> str {
+    let funcs = std.text.join(["fn f${i + 1}$signature { ${bodies[i]} }" for i in 0..bodies.len()], "\n")
+    named(.UncheckedHashMul, "const PRIME: u32 = 16777619\nconst GOLD: u64 = 0x9E37_79B9_7F4A_7C15\nstruct State { h: u64 }\n$funcs")
+}
+
+test "checked products with a hash constant are found" {
+    assert hashed([
+        "(h ^ (h >> 30)) * 0xbf58476d1ce4e5b9"
+        "GOLD * (h ^ (h >> 3))"
+        "let z = h; z = (z ^ 1) * GOLD; z"
+        "let z = k; z ^= 3; z *= PRIME; z.to_u64()"
+        "((h ^ 1).to_u32() >> 2) * 0x9E3779B1"
+        "3 * (h ^ 1) * app.GOLD"
+        "let x: u32 = 1 ^ k\n    x * 374761393"
+        "(h >> 7) * 0x9E37_79B9_7F4A_7C15u64"
+        "let t: u64 = 7; for x in xs { t = (t ^ x) * 0x100000001b3 }; t"
+        "run({ s => s.h * GOLD ^ 1 })"
+    ]) == "f1 f2 f3 f4 f5 f6 f7 f8 f9 f10"
+    let twice = said(.UncheckedHashMul, "fn f(s: State) -> i64 {\n    let a = s.h ^ 1\n    a\n        * 0x9E37_79B9_7F4A_7C15 * (s.i ^ 1) * 0x1E37_79B9_7F4A_7C15i64\n}")
+    assert twice.len() == 2 && twice[0].starts_with("5 This checked `u64` product") && twice[1].contains("`i64`")
+}
+
+test "products that wrap, trap on purpose or mix nothing are left alone" {
+    assert hashed([
+        "(h ^ 1).wrapping_mul(GOLD)"
+        "h * GOLD"
+        "(h ^ 1) * 1000000007"
+        "(h ^ 1) * 0x100000000000"
+        "(h ^ 1) * 31 * 1_000_000"
+        "(h ^ k.to_u64()) * h"
+        "let m: Map<u8, Vec<u8>> = Map.new(); h * GOLD"
+        "let GOLD = 3u64; (h ^ 1) * GOLD"
+        "(h ^ 1) * other.GOLD"
+        "(h ^ 1) * -0x9E37_79B9"
+        "quote { (h ^ 1) * 0x9E37_79B9_7F4A_7C15 }"
+        "3 * 0x9E37_79B9_7F4A_7C15 ^ h"
+        "\"(h ^ 1) * 0x9E37_79B9_7F4A_7C15\".len() ^ 1"
+    ]) == ""
+    for mark in ["@overflow(wrap)", "@overflow(trap)", "@inline @overflow(wrap) pub", "@overflow(wrap) @inline(never)"] {
+        assert named(.UncheckedHashMul, "$mark fn f(h: u64) -> u64 { (h ^ 1) * 0x9E37_79B9_7F4A_7C15 }") == ""
+    }
+    // A test may well check that it traps.
+    assert named(.UncheckedHashMul, "test \"a\" { let h = (3u64 ^ 1) * 0x9E37_79B9_7F4A_7C15 }") == ""
+}
+
+test "the type of a product decides whether its constant is for hashes" {
+    // In 64 bits this constant leaves most of the upper ones alone.
+    assert hashed(["(h ^ 1) * 374761393"]) == ""
+    assert hashed(["(h ^ 1) * 374761393"], "(h: u32) -> u32") == "f1"
+    assert hashed(["(h ^ 1) * 374761393"], "(h: i32) -> i32") == "f1"
+    assert hashed(["(h ^ 1) * 0x9E3779B1"], "(h: i32) -> i32") == ""
+    assert hashed(["(h ^ 1) * 374761393"], "(h: u16) -> u16") == ""
+    // Two bindings of one name may differ in type.
+    assert hashed(["if h > 3 { let x: u32 = 1; (x ^ 1) * 374761393 } else { let x: u64 = 1; x }"]) == ""
+    assert hashed(["(s.h ^ 1) * 374761393", "(s.k ^ 1) * 374761393"], "(s: State) -> u64") == ""
+    // Shifts take a count of another type.
+    assert hashed(["(1 << k ^ h) * 374761393", "(k >> h.to_u8()) * 374761393"], "(h: u8, k: u32) -> u32") == "f2"
+}
+
+// CheckedArithInWrapHelper
+
+/// Which of the helpers `f1`, `f2` and so on, with these signatures and bodies, a function that wraps is told about.
+priv fn trapping(helpers: [str], marks: str = "@inline") -> str {
+    let funcs = std.text.join(["$marks fn f${i + 1}${helpers[i]}\n@overflow(wrap) fn c${i + 1}(x: u64) { f${i + 1}(x, x) }" for i in 0..helpers.len()], "\n")
+    named(.CheckedArithInWrapHelper, "const NINE: u64 = 9\nconst NONE: u64 = 0\nstruct Pair { a: u64, b: u64, t: str }\n$funcs").replace("c", "f")
+}
+
+test "inline helpers with checked arithmetic are found in callers that wrap" {
+    let helpers = [
+        "(x: u64) -> u64 { x + 1 }"
+        "(x: u64, y: u64) -> u64 { let z = y - x; z }"
+        "(x: u64) -> u64 { if x + 1 == 7 { 1 } else { 0 } }"
+        "(x: u64, y: u64) -> u64 { let m = (x >> y) & 31; if m == 0 { return 0 }; m }"
+        "(p: Pair) -> u64 { p.a + p.b }"
+        "(x: u64) -> u64 { x + NINE }"
+        "(x: u64) -> u64 { 3 * x }"
+        "(x: u64) -> Pair { Pair { a: x + 1, b: x, t: \"\" } }"
+        "(x: i8) -> i8 { -x }"
+        "(x: i64) -> i64 { 0 - x }"
+        "(x: u8) -> u8 { 'z' - x }"
+        "(mut x: u64) { x += 1 }"
+    ]
+    let all = "f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12"
+    assert trapping(helpers) == all && trapping(helpers, "@inline(always) pub") == all
+    for marks in ["", "@inline(never)", "@inline @overflow(wrap)", "@overflow(trap) @inline"] { assert trapping(helpers, marks) == "" }
+}
+
+test "helpers whose arithmetic may be known to fit are left alone" {
+    assert trapping([
+        "(x: f64) -> f64 { x + 1.0 }"
+        "(x: u64) -> u64 { x / 3 % 7 }"
+        "(x: u64) -> u64 { x << 3 }"
+        "(x: u64) -> u64 { x + 0 + NONE }"
+        "(x: u64, y: u64) -> u64 { x >> (y & 63) }"
+        "(x: u64) -> u64 { if x < 5 { return x + 1 }; 0 }"
+        "(x: u64) -> u64 requires x < 5 { x + 1 }"
+        "(x: u64) -> u64 { x - x }"
+        "(x: u64) -> u64 { x * 1 }"
+        "(x: u8) -> u64 { x.to_u64() + 1 }"
+        "(x: u64) -> u64 { let x = x & 7; x + 1 }"
+        "(xs: [u8], i: u64) -> u64 { let c = xs[i]; i + 1 }"
+        "(x: u64) -> u64 { assert x < 9; x + 1 }"
+        "(x: u64, y: u64) -> u64 { x / 2 + y / 2 }"
+        "(mut x: u64) -> u64 { x = 3; x + 1 }"
+        "(x: u8) -> u8 { 255 - x }"
+        "(x: Small) -> u8 { x + 1 }"
+        "(x: u64, y: u64) -> bool { x > 3 && y + 1 > 3 }"
+        "(x: u64) -> u64 { let ok = check(x); x + 1 }"
+        "(x: u64) -> str { \"$$x + 1\" }"
+    ]) == ""
+}
+
+const HELPERS: str = "struct Pair { a: u64, b: u64, t: str }\n@inline fn next(x: u64) -> u64 { x + 1 }\n@inline fn Pair.sum(p: Pair) -> u64 { p.a + p.b }\n"
+
+/// What is reported in a function that wraps and has this in its body.
+priv fn calling(call: str) -> str { named(.CheckedArithInWrapHelper, "$HELPERS@overflow(wrap) fn f(p: Pair, x: u64) -> u64 { $call }") }
+
+test "a call is followed only to a helper that it surely names" {
+    for call in ["next(x)", "app.next(x)", "p.sum()", "Pair.sum(p)", "if x > 5 { next(x) } else { 0 }", "app.Pair.sum(p)", "a.map({ y => next(y) })"] { assert calling(call) == "f" }
+    for call in ["other.next(x)", "x.next()", "q.sum()", "Other.sum(p)", "let next = g(); next(x)", "\"next(x)\"", "quote { next(x) }", "next\n(x)", "sum(p)"] { assert calling(call) == "" }
+    let src = "$HELPERS@overflow(wrap) fn f(x: u64) -> u64 {\n    next(x)\n        | next(3)\n}"
+    let messages = said(.CheckedArithInWrapHelper, src)
+    assert messages.len() == 2 && messages[0].starts_with("6 `next` still traps") && messages[1].starts_with("7 ")
+    assert named(.CheckedArithInWrapHelper, src, "app_tests.blood") == "" && named(.CheckedArithInWrapHelper, src.replace("(wrap)", "(trap)")) == ""
+    assert named(.CheckedArithInWrapHelper, "$src\n@inline fn next(x: u32) -> u32 { x }") == ""
+}
+
+// RedundantOverflowWrap
+
+/// Which of the functions `f1`, `f2` and so on, with these signatures and bodies, have an `@overflow(wrap)` for nothing.
+priv fn idle(funcs: [str], marks: str = "@overflow(wrap)") -> str {
+    let all = std.text.join(["$marks fn f${i + 1}${funcs[i]}" for i in 0..funcs.len()], "\n")
+    named(.RedundantOverflowWrap, "struct Pair { a: u64, t: str }\nfn plus(x: u8) -> u8 { x + 1 }\n@inline fn quick(x: u8) -> u8 { x / 2 }\nfn each(run: |u8| -> u8) -> u8 { run(3) }\n$all")
+}
+
+test "wrapping that changes nothing is found" {
+    let funcs = [
+        "(x: u8) -> bool { x > 10 }"
+        "(x: f64) -> f64 { x * 2.0 + 1.0 }"
+        "(x: u32) -> u32 { x / 3 % 7 }"
+        "(x: u32) -> u32 { x & 3 | 7 ^ x }"
+        "(x: u8) -> u8 { plus(x) }"
+        "(x: Option<u32>) -> u32 { match x { .Some(n) => n, .None => 0 } }"
+        "(x: u32) -> u64 { x.to_u64() }"
+        "(x: u32) -> u32 { if x == 0 { return 1 }; let y = x; y }"
+        "(p: Pair) -> bool { p.a != 0 && p.a == 7 }"
+        "(x: u32) -> Pair { Pair { a: x.to_u64(), t: \"a - b\" } }"
+        "(x: f32, y: f32) -> bool { x - y < 0.5 }"
+        "() {}"
+    ]
+    let all = "f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12"
+    assert idle(funcs) == all && idle(funcs, "@inline(never)\n@overflow(wrap)\npub") == all
+    for marks in ["", "@overflow(trap)", "@inline @overflow(wrap)", "@overflow(wrap) @inline(always) priv"] { assert idle(funcs, marks) == "" }
+    assert said(.RedundantOverflowWrap, "@inline(never)\n@overflow(wrap)\nfn same(x: u8) -> u8 { x }")[0].starts_with("4 Nothing in `same` can wrap.")
+}
+
+test "wrapping that may change something is left alone" {
+    assert idle([
+        "(x: u32) -> u32 { x + 1 }"
+        "(x: u32) -> u32 { x - 1 }"
+        "(x: u32) -> u32 { x * 3 }"
+        "(x: u32) -> u32 { x << 3 }"
+        "(x: u32) -> u32 { x >> 3 }"
+        "(x: i32) -> i32 { -x }"
+        "(x: u32) -> u32 { let y = x; y += 1; y }"
+        "(x: u8) -> u8 { quick(x) }"
+        "(xs: Vec<u32>) -> u32 { let m: u32 = 0; for x in xs { m = x }; m }"
+        "(f: |u8| -> u8) -> u8 { f(3) }"
+        "(x: u8) -> u8 { each({ y => x }) }"
+        "<T>(x: T, y: u8) -> u8 { y }"
+        "(x: u32) -> str { \"$${x + 1}!\" }"
+        "(x: u32) -> u32 { x.wrapping_add(3) }"
+        "(x: u32) -> u32 { other.plus(x) }"
+        "(a: Money, b: Money) -> bool { a < b }"
+        "(a: Money, b: Money) -> Money { a + b }"
+        "(x: u8) -> u8 requires x > 3 { x }"
+        "(xs: [u8], i: u64) -> [u8] { xs[i..] }"
+        "(x: u8) { quote { a + b } }"
+    ]) == ""
+    assert named(.RedundantOverflowWrap, "@overflow(wrap) fn f(x: u8) -> u8 { x }", "app_tests.blood") == ""
+}
+
+test "each method of an impl and a layer is looked at by itself" {
+    let ops = " {\n    @overflow(wrap) fn alpha(x: u64) -> u64 { x & 1 }\n    @overflow(wrap) fn zebra(x: u64) -> u64 { x + 1 }\n    @inline @overflow(wrap) fn mid(x: u64) -> u64 { x }\n}"
+    for head in ["impl Greek for H", "layer Live: Greek"] {
+        let messages = said(.RedundantOverflowWrap, "$head$ops")
+        assert messages.len() == 1 && messages[0].starts_with("3 Nothing in `alpha`")
+    }
+    assert said(.RedundantOverflowWrap, "impl<T> Greek for H<T>$ops").len() == 0
+}
+
+// Whatever comes in.
+
+/// The types of `src` that wait for the project, and those that others may ask for.
+priv fn kept(src: str) -> (str, str) {
+    let layouts = Layouts.new()
+    let _ = bandage.lint.sample("namespace app\n$src", { c, mut out => collect(c, mut out, mut layouts) })
+    let (waiting, known): (Vec<str>, Vec<str>) = ([], [])
+    for plan in layouts.plans { if plan.ask is .Nothing { known.push("${plan.item}") } else { waiting.push("${plan.item}") } }
+    assert layouts.pending() == (waiting.len() > 0)
+    (std.text.join(waiting, " "), std.text.join(known, " "))
+}
+
+test "only a type that another file may decide waits, and only one that others may hold is kept" {
+    assert kept("struct A { a: Far }\n@derive(Copy) struct B { a: Far }\nstruct C { a: view Far, b: Ordering }\nstruct D<T> { a: Far<T> }") == ("0 1 2 3", "")
+    assert kept("struct A { a: u8 }\nstruct B { a: str, b: Far }\nstruct C { a: Vec<Far>, b: Far }\nlinear struct D { a: Far }\nstruct E { a: Option<(Far, str)> }") == ("", "")
+    assert kept("@derive(Copy) struct A { a: u8 }\n@derive(Copy) enum B { X(Far) }\n@derive(Copy) struct C<T> { a: T }\ntype D = Far\ntype E = str\ntrait F {}\nconst G: u8 = 1") == ("", "0 1 2 3 4")
+    // Two of a name may each be for one `@target`, which only the project tells.
+    assert kept("@derive(Copy) struct Id { a: u8 }\n@derive(Copy) struct Id { a: u64 }\nstruct A { a: Id }") == ("2", "0 1")
+}
+
+test "a type of which all is known is kept as one part" {
+    let layouts = Layouts.new()
+    let src = "namespace app\n@derive(Copy) struct A { a: u8, b: [u32; 5], c: Option<bool> }\n@derive(Copy) enum B { X, Y, Z }\ntype C = B where self is .X\n@derive(Copy) struct D { a: A, b: Far }"
+    let _ = bandage.lint.sample(src, { c, mut out => collect(c, mut out, mut layouts) })
+    assert [plan.to - plan.from for plan in layouts.plans] == [1, 1, 2, 5]
+    let used: Vec<bool> = Vec.filled(4096, false)
+    layouts.mark_used(mut used)
+    assert used.count({ is_used => is_used }) == 2
+}
+
+test "a rule that is off says nothing" {
+    let hits = bandage.lint.sample("namespace app\nstruct A { a: u8 }\npub fn f(a: bool, b: bool) {}\nfn g(h: u64) -> u64 { (h ^ 1) * 0x9E37_79B9_7F4A_7C15 }", { c, mut out =>
+        let config = bandage.config.Config.new()
+        for rule in [bandage.rules.Rule.UnmarkedCopy, .BoolParamFlag, .UncheckedHashMul] { config.severity[rule.index()] = .Off }
+        scan(bandage.lint.Code { config, ..c }, mut out)
+    })
+    assert hits.len() == 0
+}
+
+test "types without an end are given up on" {
+    for src in [
+        "struct A { a: A }"
+        "struct A { a: B }\nstruct B { a: Option<A> }"
+        "@derive(Copy) struct A { a: B }\n@derive(Copy) struct B { a: A }"
+        "@derive(Copy) struct A<T> { a: Option<A<(T, T)>> }\nstruct B { a: A<u8> }"
+        "@derive(Copy) struct A<T> { a: B<(T, T)>, b: B<[T; 2]> }\n@derive(Copy) struct B<T> { a: A<(T, T)>, b: A<[T; 3]> }\nstruct C { a: A<u8> }"
+        "type A = A where self > 3\nstruct B { a: A }"
+    ] { assert named(.UnmarkedCopy, src) == "" }
+    for (open, close) in [("Option<", ">"), ("(", ",)"), ("[", "; 2]")] {
+        assert named(.UnmarkedCopy, "struct A { a: ${open.repeat(300)}u8${close.repeat(300)} }") == ""
+    }
+    assert sizes("@derive(Copy) struct A { a: [[[[u64; 4294967296]; 4294967296]; 4294967296]; 0] }") == "0"
+    assert said(.LargeCopyStruct, "@derive(Copy) struct A { a: [u8; 18446744073709551615], b: [u8; 99999999999999999999] }")[0].contains("takes at least ")
+}
+
+test "long expressions are read in one go" {
+    assert hashed([
+        "h ^ ${"(".repeat(300)}h * 0x9E37_79B9_7F4A_7C15${")".repeat(300)}"
+        "h ^ ${"h * ".repeat(3000)}0x9E37_79B9_7F4A_7C15"
+        "h ^ h${".a()".repeat(3000)} * 0x9E37_79B9_7F4A_7C15"
+    ]) == "f1 f2 f3"
+    assert idle(["(x: u64) -> u64 { ${"-".repeat(3000)}x }"]) == ""
+}
+
+test "broken declarations are read as far as they go" {
+    for src in [
+        "struct A { a: }", "struct A { a }", "struct A { : u8 }", "struct A { a: Option< }", "struct A { a: Vec<u8>> }", "struct A<T { a: T }"
+        "struct A { a: [u8; ] }", "struct A { a: [; 3] }", "struct A { @ a: u8 }", "@align() struct A { a: u8 }", "@align(3) struct A { a: Far }"
+        "enum A { , }", "enum A { B( }", "enum A { = 3 }", "enum A { B = , C }", "struct A", "enum A", "struct { }", "type A =", "type = u8"
+        "pub fn f(", "pub fn f(a: bool, b: bool", "fn f(: str, : str, : str, : str) {}", "fn f(a, b: , c) {}", "fn f<T(a: bool) {}", "fn (a: bool, b: bool) {}"
+        "@overflow fn f() { }", "@overflow() fn f() { }", "@overflow(wrap) fn f(x: u8) { * }", "@overflow(wrap) fn f(x: u8) { x + }", "@overflow(wrap) fn f(x: u8) { ( }"
+        "@overflow(wrap) fn f(x: u8) { f }", "fn f(h: u64) { ^ * }", "fn f(h: u64) { h ^ 1 * }", "fn f(h: u64) { ^ * 0x9E37_79B9_7F4A_7C15 }", "fn f(h: u64) { >> *= }"
+        "@inline fn g(x: u8) { + }\n@overflow(wrap) fn f(x: u8) { g(x) }", "@inline fn g(x: u8) { x + 1 }\n@overflow(wrap) fn f(x: u8) { .g(x) (x) g( ) }"
+        "@overflow(wrap) fn f(x: u8) { a<)>(x) }"
+        "const K: u64 =\nfn f(h: u64) { (h ^ 1) * K }", "const K\nfn f(h: u64) { let = (h ^ 1) * K }", "fn f(h: u64) { let (a, = h ^ 1; for in * is }"
+    ] {
+        let hits = bandage.lint.sample("namespace app\n$src", { c, mut out => scan(c, mut out) })
+        assert hits.len() <= 2
+    }
+}
+
+test "inline helpers can overflow despite independent conditions and small loop counters" {
+    assert trapping([
+        "(limit: u64, wide: bool, base: u64) -> bool { if limit < 8 { return false }; if wide { if limit < base + 8 { return false } }; true }"
+        "(base: u64, mut dst: [u8; 24]) { for i in 0..4u64 { dst[base + i] = 3 } }"
+        "(n: u64, x: u64) -> u64 { if n < 1 { return 0 }; x * 2 }"
+    ]) == "f1 f2 f3"
+    assert trapping([
+        "(base: u64) -> u64 { if base > 4 { return 0 }; base + 1 }"
+        "(base: u64, mut dst: [u8; 24]) { for i in 0..1u64 { dst[base + i] = 3 } }"
+        "(mut dst: [u8; 24]) { for i in 0..4u64 { dst[i + 1] = 3 } }"
+        "(i: u64, mut dst: [u8; 24]) { for i in 0..4u64 { dst[i + 1] = 3 } }"
+        "(base: u64, mut dst: [u8; 24]) { if base > 12 { return }; for i in 0..4u64 { dst[base + i] = 3 } }"
+        "(x: u64, flag: bool) -> u64 { if flag { if x > 4 { return 0 }; return x + 3 }; 0 }"
+        "(x: u64, y: u64) -> u64 { if x < y { x + 1 } else { 0 } }"
+    ]) == ""
+}
+
+// Blood 0.0.26 layout, helper, and redundant-wrap parity regressions.
+
+test "thin views, slices, and shared word niches pack enums as in codegen" {
+    assert sizes("@derive(Copy) enum ViewKind { Tagged { v: view u64 }, Niche }
+@derive(Copy) struct A { a: ViewKind, b: [u64; 7] }
+@derive(Copy) struct B { a: Option<Option<view u8>>, b: Option<view str>, c: Option<[u8]> }
+@derive(Copy) enum IdView { Int { value: i64 }, RawStr { raw: [u8] }, Null }
+@derive(Copy) struct C { id: Option<IdView>, method: [u8], params: [u8], has: bool }
+@derive(Copy) struct D { a: Result<[u8], i64>, b: Option<Option<[u8]>> }
+@derive(Copy) struct WrapView { v: view u8 }
+@derive(Copy) struct AlignedWrap { @align(8) v: view u8 }
+@derive(Copy) struct E { a: Option<WrapView>, b: Option<AlignedWrap> }
+type NonEmpty = [u8] where self.len() > 0
+@derive(Copy) struct F { a: Option<NonEmpty> }
+@derive(Copy) enum G { Tagged { v: view u64 }, One, Two }
+@derive(Copy) enum H { Raw([u8]), Pair(u32, u32) }
+@derive(Copy) enum I { Raw([u8]), Big([u8; 9]) }
+@derive(Copy) enum J { A([u8]), B([u8]) }
+@derive(Copy) @align(16) struct Hi { a: u8 }
+@derive(Copy) enum K { Raw([u8]), Wide(Hi) }
+@derive(Copy) @repr(C, u8) enum L { Int(i64), Raw([u8]), Null }
+@derive(Copy) enum M { Int { @align(8) v: i64 }, Raw([u8]) }") == "64 48 56 32 24 16 16 24 24 24 32 24 24"
+    // `UnmarkedCopy` accepts niche-packed <=64B structs and rejects >64B ones.
+    let copy_src = "@derive(Copy) enum ViewKind { Tagged { v: view u64 }, Niche }
+@derive(Copy) enum IdView { Int { value: i64 }, RawStr { raw: [u8] }, Null }
+struct FitCell { k: ViewKind, rest: [u64; 7] }
+struct OverCell { k: ViewKind, rest: [u64; 7], extra: u8 }
+struct FitReq { id: Option<IdView>, method: [u8], params: [u8], has: bool }
+struct OverReq { id: Option<IdView>, method: [u8], params: [u8], more: [u8], has: bool }"
+    assert named(.UnmarkedCopy, copy_src) == "FitCell FitReq"
+}
+
+test "generic unmarked-copy declarations are capped at 64 bytes when erased to unit" {
+    let src = "struct Gen64<T> { a: T, b: [u8; 64] }
+struct View64<T> { a: [u64; 7], b: view T }
+struct Gen65<T> { a: T, b: [u8; 65] }
+struct GenOpt65<T> { a: Option<T>, b: [u8; 64] }
+struct View72<T> { a: [u64; 8], b: view T }
+struct GenUnknown<T> { a: simd<u8, N>, b: T }"
+    assert named(.UnmarkedCopy, src) == "Gen64 View64"
+}
+
+test "wrap helpers allow raw intrinsics and catch recomputed differences but reject non-intrinsic calls" {
+    let pos = "struct Reader { at: u64, budget: u64, empty_budget: u64 }
+struct Malformed { at: u64 }
+priv fn raw_store_u8(base: u64, off: u64, v: u8) = @intrinsic(\"rt_store_u8\")
+@inline fn after_local_intrinsic(base: u64, off: u64, v: u16) {
+    raw_store_u8(base, off, (v & 255u16).to_u8())
+    raw_store_u8(base, off + 1u64, (v >> 8u16).to_u8())
+}
+@inline fn atomic_addr_add(base: u64, off: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(base + off, std.sync.Ordering.Relaxed)
+}
+@inline fn charge_recomputed(mut r: Reader, start: u64, before: u64) fails { Malformed } {
+    if r.at != start { return }
+    if before < r.budget || before - r.budget >= r.empty_budget { fail Malformed { at: r.at } }
+    r.empty_budget -= before - r.budget + 1
+}
+@inline fn split_recomputed(a: u64, b: u64, c: u64) -> u64 fails { Malformed } {
+    if a < b { fail Malformed { at: 0 } }
+    if a - b >= c { fail Malformed { at: 0 } }
+    c - ((a - b) + 1)
+}
+@inline fn buf_set_unchecked(mut data: buf<u8>, at: u64, v: u8) {
+    data.set(at + 1, v)
+}
+@overflow(wrap) fn c1(p: u64, o: u64, v: u16) { after_local_intrinsic(p, o, v) }
+@overflow(wrap) fn c2(p: u64, o: u64) -> u32 { atomic_addr_add(p, o) }
+@overflow(wrap) fn c3(mut r: Reader, s: u64, b: u64) fails { Malformed } { charge_recomputed(mut r, s, b)? }
+@overflow(wrap) fn c4(a: u64, b: u64, c: u64) -> u64 fails { Malformed } { split_recomputed(a, b, c)? }
+@overflow(wrap) fn c5(mut d: buf<u8>, at: u64, v: u8) { buf_set_unchecked(mut d, at, v) }"
+    assert named(.CheckedArithInWrapHelper, pos) == "c1 c2 c3 c4 c5"
+
+    // `std.rt` sibling raw memory intrinsics are recognized only inside `namespace std.rt`.
+    let rt_src = "namespace std.rt
+@inline fn load32(p: u64, off: u64) -> u64 { rt_load_u8(p, off).to_u64() | (rt_load_u8(p, off + 1u64).to_u64() << 8u64) }
+@inline fn store32(p: u64, off: u64, w: u64) { rt_store_u8(p, off, w.to_u8()); rt_store_u8(p, off + 1u64, (w >> 8u64).to_u8()) }
+@overflow(wrap) fn c1(p: u64, off: u64) -> u64 { load32(p, off) }
+@overflow(wrap) fn c2(p: u64, off: u64, w: u64) { store32(p, off, w) }"
+    let rt_hits = bandage.lint.sample(rt_src, { c, mut out => scan(c, mut out) })
+    assert std.text.join([h.name.clone() for h in rt_hits if h.rule == .CheckedArithInWrapHelper], " ") == "std.rt.c1 std.rt.c2"
+    assert named(.CheckedArithInWrapHelper, "@inline fn load32(p: u64, off: u64) -> u64 { rt_load_u8(p, off).to_u64() | (rt_load_u8(p, off + 1u64).to_u64() << 8u64) }\n@overflow(wrap) fn c1(p: u64, off: u64) -> u64 { load32(p, off) }") == ""
+
+    // Negative cases: non-intrinsic calls anywhere in the body, bounds-checked buffer stores,
+    // local-bound differences, non-+1 recomputed differences, guarded scalars after `||`, and generic helpers.
+    let neg = "struct Reader { at: u64, budget: u64, empty_budget: u64 }
+struct Malformed { at: u64 }
+fn side_call(x: u64) {}
+@inline fn call_after(x: u64) { let y = x + 1; side_call(y) }
+@inline fn call_in_branch(x: u64, flag: bool) { let y = x + 1; if flag { side_call(y) } }
+@inline fn bounds_then_add(mut data: buf<u8>, at: u64, v: u32) {
+    std.bytes.store_u16_le(mut data, at, v.to_u16())
+    data.set(at + 2, (v >> 16).to_u8())
+}
+@inline fn set_then_store(mut data: buf<u8>, at: u64, v: u32) {
+    data.set(at, (v >> 16).to_u8())
+    std.bytes.store_u16_le(mut data, at + 1, v.to_u16().swap_bytes())
+}
+@inline fn local_diff_safe(mut r: Reader, start: u64, before: u64) fails { Malformed } {
+    if r.at != start { return }
+    if before < r.budget { fail Malformed { at: r.at } }
+    let used = before - r.budget
+    if used >= r.empty_budget { fail Malformed { at: r.at } }
+    r.empty_budget -= used + 1
+}
+@inline fn sub_only_safe(mut r: Reader, before: u64) fails { Malformed } {
+    if before < r.budget || before - r.budget >= r.empty_budget { fail Malformed { at: r.at } }
+    r.empty_budget -= before - r.budget
+}
+@inline fn guarded_after_or(nl: u64, n: u64, flag: bool) -> u64 {
+    if !flag || nl >= n { return 0 }
+    nl + 1
+}
+@inline fn generic_helper<T>(x: u64, _t: T) -> u64 { x + 1 }
+@overflow(wrap) fn c1(x: u64) { call_after(x) }
+@overflow(wrap) fn c2(x: u64, f: bool) { call_in_branch(x, f) }
+@overflow(wrap) fn c3(mut d: buf<u8>, a: u64, v: u32) { bounds_then_add(mut d, a, v) }
+@overflow(wrap) fn c4(mut d: buf<u8>, a: u64, v: u32) { set_then_store(mut d, a, v) }
+@overflow(wrap) fn c5(mut r: Reader, s: u64, b: u64) fails { Malformed } { local_diff_safe(mut r, s, b)? }
+@overflow(wrap) fn c6(mut r: Reader, b: u64) fails { Malformed } { sub_only_safe(mut r, b)? }
+@overflow(wrap) fn c7(a: u64, b: u64, f: bool) -> u64 { guarded_after_or(a, b, f) }
+@overflow(wrap) fn c8(x: u64) -> u64 { generic_helper<u8>(x, 0u8) }"
+    assert named(.CheckedArithInWrapHelper, neg) == ""
+}
+
+test "redundant overflow wrap recognizes local, std, and materialized container intrinsics" {
+    let pos = "priv fn local_tid() -> u64 = @intrinsic(\"current_tid\")
+fn plain_work(a: u64, b: u64) {}
+@overflow(wrap) fn f1(page: u64) { plain_work(page, local_tid()) }
+@overflow(wrap) fn f2(live: u64, on: bool) {
+    loop {
+        let v: u64 = std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire)
+        let next: u64 = if on { v | 1u64 } else { v & 2u64 }
+        if next == v { break }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(live, v, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+        if won { break }
+    }
+}
+@overflow(wrap) fn f3(page: u64, live: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    if page != 0u64 { plain_work(page, live) }
+}
+@overflow(wrap) fn f4(mut dst: Vec<u8>, bits: u64, used: u64) {
+    if used > 0u64 { dst.push((bits & 255u64).to_u8()) }
+}"
+    assert named(.RedundantOverflowWrap, pos) == "f1 f2 f3 f4"
+
+    // `std.rt` sibling intrinsics work only inside `namespace std.rt`; unknown cross-file calls stay quiet.
+    let rt_src = "namespace std.rt
+fn unlink_tls(cell: u64) {}
+@cold
+@overflow(wrap)
+priv fn trap_it() { rt_trap(1u8, 0u64) }
+@overflow(wrap)
+pub fn discard_box(cell: u64) {
+    if cell == 0u64 { return () }
+    unlink_tls(cell)
+    rt_free_host(cell)
+}
+@overflow(wrap)
+priv fn unlink_node(meta: u64, node: u64) {
+    let prev: u64 = rt_load_u64(node, 0u64)
+    rt_store_u64(meta, 0u64, prev)
+}
+@overflow(wrap)
+priv fn unknown_sibling(x: u64) -> u64 { root_at(x) }"
+    let rt_hits = bandage.lint.sample(rt_src, { c, mut out => scan(c, mut out) })
+    let rt_names = std.text.join(["${h.line}:${h.name}" for h in rt_hits if h.rule == .RedundantOverflowWrap], " ")
+    assert rt_names == "5:std.rt.trap_it 7:std.rt.discard_box 13:std.rt.unlink_node"
+
+    // Negative cases: non-scalar Vec.push, non-mut Vec.push, custom push, rt_trap outside std.rt, SIMD, unknown calls.
+    let neg = "struct MyBuf { n: u64 }
+@overflow(wrap) fn g1(mut dst: Vec<view u8>, x: view u8) { dst.push(x) }
+@overflow(wrap) fn g2(dst: Vec<u8>, x: u8) { dst.push(x) }
+@overflow(wrap) fn g3(mut dst: MyBuf, x: u8) { dst.push(x) }
+@overflow(wrap) fn g4() { rt_trap(1u8, 0u64) }
+@overflow(wrap) fn g5(x: u8) -> simd<u8, 16> { std.simd.u8x16.splat(x) }
+@overflow(wrap) fn g6(x: u64) -> u64 { unknown_fn(x) }"
+    assert named(.RedundantOverflowWrap, neg) == ""
+}

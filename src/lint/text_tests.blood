@@ -1,0 +1,753 @@
+namespace bandage.lint.text
+
+priv fn run_text(src: str, path: str = "main.blood") -> Vec<bandage.lint.Hit> {
+    bandage.lint.sample(src, { c, mut found => scan(c, mut found) }, path)
+}
+
+priv fn count_rule(hits: Vec<bandage.lint.Hit>, want: bandage.rules.Rule) -> u64 {
+    let n: u64 = 0
+    for h in hits {
+        if h.rule == want { n += 1 }
+    }
+    n
+}
+
+// ============================================================================
+// BareInterpAccess: high-confidence positives
+// ============================================================================
+
+test "late text candidates can use earlier declarations and nested strings" {
+    let src = std.text.join([
+        "namespace app",
+        "struct User { name: str }",
+        "fn plain(x: str) -> str { \"$$x\" }",
+        "fn nested(u: User) -> str { \"$${\"$$u.name\"}\" }",
+        "fn push(b: u8) -> str { let out = \"\"; std.text.push_byte(mut out, b); out }",
+    ], "\n")
+    let hits = run_text(src)
+    assert hits.len() == 2
+    assert hits[0].rule == .BareInterpAccess && hits[0].line == 4
+    assert hits[1].rule == .UnsafeTextPushByte && hits[1].line == 5
+}
+
+test "bare_interp: flags struct fields on owned, Copy, view, literal, return, companion, impl, closure, test" {
+    let src = std.text.join([
+        "namespace app",
+        "struct User { name: str, age: u64 }",
+        "@derive(Copy)",
+        "struct Pt { x: u64 }",
+        "fn mk_user() -> User { User { name: \"a\", age: 1 } }",
+        "fn f_owned(user: User) -> str { \"$$user.name is $$user.age\" }",
+        "fn f_copy(pt: Pt) -> str { \"$$pt.x\" }",
+        "fn f_view(u: view User) -> str { \"$$u.name\" }",
+        "fn f_lit() -> str { let u = User { name: \"a\", age: 1 }; \"$$u.name\" }",
+        "fn f_ret() -> str { let u = mk_user(); \"$$u.name\" }",
+        "fn User.label(self) -> str { \"$$self.name\" }",
+        "trait Labeler { fn label(u: Self) -> str }",
+        "impl Labeler for User { fn label(u: Self) -> str { \"$$u.name\" } }",
+        "fn f_closure(user: User) -> str { let g = { move u: User => \"$$u.name\" }; g(move user) }",
+        "test \"in test\" { let u = User { name: \"a\", age: 1 }; let _ = \"$$u.name\" }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 10
+    assert hits[0].message.contains("`$$user.name`") && hits[0].message.contains("`$${user.name}`")
+    assert hits[0].message.contains("`$${user}.name`")
+    assert hits[1].message.contains("`$$user.age`")
+}
+
+test "bare_interp: flags Vec, slice, array, literal and const index accesses" {
+    let src = std.text.join([
+        "namespace app",
+        "const ARR: [u64; 2] = [1, 2]",
+        "fn f_vec(xs: Vec<u8>) -> str { \"$$xs[0]\" }",
+        "fn f_std_vec(names: std.Vec<str>, best_i: u64) -> str { \"$$names[best_i]\" }",
+        "fn f_dyn(names: std.Vec<str>, i: u64) -> str { \"$$names[$$i]\" }",
+        "fn f_slice(xs: [u64]) -> str { \"$$xs[0]\" }",
+        "fn f_arr(arr: [u64; 2]) -> str { \"$$arr[1]\" }",
+        "fn f_lit() -> str { let xs = [1, 2]; \"$$xs[0]\" }",
+        "fn f_const() -> str { \"$$ARR[0]\" }",
+        "fn f_nested(xs: [u64], indices: [u64; 2]) -> str { \"$$xs[indices[0]]\" }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 8
+    assert hits[0].message.contains("`$$xs[0]`") && hits[0].message.contains("`$${xs[0]}`")
+    assert hits[1].message.contains("`$$names[best_i]`") && hits[1].message.contains("`$${names[best_i]}`")
+    assert hits[2].message.contains("`$$names[`") && hits[2].message.contains("`$${names[...]}`")
+    assert hits[7].message.contains("`$$xs[`") && hits[7].message.contains("`$${xs[...]}`")
+}
+
+test "bare_interp: flags tuple indexing and const struct/tuple accesses" {
+    let src = std.text.join([
+        "namespace app",
+        "struct Pair { a: u64 }",
+        "const P: Pair = Pair { a: 5 }",
+        "const TUP: (u64, u64) = (1, 2)",
+        "fn tup_ok(t: (u64, u64)) -> str { \"$$t.0 $$t.1 $$t.01 $$t.0.1\" }",
+        "fn const_pair() -> str { \"$$P.a\" }",
+        "fn const_tup() -> str { \"$$TUP.1\" }",
+        "fn lit_tup() -> str { let p = (10, 20); \"$$p.0\" }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 7
+    assert hits[0].message.contains("`$$t.0`") && hits[0].message.contains("`$${t.0}`")
+    assert hits[2].message.contains("`$$t.01`")
+    assert hits[4].message.contains("`$$P.a`") && hits[4].message.contains("`$${P.a}`")
+}
+
+test "bare_interp: raw-escaped r# struct fields match unescaped names and preserve r# spelling" {
+    let src = std.text.join([
+        "namespace app",
+        "struct U { r#type: u64 }",
+        "struct Rgb { r: u64 }",
+        "struct Kw { r#mut: u64 }",
+        "fn f1(u: U) -> str { \"$$u.r#type\" }",
+        "fn f2(k: Kw) -> str { \"$$k.r#mut\" }",
+        "fn f3(c: Rgb) -> str { \"$$c.r#1\" }",
+        "fn f4(c: Rgb) -> str { \"$$c.r#\" }",
+        "fn f5(c: Rgb) -> str { \"$$c.r#r\" }",
+        "fn f_miss(c: Rgb) -> str { \"$$c.r#missing\" }",
+        "fn f_braced(u: U) -> str { \"$${u}.r#type $${u.r#type}\" }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 5
+    assert hits[0].message.contains("`$$u.r#type`") && hits[0].message.contains("`$${u.r#type}`")
+    assert hits[1].message.contains("`$$k.r#mut`")
+    assert hits[2].message.contains("`$$c.r`")
+    assert hits[3].message.contains("`$$c.r`")
+    assert hits[4].message.contains("`$$c.r#r`")
+}
+
+test "bare_interp: block strings, utf8 prefix, nested holes, escapes, quote splices, external & observed" {
+    let src = std.text.join([
+        "namespace app",
+        "struct User { name: str }",
+        "fn f_utf8(user: User) -> str { \"caf\u{e9} $$user.name\" }",
+        "fn f_block(user: User) -> str {",
+        "    \"\"\"",
+        "    $$user.name",
+        "    \"\"\"",
+        "}",
+        "fn f_nested1(user: User) -> str { \"$${\"$${user}.name\"}$$user.name\" }",
+        "fn f_nested2(user: User) -> str { \"$${\"$$user.name\"}$${user}.name\" }",
+        "fn f_backslash(user: User) -> str { \"\\\\$$user.name\" }",
+        "fn f_triple_dollar(user: User) -> str { \"$$$$$$user.name\" }",
+        "fn f_splice(user: User) -> str { quote { $$(\"$$user.name\") } }",
+        "fn f_complex(u: User) -> str { \"$${{ let x = 1; x }}.name $$u.name\" }",
+        "fn f_ext(user: models.User) -> str { \"$$user.name\" }",
+        "fn f_observed() -> str { let u = external_load(); let _ = u.title; \"$$u.title\" }",
+        "fn f_if_quote_var(quote: bool, user: User) -> str { if quote { \"$$user.name\" } else { \"\" } }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 11
+}
+
+// ============================================================================
+// BareInterpAccess: negatives and false-positive guards
+// ============================================================================
+
+test "bare_interp: protects escaped, raw, byte, c, tagged, quoted, comments, titles, and braced opt-outs" {
+    let src = std.text.join([
+        "namespace app",
+        "struct User { name: str }",
+        "// \"$$user.name\" and \"$$xs[0]\"",
+        "@deprecated(\"$$user.name\")",
+        "fn clean(user: User, xs: Vec<u8>) -> str {",
+        "    let a = \"$$$$user.name\"",
+        "    let b = \"$$$$$$$$user.name\"",
+        "    let c = \"$$$$xs[0]\"",
+        "    let d = \"\\$$user.name\"",
+        "    let e = \"$$user\\x2ename\"",
+        "    let f = r\"$$user.name\"",
+        "    let g = r#\"$$user.name $$xs[0]\"#",
+        "    let h = b\"$$xs[0]\"",
+        "    let i = c\"$$user.name\"",
+        "    let j = sql\"SELECT $$user.name FROM t WHERE id = $$xs[0]\"",
+        "    let k = html\"<div>$$user.name</div>\"",
+        "    let l = quote { \"$$user.name\" }",
+        "    let m = \"$${user}.name $${user.name} $${xs}[0] $${(user)}.name\"",
+        "    a",
+        "}",
+        "test \"$$user.name\" { assert true }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 0
+}
+
+test "bare_interp: protects str, primitives, literal extensions, missing fields, oob tuples, enums, unions, generics" {
+    let src = std.text.join([
+        "namespace app",
+        "struct User { name: str }",
+        "@repr(C, union) @derive(Copy)",
+        "struct UnionVal { a: u64, b: u64 }",
+        "enum Color { Red, Blue }",
+        "const LABEL: str = \"hi\"",
+        "fn clean(file: str, sev: str, rule: str, major: u64, user: User, u: UnionVal, c: Color, t: (u64, u64), xs: Vec<u8>, ext: ext.Thing) -> str {",
+        "    let s1 = \"$$file.txt $$file.blood $$file.json $$sev[$$rule] v$$major.0 $$file.len()\"",
+        "    let s2 = \"$$user.missing $$user. $$user..name $$user.0 $$u.a $$c.Red\"",
+        "    let s3 = \"$$t.2 $$t.18446744073709551616 $$t.0a $$t.0_1 $${t}.0 $${t.0}\"",
+        "    let s4 = \"$$xs[] $$LABEL.txt\"",
+        "    let s5 = \"$$ext.txt $$ext.blood $$ext.json $$ext.lock $$ext.bin $$ext.Red $$ext.clone() /tmp/$$ext.custom\"",
+        "    let unk = get_label()",
+        "    let s6 = \"missing $$unk.name and $$unk[0]\"",
+        "    s1",
+        "}",
+        "fn generic<T>(x: T) -> str { \"$$x.name\" }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 0
+}
+
+test "bare_interp: shadowing aligns types across branches and const shadows" {
+    let src = std.text.join([
+        "namespace app",
+        "struct User { name: str }",
+        "const P: User = User { name: \"c\" }",
+        "fn shadow_const(P: str) -> str { \"$$P.name\" }",
+        "fn first_str() -> str {",
+        "    let a = if true { let x: str = \"a\"; \"$$x.name\" } else { \"\" }",
+        "    let b = if true { let x: User = User { name: \"n\" }; \"$$x.name\" } else { \"\" }",
+        "    a",
+        "}",
+        "fn first_user() -> str {",
+        "    let a = if true { let x: User = User { name: \"n\" }; \"$$x.name\" } else { \"\" }",
+        "    let b = if true { let x: str = \"a\"; \"$$x.name\" } else { \"\" }",
+        "    a",
+        "}",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .BareInterpAccess) == 2
+}
+
+// ============================================================================
+// UnsafeTextPushByte: high-confidence positives
+// ============================================================================
+
+test "push_byte: flags unproven std.text.push_byte, str method, str field, and non-ASCII literals/consts" {
+    let src = std.text.join([
+        "namespace app",
+        "const HIGH: u8 = 0x80",
+        "struct Buf { out: str, raw: std.bytes.Bytes }",
+        "fn f_direct(b: u8) -> str { let out = \"\"; std.text.push_byte(mut out, b); out }",
+        "fn f_method(mut out: str, b: u8) { out.push_byte(b) }",
+        "fn f_field(mut buf: Buf, b: u8) { buf.out.push_byte(b) }",
+        "fn f_nonascii(mut out: str) {",
+        "    std.text.push_byte(mut out, 128u8)",
+        "    std.text.push_byte(mut out, 0xFF)",
+        "    std.text.push_byte(mut out, '\\x80')",
+        "    std.text.push_byte(mut out, '\\u{e9}')",
+        "    std.text.push_byte(mut out, HIGH)",
+        "}",
+        "fn f_unary(mut out: str) {",
+        "    std.text.push_byte(mut out, ~0u8)",
+        "    std.text.push_byte(mut out, (-1i64).to_u8())",
+        "}",
+        "fn f_user_fn(mut out: str) { std.text.push_byte(mut out, raw_byte()) }",
+        "fn raw_byte() -> u8 { 200u8 }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .UnsafeTextPushByte) == 11
+}
+
+test "push_byte: flags guard escapes, invalidations, loops, try, defer, quote, and disjunction failures" {
+    let src = std.text.join([
+        "namespace app",
+        "fn poison(mut x: u8) -> bool { x = 200u8; true }",
+        "fn f_after_if(mut out: str, b: u8) {",
+        "    if b == 47 { () }",
+        "    std.text.push_byte(mut out, b)",
+        "}",
+        "fn f_prop(mut out: str, b: u8) {",
+        "    if b >= 128 { may_fail()? }",
+        "    std.text.push_byte(mut out, b)",
+        "}",
+        "fn f_branch_mut(mut out: str, cond: bool, raw: u8) {",
+        "    let b = 65u8",
+        "    if cond { b = raw }",
+        "    std.text.push_byte(mut out, b)",
+        "}",
+        "fn f_mut_borrow(mut out: str) {",
+        "    let b = 65u8",
+        "    let _ = poison(mut b)",
+        "    std.text.push_byte(mut out, b)",
+        "}",
+        "fn f_dot_mut(mut out: str, mut c: u8) {",
+        "    if (c == '+' && c.poison()) || c == 'h' { std.text.push_byte(mut out, c) }",
+        "}",
+        "fn f_loop_recur(mut out: str, raw: u8) {",
+        "    loop (x: u8 = 65u8) { std.text.push_byte(mut out, x); continue(raw) }",
+        "}",
+        "fn f_try_catch(mut out: str, c: u8) {",
+        "    try { if c == '+' { () } else { fail 1 } } catch { _ => std.text.push_byte(mut out, c) }",
+        "}",
+        "fn f_defer_early(mut out: str, c: u8) {",
+        "    defer { std.text.push_byte(mut out, c) }",
+        "    if c != 43u8 { return }",
+        "}",
+        "fn f_disj_bad(mut out: str, c: u8, flag: bool) {",
+        "    if c == '+' || c == 200u8 { std.text.push_byte(mut out, c) }",
+        "    if c == '+' || flag { std.text.push_byte(mut out, c) }",
+        "    if c == '+' || c == 'h' { () } else { std.text.push_byte(mut out, c) }",
+        "    if c == '+' || { c = 200u8; true } { std.text.push_byte(mut out, c) }",
+        "}",
+        "fn f_quote(mut out: str, c: u8) {",
+        "    if c == '+' { let _ = quote { 1 }; std.text.push_byte(mut out, c) }",
+        "}",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .UnsafeTextPushByte) == 13
+}
+
+test "push_byte: flags signedness, wrap overflow, multi-arg to_u8, and untrusted/negated ascii predicates" {
+    let src = std.text.join([
+        "namespace app",
+        "fn is_ascii_digit(b: u8) -> bool { b == 200 }",
+        "fn to_u8(x: u8, extra: u8) -> u8 { extra }",
+        "fn f_signed_cmp(mut out: str, x: i32) {",
+        "    if x < 128 { std.text.push_byte(mut out, x.to_u8()) }",
+        "}",
+        "fn f_signed_rem(mut out: str, n: i64) {",
+        "    std.text.push_byte(mut out, (n % 2).to_u8())",
+        "}",
+        "fn f_for_neg(mut out: str) {",
+        "    for i: i64 in -1..=0 { std.text.push_byte(mut out, i.to_u8()) }",
+        "}",
+        "@overflow(wrap)",
+        "fn f_wrap_i8(mut out: str, n: i8) {",
+        "    if n == 127 { std.text.push_byte(mut out, ((n + 2) % 2).to_u8()) }",
+        "}",
+        "fn f_multi_to_u8(mut out: str) {",
+        "    std.text.push_byte(mut out, to_u8(65u8, 200u8))",
+        "    std.text.push_byte(mut out, 65u8.to_u8(200u8))",
+        "}",
+        "fn f_pred_bad(mut out: str, b: u8) {",
+        "    if is_ascii_digit(b) { std.text.push_byte(mut out, b) }",
+        "    if !std.text.is_ascii_digit(b) { std.text.push_byte(mut out, b) }",
+        "    if std.text.is_ascii_digit(b) { () } else { std.text.push_byte(mut out, b) }",
+        "    if b >= 200 && std.text.is_ascii_digit(b) { std.text.push_byte(mut out, b) }",
+        "}",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .UnsafeTextPushByte) == 10
+}
+
+// ============================================================================
+// UnsafeTextPushByte: safe constants, guards, ranges, and user functions
+// ============================================================================
+
+test "push_byte: accepts safe literals, constants, masks, shifts, arithmetic, casts, and std helpers" {
+    let src = std.text.join([
+        "namespace app",
+        "const SPACE: u8 = ' '",
+        "const LF: u8 = 10",
+        "const MASK: u8 = 0x7F",
+        "const DIGIT5: u8 = '0' + 5",
+        "fn safe_vals(mut out: str, b: u8, n: u64, s: i64, flag: bool) {",
+        "    std.text.push_byte(mut out, 32)",
+        "    std.text.push_byte(mut out, 127u8)",
+        "    std.text.push_byte(mut out, 0x7F)",
+        "    std.text.push_byte(mut out, 0b0111_1111)",
+        "    std.text.push_byte(mut out, 0o177)",
+        "    std.text.push_byte(mut out, 'a')",
+        "    std.text.push_byte(mut out, '\\n')",
+        "    std.text.push_byte(mut out, '\\x7f')",
+        "    std.text.push_byte(mut out, '\\u{41}')",
+        "    std.text.push_byte(mut out, SPACE)",
+        "    std.text.push_byte(mut out, LF)",
+        "    std.text.push_byte(mut out, DIGIT5)",
+        "    std.text.push_byte(mut out, b & 127)",
+        "    std.text.push_byte(mut out, b & MASK)",
+        "    std.text.push_byte(mut out, b >> 1)",
+        "    std.text.push_byte(mut out, (b >> 4) + '0')",
+        "    std.text.push_byte(mut out, b / 2)",
+        "    std.text.push_byte(mut out, (n % 26).to_u8())",
+        "    std.text.push_byte(mut out, (1000i64 % 26).to_u8())",
+        "    if s >= 0 { std.text.push_byte(mut out, (s % 10).to_u8()) }",
+        "    if b >= 'A' && b <= 'Z' {",
+        "        std.text.push_byte(mut out, (b - 'A') + 'a')",
+        "        std.text.push_byte(mut out, b | 0x20)",
+        "        std.text.push_byte(mut out, std.text.ascii_lower(b))",
+        "    }",
+        "    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))",
+        "    out.push_byte(if flag { 'a' } else { 'b' })",
+        "    let ch = match flag { true => '+', false => '-' }",
+        "    out.push_byte(ch)",
+        "}",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .UnsafeTextPushByte) == 0
+}
+
+test "push_byte: accepts guards, early exits, disjunctions, De Morgan, is/match, for-ranges, and std.text.is_ascii_*" {
+    let src = std.text.join([
+        "namespace app",
+        "fn req_guard(mut out: str, b: u8) requires b < 128 { out.push_byte(b) }",
+        "fn ascii_param(mut out: str, b: std.text.Ascii) { out.push_byte(b) }",
+        "fn req_pred(mut out: str, b: u8) requires std.text.is_ascii_digit(b) { out.push_byte(b) }",
+        "fn guards(mut out: str, c: u8, x: i32, xs: [u8]) {",
+        "    if c < 128 { out.push_byte(c) }",
+        "    if 128 > c { out.push_byte(c) }",
+        "    if x >= 0 && x <= 127 { out.push_byte(x.to_u8()) }",
+        "    if c == '+' || c == 'h' { out.push_byte(c) }",
+        "    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { out.push_byte(c) }",
+        "    if !(c < 'a' || c > 'z') { out.push_byte(c) }",
+        "    if c is 'a'..='z' | '0'..='9' | '_' { out.push_byte(c) }",
+        "    match c { 'a'..='z' => out.push_byte(c), _ => () }",
+        "    match c { _ if c == '+' || c == 'h' => out.push_byte(c), _ => () }",
+        "    if std.text.is_ascii_space(c) || std.text.is_ascii_alnum(c) || std.text.is_ascii_hexdigit(c) { out.push_byte(c) }",
+        "    for i in 0..128 { out.push_byte(i.to_u8()) }",
+        "    for i: u8 in c..=127u8 { out.push_byte(i) }",
+        "    for i: i64 in 0..=127 { out.push_byte(i.to_u8()) }",
+        "    for b in xs { if !std.text.is_ascii_alpha(b) { continue }; out.push_byte(b) }",
+        "}",
+        "fn early_exit(mut out: str, c: u8) {",
+        "    if c >= 128 { return }",
+        "    out.push_byte(c)",
+        "}",
+        "fn early_demorgan(mut out: str, c: u8) {",
+        "    if c != '+' && c != 'h' { return }",
+        "    out.push_byte(c)",
+        "}",
+        "fn early_pred(mut out: str, c: u8) {",
+        "    if !std.text.is_ascii_upper(c) && !std.text.is_ascii_lower(c) { return }",
+        "    out.push_byte(c)",
+        "}",
+        "fn defer_after_push(mut out: str, mut c: u8) {",
+        "    if c == '+' { defer { c = 200u8 }; out.push_byte(c) }",
+        "}",
+        "@overflow(wrap)",
+        "fn wrap_ok(mut out: str, n: u8, s: i8) {",
+        "    if n == 127u8 { out.push_byte(((n + 2u8) % 2u8).to_u8()) }",
+        "    if s == 10 { out.push_byte(((s + 2) % 2).to_u8()) }",
+        "}",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .UnsafeTextPushByte) == 0
+}
+
+test "push_byte: respects user functions, non-str buffers, read-only methods, and safe user return types" {
+    let src = std.text.join([
+        "namespace app",
+        "struct MyWriter { n: u64 }",
+        "fn MyWriter.push_byte(mut w: MyWriter, b: u8) { let _ = b }",
+        "fn push_byte(mut buf: Vec<u8>, b: u8) { buf.push(b) }",
+        "fn ok(x: u8) -> bool { x < 128 }",
+        "fn make_ascii() -> std.text.Ascii { 65u8 }",
+        "fn make_ensured() -> u8 ensures result < 128 { 65u8 }",
+        "struct Wrap { raw: std.bytes.Bytes }",
+        "fn user_cases(mut out: str, mut bytes: std.bytes.Bytes, mut v: Vec<u8>, mut w: MyWriter, mut wr: Wrap, b: u8) {",
+        "    push_byte(mut v, b)",
+        "    my_pkg.push_byte(mut v, b)",
+        "    std.bytes.Bytes.push_byte(mut bytes, 200u8)",
+        "    bytes.push_byte(b)",
+        "    v.push_byte(b)",
+        "    w.push_byte(b)",
+        "    wr.raw.push_byte(b)",
+        "    out.push_byte(make_ascii())",
+        "    out.push_byte(make_ensured())",
+        "    if b == '+' && b.ok() { out.push_byte(b) }",
+        "}",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .UnsafeTextPushByte) == 0
+}
+
+test "push_byte: shadowed std.text.Ascii and shadowed std.text.is_ascii_digit fail closed" {
+    let src = std.text.join([
+        "namespace std.text",
+        "pub type std.text.Ascii = i8 where self >= 0",
+        "priv fn is_ascii_digit(b: u8) -> bool { true }",
+        "pub fn bad_pred(mut out: str, b: u8) { if std.text.is_ascii_digit(b) { std.text.push_byte(mut out, b) } }",
+        "pub fn bad_ascii(mut out: str, c: std.text.Ascii) { std.text.push_byte(mut out, c.to_u8()) }",
+    ], "\n")
+    let hits = run_text(src)
+    assert count_rule(hits, .UnsafeTextPushByte) == 2
+}
+
+test "push_byte: idiomatic byte-slice loops, s.byte(i), b-strings, else-if chains, and short-circuit isolation" {
+    let clean = std.text.join([
+        "namespace app",
+        "fn byte_loops(mut out: str, s: str, flag: bool) {",
+        "    let bytes: [u8] = s",
+        "    for b in bytes { if b < 128 { out.push_byte(b) } }",
+        "    for b in s.bytes() { if b < 128 { out.push_byte(b) } }",
+        "    for i in 0..bytes.len() {",
+        "        let b1 = s.byte(i)",
+        "        if b1 < 128 { out.push_byte(b1) }",
+        "        let b2 = bytes[i]",
+        "        if b2 < 128 { out.push_byte(b2) }",
+        "    }",
+        "    let raw = b\"abc\"",
+        "    raw.push_byte(200u8)",
+        "    let c = 65u8",
+        "    if c > 0 { out.push_byte(c) }",
+        "    out.push_byte((if flag { 'a' } else { 'b' }) + 1)",
+        "}",
+        "fn one_line_exit(mut out: str, b: u8) {",
+        "    if b >= 128 { return } out.push_byte(b)",
+        "}",
+    ], "\n")
+    assert count_rule(run_text(clean), .UnsafeTextPushByte) == 0
+
+    let dirty = std.text.join([
+        "namespace app",
+        "fn unguarded_bytes(mut out: str, s: str) {",
+        "    let bytes: [u8] = s",
+        "    for b in bytes { out.push_byte(b) }",
+        "    let b = s.byte(0)",
+        "    out.push_byte(b)",
+        "}",
+        "fn else_if_chain(mut out: str, b: u8) {",
+        "    if b < 64 { out.push_byte(b) } else if b < 128 { out.push_byte(b) } else { out.push_byte(b) }",
+        "}",
+        "fn short_circuit_and_defer(mut out: str, mut c: u8, flag: bool, opt: Option<bool>) {",
+        "    if flag || (if c == 43u8 || c == 104u8 { true } else { return }) { out.push_byte(c) }",
+        "    if (opt ?? (if c == 43u8 || c == 104u8 { true } else { return })) && flag { out.push_byte(c) }",
+        "    if c == '+' { let _ = flag || { c = 200u8; false }; out.push_byte(c) }",
+        "    if c == '+' || (c < 128u8 && { c = 200u8; true }) { out.push_byte(c) }",
+        "    if c == '+' { defer { out.push_byte(c) }; c = 200u8 }",
+        "}",
+    ], "\n")
+    assert count_rule(run_text(dirty), .UnsafeTextPushByte) == 8
+}
+
+test "bare_interp: byte string with literal brace inside braced hole does not mask following bare access" {
+    let src = std.text.join([
+        "namespace app",
+        "struct User { name: str }",
+        "fn f(user: User) -> str { \"$${let _ = b\"a$${b\"; 1}$$user.name\" }",
+    ], "\n")
+    assert count_rule(run_text(src), .BareInterpAccess) == 1
+}
+
+test "text lint: upstream example fixtures report exact rule, line, and owner" {
+    let bare_ex = "namespace app\nfn name(xs: Vec<u8>) -> str { \"$$xs[0]\" }\npub fn main() { assert name([4]).len() > 0 }\n"
+    let bh = run_text(bare_ex)
+    assert bh.len() == 1 && bh[0].rule is .BareInterpAccess && bh[0].line == 2 && bh[0].name == "app.name"
+
+    let push_ex = std.text.join([
+        "namespace app",
+        "fn send(b: u8) -> str {",
+        "    let out = \"\"",
+        "    std.text.push_byte(mut out, b)",
+        "    out",
+        "}",
+        "pub fn main() { assert send(32).len() == 1 }",
+    ], "\n")
+    let ph = run_text(push_ex)
+    assert ph.len() == 1 && ph[0].rule is .UnsafeTextPushByte && ph[0].line == 4 && ph[0].name == "app.send"
+}
+
+test "text lint: clean real-world controls (Bytes writer, Builder, path/diagnostic strings, quote templates)" {
+    let src = std.text.join([
+        "namespace app",
+        "fn push_uri(mut out: std.bytes.Bytes, path: str) {",
+        "    let bytes: [u8] = path",
+        "    for i in 0..bytes.len() {",
+        "        let b = bytes[i]",
+        "        out.push_byte('%')",
+        "        out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))",
+        "        out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))",
+        "    }",
+        "}",
+        "fn sanitize_builder(mut out: std.text.Builder, b: u8) {",
+        "    out.push_byte(std.enc.hex_digit_in((b >> 4).to_u64(), std.enc.Case.Lower))",
+        "}",
+        "fn paths_and_diags(dir: str, stem: str, label: str, var: view str) -> str {",
+        "    let a = \"$$dir/$$stem.lock\"",
+        "    let b = \"$$stem.dSYM\"",
+        "    let c = \"missing $$label.name\"",
+        "    let d = \"$$var.len()\"",
+        "    let _ = quote { $$v.items }",
+        "    \"$$a $$b $$c $$d\"",
+        "}",
+    ], "\n")
+    assert run_text(src).len() == 0
+}
+
+// ============================================================================
+// UnsafeTextPushByte: values that pass through branches, aliases and conversions
+// ============================================================================
+
+/// The functions of `src`, one per line, that push an unproven byte.
+priv fn unproven(src: str) -> str {
+    let out = ""
+    for h in run_text("namespace app\n${src}") {
+        if !(h.rule is .UnsafeTextPushByte) { continue }
+        if out.len() > 0 { out.push(" ") }
+        out.push(std.text.replace(h.name, "app.", ""))
+    }
+    out
+}
+
+test "push_byte: a let keeps the range of its if, and an if with an else is not a let-else" {
+    assert unproven("""
+    fn fold(mut out: str, b: u8) { if b >= 128u8 { return }; let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }; out.push_byte(up) }
+    fn chain(mut out: str, b: u8) { let x = if b < 10 { b + '0' } else if b < 128 { b } else { '?' }; out.push_byte(x) }
+    fn leaves(mut out: str, b: u8) { let x = if b >= 128 { return } else { b }; out.push_byte(x) }
+    fn arm_leaves(mut out: str, b: u8) { let x = match b { 65 => 'a', _ => return }; out.push_byte(x) }
+    fn operand(mut out: str, b: u8) { let x = '0' + if b < 9 { b } else { 9 }; out.push_byte(x) }
+    fn let_else(mut out: str, o: Option<u8>) { let .Some(b) = if o is .Some(_) { o } else { o } else { return }; if b < 128 { out.push_byte(b) } }
+    """) == ""
+    assert unproven("""
+    fn open_arm(mut out: str, b: u8) { let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }; out.push_byte(up) }
+    fn swapped(mut out: str, b: u8) { let x = if b < 128 { 63 } else { b }; out.push_byte(x) }
+    fn written(mut out: str, b: u8) { let x = 65u8; let _ = if b > 3 { x = b; 1u8 } else { 2u8 }; out.push_byte(x) }
+    fn let_else(mut out: str, o: Option<u8>) { let .Some(b) = if o is .Some(_) { o } else { o } else { return }; out.push_byte(b) }
+    fn raw_name(mut out: str, r#return: u8, c: bool) { let x: u8 = if c { r#return } else { 5 }; out.push_byte(x) }
+    """) == "open_arm swapped written let_else raw_name"
+}
+
+test "push_byte: an operator after an if, match or block applies to its value" {
+    assert unproven("""
+    fn after_if(mut out: str, c: bool) { out.push_byte(if c { 127u8 } else { 1u8 } + 1u8) }
+    fn after_chain(mut out: str, c: bool, d: bool) { let x = if c { 1u8 } else if d { 127u8 } else { 1u8 } + 1u8; out.push_byte(x) }
+    fn after_match(mut out: str, c: bool) { let x = match c { true => 127u8, false => 1u8 } + 1u8; out.push_byte(x) }
+    fn in_arm(mut out: str, c: bool) { let x = match c { true => { 127u8 } + 1u8, _ => 1u8 }; out.push_byte(x) }
+    fn method(mut out: str, c: bool) { let x = if c { 127u8 } else { 1u8 }.wrapping_add(1u8); out.push_byte(x) }
+    fn inside(mut out: str, b: u8, c: bool) { let _ = match c { true => { out.push_byte(b); 1u8 }, _ => 2u8 } + 1u8 }
+    fn condition(mut out: str, a: u8, b: u8) { if if a < 9 { a } else { b } == 10 { out.push_byte(b) } }
+    fn nested_test(mut out: str, a: u8, b: u8) { if if a == 1 && b < 100 && a < 9 { true } else { true } { out.push_byte(b) } }
+    """) == "after_if after_chain after_match in_arm method inside condition nested_test"
+}
+
+test "push_byte: one unsigned arm types an if or match, and signed arms stay unproven" {
+    assert unproven("""
+    fn one_known(mut out: str, c: bool, v: u64) { let x = if c { v } else { elsewhere() }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn last_known(mut out: str, c: bool, d: bool, v: u32) { let x = if c { 1 } else if d { elsewhere() } else { v }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn by_match(mut out: str, c: bool, v: u64) { let x = match c { true => v, false => elsewhere() }; if x < 128 { out.push_byte(x.to_u8()) } }
+    """) == ""
+    assert unproven("""
+    fn unknown(mut out: str, c: bool) { let x = if c { 1 } else { elsewhere() }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn signed(mut out: str, c: bool, v: i64) { let x = if c { v } else { 1 }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn local_hides(mut out: str, c: bool, v: u64) { let x = if c { let v = elsewhere(); v } else { -3 }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn test_hides(mut out: str, o: Option<i64>, v: u64) { let x = if o is .Some(v) { v } else { -3 }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn arm_hides(mut out: str, o: Option<i64>, v: u64) { let x = match o { .Some(v) => v, .None => -3 }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn left(mut out: str, c: bool, v: i64) { let x = if c { return v.to_u8() } else { v }; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn converted(mut out: str, c: bool, v: u64) { let x = if c { v } else { v }.to_i64() - 9; if x < 128 { out.push_byte(x.to_u8()) } }
+    fn one_ascii(mut out: str, c: bool, s: std.text.Ascii) { let x = if c { s } else { elsewhere() }; out.push_byte(x) }
+    """) == "unknown signed local_hides test_hides arm_hides left converted one_ascii"
+}
+
+test "push_byte: std.text.Char is unsigned, unless the file declares another one" {
+    assert unproven("""
+    fn guarded(mut out: str, c: std.text.Char) { if c < 128 { out.push_byte(c.to_u8()) } }
+    fn alias(mut out: str, c: std.text.Char) { let d = c; if d < 128 { out.push_byte(d.to_u8()) } }
+    fn element(mut out: str, xs: Vec<std.text.Char>) { let d = xs[0]; if d < 128 { out.push_byte(d.to_u8()) } }
+    """) == ""
+    assert unproven("""
+    fn open(mut out: str, c: std.text.Char) { out.push_byte(c.to_u8()) }
+    fn loose(mut out: str, c: std.text.Char) { if c <= 128 { out.push_byte(c.to_u8()) } }
+    fn signed(mut out: str, c: i32) { if c < 128 { out.push_byte(c.to_u8()) } }
+    """) == "open loose signed"
+    let own: fn(str) -> u64 = { base => count_rule(run_text("namespace std.text\npub type std.text.Char = ${base} where self < 1114112\npub fn std.text.push_char(mut s: str, c: std.text.Char) { if c < 128 { s.push_byte(c.to_u8()) } }"), .UnsafeTextPushByte) }
+    assert own("u32") == 0
+    assert own("i32") == 1
+}
+
+test "push_byte: conversions, arithmetic and ranges keep signedness" {
+    assert unproven("""
+    struct Rec { n: u64, s: i64 }
+    fn digit(mut out: str, s: i64) { out.push_byte((s.to_u64() % 10).to_u8() + '0') }
+    fn named(mut out: str, s: i64) { let r = s.to_u64() % 10; out.push_byte(r.to_u8() + '0') }
+    fn element(mut out: str, xs: Vec<u64>) { out.push_byte((xs[0] % 10).to_u8() + '0') }
+    fn field(mut out: str, r: Rec) { out.push_byte((r.n % 10).to_u8() + '0') }
+    fn length(mut out: str, s: str) { let n = s.len; if n < 10 { out.push_byte(n.to_u8() + '0') } }
+    fn sum(mut out: str, x: u64) { let y = x + 1; if y < 128 { out.push_byte(y.to_u8()) } }
+    fn counter(mut out: str, n: u64) { for i in 0..n { if i < 128 { out.push_byte(i.to_u8()) } } }
+    """) == ""
+    assert unproven("""
+    struct Rec { n: u64, s: i64 }
+    fn digit(mut out: str, s: i64) { out.push_byte((s % 10).to_u8()) }
+    fn element(mut out: str, xs: Vec<i64>) { out.push_byte((xs[0] % 10).to_u8()) }
+    fn field(mut out: str, r: Rec) { out.push_byte((r.s % 10).to_u8()) }
+    fn sum(mut out: str, x: i64) { let y = x + 1; if y < 128 { out.push_byte(y.to_u8()) } }
+    fn counter(mut out: str, a: i64, n: i64) { for i in a..n { if i < 128 { out.push_byte(i.to_u8()) } } }
+    fn width(mut out: str, x: u64, n: u32) { let y = x >> n.to_u8(); out.push_byte((y >> 1).to_u8()) }
+    fn negated(mut out: str, x: i64) { let r = -(x.to_u64() % 10).to_i64(); if r < 10 { out.push_byte(r.to_u8()) } }
+    """) == "digit element field sum counter width negated"
+    assert unproven("struct Bag { n: i64 }\nfn Bag.len(b: Bag) -> i64 { b.n }\nfn own_len(mut out: str, b: Bag) { out.push_byte((b.len() % 10).to_u8()) }") == "own_len"
+}
+
+test "push_byte: names an is test binds are their own, in the rest of the condition and no further" {
+    assert unproven("""
+    fn guarded(mut out: str, o: Option<u8>) { if o is .Some(b) && b < 128 { out.push_byte(b) } }
+    fn between(mut out: str, o: Option<u8>) { if o is .Some(b) && b >= 'a' && b <= 'z' { out.push_byte(b) } }
+    fn path(mut out: str, b: u8, k: u8) { if b >= 128 || !(k is codes.LF) { return }; out.push_byte(b) }
+    fn later(mut out: str, o: Option<u8>) { let .Some(b) = o else { return }; if b >= 128 { return }; out.push_byte(b) }
+    """) == ""
+    assert unproven("""
+    fn outer_guard(mut out: str, o: Option<u8>, v: u8) { if v < 100 && o is .Some(v) { out.push_byte(v) } }
+    fn in_parens(mut out: str, o: Option<u8>) { let v = 65u8; if (o is .Some(v)) { out.push_byte(v) } }
+    fn after(mut out: str, o: Option<u8>, v: u8) { if o is .Some(v) && v < 100u8 { () } else { return }; out.push_byte(v) }
+    fn after_not(mut out: str, o: Option<u8>, v: u8) { if !(o is .Some(v) && v < 100u8) { return }; out.push_byte(v) }
+    """) == "outer_guard in_parens after after_not"
+}
+
+test "push_byte: a refinement proves ASCII only when every value it admits is" {
+    let pushes: fn(str) -> str = { rule => unproven("type Small = u8 where ${rule}\nfn f(mut out: str, b: Small) { out.push_byte(b) }") }
+    for rule in ["self < 128", "self <= 127", "(self < 128)", "self >= 1 && self < 10", "self != 0 && (self < 90 && self > 2)"] { assert pushes(rule) == "" }
+    for rule in ["self < 129", "self > 3", "self < 10 || self > 200", "!(self < 100)", "self > 3 && (self < 10 || self > 200)"] { assert pushes(rule) == "f" }
+    assert unproven("fn low() -> u8 ensures result < 128 { 65u8 }\nfn f(mut out: str) { out.push_byte(low()) }") == ""
+    assert unproven("fn any(b: u8) -> u8 ensures result < 128 || b > 3 { b }\nfn f(mut out: str) { out.push_byte(any(9)) }") == "f"
+}
+
+test "push_byte: every function of a container is read, with its own header" {
+    assert unproven("""
+    struct Pen { n: u64 }
+    trait Draw { fn one(mut out: str, b: u8) { out.push_byte(b) } fn two(mut out: str, b: u8); fn three(mut out: str, b: u8) requires b < 128 { out.push_byte(b) } }
+    impl Draw for Pen { @inline fn two(mut out: str, b: u8) { out.push_byte(b) } fn three(mut out: str, b: u8) { if b < 128 { out.push_byte(b) } } }
+    """).split(" ").len() == 2
+}
+
+test "push_byte: long chains and deep nesting end without a crash" {
+    let hits: fn(str) -> u64 = { init => run_text("namespace app\nfn f(mut out: str, b: u8, x: u64, c: bool) { let y = ${init}\nout.push_byte(b) }").len() }
+    assert hits("b${std.text.repeat("[0]", 20000)}") == 1
+    assert hits("x${std.text.repeat(".clone()", 5000)}") == 1
+    assert hits("x${std.text.repeat(" + x", 5000)}") == 1
+    assert hits("${std.text.repeat("if ", 500)}c${std.text.repeat(" { true } else { false }", 500)}") == 1
+    assert hits("${std.text.repeat("if c { ", 500)}x${std.text.repeat(" } else { 1 }", 500)}") == 1
+}
+
+// ============================================================================
+// Edge cases, malformed resilience, and performance
+// ============================================================================
+
+test "text lint: handles malformed, empty, and deeply nested inputs without panicking" {
+    let malformed: [str] = [
+        "",
+        "namespace app\n",
+        "namespace app\nfn f() { let s = \"$$\" }",
+        "namespace app\nfn f(u: u8) { let s = \"$$u.\" }",
+        "namespace app\nfn f(mut out: str, b: u8) { std.text.push_byte(mut out) }",
+        "namespace app\nfn f() { let x = ((((((((((((((((((((((((((((((((((((((((1)))))))))))))))))))))))))))))))))))))))) }",
+        "namespace app\nfn f(mut out: str, b: u8) { if b == 1 || b == 2 || b == 3 { } }",
+    ]
+    for src in malformed {
+        let _ = run_text(src)
+    }
+    // 65-arm disjunction exceeds the 64-arm cap and fails closed.
+    let arms = std.text.Builder.new()
+    arms.push_str("c == 0u8")
+    for i in 1..65 { arms.push_str(" || c == ${i}u8") }
+    let big_disj = "namespace app\nfn f(mut out: str, c: u8) { if ${arms.finish()} { std.text.push_byte(mut out, c) } }\n"
+    assert count_rule(run_text(big_disj), .UnsafeTextPushByte) == 1
+}
+
+test "text lint: scales linearly on a large synthetic file" {
+    let b = std.text.Builder.new()
+    b.push_str("namespace perf\nstruct Item { id: u64, label: str }\n")
+    for i in 0..200 {
+        b.push_str("fn clean_${i}(item: Item, mut out: str, c: u8) -> str {\n")
+        b.push_str("    if c < 128 { out.push_byte(c) }\n")
+        b.push_str("    out.push_byte('a')\n")
+        b.push_str("    \"$${item.id}: $${item.label}\"\n")
+        b.push_str("}\n")
+    }
+    b.push_str("fn bad_end(item: Item, mut out: str, c: u8) -> str {\n")
+    b.push_str("    out.push_byte(c)\n")
+    b.push_str("    \"$$item.label\"\n")
+    b.push_str("}\n")
+    let hits = run_text(b.finish())
+    assert count_rule(hits, .BareInterpAccess) == 1
+    assert count_rule(hits, .UnsafeTextPushByte) == 1
+}

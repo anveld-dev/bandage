@@ -8,6 +8,11 @@ pub fn text() -> str {
     for info in bandage.rules.TABLE { out.push_str("# ${info.code} = \"${info.default.word()}\"\n") }
     out.push_str("""
 
+        # [lint]
+        # lexicon = false        # extend the public naming policy to application code
+        # cache_keys = false     # cache conventions under compiler/ and pkg/core/
+        # affine = []            # fully qualified types that intentionally cannot be copied
+
         # [duplication]
         # min_tokens = ${c.min_tokens.to_u64()}
         # min_lines = ${c.min_lines.to_u64()}
@@ -38,7 +43,10 @@ priv const HEAD: str = """
     # Full names something outside the workspace calls. `*` matches anything.
     # entry = ["app.plugins.*"]
 
-    # Packages with users outside the workspace: their public items are never `unused-export`.
+    # Check library exports and generated definitions. Set to false for external library users.
+    # closed_world = true
+
+    # Keep these packages' public APIs, even when checking other libraries.
     # public_packages = ["client"]
 
     # Dependencies to keep though nothing here uses them.
@@ -47,7 +55,8 @@ priv const HEAD: str = """
     # Namespaces from the top down. Each may use only the ones after it.
     # layers = ["app.view", "app.logic", "app.store"]
 
-    # "error" fails the run, "warn" is only reported, "off" is not looked for.
+    # Severities are "error", "warn", "advice" or "off".
+    # The default exit threshold is warn for lint and error for other checks.
     [rules]
 
     """

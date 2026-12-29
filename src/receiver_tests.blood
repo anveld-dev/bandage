@@ -1,0 +1,670 @@
+namespace bandage.check
+
+/// Two types with a method `go` each, and ways to come by them.
+const TWO: str = """
+    struct A { n: u64 }
+    fn A.go(a: A) -> u64 { a.n }
+    struct B { n: u64 }
+    fn B.go(b: B) -> u64 { b.n }
+    struct Bad {}
+    struct Pair { a: A, b: B, many: Vec<B>, maybe: Option<B>, short: [B] }
+    struct Box<T> { it: T, all: Vec<T> }
+    fn Box.take<T>(b: Box<T>) -> T { b.it }
+    fn Box.of<T>(it: T) -> Box<T> { Box { it, all: [] } }
+    enum Either { One(B), Two { b: B, a: A }, Three(A), Four { a: A }, None }
+    fn a() -> A { A { n: 1 } }
+    fn b() -> B { B { n: 1 } }
+    fn pair() -> Pair { outside() }
+    fn either() -> Either { outside() }
+    fn maybe() -> Option<B> { .None }
+    fn hard() -> B fails { Bad } { b() }
+    fn hard_maybe() -> Option<A> fails { Bad } { .Some(a()) }
+    fn list() -> Vec<B> { [] }
+    fn boxed() -> Box<B> { outside() }
+    fn same<T>(x: T) -> T { x }
+    fn keep() { let _ = a().n + b().n; let _ = pair(); let _ = either() }
+    """
+
+/// Which of the two methods nothing uses beside `uses` in `main` and the declarations `more`.
+fn idle(uses: str, more: str) -> str {
+    let rest = "$TWO$more"
+    let ids = "${found(app("keep()\n$uses", rest), [.Dead])}\n"
+    "${if ids.contains(".A.go\n") { "A" } else { "" }}${if ids.contains(".B.go\n") { "B" } else { "" }}"
+}
+
+test "a call on a value whose type is told is no use of the methods of others" {
+    for uses in [
+        "b().go()"
+        "let x = b()\nx.go()"
+        "let x: B = outside()\nx.go()"
+        "let x: view B = outside()\nx.go()"
+        "let x = B { n: 1 }\nx.go()"
+        "let x = B { n: 1 }.go()"
+        "pair().b.go()"
+        "let x = pair()\nx.b.go()"
+        "let x = pair().b\nx.go()"
+        "let x = pair()\nlet y = x.b\ny.go()"
+        "pair().many[0].go()"
+        "for x in pair().many { x.go() }"
+        "for x in list() { x.go() }"
+        "let l = list()\nfor x in l { let _ = x.go() }"
+        "let l = list()[1..2]\nl[0].go()"
+        "pair().short[0].go()"
+        "maybe()?.go()"
+        "let x = hard()?\nx.go()"
+        "let x = pair().maybe?\nx.go()"
+        "if maybe() is .Some(x) { x.go() }"
+        "if maybe() is .Some(x) && x.go() > 1 { }"
+        "let .Some(x) = maybe() else { return }\nx.go()"
+        "match maybe() { .Some(x) => x.go(), .None => 0 }"
+        "match maybe() {\n.Some(x) if x.n > 1 => x.go()\n_ => 0\n}"
+        "match either() { .One(x) => x.go(), _ => 0 }"
+        "match either() { Either.Two { b, .. } => b.go(), _ => 0 }"
+        "match either() { .Two { b: x, .. } => { x.go() }\n_ => 0 }"
+        "let Pair { b, .. } = pair()\nb.go()"
+        "boxed().take().go()"
+        "boxed().it.go()"
+        "boxed().all[0].go()"
+        "Box<B>.of(b()).take().go()"
+        "loop (x: B = b()) { let _ = x.go(); break }"
+        "use_it(|x: B| x.go())"
+        "say(\"$${b().go()}\")"
+        "let x = b()\nsay(\"$${x.go()}\")"
+        "let x = b().clone()\nx.go()"
+        "let x = b()\n  .clone()\nx.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "A") }
+}
+
+test "a call on something else of that name keeps what it means" {
+    // In each a value of `A` is called on, though one of `B` has the same name nearby.
+    for uses in [
+        "let x = b()\nlet x = a()\nx.go()"
+        "let x = b()\nif true { let x = a()\nx.go() }"
+        "let x = a()\nif true { let x = b()\nlet _ = x.n }\nx.go()"
+        "let x = b()\nuse_it { x => x.go() }"
+        "let x = b()\nuse_it { x, y => x.go() + y }"
+        "let x = b()\nuse_it { (x, y) => x.go() + y }"
+        "let x = b()\nuse_it { (x: A) -> u64 => x.go() }"
+        "let x = b()\nuse_it(|x| x.go())"
+        "let x = b()\nuse_it(|x: A| x.go())"
+        "let x = b()\nuse_it(1, |mut x: A, y| x.go() + y)"
+        "let x = a()\nuse_it(|x: B| x.n, x.go())"
+        "let x = b()\nmatch either() { .Three(x) => x.go(), _ => 0 }"
+        "match either() { .One(x) => x.n, .Three(x) => x.go(), _ => 0 }"
+        "match either() {\n.One(x) => x.n\n.Three(x) => x.go()\n_ => 0\n}"
+        "let x = a()\nmatch either() { .One(x) => x.n, _ => x.go() }"
+        "let x = a()\nmatch either() {\n.One(x) => { x.n }\n_ => x.go()\n}"
+        "match either() { .Two { b, a: x } => x.go(), _ => 0 }"
+        "match either() { .One(x) | .Three(x) => x.go(), _ => 0 }"
+        "let x = b()\nmatch (either(), 1) { (.Three(x), _) => x.go(), _ => 0 }"
+        "match either() { .Four(x) => x.go(), _ => 0 }"
+        "let x = a()\nif either() is .One(x) { let _ = x.n }\nx.go()"
+        "let x = b()\nif either() is .Three(x) { x.go() }"
+        "let x = b()\nif either() is .Three(x) && x.go() > 1 { }"
+        "let x = b()\nlet ok = either() is .Three(x) && x.go() > 1"
+        "let x = b()\nlet .Three(x) = either() else { return }\nx.go()"
+        "let x = b()\nlet l = [x.go() for x in [a()]]"
+        "[x.go() for x in [a()]]"
+        "let x = b()\nfor x in outside() { x.go() }"
+        "let x = a()\nfor x in list() { let _ = x.n }\nx.go()"
+        "let x = b()\nfor (x, i) in outside() { x.go() }"
+        "let x = pair()\nlet x = x.a\nx.go()"
+        "let x = pair()\nlet x = x\n  .a\nx.go()"
+        "let x = b()\nlet (x, y) = (a(), 1)\nx.go()"
+        "let b = b()\nlet Pair { a: b, .. } = pair()\nb.go()"
+        "let b = b()\nlet Pair { a, .. } = pair()\na.go()"
+        "let x = b()\nloop (x: A = a()) { let _ = x.go(); break }"
+        "let x = b()\nloop (x = a()) { let _ = x.go(); break }"
+        "let x = a()\nsay(\"$${x.go()}\")\nlet x = b()"
+        "let x = b()\nsay(\"$${[x.go() for x in [a()]]}\")"
+        "let x = if true { a() } else { a() }\nx.go()"
+        "let x = same(a())\nx.go()"
+        "same(a()).go()"
+        "if hard_maybe()? is .Some(x) { x.go() }"
+        "let b = a\nb().go()"
+        "let x = hard()? .n\nlet x = a()\nx.go()"
+        "(a()).go()"
+        "let x: A = b().n.into()\nx.go()"
+        "Either.Three(a()).a.go()"
+    ] { std.test.assert_eq_str(uses, if idle(uses, "").contains("A") { "A is said to be unused" } else { "" }, "") }
+    assert !idle("f(b(), a())", "fn f(x: B, y: A) -> u64 { let x = y\nx.go() }").contains("A")
+}
+
+test "a type by another name, a type parameter and a function in a field are told apart" {
+    // A type that cannot be told may be any.
+    std.test.assert_eq_str("another name", idle("f(a())", "type Same = A\nfn f(x: Same) -> u64 { x.go() }"), "")
+    std.test.assert_eq_str("a circle of names", idle("f(a())", "type Same = Other\ntype Other = Same\nfn f(x: Same) -> u64 { x.go() }"), "")
+    let refined = "type Same = Pair where true\nfn f(x: Same) -> u64 { x.b.go() }"
+    std.test.assert_eq_str("a field of a refined struct", idle("f(pair())", refined), "A")
+    std.test.assert_eq_str("no such type", idle("f(a())", "fn f(x: Gone) -> u64 { x.go() }"), "AB")
+    std.test.assert_eq_str("no such field", idle("pair().c.go()", ""), "")
+    std.test.assert_eq_str("no such method", idle("f(Bad {})", "fn f(x: Bad) -> u64 { x.go() }"), "")
+    std.test.assert_eq_str("of the language", idle("f(1)", "fn f(x: u64) -> u64 { x.go() }"), "AB")
+    // One that the type parameter hides.
+    let hidden = "trait Goes { fn go(x: Self) -> u64 }\nfn f<A: Goes>(x: A) -> u64 { x.go() }"
+    std.test.assert_eq_str("a parameter", idle("f(1)", hidden), "AB")
+    let held = "struct Held { go: fn(u64) -> A }\nfn f(h: Held) -> u64 { h.go(1).go() }"
+    std.test.assert_eq_str("a function in a field", idle("f(outside())", held), "B")
+    // A method that a trait gives to all.
+    let helper = "trait Goes { fn run(x: Self) }\nimpl Goes for A { fn run(x: A) {} }\nfn Goes.lift<T: Goes>(x: T) -> u64 { 1 }\nfn Same.lift(x: A) -> u64 { 2 }\ntype Same = A"
+    let lifts = app("keep()\nlet x: Same = a()\nx.lift()", "$TWO$helper")
+    std.test.assert_eq_str("Same.lift", found_of("Same.lift", lifts), "")
+    std.test.assert_eq_str("Goes.lift", found_of("Goes.lift", lifts), "unused-function:main.blood:app.Goes.lift")
+    // The code of a `quote` runs where its names mean something else.
+    assert !idle("f()", "macro fn f() -> Code { let x = b()\nquote { x.go() } }").contains("A")
+}
+
+test "the type of a value may be said in another file" {
+    let lib = "namespace app.lib\npub struct Tray { pub n: u64 }\npub fn Tray.go(t: Tray) -> u64 { t.n }\npub struct Bin { pub n: u64 }\npub fn Bin.go(t: Bin) -> u64 { t.n }\npub struct Both { pub tray: Tray, pub bin: Bin }\npub fn both() -> Both { Both { tray: Tray { n: 1 }, bin: Bin { n: 1 } } }"
+    let files = app("let both = app.lib.both()\nlet _ = both.tray.n + both.bin.go()", "")
+    files.push(("lib.blood", lib))
+    std.test.assert_eq_str("bin", found(files, [.Dead]), "unused-function:lib.blood:app.lib.Tray.go")
+}
+
+test "a simple let hides a bare name after its initializer, including in a string hole" {
+    let outer = "fn choice() -> u64 { 42 }"
+    let dead = "unused-function:main.blood:app.choice"
+    std.test.assert_eq_str("binding", found(app("let choice = 2\nassert choice > 0", outer), [.Dead]), dead)
+    std.test.assert_eq_str("hole", found(app("let choice: u64 = 2; let _ = \"seen $$choice\"", outer), [.Dead]), dead)
+    std.test.assert_eq_str("initializer", found(app("let choice = choice; let _ = choice", outer), [.Dead]), "")
+    std.test.assert_eq_str("continued initializer", found(app("let choice = move\nchoice; let _ = choice", outer), [.Dead]), "")
+    std.test.assert_eq_str("outer", found(app("if true { let choice = 0; let _ = choice }\nlet _ = choice", outer), [.Dead]), "")
+}
+
+test "a call on a named enum variant is a call on its own type" {
+    let defs = "enum Status { On, Off }\nfn Status.code(s: Status) -> u32 { 0 }\nstruct Job {}\nfn Job.code(job: Job) -> u32 { 1 }"
+    std.test.assert_eq_str("variant", found(app("let _ = Job {}\nlet _ = Status.Off\nlet _ = Status.On.code()", defs), [.Dead]), "unused-function:main.blood:app.Job.code")
+}
+
+test "the prelude and primitive receivers resolve in std without keeping every like-named method" {
+    let files = app("let _ = Job {}\nlet _ = Vec.new<u64>()\nlet x: u64 = 1\nlet _ = x.spin()", "struct Job {}\nfn Job.new() -> Job { Job {} }")
+    files.push(("extra.blood", """
+        namespace std
+        pub struct Vec<T> {}
+        pub fn Vec.new<T>() -> Vec<T> { Vec {} }
+        pub fn std.u64.spin(x: u64) -> u64 { x }
+        pub fn std.u8.spin(x: u8) -> u8 { x }
+        """))
+    std.test.assert_eq_str("std", found(files, [.Dead]), "unused-function:extra.blood:std.u8.spin\nunused-function:main.blood:app.Job.new")
+    files[1] = ("main.blood", "namespace app\nstruct Vec {}\nfn Vec.new() -> Vec { Vec {} }\npub fn main() { let _ = Vec.new() }")
+    files[2] = ("extra.blood", "namespace std\npub struct Vec<T> {}\npub fn Vec.new<T>() -> Vec<T> { Vec {} }")
+    files.push(("bandage.toml", "[rules]\nunused-file = \"off\""))
+    std.test.assert_eq_str("local", found(files, [.Dead]), "unused-function:extra.blood:std.Vec.new\nunused-type:extra.blood:std.Vec")
+}
+
+test "constant receivers, tuple annotations and tuple matches keep the correct method" {
+    let more = "\nconst ZERO: B = B { n: 0 }"
+    std.test.assert_eq_str("constant", idle("let _ = app.ZERO.go()", more), "A")
+    std.test.assert_eq_str("tuple", idle("let (x, y): (Box<A>, B) = outside()\ny.go()", ""), "A")
+    std.test.assert_eq_str("tuple match", idle("let l = either()\nlet r = either()\nmatch (l, r) { (.Three(y), .One(x)) => x.go(), _ => 0 }", ""), "A")
+    std.test.assert_eq_str("unknown tuple", idle("let l = either()\nmatch (l, outside()) { (.One(y), x) => x.go(), _ => 0 }", ""), "")
+}
+
+test "a temporary binding ends at its bracket or expression and starts after a successful let" {
+    for uses in [
+        "let x = a()\nlet _ = [x.n for x in list()]\nx.go()"
+        "let x = a()\nif [x.n for x in list() if x.n > 0].len() > 0 { x.go() }"
+        "let x = a()\nlet .Some(x) = maybe() else { x.go(); return }"
+        "let x = a()\nlet f: fn(B) -> u64 = |x: B| x.n\nx.go()"
+        "let x = a()\ntwo(\n  |x: B| x.n\n  x.go()\n)"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "B") }
+}
+
+test "names inside a guard or a closure can hide the outer value even across lines and in holes" {
+    for uses in [
+        "let x = b()\nmatch either() {\n.Two { a: x, .. } if x.n > 0 &&\n    x.n < 5 => x.go()\n_ => 0\n}"
+        "let x = b()\nmatch either() {\n.Two { a: x, .. }\n    if x.n > 0 => x.go()\n_ => 0\n}"
+        "let x = b()\nif either() is .Two { a: x, .. }\n    && x.n > 0 { x.go() }"
+        "let x = b()\nothers().map { (x: A)\n    -> u64 => x.go() }"
+        "let x = b()\nsay(\"$${others().any(|x| x.go() > 0)}\")"
+    ] { assert !idle(uses, "").contains("A") }
+}
+
+test "type arguments apply to the function, even when its return type has the same outer name" {
+    std.test.assert_eq_str("fixed result", idle("Box<B>.fixed(b()).it.go()", "fn Box.fixed<T>(x: T) -> Box<A> { outside() }"), "B")
+    std.test.assert_eq_str("other argument", idle("Box<B, A>.other(b(), a()).it.go()", "fn Box.other<T, U>(x: T, y: U) -> Box<U> { outside() }"), "B")
+}
+
+test "an unfinished let can have a literal where a name would go" {
+    for uses in ["let 1 = 2", "let 1.5 = 2", "let 'a' = 'b'"] { std.test.assert_eq_str(uses, idle(uses, ""), "AB") }
+}
+
+test "a shared pattern binding needs the same type in all alternatives" {
+    let extra = "enum Row { Left(B), Right(B), One { it: Box<B> }, Two { it: Box<B>, tag: u64 }, Three { it: Box<A> } }\nfn row() -> Row { outside() }"
+    std.test.assert_eq_str("positional", idle("match row() { .Left(x) | .Right(x) => x.go(), _ => 0 }", extra), "A")
+    std.test.assert_eq_str("field", idle("match row() { .One { it } | .Two { it, .. } => it.it.go(), _ => 0 }", extra), "A")
+    std.test.assert_eq_str("different", idle("match row() { .One { it } | .Three { it } => it.it.go(), _ => 0 }", extra), "")
+}
+
+test "a local's methods cannot refer to a function with the same name as the local" {
+    let files = app("let diff = Item {}\ndiff.show()", "struct Item {}\nfn Item.show(i: Item) { let _ = i }\nfn diff() {}")
+    std.test.assert_eq_str("local", found(files, [.Dead]), "unused-function:main.blood:app.diff")
+}
+
+test "destructuring binds locals without calling functions named after those bindings" {
+    let extra = "struct Pair { name: str }\nfn name() -> str { \"old\" }"
+    for uses in [
+        "let Pair { name } = Pair { name: \"\" }\nlet _ = name.len()"
+        "let (name, _) = (\"\", 1)\nlet _ = Pair { name }"
+    ] { std.test.assert_eq_str(uses, found(app(uses, extra), [.Dead]), "unused-function:main.blood:app.name") }
+    std.test.assert_eq_str("initializer", found(app("let Pair { name } = Pair { name: name() }\nlet _ = name.len()", extra), [.Dead]), "")
+}
+
+test "a layer's typed value serves multiple operations" {
+    let layer = """
+        service Store { fn get() -> u64; fn other() -> u64 }
+        layer Live: Store {
+            let x: B = b()
+            fn get() -> u64 { x.go() }
+            fn other() -> u64 { x.go() }
+        }
+        """
+    std.test.assert_eq_str("shared", idle("provide { Live } { let _ = Store.get() }", layer), "A")
+}
+
+test "receivers follow literals, the success branch of a default and written function type arguments" {
+    for uses in [
+        "B { n: 1 }.go()"
+        "Box<B> { it: b(), all: [] }.it.go()"
+        "let x = pair().maybe ?? return\nx.go()"
+        "let x = pair().maybe ?? b()\nx.go()"
+        "Box.of<B>(b()).it.go()"
+        "same<B>(b()).go()"
+        "same<Box<B>>(boxed()).it.go()"
+        "for x in std.Variants.values<B>() { x.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "A") }
+}
+
+test "a variant returned by a preceding arm can still use parameters and functions" {
+    let files = app("let _ = choose(.None, 1)", """
+        enum Number { One(u64), None }
+        priv fn plus(n: u64) -> u64 { n + 1 }
+        priv fn choose(n: Number, offset: u64) -> Number {
+            match n { .None => .One(plus(offset)), .One(x) => .One(x) }
+        }
+        """)
+    std.test.assert_eq_str("earlier arm", found(files, [.Dead]), "")
+}
+
+test "a service operation and a derived type's constructor are not calls on unrelated values" {
+    let files = app("let _ = Job {}\nlet _ = Clock.now()\nlet _ = Row.SoA.with_capacity(3)", """
+        struct Job {}
+        fn Job.now(j: Job) -> u64 { 0 }
+        fn Job.with_capacity(j: Job, n: u64) -> u64 { n }
+        service Clock { fn now() -> u64 }
+        @derive(std.SoA) struct Row { pub n: u64 }
+        """)
+    std.test.assert_eq_str("operation", found_of("Job.now", files), "unused-function:main.blood:app.Job.now")
+    std.test.assert_eq_str("derive", found_of("Job.with_capacity", files), "unused-function:main.blood:app.Job.with_capacity")
+}
+
+test "a failing call can return a tuple, or an option containing another tuple" {
+    let functions = """
+        fn batches() -> (A, Vec<B>) fails { Bad } { outside() }
+        fn entry() -> Option<(B, A)> fails { Bad } { outside() }
+        fn candidate() -> Option<B> fails { Bad } { outside() }
+        """
+    for text in [
+        "let (_, rows) = batches()?\nrows[0].go()"
+        "let .Some((x, _)) = entry()? else { return }\nx.go()"
+        "if entry()? is .Some((x, _)) { x.go() }"
+        "let .Some(x) = candidate()? else { return }\nx.go()"
+    ] { std.test.assert_eq_str(text, idle(text, functions), "A") }
+}
+
+test "a comma after a block in a match does not hide the receiver in the block" {
+    let f = "fn f(x: B, y: Either) { match y { .One(_) => { x.go(); say(x) }, .Three(_) => {}, _ => {} } }"
+    std.test.assert_eq_str("block", idle("f(b(), either())", f), "A")
+    let other = "let x = a()\nmatch unknown() { .One(x) => x.n, _ => x.go() }"
+    assert !idle(other, "").contains("A")
+}
+
+test "a pattern binding reaches the new-line body of an if arm" {
+    let use = """
+        match either() {
+            .Two { b, .. } => if a > 0
+                && ready()
+            {
+                let _ = b.go()
+            }
+            _ => {}
+        }
+        """
+    std.test.assert_eq_str("if arm", idle(use, ""), "A")
+}
+
+test "a built-in view conversion need not call a method of a different type" {
+    let files = app("let _ = Other {}\nlet _ = take(make())", """
+        struct Data {}
+        struct Other {}
+        fn Other.to_owned(x: Other) -> Other { x }
+        fn take(x: view Data) -> Data { x.to_owned() }
+        fn make() -> Data { Data {} }
+        """)
+    std.test.assert_eq_str("view", found_of("Other.to_owned", files), "unused-function:main.blood:app.Other.to_owned")
+}
+
+test "very deep type annotations fall back to all candidate methods" {
+    let nested = "${"Vec<".repeat(1300)}A${">".repeat(1300)}"
+    std.test.assert_eq_str("nested", idle("let x: $nested = outside()\nx.go()", ""), "")
+}
+
+test "SIMD companion methods depend on both the element type and the number of lanes" {
+    let files = app("let x: simd<u32, 4> = outside()\nlet _ = x.lane(0)\nlet _ = other().load(1)", "")
+    files.push(("extra.blood", """
+        namespace std
+        pub fn std.simd.u32x4.lane(v: simd<u32, 4>, i: u64) -> u32 { 0 }
+        pub fn std.simd.u32x8.lane(v: simd<u32, 8>, i: u64) -> u32 { 0 }
+        pub fn std.simd.i32x4.lane(v: simd<i32, 4>, i: u64) -> i32 { 0 }
+        pub fn std.simd.u32x4.load(bytes: [u8], at: u64) -> simd<u32, 4> { outside() }
+        """))
+    let expected = "unused-function:extra.blood:std.simd.u32x8.lane\nunused-function:extra.blood:std.simd.i32x4.lane\nunused-function:extra.blood:std.simd.u32x4.load"
+    std.test.assert_eq_str("lean lexer", found(files, [.Dead]), expected)
+    std.test.assert_eq_str("full lexer", found(files, [.Dead, .Duplication]), expected)
+}
+
+test "a trailing closure can bind a fresh value of a type given by the receiver" {
+    let methods = """
+
+        fn Box.with<T>(b: Box<T>, body: |T| -> u64) -> u64 { body(b.it) }
+        fn Box.pick<T>(b: Box<T>, tag: u64, body: |T| -> u64) -> u64 { body(b.it) + tag }
+        fn Box.alter<T>(mut b: Box<T>, body: (mut T) -> ()) { body(mut b.it) }
+        fn Box.made<T>(b: Box<T>, body: |T| -> u64) -> A { A { n: body(b.it) } }
+        """
+    let setup = "let store: Box<B> = boxed()\nlet x = a()\n"
+    for use in ["store.with { x => x.go() }", "store.pick(1) { x => x.go() }", "store.alter { mut x => x.go() }", "store.with({ x => x.go() })"] {
+        std.test.assert_eq_str(use, idle("$setup$use", methods), "A")
+    }
+    std.test.assert_eq_str("scope", idle("${setup}store.with { x => x.go() }\nx.go()", methods), "")
+    std.test.assert_eq_str("unknown", idle("${setup}unknown.with { x => x.go() }", methods), "")
+    std.test.assert_eq_str("result", idle("${setup}let y = store.made({ x => x.n })\ny.go()", methods), "B")
+}
+
+test "arithmetic keeps the left operand's numeric type up to a comparison" {
+    let std = """
+        namespace std
+        pub fn std.u32.show(x: u32) {}
+        pub fn std.bool.show(x: bool) {}
+        pub fn std.simd.u32x4.show(x: simd<u32, 4>) {}
+        """
+    let code = "let a: u32 = 3\nlet b: u32 = 4\nlet v: simd<u32, 4> = outside()\n"
+    let more = "fn check(x: u32) -> bool { x != 0 }"
+    for (expr, used) in [
+        ("let t = a + b * 2\nt.show()", "u32")
+        ("let _ = (a + b).show()", "u32")
+        ("let _ = (v * v).show()", "simd.u32x4")
+        ("let _ = check(a + b).show()", "bool")
+        ("let t = a + b == 7\nt.show()", "")
+        ("let _ = (a + b > 0).show()", "")
+        ("let _ = unknown(a + b).show()", "")
+    ] {
+        let files = app("$code$expr", more)
+        files.push(("std.blood", std.clone()))
+        for owner in ["u32", "bool", "simd.u32x4"] {
+            let dead = !found_of("std.$owner.show", files).is_empty()
+            assert dead == (used != "" && used != owner)
+        }
+    }
+}
+
+test "a closure takes its argument from a call, including one inside a string" {
+    for use in [
+        "let _ = list().any { x => x.go() > 0 }"
+        "let _ = list().any(|x| x.go() > 0)"
+        "let _ = list().map { (x: B)\n -> u64 => x.go() }"
+        "let _ = boxed().with { x => x.go() }"
+        "let _ = \"$${list().any(|x| x.go() > 0)}\""
+        "let _ = \"$${list().any { x => x.go() > 0 }}\""
+    ] {
+        let method = "fn Box.with<T>(b: Box<T>, f: |T| -> u64) -> u64 { f(b.it) }"
+        std.test.assert_eq_str(use, idle("let x = a()\n$use", method), "A")
+    }
+    let holes = "let x = a()\nlet _ = \"$${list().any(|x| x.go() > 0)} $${x.go()}\""
+    std.test.assert_eq_str("separate holes", idle(holes, ""), "")
+    let nested = "let x = a()\nlet _ = \"$${list().map { x => \"$${x.go()}\" }.len()}\""
+    std.test.assert_eq_str("nested shadow", idle(nested, ""), "")
+    let shadow = "let xs: Vec<B> = outside()\nlet _ = xs.any { x => x.go() > 0 }"
+    let vec = "struct Vec<T> { n: T }\nfn Vec.any<T>(xs: Vec<T>, f: |A| -> bool) -> bool { f(a()) }"
+    std.test.assert_eq_str("user Vec", idle(shadow, vec), "B")
+}
+
+test "a result pattern and a postcondition bind the right type" {
+    let cases = "match value() { .Ok(x) => x.n, .Err(x) => x.go() }"
+    std.test.assert_eq_str("error", idle(cases, "fn value() -> Result<B, A> { .Err(a()) }"), "B")
+    std.test.assert_eq_str("postcondition", idle("let _ = make()", "fn make() -> A\nensures { x => x.go() > 0 }\n{ a() }"), "B")
+}
+
+test "loop initializers see outer names and the body sees the new state" {
+    let head = "let x = b()\nlet _ = loop (x = a(), y = x)"
+    std.test.assert_eq_str("state", idle("$head { break x.go() }", ""), "B")
+    std.test.assert_eq_str("initial value", idle("$head { break y.go() }", ""), "A")
+    let typed = "let x = b()\nlet _ = loop (x: A = a(), n: u64 = x.go()) { break n }"
+    std.test.assert_eq_str("typed", idle(typed, ""), "A")
+}
+
+test "try wraps the successful result once" {
+    let setup = "let x = try hard_maybe()\n"
+    std.test.assert_eq_str("question", idle("let x = try hard()\nx?.go()", ""), "A")
+    std.test.assert_eq_str("pattern", idle("${setup}if x is .Ok(.Some(a1)) { a1.go() }", ""), "B")
+    std.test.assert_eq_str("failure unknown", idle("${setup}if x is .Err(e) { e.go() }", ""), "")
+}
+
+test "generic types can touch an equals sign in a declaration" {
+    let method = """
+        struct Panel { n: u64 }
+        fn Panel.paint(p: Panel, id: u64, first: Vec<u64>=[], second: Vec<u64>=[]) -> u64 {
+            p.n + id + first.len() + second.len()
+        }
+        fn panel() -> Panel { Panel { n: 1 } }
+        """
+    let files = app("", "$method\ntest \"paint\" { assert panel().paint(8) == 9 }")
+    files.push(("bandage.toml", "closed_world = true"))
+    std.test.assert_eq_str("only tests", found_of("Panel.paint", files), "test-only-definition:main.blood:app.Panel.paint")
+    std.test.assert_eq_str("still required", found_of("Panel.paint", app("panel().paint()", method)), "unused-function:main.blood:app.Panel.paint")
+    std.test.assert_eq_str("local", idle("let it: Box<B>=outside()\nit.take().go()", ""), "A")
+    std.test.assert_eq_str("default", idle("f()", "fn f(all: Vec<A>=[]) { all[0].go() }"), "B")
+    std.test.assert_eq_str("next parameter", idle("f()", "fn f(all: Vec<B>=[], a1: A = A { n: 0 }) { a1.go() }"), "B")
+    std.test.assert_eq_str("field", idle("wrap().all[0].go()", "struct Wrap { all: Vec<B>=[] }\nfn wrap() -> Wrap { Wrap {} }"), "A")
+}
+
+test "enum struct-variant literals and generic enum variants resolve to their enum type" {
+    let defs = """
+        enum Packet { Raw { tag: u64 }, Empty }
+        fn Packet.serialize(p: Packet) -> u64 { 0 }
+        struct Other {}
+        fn Other.serialize(o: Other) -> u64 { 1 }
+        enum Wrapped<T> { One(T), Two { item: T }, None }
+        fn Wrapped.go<T>(w: Wrapped<T>) -> u64 { 0 }
+        fn Wrapped.take<T>(w: Wrapped<T>) -> T { outside() }
+        """
+    std.test.assert_eq_str("struct variant let", found_of("Other.serialize", app("let _ = Other {}\nlet raw = Packet.Raw { tag: 1 }\nlet _ = raw.serialize()", defs)), "unused-function:main.blood:app.Other.serialize")
+    std.test.assert_eq_str("struct variant chain", found_of("Other.serialize", app("let _ = Other {}\nlet _ = Packet.Raw { tag: 1 }.serialize()", defs)), "unused-function:main.blood:app.Other.serialize")
+    for uses in [
+        "let _ = Wrapped<B>.Two { item: b() }.go()"
+        "let _ = Wrapped<B>.One(b()).go()"
+        "let w = Wrapped<B>.None\nlet _ = w.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, defs), "AB") }
+    for uses in [
+        "let w = Wrapped<B>.Two { item: b() }\nif w is .Two { item } { item.go() }"
+        "let w = Wrapped<B>.One(b())\nif w is .One(x) { x.go() }"
+        "let _ = Wrapped<B>.None.take().go()"
+        "let o = Option<B>.Some(b())\nif o is .Some(x) { x.go() }"
+        "let o = Option<B>.None\no.unwrap_or(b()).go()"
+        "let _ = Option<B>.Some(b())?.go()"
+        "let _ = Result<B, Bad>.Ok(b())?.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, defs), "A") }
+}
+
+test "genuine method calls after matches and near patterns stay live" {
+    let defs = """
+        enum Mode { On, Off(u64) }
+        struct Client { n: u64 }
+        fn Client.Provider(c: Client) -> u64 { c.n }
+        fn Client.Failure(c: Client) -> u64 { c.n }
+        fn Client.Make(n: u64) -> Client { Client { n } }
+        fn client() -> Client { Client { n: 1 } }
+        """
+    for (label, target, body) in [
+        ("same-line after match", "Client.Provider", "let m: Mode = outside()\nlet _ = match m {\n    .On => client()\n    .Off(_) => client()\n}.Provider()")
+        ("in match guard on call", "Client.Provider", "let m: Mode = outside()\nlet _ = match m {\n    .On if client().Provider() > 0 => 1\n    _ => 0\n}")
+        ("in match guard on match", "Client.Provider", "let m: Mode = outside()\nlet _ = match m {\n    .On if match m { .On => client(), _ => client() }.Provider() > 0 => 1\n    _ => 0\n}")
+        ("arm body before newline pattern", "Client.Failure", "let m: Mode = outside()\nlet _ = match m {\n    .On => client().Failure()\n    .Off(v) => v\n}")
+        ("static shorthand in match guard", "Client.Make", "let m: Mode = outside()\nlet c = client()\nlet _ = match m {\n    .On if c == .Make(1) => 1\n    _ => 0\n}")
+    ] {
+        std.test.assert_eq_str(label, found_of(target, app(body, defs)), "")
+    }
+}
+
+test "layer parameters stay in scope across all inner operations" {
+    let defs = """
+        struct Holder { b: B }
+        service Store {
+            fn first(x: A) -> u64
+            fn second() -> u64
+        }
+        layer Live(move state: B): Store {
+            fn first(x: A) -> u64 { let _ = x.n; state.go() }
+            fn second() -> u64 { state.go() }
+        }
+        layer Shadow(state: B): Store {
+            fn first(state: A) -> u64 { state.n }
+            fn second() -> u64 { state.go() }
+        }
+        layer Guarded(move state: Shared<Mutex<Holder>>): Store requires { true } {
+            fn first(x: A) -> u64 { let _ = x.n; state.with_mutex { mut h => h.b.go() } }
+            fn second() -> u64 { state.with_mutex { mut h => h.b.go() } }
+        }
+        """
+    for uses in [
+        "provide { Live(b()) } { let _ = Store.first(a()) + Store.second() }"
+        "provide { Shadow(b()) } { let _ = Store.first(a()) + Store.second() }"
+        "let s: Shared<Mutex<Holder>> = outside()\nprovide { Guarded(move s) } { let _ = Store.first(a()) + Store.second() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, defs), "A") }
+}
+
+
+fn idle_errs(uses: str, defs: str) -> str {
+    let ids = "${found(app("keep()\nkeep_errs()\n$uses", "$TWO$defs"), [.Dead])}\n"
+    "${if ids.contains(".ErrA.message\n") { "A" } else { "" }}${if ids.contains(".ErrB.message\n") { "B" } else { "" }}${if ids.contains(".ErrC.message\n") { "C" } else { "" }}"
+}
+
+test "catch arms and try results infer declared failure types with safe guards" {
+    let defs = """
+        struct ErrA { code: u64 }
+        fn ErrA.message(e: ErrA) -> str { "a" }
+        struct ErrB { code: u64 }
+        fn ErrB.message(e: ErrB) -> str { "b" }
+        struct ErrC { code: u64 }
+        fn ErrC.message(e: ErrC) -> str { "c" }
+        enum EnumErr { One { code: u64 }, Two }
+        fn EnumErr.message(e: EnumErr) -> str { "e" }
+        type ErrAlias = ErrA
+        fn fail_a() -> B fails { ErrA } { b() }
+        fn fail_b() -> B fails { ErrB } { b() }
+        fn take_b(x: B) -> B fails { ErrB } { x }
+        fn check_b() fails { ErrB } {}
+        fn fail_ab() -> B fails { ErrA, ErrB } { b() }
+        fn fail_abc() -> B fails { ErrA, ErrB, ErrC } { b() }
+        fn fail_enum_b() -> B fails { EnumErr, ErrB } { b() }
+        fn fail_ab_ext() -> B fails { ErrA, ErrB, std.sys.IoError, std.Malformed } { b() }
+        fn fail_ext() -> B fails { std.sys.IoError, std.Malformed } { b() }
+        fn fail_alias() -> B fails { ErrAlias } { b() }
+        service Host {
+            fn refill() -> B fails { ErrB }
+            fn check() fails { ErrB }
+            fn look(act: |mut B| -> ())
+        }
+        fn keep_errs() { let _ = ErrA { code: 1 }; let _ = ErrB { code: 2 }; let _ = ErrC { code: 3 }; let _ = EnumErr.Two }
+        """
+    // Single failure type in expr catch, try { ... } catch, multi-? try, nested-?, service op, and try ... is .Err.
+    for uses in [
+        "let _ = fail_b() catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { fail_b()? } catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { let _ = fail_b()?; check_b()? } catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { take_b(fail_b()?)? } catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { provide { Host } { fail_b()? } } catch { err => { let _ = err.message(); b() } }"
+        "let tag = \"ok\"\nlet _ = try { let _ = \"$$tag\"; fail_b()? } catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { Host.refill()? } catch { err => { let _ = err.message(); b() } }"
+        "Host.check() catch { err => { let _ = err.message() } }"
+        "if (try check_b()) is .Err(err) { let _ = err.message() }"
+        "let r = try fail_b()\nif r is .Err(err) { let _ = err.message() }"
+        "let r: Result<B, ErrB> = outside()\nlet _ = try { r? } catch { err => { let _ = err.message(); b() } }"
+        "match try fail_b() { .Ok(_) => {}, .Err(err) => { let _ = err.message() } }"
+        "match (try fail_b()) { .Ok(_) => {}, .Err(err) => { let _ = err.message() } }"
+        // Multi-error catch with earlier unconditional struct arms narrows the catch-all arm.
+        "let _ = fail_ab() catch { ErrA { code } => b(), err => { let _ = err.message(); b() } }"
+        "let _ = try { fail_ab()? } catch { ErrA { code } => b(), err => { let _ = err.message(); b() } }"
+        "let _ = try { fail_abc()? } catch { ErrA { .. } | ErrC { .. } => b(), err => { let _ = err.message(); b() } }"
+        "let _ = try { let _ = fail_ext()?; fail_ab_ext()? } catch { ErrA { .. } => b(), std.sys.IoError { .. } => b(), std.Malformed { .. } => b(), err => { let _ = err.message(); b() } }"
+        // Generic type with comma in a match arm body preserves the arm binding's scope.
+        "let r: Result<u8, ErrB> = outside()\nlet _ = match r { .Ok(v) => Result<u8, str>.Ok(v), .Err(ae) => Result<u8, str>.Err(ae.message()), }"
+    ] { std.test.assert_eq_str(uses, idle_errs(uses, defs), "AC") }
+    // External std failures in try/catch and generic std.json.decode<T> stay apart from workspace errors.
+    for uses in [
+        "try { let _ = std.sys.Fs.stat_follow_os(outside())?; std.sys.Fs.resolve(\"a\")? } catch { e => { let _ = e.kind.message() } }"
+        "let _ = std.json.decode<B>(\"1\") catch { bad => { let _ = bad.message(); b() } }"
+        "let _ = try { std.sys.Fs.read_text(\"a\")? } catch { e => { let _ = e.kind.message(); \"\" } }"
+    ] { std.test.assert_eq_str(uses, idle_errs(uses, defs), "ABC") }
+    // Service callbacks, parenthesized try operands, settled std catch results, and catch in call arguments.
+    std.test.assert_eq_str("service cb", idle("Host.look { mut x => x.go() }", defs), "A")
+    std.test.assert_eq_str("try parens", idle("let _ = (try (b()).go()).is_ok()", defs), "A")
+    std.test.assert_eq_str("try std is_ok", found_of("B.is_ok", app("keep()\nlet raw = \"1\"\nlet _ = (try std.num.parse_f64(raw)).is_ok()", "$TWO\nfn B.is_ok(b: B) -> bool { true }")), "unused-function:main.blood:app.B.is_ok")
+    std.test.assert_eq_str("catch arg", idle("same(hard() catch { _ => return }).go()", ""), "A")
+    std.test.assert_eq_str("settled std catch", idle("let raw = std.sys.Random.bytes(16) catch { _ => return }\nlet _ = raw.go()", ""), "AB")
+    // Guards: ambiguous multiple errors, guarded/partial arms, enum variant arm, partial external exclusion,
+    // anonymous external failure, alias error, explicit fail, unfollowed ?, fallible string hole, nested try/catch,
+    // shadowed type parameter, and loose std catch.
+    for uses in [
+        "let _ = fail_ab() catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { fail_ab()? } catch { ErrA { code } if code == 0 => b(), err => { let _ = err.message(); b() } }"
+        "let _ = try { fail_ab()? } catch { ErrA { code: 0 } => b(), err => { let _ = err.message(); b() } }"
+        "let _ = try { fail_enum_b()? } catch { EnumErr.One { .. } => b(), err => { let _ = err.message(); b() } }"
+        "let _ = try { fail_ab_ext()? } catch { ErrA { .. } => b(), std.sys.IoError { .. } => b(), err => { let _ = err.message(); b() } }"
+        "let _ = try { let _ = std.sys.Fs.read_text(\"a\")?; fail_b()? } catch { std.sys.IoError { .. } => b(), err => { let _ = err.message(); b() } }"
+        "let _ = fail_alias() catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { if false { fail ErrA { code: 0 } }; fail_b()? } catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { let _ = outside()?; fail_b()? } catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { let _ = \"$${fail_a()?}\"; fail_b()? } catch { err => { let _ = err.message(); b() } }"
+        "let _ = try { let _ = try fail_a(); fail_b()? } catch { err => { let _ = err.message(); b() } }"
+        "shadow_err()"
+    ] { std.test.assert_eq_str(uses, idle_errs(uses, "$defs\nfn shadow_err<ErrA>() { let _ = fail_ab() catch { ErrA { .. } => b(), err => { let _ = err.message(); b() } } }"), "") }
+    std.test.assert_eq_str("shadowed service", idle("f()", "$defs\nfn f<Host>() { Host.refill()?.go() }"), "")
+    std.test.assert_eq_str("loose std catch", idle("let _ = (std.json.decode(\"1\") catch { _ => a() }).go()", ""), "")
+    std.test.assert_eq_str("std runs code", idle("let _ = std.run<u64>({ => fail a() }) catch { e => e.go() }", ""), "")
+}
+
+test "a value keeps its type through guards, operators over several lines and later arguments" {
+    let more = """
+
+        const held: B = B { n: 1 }
+        fn second<T>(n: u64, x: T) -> T { x }
+        fn yes() -> bool { outside() }
+        fn Box.pick<T>(b: Box<T>, tag: u64, body: |T| -> u64) -> u64 { body(b.it) + tag }
+        """
+    for (uses, expected) in [
+        ("let x = b()\nlet _ = match maybe() { .Some(_) if x.n > 1 => x.go(), _ => 0 }", "A")
+        // A name of the pattern hides the one outside.
+        ("let x = a()\nlet _ = match maybe() { .Some(x) if x.n > 1 => x.go(), _ => 0 }", "A")
+        ("let x = b()\nlet n = 1\n    | x.go()\n    | x.n", "A")
+        ("let store: Box<B> = boxed()\nlet x = a()\nstore.pick(1, |x| x.go())", "A")
+        ("held.go()", "A")
+        ("let held = a()\nheld.go()", "B")
+        ("second(1, b()).go()", "A")
+        ("second(1, outside()).go()", "")
+        ("Vec.filled(3, b())[0].go()", "A")
+        ("Vec.filled(3, outside())[0].go()", "")
+        ("let t = if yes() { (1, b()) } else { (2, b()) }\nt.1.go()", "A")
+        ("let t = if yes() { (1, b()) } else { (2, a()) }\nt.1.go()", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+}
+
+test "calling a local function value does not reach a hidden top-level function" {
+    let helpers = "fn used(n: u64) -> u64 { n }\nfn pick(n: u64) -> u64 { n + 1 }"
+    let body = "let used: fn(u64) -> u64 = pick\nlet _ = used(0)"
+    let expected = "unused-function:main.blood:app.used"
+    std.test.assert_eq_str("shadowed", found(app(body, helpers), [.Dead]), expected)
+    let list = "fn list() -> Vec<fn(u64) -> u64> { [pick] }"
+    std.test.assert_eq_str("loop variable", found(app("for used in list() { let _ = used(0) }", "$helpers\n$list"), [.Dead]), expected)
+    std.test.assert_eq_str("before", found(app("let _ = used(0)\n$body", helpers), [.Dead]), "")
+    std.test.assert_eq_str("outside scope", found(app("if true { $body }\nlet _ = used(0)", helpers), [.Dead]), "")
+}

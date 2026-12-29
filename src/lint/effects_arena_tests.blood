@@ -1,0 +1,121 @@
+namespace bandage.lint.effects
+
+/// In a single file there are no sibling methods or prelude shadows. A call,
+/// provider or requirement that still needs a definition remains unconfirmed.
+fn drop_unconfirmed(l: Late, mut out: Vec<bandage.lint.Hit>) {
+    if l.arenas.len() == 0 { return }
+    let kept: Vec<bandage.lint.Hit> = []
+    for i in 0..out.len() {
+        let skip = out[i].deferred && l.arenas.any({ a =>
+            a.hit.to_u64() == i && l.arena_asks.view_of()[a.asks_from.to_u64()..a.asks_to.to_u64()].any({ ask =>
+                !(ask.kind is .Prelude | .MethodAny)
+            })
+        })
+        if !skip { kept.push(out[i].clone()) }
+    }
+    out = move kept
+}
+
+priv fn arena_scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
+    let links = Links.new()
+    collect(c, mut out, mut links)
+    drop_unconfirmed(links.late, mut out)
+}
+
+priv fn arena_found(src: str) -> str {
+    let hits = bandage.lint.sample("namespace app\n$src\nfn canary() -> u8 { provide { std.mem.Arena } { 7 } }\n", { c, mut out => arena_scan(c, mut out) })
+    hits.sort_by { a, b => if a.line == b.line { a.message.cmp(b.message) } else { a.line.cmp(b.line) } }
+    if hits.len() == 0 || arena_short(hits[hits.len() - 1]) != "arena" { return "no sense" }
+    std.text.join([arena_short(hits[i]) for i in 0..hits.len() - 1], " ")
+}
+
+priv fn arena_short(h: bandage.lint.Hit) -> str {
+    match h.rule {
+        .UnusedPureResult => "result:${h.message.split("`")[1]}"
+        .UnusedNeeds => "needs:${h.message.split("`")[1]}"
+        .UnusedFails => "fails:${h.message.split("`")[1]}"
+        .DeadProvideArena => "arena"
+        _ => "other"
+    }
+}
+
+priv fn arena_cut(src: str) -> str {
+    let out = "none"
+    let _ = bandage.lint.sample("namespace app\n$src\n", { c, mut found =>
+        arena_scan(c, mut found)
+        assert found.len() == 1 && found[0].rule is .DeadProvideArena
+        if found[0].edit is .Some(e) {
+            assert e.replacement == ""
+            out = std.text.join(["${c.t.text(i)}" for i in e.from..e.to + 1], " ")
+        }
+    })
+    out
+}
+
+test "prelude provide { Arena } is checked like provide { std.mem.Arena }" {
+    // Positive cases: dead prelude Arena blocks
+    assert arena_found("fn f() -> u8 { provide { Arena } { 1 } }") == "arena"
+    assert arena_found("fn f() -> u8 { provide { Arena, } { 1 } }") == "arena"
+    assert arena_found("test \"t\" { provide { Arena } { assert 1 == 1 } }") == "arena"
+    // Outer prelude Arena is dead when inner prelude Arena covers the allocation
+    assert arena_found("fn lend() -> u64 needs { std.mem.Arena } { 1 }\nfn f() -> u64 { provide { Arena } { provide { Arena } { lend() } } }") == "arena"
+    assert arena_found("fn lend() -> u64 needs { std.mem.Arena } { 1 }\nfn f() -> u64 { provide { std.mem.Arena } { provide { Arena } { lend() } } }") == "arena"
+    // Negative cases: arena actually used, mixed provides, local shadowing, or custom layer
+    assert arena_found("fn lend() -> u64 needs { std.mem.Arena } { 1 }\nfn f() -> u64 { provide { Arena } { lend() } }") == ""
+    assert arena_found("fn f() -> u64 { provide { Arena } { std.slice.new<u64>(2, 0)[0] } }") == ""
+    assert arena_found("fn f() -> u64 { provide { Arena } { let xs: [u64] = [1, 2]; xs[0] } }") == ""
+    assert arena_found("fn f() -> u8 { provide { Arena, std.os.Libc } { 1 } }") == ""
+    assert arena_found("fn f() -> u8 { provide { Arena = Custom } { 1 } }") == ""
+    assert arena_found("service Arena { fn mark(); }\nfn f() -> u8 { provide { Arena } { 1 } }") == ""
+    assert arena_found("struct Arena { n: u64 }\nfn f() -> u8 { provide { Arena } { 1 } }") == ""
+    // Cross-caller safety: another caller providing std.mem.Arena must not spare far() for prelude Arena
+    assert arena_found("fn g() -> u64 { provide { std.mem.Arena } { far(1) } }\nfn f() -> u64 { provide { Arena } { far(2) } }") == ""
+    assert arena_found("fn g() -> u64 { provide { Arena } { far(1) } }\nfn f() -> u64 { provide { std.mem.Arena } { far(2) } }") == ""
+}
+
+test "prelude provide { Arena } preserves safe auto-fixes" {
+    assert arena_cut("fn f() -> u8 { provide { Arena } { 7 } }") == "provide { Arena } {"
+    assert arena_cut("fn f() -> str { let s: str = \"\"\nprovide { Arena } {\ns.push(std.text.repeat(\"a\", 4))\n}\ns }") == "provide { Arena } {"
+    // Unsafe rewrite contexts still withhold the edit
+    assert arena_cut("fn f(n: u8) -> u8 { plus(provide { Arena } { 7 }, n) }") == "none"
+    assert arena_cut("fn f() -> u8 { provide { Arena } { 7 } + 1 }") == "none"
+    assert arena_cut("fn f() { provide { Arena } {} }") == "none"
+    assert arena_cut("fn f() -> u8 { provide { Arena }\n// keep\n{ 7 } }") == "none"
+}
+
+test "std value methods and std bind codec do not mark an arena as used" {
+    // str.push and std.text.repeat do not allocate from std.mem.Arena
+    assert arena_found("test \"str push\" {\n    let s: str = \"\"\n    provide { Arena } {\n        s.push(std.text.repeat(\"a\", 48))\n    }\n    assert s.len() == 48\n}") == "arena"
+    // buf<u8>.get and bind.* standard codec calls do not allocate from std.mem.Arena
+    assert arena_found("fn decode(raw: Vec<u8>) -> u64 fails { bind.TooLarge } {\n    provide { Arena } {\n        try {\n            let bytes = raw.view_of()\n            let r = bind.reader(bytes)?\n            let _x: u64 = bind.Pack.unpack(bytes, mut r)?\n            bind.finished(bytes, r)?\n            std.u64.MAX\n        } catch { _ => 0 }\n    }\n}") == "arena"
+    assert arena_found("test \"buf and bind\" {\n    let out: buf<u8> = std.buf.new<u8>()\n    provide { Arena } {\n        assert out.len() == 0 && out.get(0) == 0\n        let bytes = out.view_of()\n        let r = bind.reader(bytes)?\n        let _v: u8 = bind.Pack.unpack(bytes, mut r)?\n        bind.finished(bytes, r)?\n    }\n}") == "arena"
+    // Negative: handed function to std value method may need Arena
+    assert arena_found("fn f(v: Vec<u64>) -> u64 { provide { Arena } { v.map(remote_alloc).len() } }") == ""
+    // Negative: closure allocating from Arena inside std value method is seen
+    assert arena_found("fn f(v: Vec<u64>) -> u64 { provide { Arena } { v.map({ x => std.slice.new<u64>(x, 0).len() }).len() } }") == ""
+    // Negative: same-file method needing Arena on std value type is seen
+    assert arena_found("fn str.in_arena(s: str) -> [u8] needs { std.mem.Arena } { std.slice.new<u8>(s.len(), 0) }\nfn f(s: str) -> u64 { provide { Arena } { s.in_arena().len() } }") == ""
+    // Negative: unknown bind function or local bind variable is not assumed arena-free
+    assert arena_found("fn f(x: u64) -> u64 { provide { Arena } { bind.custom_alloc(x) } }") == ""
+    assert arena_found("fn f(bind: X) -> u64 { provide { Arena } { bind.reader() } }") == ""
+}
+
+test "unused-pure-result ignores diverging Never returns" {
+    assert arena_found("fn die(n: u64) -> Never { loop {} }\nfn f(n: u64) { die(n)\n() }") == ""
+    assert arena_found("fn die(n: u64) -> std.Never { loop {} }\nfn f(n: u64) { die(n)\n() }") == ""
+    assert arena_found("fn pure_ok(n: u64) -> bool { n == 0 }\nfn f(n: u64) { pure_ok(n)\n() }") == "result:pure_ok"
+}
+
+test "malformed provide { Arena fragments do not panic" {
+    let seen: u64 = 0
+    for src in [
+        "fn f() { provide { Arena"
+        "fn f() { provide {"
+        "fn f() { provide { , } { 1 } }"
+        "fn f() { provide {} { 1 } }"
+        "fn f() { provide { Arena } }"
+    ] {
+        seen += bandage.lint.sample("namespace app\n$src\n", { c, mut out => arena_scan(c, mut out) }).len()
+    }
+    assert seen == 0
+}

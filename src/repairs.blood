@@ -1,0 +1,100 @@
+/// Lint edits are expressed in tokens until the user asks for a preview or an update.
+namespace bandage.repairs
+
+pub struct Part {
+    pub line: u32
+    pub lo: u64
+    pub hi: u64
+    pub before: str
+    pub after: str
+}
+pub struct Patch { pub parts: Vec<Part> }
+
+pub fn Patch.after(p: Patch, source: str) -> str {
+    let out = std.text.Builder.new()
+    let at: u64 = 0
+    for part in p.parts {
+        out.push_str(source[at..part.lo])
+        out.push_str(part.after)
+        at = part.hi
+    }
+    out.push_str(source[at..source.len()])
+    out.finish()
+}
+
+/// Recover byte offsets only on files we might change. Verify every spelling before slicing,
+/// including the raw identifier prefix which isn't part of the interned name.
+priv fn offsets(source: str, lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let bytes: [u8] = source
+    let at = bandage.lex.code_start(source)
+    for token in lexed.tokens {
+        at = bandage.source.past_blanks(source, at)
+        let start = at
+        if token.raw() {
+            if at + 2 > bytes.len() || bytes[at] != 'r' || bytes[at + 1] != '#' { return [] }
+            at += 2
+        }
+        let text: [u8] = names.text_of(token.sym)
+        if text.len() == 0 || at + text.len() > bytes.len() { return [] }
+        for i in 0..text.len() { if bytes[at + i] != text[i] { return [] } }
+        at += text.len()
+        out.push((start, at))
+    }
+    out
+}
+
+priv fn rewrite(source: str, edits: Vec<bandage.lint.Edit>) -> Patch {
+    let patch = Patch { parts: [] }
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(source, mut names)
+    if lexed.fault is .Some(_) { return patch }
+    let spans = offsets(source, lexed, names)
+    let bytes: [u8] = source
+    let sorted = edits.clone()
+    sorted.sort_by({ a, b => a.from.cmp(b.from).then(b.to.cmp(a.to)) })
+    let end: u64 = 0
+    for e in sorted {
+        if e.from >= e.to || e.to.to_u64() > spans.len() { continue }
+        let lo = spans[e.from.to_u64()].0
+        let hi = spans[e.to.to_u64() - 1].1
+        if lo < end { continue }
+        if for c in lexed.comments {
+            if c.lo.to_u64() >= hi { break false }
+            if c.lo.to_u64() >= lo { break true }
+        } else { false } { continue }
+        let after = e.replacement.clone()
+        // Keep indentation intact when removing a prefix such as `provide { Arena }`.
+        if after == "" && hi < bytes.len() && bytes[hi] == ' ' && (lo == 0 || bytes[lo - 1] is ' ' | '\t' | '\n' | '\r') { hi += 1 }
+        if after == source[lo..hi] { continue }
+        patch.parts.push(Part { line: lexed.tokens[e.from.to_u64()].line(), lo, hi, before: source[lo..hi].clone(), after })
+        end = hi
+    }
+    patch
+}
+
+pub struct Change { pub path: str, pub source: str, pub patch: Patch }
+
+/// A suppression, saved baseline or target filter also excludes the corresponding edit.
+/// The per-file index identifies the right occurrence even on lines with several warnings.
+pub fn plan(project: bandage.project.Project, findings: Vec<bandage.finding.Finding>) -> Vec<Change> {
+    let allowed: Map<str, Vec<u32>> = Map.new()
+    for f in findings {
+        if f.repair == 0 { continue }
+        let i = f.repair - 1
+        let _ = allowed.update_or_insert(f.path.clone(), { => [i] }, { mut ids => ids.push(i) })
+    }
+    let changes: Vec<Change> = []
+    for file in project.files {
+        if file.text == "" || file.fault is .Some(_) { continue }
+        if allowed.get_view(file.path) is .Some(ids) {
+            let edits: Vec<bandage.lint.Edit> = []
+            for i in ids {
+                if i.to_u64() < file.lints.len() && file.lints[i.to_u64()].edit is .Some(edit) { edits.push(edit.clone()) }
+            }
+            let patch = rewrite(file.text, edits)
+            if patch.parts.len() > 0 { changes.push(Change { path: file.path.clone(), source: file.text.clone(), patch }) }
+        }
+    }
+    changes
+}

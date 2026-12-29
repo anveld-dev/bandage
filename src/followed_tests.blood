@@ -1,0 +1,87 @@
+/// Values that once were lost on the way to the call on them: what a tuple or a default is matched for, a literal that is an
+/// operand, and what a closure takes that gives nothing. `check_idle` and `check_all`
+/// are those of the number tests.
+namespace bandage.check
+
+test "a match of a tuple is no call, whatever the next line begins with" {
+    let arms = "(.Some(x), _) => { let _ = x.go() }\n(_, _) => {}"
+    check_idle([
+        ("let m = maybe()\nmatch (m, 1) {\n$arms\n}", "A")
+        ("let m = maybe()\nmatch (m, 1) {\n$arms\n}\n.None", "A")
+        ("let m = maybe()\nmatch (m, 1) {\n$arms\n}\n.Some(1)", "A")
+        ("let m = maybe()\nlet n: u64 = match (m, 1) {\n(.Some(x), _) => x.go()\n(_, _) => 0\n}\n.fill()", "A")
+        ("let m = maybe()\nmatch (m, maybe()) {\n(.Some(x), .Some(y)) => { let _ = y.go() }\n(_, _) => {}\n}\n.None", "A")
+        // Nothing tells what is matched here.
+        ("let m = outside()\nmatch (m, 1) {\n$arms\n}\n.None", "")
+    ], "")
+}
+
+test "a default leaves what is matched the type it stands in for" {
+    check_idle([
+        ("match maybe() ?? b() { x => x.go() }", "A")
+        ("let m: Option<Option<B>> = outside()\nmatch m ?? fail bad() {\n.Some(x) => x.go()\n.None => 0\n}", "A")
+        ("let m: Option<Option<B>> = outside()\nmatch m ?? fail bad() {\n.Some(x) => x.go()\n.None => 0\n}\n.None", "A")
+        ("match hard() ?? b() { x => x.go() }", "A")
+        ("match maybe() ?? { b() } { x => x.go() }", "A")
+        // It is for the failure, and the option is matched.
+        ("match hard_maybe() ?? .None { .Some(x) => x.go(), .None => 0 }", "B")
+        ("match outside() ?? b() { x => x.go() }", "")
+        // An operator can make anything of the two.
+        ("match maybe() ?? b() + 1 { x => x.go() }", "")
+        ("match maybe() ?? b() == b() { x => x.go() }", "")
+        // The option itself has no method of what it holds.
+        ("match maybe() ?? b() is .Some(_) { x => x.go() }", "")
+    ], "fn bad() -> Bad { Bad {} }")
+}
+
+test "a closure's type can leave out that it gives nothing" {
+    let more = """
+        fn each(f: |A, B|) {}
+        fn one(n: u64, mut b: B, f: |mut B|) {}
+        fn first(f: |B|, n: u64) {}
+        fn every<T>(xs: Vec<T>, f: |T|) {}
+        fn Box.each<T>(x: Box<T>, f: |T|) {}
+        fn parts(f: |[B], u64|) {}
+        fn nest(f: |u64, |A| -> B|) {}
+        fn none(f: ||, b: B) {}
+        """
+    check_idle([
+        ("each(|x, y| { y.go() })", "A")
+        ("each(|x, y| { x.go() })", "B")
+        ("each { x, y => y.go() }", "A")
+        ("let x = b()\none(1, mut x, |mut y| { y.go() })", "A")
+        ("first(|x| { x.go() }, 1)", "A")
+        ("every(list(), |x| { x.go() })", "A")
+        ("boxed().each { x => x.go() }", "A")
+        ("parts(|xs, n| { xs[n].go() })", "A")
+        // Not as many as it takes, or one that nothing tells.
+        ("each(|x| { x.go() })", "")
+        ("every(outside(), |x| { x.go() })", "")
+        ("nest(|n, g| { g(a()).go() })", "")
+        ("nest(|n, g| { n.go() })", "")
+        ("none(|| { outside().go() }, b())", "")
+    ], more)
+}
+
+test "a literal that something is called on can be an operand" {
+    let more = """
+        struct Pack { n: u8, k: u64 }
+        fn Pack.key(p: Pack) -> u32 { 0 }
+        const LIMIT: i8 = 9
+        """
+    check_all([
+        ("(Pack { n: 1, k: 2 }.key() >> 8).show()", "u32")
+        ("let x = Pack { n: 1, k: 2 }.key() * 2\nx.show()", "u32")
+        ("let x = 1 + Pack { n: 1, k: 2 }.key()\nx.show()", "u32")
+        ("let x = Pack { n: 1, k: 2 }.n + 1\nx.show()", "u8")
+        ("let x = Pack { n: 1 + 1, k: 2u64 * 3 }.n + 1\nx.show()", "u8")
+        // Nothing tells what this returns.
+        ("let x = Pack { n: 1, k: 2 }.lost() + 1\nx.show()", NUMBERS)
+        ("let x = Pack { n: 1, k: 2 }.key() < 3\nx.show()", ALL)
+        // The braces of a loop are no literal.
+        ("for i in 0..LIMIT { i.show() }", "i8")
+        ("for i in 0..2 * LIMIT { i.show() }", "i8")
+        ("for i in 0..LIMIT { i.show() }\n.fill()", "i8")
+        ("for i in 0..2 * LIMIT { i.show() }\n.fill()", "i8")
+    ], more)
+}

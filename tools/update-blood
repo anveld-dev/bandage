@@ -44,6 +44,7 @@ def main():
         readme.write_text(readme.read_text().replace(f"Blood {was}", f"Blood {now}").replace(f"Blood-{was}-", f"Blood-{now}-"))
         for command in (["check"], ["lint"], ["test"], ["build", "--release"]): run("blood", *command)
         run("tools/cli-test")
+        run("tools/lint-test", "--oracle")
         run("./bandage", "--fail-on", "warn")
         run("git", "clone", "-q", "--depth", "1", "--branch", f"v{now}", REPO, str(blood))
         print("Comparing on Blood's own source. The compiler takes some minutes.", flush=True)

@@ -1,0 +1,318 @@
+/// Focused cross-file tests for late `unused-pure-result` purity checks:
+/// bare/qualified prelude-type shadowing, nested/alias fields, default generic type arguments,
+/// and default parameter/field comparison scanning.
+namespace bandage.check
+
+priv fn purity_found(files: Vec<(str, str)>, config: bandage.config.Config = bandage.config.Config.new()) -> str needs { std.tasks.Tasks } {
+    let report = late_report(files, config)
+    let out: Vec<str> = []
+    for f in report.findings {
+        if !(f.rule is .UnusedPureResult) { continue }
+        let stem = std.text.strip_suffix(f.path, ".blood") ?? f.path
+        out.push("$stem:${f.line} result:${f.message.split("`")[1]}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn purity_in_std(files: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [
+        ("std/package.blood", "Package { name: \"std\" }")
+        ("std/prelude.blood", "namespace std\n@prelude pub struct std.Vec<T> { items: buf<T> }\n@prelude pub struct std.Box<T> { priv slot: buf<T> }\n@prelude pub enum std.Option<T> { None, Some { value: T } }\n@prelude pub enum std.Result<T, E> { Ok { value: T }, Err { error: E } }\npriv struct MapIndex { ctrl: buf<u64>, idx: buf<u32>, growth_left: u64 }\n@prelude pub struct std.Map<K, V> { priv keys: buf<K>, priv values: buf<V>, priv table: MapIndex }\n@prelude pub struct std.Set<T> { priv map: Map<T, ()> }\npub struct std.bytes.Bytes { priv data: buf<u8>, priv len: u64 }\n")
+        ("std/sync.blood", "namespace std.sync\n@prelude pub struct Atomic<T> { priv cell: T }\npub struct WaitFlag { priv state: Atomic<u32> }\n")
+        ("workspace.blood", "Workspace { members: [\"*\"] }")
+    ]
+    for (path, text) in files { all.push((path.clone(), text.clone())) }
+    all
+}
+
+test "late purity: a local function can use a prelude name defined in a sibling" {
+    provide { std.tasks.PoolTasks } {
+        let main = "fn touch(b: Box) -> bool { true }\nfn run(b: Box) { touch(b); let _ = 0u64 }"
+        let impure = "struct Box { state: std.sync.Atomic<u64> }"
+        // Resolving Option and Box requires the workspace, even for this recursive local type.
+        let recursive = "struct S { at: u8, next: Option<Box<S>> }\nenum E { A, B(S) }\nfn go(n: E) -> u8 { 1 }\nfn run(n: E) { go(n); let _ = 1u64 }"
+        assert purity_found([("main.blood", recursive)]) == "main:5 result:go"
+        assert purity_found([("main.blood", main.clone()), ("other.blood", impure)]) == ""
+        assert purity_found([("main.blood", main), ("other.blood", "struct Box { n: u64 }")]) == "main:3 result:touch"
+    }
+}
+
+test "late purity: shadowed bare prelude types, nested/alias fields, qualified decls, and buf/simd stay quiet" {
+    provide { std.tasks.PoolTasks } {
+        // Direct bare shadows of Box, Map, Vec, Option, Result, Set, generic Box<T>, buf, simd, and raw r#buf/r#simd.
+        let shadows = """
+namespace shadow
+pub struct Box { priv counter: std.sync.Atomic<u64> }
+pub struct Map { priv flag: std.sync.WaitFlag }
+pub struct Vec { priv counter: std.sync.Atomic<u64> }
+pub struct Option { priv counter: std.sync.Atomic<u64> }
+pub struct Result { priv counter: std.sync.Atomic<u64> }
+pub struct Set { priv counter: std.sync.Atomic<u64> }
+pub struct buf { priv counter: std.sync.Atomic<u64> }
+pub struct simd { priv counter: std.sync.Atomic<u64> }
+pub struct WrapBare { priv b: Box, priv m: Map }
+pub type BoxAlias = Box
+pub struct WrapAlias { priv b: BoxAlias }
+pub fn bump_box(b: Box) -> bool { true }
+pub fn bump_map(m: Map) -> bool { true }
+pub fn bump_vec(v: Vec) -> bool { true }
+pub fn bump_opt(o: Option) -> bool { true }
+pub fn bump_res(r: Result) -> bool { true }
+pub fn bump_set(s: Set) -> bool { true }
+pub fn bump_buf(b: buf) -> bool { true }
+pub fn bump_simd(s: simd) -> bool { true }
+pub fn bump_wrap(w: WrapBare) -> bool { true }
+pub fn bump_alias(w: WrapAlias) -> bool { true }
+pub fn bump_std_box(b: std.Box<u64>) -> bool { true }
+pub fn bump_real_buf(b: buf<u8>) -> bool { true }
+pub fn bump_real_simd(v: simd<u32, 4>) -> bool { true }
+"""
+        let other = """
+namespace other
+pub struct Box<T> { priv counter: std.sync.Atomic<u64>, pub v: T }
+pub struct buf<T> { priv counter: std.sync.Atomic<u64>, pub v: T }
+pub struct QualWrap { priv b: shadow.Box }
+pub struct QualNested { priv w: shadow.WrapBare }
+pub type QualAlias = shadow.BoxAlias
+pub struct QualAliasWrap { priv a: QualAlias }
+pub fn bump_gen_box(b: Box<u64>) -> bool { true }
+pub fn bump_raw_buf(b: r#buf<u8>) -> bool { true }
+pub fn bump_qual(w: QualWrap) -> bool { true }
+pub fn bump_qual_nested(w: QualNested) -> bool { true }
+pub fn bump_qual_alias(w: QualAliasWrap) -> bool { true }
+"""
+        let main_src = """
+namespace app
+fn caller(b: shadow.Box, m: shadow.Map, v: shadow.Vec, o: shadow.Option, r: shadow.Result, s: shadow.Set,
+          bf: shadow.buf, sm: shadow.simd, wb: shadow.WrapBare, wa: shadow.WrapAlias,
+          gb: other.Box<u64>, rbf: other.buf<u8>, qw: other.QualWrap, qn: other.QualNested, qa: other.QualAliasWrap,
+          sb: std.Box<u64>, rbuf: buf<u8>, rsimd: simd<u32, 4>) {
+    shadow.bump_box(b)
+    shadow.bump_map(m)
+    shadow.bump_vec(v)
+    shadow.bump_opt(o)
+    shadow.bump_res(r)
+    shadow.bump_set(s)
+    shadow.bump_buf(bf)
+    shadow.bump_simd(sm)
+    shadow.bump_wrap(wb)
+    shadow.bump_alias(wa)
+    other.bump_gen_box(gb)
+    other.bump_raw_buf(rbf)
+    other.bump_qual(qw)
+    other.bump_qual_nested(qn)
+    other.bump_qual_alias(qa)
+    shadow.bump_std_box(sb)
+    shadow.bump_real_buf(rbuf)
+    shadow.bump_real_simd(rsimd)
+    ()
+}
+"""
+        // Standalone workspace (std outside): all shadowed calls stay quiet; explicit std.Box and builtin buf<u8>/simd<u32, 4> still flag.
+        let standalone = purity_found([("main.blood", main_src.clone()), ("shadow.blood", shadows.clone()), ("other.blood", other.clone())])
+        assert standalone == "main:21 result:bump_std_box\nmain:22 result:bump_real_buf\nmain:23 result:bump_real_simd"
+
+        // Same scenario with std inside the workspace.
+        let with_std = purity_found(purity_in_std([
+            ("app/package.blood", "Package { name: \"app\" }")
+            ("app/main.blood", main_src)
+            ("app/shadow.blood", shadows)
+            ("app/other.blood", other)
+        ]))
+        assert with_std == "app/main:21 result:bump_std_box\napp/main:22 result:bump_real_buf\napp/main:23 result:bump_real_simd"
+    }
+}
+
+test "late purity: qualified declarations, ambiguous shadows, contextual namespace prefixes, and unshadowed prelude" {
+    provide { std.tasks.PoolTasks } {
+        // Qualified struct/alias in namespace app whose bare `Box` resolves in `sub` (via `up`),
+        // ambiguous `@target` Box shadow, contextual `view.Cell`, and shadowed `std.bytes.Bytes`.
+        let sub_src = """
+namespace sub
+pub struct Box { priv counter: std.sync.Atomic<u64> }
+namespace amb
+@target(linux) pub struct Box { priv counter: std.sync.Atomic<u64> }
+@target(macos) pub struct Box { priv counter: std.sync.Atomic<u64> }
+pub fn bump_amb(b: Box) -> bool { true }
+namespace view
+@interior_mut
+pub struct Cell { priv v: u64 }
+namespace app.std.bytes
+@interior_mut
+pub struct Bytes { priv v: u64 }
+namespace Box
+pub struct Inner { pub n: u64 }
+"""
+        let lib_src = """
+namespace app
+pub struct Cell { pub v: u64 }
+pub struct sub.Wrap { pub b: Box }
+pub type sub.BoxRef = Box
+pub struct amb.Wrap { pub b: Box }
+pub fn touch_sub_wrap(w: sub.Wrap) -> bool { true }
+pub fn touch_sub_alias(a: sub.BoxRef) -> bool { true }
+pub fn touch_amb_wrap(w: amb.Wrap) -> bool { true }
+pub fn touch_view_cell(c: view.Cell) -> bool { true }
+pub fn touch_shadow_bytes(b: std.bytes.Bytes) -> bool { true }
+pub fn pure_prelude(v: Vec<u64>, o: Option<u64>, r: Result<u64, u8>, m: Map<u64, u64>, s: Set<u64>, b: Box<u64>) -> u64 { v.len() }
+pub fn pure_std_qual(v: std.Vec<u64>, o: std.Option<u64>, r: std.Result<u64, u8>, m: std.Map<u64, u64>, s: std.Set<u64>, b: std.Box<u64>) -> u64 { v.len() }
+pub fn pure_plain_cell(c: Cell) -> u64 { c.v }
+"""
+        let main_src = """
+namespace app
+fn caller(sw: sub.Wrap, sa: sub.BoxRef, aw: amb.Wrap, ab: amb.Box, vc: view.Cell, sb: std.bytes.Bytes,
+          v: Vec<u64>, o: Option<u64>, r: Result<u64, u8>, m: Map<u64, u64>, s: Set<u64>, b: Box<u64>, c: Cell) {
+    touch_sub_wrap(sw)
+    touch_sub_alias(sa)
+    touch_amb_wrap(aw)
+    amb.bump_amb(ab)
+    touch_view_cell(vc)
+    touch_shadow_bytes(sb)
+    pure_prelude(v, o, r, m, s, b)
+    pure_std_qual(v, o, r, m, s, b)
+    pure_plain_cell(c)
+    ()
+}
+"""
+        let got = purity_found([("main.blood", main_src), ("lib.blood", lib_src), ("sub.blood", sub_src)])
+        assert got == "main:10 result:pure_prelude\nmain:11 result:pure_std_qual\nmain:12 result:pure_plain_cell"
+
+        // Plain user shadow of Box (no @interior_mut) and unshadowed std.bytes.Bytes still flag as pure.
+        let plain_box_lib = """
+namespace app
+pub struct Box { pub n: u64 }
+pub fn read_plain_box(b: Box) -> u64 { b.n }
+pub fn read_bytes(b: std.bytes.Bytes) -> u64 { 0u64 }
+"""
+        let plain_box_main = """
+namespace app
+fn f(b: Box, by: std.bytes.Bytes) {
+    read_plain_box(b)
+    read_bytes(by)
+    ()
+}
+"""
+        assert purity_found([("main.blood", plain_box_main), ("other.blood", plain_box_lib)]) == "main:3 result:read_plain_box\nmain:4 result:read_bytes"
+    }
+}
+
+test "late purity: default generic type arguments reject interior-mut, unknown, shadowed, and callable defaults while keeping plain defaults pure" {
+    provide { std.tasks.PoolTasks } {
+        let lib_src = """
+namespace app
+pub struct Point { pub x: u64 }
+pub struct BadAtomic<T = std.sync.Atomic<u64>> { pub x: T }
+pub struct BadMulti<T = u64, U = std.sync.Atomic<u64>> { pub a: T, pub b: U }
+pub struct BadNested<T = Option<std.sync.Atomic<u64>>> { pub a: T }
+pub struct BadChain<U = BadAtomic> { pub y: U }
+pub struct BadUnknown<T = MissingType> { pub x: T }
+pub struct BadClosure<T = || -> u64> { pub x: T }
+pub struct BadFn<T = fn(u64) -> u64> { pub x: T }
+pub enum BadEnum<T = std.sync.Atomic<u64>> { A { cell: T }, B }
+pub type BadAlias<T = std.sync.Atomic<u64>> = T
+pub type BadAliasUnk<T = MissingType> = T
+pub struct GoodU64<T = u64> { pub x: T }
+pub struct GoodBounded<T: Copy = u64> { pub x: T }
+pub struct GoodMulti<T = Point, U = Vec<Point>> { pub a: T, pub b: U }
+pub enum GoodEnum<T = Point> { A { p: T }, B }
+pub type GoodAlias<T = Point> = T
+pub fn bump_atomic(f: BadAtomic) -> bool { true }
+pub fn bump_multi(m: BadMulti) -> bool { true }
+pub fn bump_multi_partial(m: BadMulti<u64>) -> bool { true }
+pub fn bump_nested(n: BadNested) -> bool { true }
+pub fn bump_chain(c: BadChain) -> bool { true }
+pub fn bump_unknown(u: BadUnknown) -> bool { true }
+pub fn bump_closure(c: BadClosure) -> bool { true }
+pub fn bump_fn(f: BadFn) -> bool { true }
+pub fn bump_enum(e: BadEnum) -> bool { true }
+pub fn bump_alias(a: BadAlias) -> bool { true }
+pub fn bump_alias_unk(a: BadAliasUnk) -> bool { true }
+pub fn pure_u64(g: GoodU64) -> u64 { g.x }
+pub fn pure_bounded(g: GoodBounded) -> u64 { g.x }
+pub fn pure_multi(g: GoodMulti) -> u64 { g.a.x }
+pub fn pure_enum(e: GoodEnum) -> u64 { 0u64 }
+pub fn pure_alias(a: GoodAlias) -> u64 { a.x }
+"""
+        let shadow_def_src = """
+namespace sdef
+pub struct Box { priv c: std.sync.Atomic<u64> }
+pub struct BadShadowDef<T = Box> { pub x: T }
+pub fn bump_shadow_def(s: BadShadowDef) -> bool { true }
+"""
+        let main_src = """
+namespace app
+fn local_bump(f: BadAtomic) -> bool { true }
+fn local_pure(g: GoodU64) -> u64 { g.x }
+fn caller(fa: BadAtomic, fm: BadMulti, fmp: BadMulti<u64>, fned: BadNested, fc: BadChain, fu: BadUnknown,
+          fcl: BadClosure, ffn: BadFn, fe: BadEnum, fal: BadAlias, falu: BadAliasUnk, fs: sdef.BadShadowDef,
+          gu: GoodU64, gb: GoodBounded, gm: GoodMulti, ge: GoodEnum, ga: GoodAlias) {
+    bump_atomic(fa)
+    local_bump(fa)
+    bump_multi(fm)
+    bump_multi_partial(fmp)
+    bump_nested(fned)
+    bump_chain(fc)
+    bump_unknown(fu)
+    bump_closure(fcl)
+    bump_fn(ffn)
+    bump_enum(fe)
+    bump_alias(fal)
+    bump_alias_unk(falu)
+    sdef.bump_shadow_def(fs)
+    pure_u64(gu)
+    local_pure(gu)
+    pure_bounded(gb)
+    pure_multi(gm)
+    pure_enum(ge)
+    pure_alias(ga)
+    ()
+}
+"""
+        let want = "main:20 result:pure_u64\nmain:21 result:local_pure\nmain:22 result:pure_bounded\nmain:23 result:pure_multi\nmain:24 result:pure_enum\nmain:25 result:pure_alias"
+        assert purity_found([("main.blood", main_src.clone()), ("other.blood", lib_src.clone()), ("sdef.blood", shadow_def_src.clone())]) == want
+
+        let with_std = purity_found(purity_in_std([
+            ("app/package.blood", "Package { name: \"app\" }")
+            ("app/main.blood", main_src)
+            ("app/other.blood", lib_src)
+            ("app/sdef.blood", shadow_def_src)
+        ]))
+        assert with_std == "app/main:20 result:pure_u64\napp/main:21 result:local_pure\napp/main:22 result:pure_bounded\napp/main:23 result:pure_multi\napp/main:24 result:pure_enum\napp/main:25 result:pure_alias"
+    }
+}
+
+test "late purity: unbalanced comparison `<` in parameter or field defaults does not hide trailing impure parameters or fields" {
+    provide { std.tasks.PoolTasks } {
+        let lib_src = """
+namespace app
+pub struct FieldCmp { pub flag: bool = 1u64 < 2u64, pub cell: std.sync.Atomic<u64> }
+pub fn cmp_cb_or(flag: bool = 1u64 < 2u64, cb: || -> u64) -> u64 { 0u64 }
+pub fn cmp_cb_arrow(flag: bool = 1u64 < 2u64, cb: u64 -> u64) -> u64 { 0u64 }
+pub fn cmp_fn(flag: bool = 1u64 < 2u64, cb: fn(u64) -> u64) -> u64 { 0u64 }
+pub fn cmp_mut(flag: bool = 1u64 < 2u64, mut x: u64) -> u64 { x }
+pub fn cmp_at(flag: bool = 1u64 < 2u64, @caller site: str) -> u64 { 0u64 }
+pub fn cmp_atomic(flag: bool = 1u64 < 2u64, c: std.sync.Atomic<u64> = ZERO) -> bool { true }
+pub fn list_cmp_cb(xs: [bool] = [1 < 2, 3 > 4], cb: u64 -> u64) -> u64 { 0u64 }
+pub fn touch_field_cmp(s: FieldCmp) -> bool { true }
+pub fn ok_default_opt(x: Option<u64> = Option<u64>.None, y: u64 = 0u64) -> u64 { y }
+pub fn ok_default_list(xs: [u64] = [1u64, 2u64], y: u64 = 3u64) -> u64 { y }
+"""
+        let main_src = """
+namespace app
+fn caller(cb0: fn() -> u64, cb1: fn(u64) -> u64, mut x: u64, c: std.sync.Atomic<u64>, s: FieldCmp) {
+    cmp_cb_or(true, cb0)
+    cmp_cb_arrow(true, cb1)
+    cmp_fn(true, cb1)
+    cmp_mut(true, mut x)
+    cmp_at(true, "here")
+    cmp_atomic(true, c)
+    list_cmp_cb([], cb1)
+    touch_field_cmp(s)
+    ok_default_opt()
+    ok_default_list()
+    ()
+}
+"""
+        assert purity_found([("main.blood", main_src), ("other.blood", lib_src)]) == "main:11 result:ok_default_opt\nmain:12 result:ok_default_list"
+    }
+}

@@ -1,0 +1,1352 @@
+/// Unit tests for the `collections` lint family covering positives, false-positive guards,
+/// receiver typing, amortization, test-file suppression, and malformed/deeply nested inputs.
+namespace bandage.lint.collections
+
+priv fn hits_of(src: str, rule: bandage.rules.Rule, path: str = "main.blood") -> u64 {
+    let found = bandage.lint.sample(src, { c, mut out => scan(c, mut [], mut out) }, path)
+    let count: u64 = 0
+    for h in found {
+        if h.rule == rule { count += 1 }
+    }
+    count
+}
+
+priv fn all_hits(src: str, path: str = "main.blood") -> Vec<bandage.lint.Hit> {
+    bandage.lint.sample(src, { c, mut out => scan(c, mut [], mut out) }, path)
+}
+
+// ---------------------------------------------------------------------------
+// 1. LoopTransientBuffer
+// ---------------------------------------------------------------------------
+
+test "LoopTransientBuffer: flags fresh allocating std.Vec and std.bytes.Bytes buffers in loops" {
+    // Upstream example.
+    let ex = """
+namespace app
+fn total(n: u64) -> u64 {
+    let sum: u64 = 0
+    for _ in 0..n {
+        let buf = std.bytes.Bytes.zeroed(128)
+        sum += buf.len()
+    }
+    sum
+}
+"""
+    assert hits_of(ex, .LoopTransientBuffer) == 1
+
+    let vec_cap = """
+namespace app
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let buf: std.Vec<u64> = std.Vec.with_capacity<u64>(8)
+        total += buf.len() + i
+    }
+    total
+}
+"""
+    assert hits_of(vec_cap, .LoopTransientBuffer) == 1
+
+    let bare_vec_cap = """
+namespace app
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let buf = Vec.with_capacity<u64>(16)
+        total += buf.len()
+        i += 1
+    }
+    total
+}
+"""
+    assert hits_of(bare_vec_cap, .LoopTransientBuffer) == 1
+
+    let bytes_cap = """
+namespace app
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let b = std.bytes.Bytes.with_capacity(16)
+        total += b.len() + i
+    }
+    total
+}
+"""
+    assert hits_of(bytes_cap, .LoopTransientBuffer) == 1
+
+    let vec_grown = """
+namespace app
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let buf = std.Vec.new<u64>()
+        buf.push(i)
+        total += buf.len()
+    }
+    total
+}
+"""
+    assert hits_of(vec_grown, .LoopTransientBuffer) == 1
+
+    let bytes_grown = """
+namespace app
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let b = std.bytes.Bytes.zeroed(0)
+        b.push_byte(1u8)
+        total += b.len()
+    }
+    total
+}
+"""
+    assert hits_of(bytes_grown, .LoopTransientBuffer) == 1
+
+    let comp = """
+namespace app
+fn probe(n: u64) -> Vec<u64> {
+    [ { let b = std.Vec.with_capacity<u64>(8); b.len() } for _i in 0..n ]
+}
+"""
+    assert hits_of(comp, .LoopTransientBuffer) == 1
+
+    let svc = """
+namespace app
+service Worker {
+    fn req(n: u64) -> u64
+    fn work(n: u64) -> u64 {
+        let total: u64 = 0
+        for i in 0..n {
+            let buf = std.Vec.with_capacity<u64>(8)
+            total += buf.len() + i
+        }
+        total
+    }
+}
+"""
+    assert hits_of(svc, .LoopTransientBuffer) == 1
+
+    let tuple_struct_scope = """
+namespace app
+struct Pair { a: u64, b: u64 }
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let b1 = std.Vec.with_capacity<u64>(8)
+        let t = (b1.len(), i)
+        let b2 = std.Vec.with_capacity<u64>(8)
+        let p = Pair { a: b2.len(), b: i }
+        total += t.0 + p.a
+        scope {
+            let b3 = std.bytes.Bytes.with_capacity(16)
+            total += b3.len()
+        }
+    }
+    total
+}
+"""
+    assert hits_of(tuple_struct_scope, .LoopTransientBuffer) == 3
+}
+
+test "LoopTransientBuffer: skips non-allocating, shadowed, escaping, borrowing, or closure-local buffers" {
+    let empty_new = """
+namespace app
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let a = std.Vec.new<u64>()
+        let b = std.Vec.with_capacity<u64>(0)
+        let c = std.bytes.Bytes.new()
+        let d = std.bytes.Bytes.zeroed(0)
+        a.reserve(0)
+        c.push_str("")
+        c.push_bytes([])
+        total += a.len() + b.len() + c.len() + d.len() + i
+    }
+    total
+}
+"""
+    assert hits_of(empty_new, .LoopTransientBuffer) == 0
+
+    let shadowed_vec = """
+namespace demo
+struct Vec { n: u64 }
+fn Vec.with_capacity(cap: u64) -> Vec { Vec { n: cap } }
+fn Vec.len(v: Vec) -> u64 { v.n }
+fn probe(n: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let buf: Vec = Vec.with_capacity(8)
+        total += buf.len() + i
+    }
+    total
+}
+"""
+    assert hits_of(shadowed_vec, .LoopTransientBuffer) == 0
+
+    let escapes = """
+namespace demo
+struct Service {}
+fn Service.put(b: Vec<u64>) {}
+fn Service.push(b: Vec<u64>) {}
+fn std.Vec.mystery(v: Vec<u64>) -> u64 { v.len() }
+trait Pushable { fn push(b: Self, x: u8) }
+impl Pushable for std.bytes.Bytes { fn push(b: Self, x: u8) {} }
+struct Cell { x: u64 }
+fn Cell.set(mut c: Cell, mut n: u64) {}
+fn probe(n: u64, mut sink: Vec<Vec<u64>>) -> u64 {
+    let total: u64 = 0
+    for i in 0..n {
+        let b1 = Vec.with_capacity<u64>(8)
+        Service.put(b1)
+        let b2 = Vec.with_capacity<u64>(8)
+        Service.push(b2)
+        let b3 = Vec.with_capacity<u64>(8)
+        total += b3.mystery()
+        let b4 = Vec.with_capacity<u64>(8)
+        let kept = for j in 0..i { break b4 } else { b4 }
+        total += kept.len()
+        let b5 = Vec.with_capacity<Cell>(8)
+        b5[0].set(mut total)
+        let b6 = Vec.with_capacity<u64>(8)
+        match b6 { k => sink.push(k) }
+        let b7 = Vec.with_capacity<u64>(8)
+        match b7.view_of() { v => total += v.len() }
+        let b8 = std.bytes.Bytes.with_capacity(8)
+        b8.push(1u8)
+        let b9 = Vec.with_capacity<u64>(8)
+        let _s = "len=$${b9.len()}"
+        let b10 = Vec.with_capacity<u64>(8)
+        let tup = (b10, i)
+        total += tup.0.len()
+        let b11 = Vec.with_capacity<u64>(8)
+        let holder = Hold { v: b11 }
+        total += holder.v.len()
+    }
+    total
+}
+struct Hold { v: Vec<u64> }
+"""
+    assert hits_of(escapes, .LoopTransientBuffer) == 0
+
+    let in_closure_and_outside = """
+namespace app
+fn run(cb: || -> u64) -> u64 { cb() }
+fn probe(n: u64) -> u64 {
+    let outside = std.Vec.with_capacity<u64>(8)
+    let sum = outside.len()
+    for _ in 0..n {
+        sum += run(|| { let b = std.Vec.with_capacity<u64>(8); b.len() })
+    }
+    sum
+}
+"""
+    assert hits_of(in_closure_and_outside, .LoopTransientBuffer) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 2. DiscardedAllocatingCall
+// ---------------------------------------------------------------------------
+
+test "DiscardedAllocatingCall: flags discarded interpolations, decoders, capacity ctors, and owner clones" {
+    // Upstream example.
+    let ex = """
+namespace app
+fn format(x: u8) { let _ = "value = $$x" }
+"""
+    assert hits_of(ex, .DiscardedAllocatingCall) == 1
+
+    let various = """
+namespace app
+struct Label { text: str }
+struct MaybeName { opt: Option<str> }
+struct Packet { buf: std.bytes.Bytes }
+fn Packet.check(self: Self) fails { std.Malformed } {
+    let _ = self.buf.to_str()?
+}
+fn probe(b: std.bytes.Bytes, l: Label, mn: MaybeName, s: str, n: u64) -> u64 fails { std.Malformed } {
+    let _: str = b.to_str()?
+    let _: str = try { b.to_str()? } catch { _ => "x" }
+    let _: str = b.to_str() ?? "x"
+    let _: Vec<u64> = std.Vec.with_capacity<u64>(8)
+    let _: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+    let _ = l.clone()
+    let _ = mn.clone()
+    let _ = s.clone()
+    let _ = s.to_owned()
+    let _ = std.text.from_utf8_lossy(b.view_of())
+    1u64
+}
+"""
+    assert hits_of(various, .DiscardedAllocatingCall) == 11
+
+    let control_flow = """
+namespace app
+service S { fn get() -> u64 }
+layer L: S { fn get() -> u64 { 0 } }
+fn probe(n: u64) -> u64 {
+    for _i in 0..n { std.Vec.with_capacity<u64>(8) }
+    for i in 0..n { if i == 1 { break std.Vec.with_capacity<u64>(8) } } else { std.Vec.new<u64>() }
+    loop { break std.Vec.with_capacity<u64>(8) }
+    defer std.Vec.with_capacity<u64>(8)
+    errdefer std.Vec.with_capacity<u64>(8)
+    provide { L } { std.Vec.with_capacity<u64>(8) }
+    let _ = move std.Vec.with_capacity<u64>(8)
+    race { std.Vec.with_capacity<u64>(8), std.Vec.with_capacity<u64>(8) }
+    all { std.Vec.with_capacity<u64>(8), std.Vec.with_capacity<u64>(8) }
+    scope { std.Vec.with_capacity<u64>(8) }
+    0u64
+}
+"""
+    assert hits_of(control_flow, .DiscardedAllocatingCall) == 12
+
+    let layer_defer = """
+namespace app
+service S { fn get() -> u64 }
+layer Bad: S {
+    let n: u64 = 8
+    defer std.bytes.Bytes.with_capacity(n)
+    fn get() -> u64 { n }
+}
+layer Good: S {
+    let n: u64 = 8
+    let b = std.bytes.Bytes.with_capacity(n)
+    fn get() -> u64 { b.len() }
+}
+"""
+    assert hits_of(layer_defer, .DiscardedAllocatingCall) == 1
+}
+
+test "DiscardedAllocatingCall: skips Copy clones, zero/new ctors, plain/tagged strings, and used values" {
+    let clean = """
+namespace app
+@derive(Copy)
+struct Site { n: u64 }
+service S { fn get() -> u64 }
+layer L: S { fn get() -> u64 { 0 } }
+fn probe(x: u64, site: Site, b: std.bytes.Bytes, n: u64, d: u64) -> u64 {
+    let _ = x.clone()
+    let _ = site.clone()
+    let _ = std.Vec.new<u64>()
+    let _ = std.Vec.with_capacity<u64>(0)
+    let _ = std.bytes.Bytes.new()
+    let _ = std.bytes.Bytes.zeroed(0)
+    let _ = "plain text"
+    let _ = "escaped $$$$x"
+    let _ = sql"select $$x"
+    let _ = "v=$$x".len()
+    let _ = "v=$$x" == "v=1"
+    let s = b.to_str() ?? "x"
+    let v = std.Vec.with_capacity<u64>(n)
+    let v2 = loop { break std.Vec.with_capacity<u64>(8) }
+    let v3 = provide { L } { std.Vec.with_capacity<u64>(8) }
+    let v4 = move std.Vec.with_capacity<u64>(8)
+    let r = race { std.Vec.with_capacity<u64>(8), std.Vec.with_capacity<u64>(8) }
+    let (a1, a2) = all { std.Vec.with_capacity<u64>(8), std.Vec.with_capacity<u64>(8) }
+    let sc = scope { std.Vec.with_capacity<u64>(8) }
+    loop {
+        let _g = || { break std.Vec.with_capacity<u64>(8) }
+        race { break std.Vec.with_capacity<u64>(8), 0 }
+        scope { break std.Vec.with_capacity<u64>(8) }
+        with_timeout(d) { break std.Vec.with_capacity<u64>(8) }
+        break ()
+    }
+    s.len() + v.len() + v2.len() + v3.len() + v4.len() + r.len() + a1.len() + a2.len() + sc.len()
+}
+"""
+    assert hits_of(clean, .DiscardedAllocatingCall) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 3. RemoveFrontInLoop
+// ---------------------------------------------------------------------------
+
+test "RemoveFrontInLoop: flags Vec.remove(0) in loops and skips non-zero, swap_remove, Map, and closures" {
+    // Upstream example.
+    let ex = """
+namespace app
+pub fn main() { let v: Vec<u8> = [2]; while v.len() > 0 { let _ = v.remove(0) ?? 0 } }
+"""
+    assert hits_of(ex, .RemoveFrontInLoop) == 1
+
+    let ufcs_and_field = """
+namespace app
+struct Queue { items: Vec<u64> }
+fn probe(mut v: std.Vec<u64>, mut q: Queue, n: u64) {
+    for _i in 0..n {
+        let _ = std.Vec.remove(mut v, 0u64)
+        let _ = q.items.remove(0x0)
+    }
+}
+"""
+    assert hits_of(ufcs_and_field, .RemoveFrontInLoop) == 2
+
+    let clean = """
+namespace app
+struct Custom { n: u64 }
+fn Custom.remove(mut c: Custom, i: u64) -> u64 { i }
+fn run(cb: || -> ()) { cb() }
+fn probe(mut v: Vec<u64>, mut m: Map<u64, u64>, mut c: Custom, n: u64) {
+    let _ = v.remove(0)
+    for i in 0..n {
+        let _ = v.swap_remove(0)
+        let _ = v.remove(i)
+        let _ = v.remove(1)
+        let _ = m.remove(0)
+        let _ = c.remove(0)
+        run(|| { let _ = v.remove(0) })
+    }
+}
+"""
+    assert hits_of(clean, .RemoveFrontInLoop) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 4. EagerFrontCompact
+// ---------------------------------------------------------------------------
+
+test "EagerFrontCompact: flags unguarded copy_within(0, off, rem) + truncate(rem) and invalidated guards" {
+    // Upstream example.
+    let ex = """
+namespace app
+fn drop_head(mut buf: std.bytes.Bytes, used: u64) {
+    let count = buf.len() - used
+    buf.copy_within(0,used,count)
+    buf.truncate(count)
+}
+"""
+    assert hits_of(ex, .EagerFrontCompact) == 1
+
+    let qual = """
+namespace app
+fn probe(mut b: std.bytes.Bytes, off: u64) {
+    let rem = b.len() - off
+    std.bytes.Bytes.copy_within(mut b, 0u64, off, rem)
+    std.bytes.Bytes.truncate(mut b, rem)
+}
+"""
+    assert hits_of(qual, .EagerFrontCompact) == 1
+
+    let drained_and_trivial = """
+namespace app
+fn a(mut b: std.bytes.Bytes, mut off: u64) {
+    let total = b.len()
+    if off >= total { b.clear(); off = 0u64 }
+    else if off > 0u64 {
+        let rem = total - off
+        b.copy_within(0u64, off, rem)
+        b.truncate(rem)
+        off = 0u64
+    }
+}
+fn b_wrap(mut b: std.bytes.Bytes, off: u64) {
+    let rem = b.len() - off
+    if rem > 0u64 { b.copy_within(0u64, off, rem) }
+    b.truncate(rem)
+}
+fn c_ge_one(mut b: std.bytes.Bytes, off: u64) {
+    if off >= 1u64 {
+        let rem = b.len() - off
+        b.copy_within(0u64, off, rem)
+        b.truncate(rem)
+    }
+}
+"""
+    assert hits_of(drained_and_trivial, .EagerFrontCompact) == 3
+
+    let invalidations = """
+namespace app
+struct Owner { buf: std.bytes.Bytes, cap: u64 }
+struct Boom {}
+fn reset_off(mut off: u64) -> bool { off = 1u64; true }
+fn run_cb(cb: || -> ()) { cb() }
+fn in_loop(mut b: std.bytes.Bytes, off: u64, n: u64) {
+    let rem = b.len() - off
+    if off >= rem { for _i in 0..n { b.copy_within(0u64, off, rem); b.truncate(rem) } }
+}
+fn loop_mut(mut b: std.bytes.Bytes, mut off: u64, n: u64) {
+    let rem = b.len() - off
+    if off < rem { return }
+    for _i in 0..n { off = 1u64 }
+    b.copy_within(0u64, off, rem)
+    b.truncate(rem)
+}
+fn in_closure(mut b: std.bytes.Bytes, off: u64) {
+    let rem = b.len() - off
+    if off >= rem { run_cb(|| { b.copy_within(0u64, off, rem); b.truncate(rem) }) }
+}
+fn shadowed(mut b: std.bytes.Bytes, a: u64) {
+    let off = a
+    let rem = b.len() - off
+    if off >= rem { let off = 1u64; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn shadow_dep_mut(mut b: std.bytes.Bytes, mut off: u64) {
+    let rem = b.len() - off
+    if off >= rem { { let rem = 0u64; off = 1u64 }; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn cond_write(mut b: std.bytes.Bytes, mut off: u64) {
+    let rem = b.len() - off
+    if off >= rem && reset_off(mut off) { b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn wrap_write(mut b: std.bytes.Bytes, mut off: u64) {
+    let rem = b.len() - off
+    if off < rem { return }
+    if reset_off(mut off) { b.copy_within(0u64, off, rem) }
+    b.truncate(rem)
+}
+fn stale_alias(mut b: std.bytes.Bytes, off: u64) {
+    let total = b.len()
+    total = 2u64
+    if off * 2u64 >= total { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn inout_mut(mut b: std.bytes.Bytes, off: u64) {
+    let total = b.len()
+    b.clear()
+    if off * 2u64 >= total { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn defer_after_mut(mut b: std.bytes.Bytes, mut off: u64) {
+    let rem = b.len() - off
+    if off < rem { return }
+    defer { b.copy_within(0u64, off, rem); b.truncate(rem) }
+    off = 1u64
+}
+fn try_fail_mut(mut b: std.bytes.Bytes, mut off: u64, boom: bool) {
+    let rem = b.len() - off
+    if off < rem { return }
+    try { if boom { off = 1u64; fail Boom {} } }
+    catch { Boom {} => { b.copy_within(0u64, off, rem); b.truncate(rem) } }
+}
+fn cb_mut(mut b: std.bytes.Bytes, mut off: u64, cb: |mut u64| -> ()) {
+    let rem = b.len() - off
+    if off < rem { return }
+    cb(mut off)
+    b.copy_within(0u64, off, rem)
+    b.truncate(rem)
+}
+fn for_seq_mut(mut v: Vec<u64>, off: u64) {
+    let total = v.len()
+    for x in mut v { let _ = x }
+    if off * 2u64 >= total { let rem = v.len() - off; v.copy_within(0u64, off, rem); v.truncate(rem) }
+}
+fn exit_else_mut(mut b: std.bytes.Bytes, mut off: u64) {
+    let rem = b.len() - off
+    if off < rem { return } else { off = 1u64 }
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+fn cb_cond_mut(mut b: std.bytes.Bytes, mut off: u64, cb: |mut u64| -> bool) {
+    let rem = b.len() - off
+    if off >= rem && cb(mut off) { b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn match_arm_mut_post(mut b: std.bytes.Bytes, mut off: u64, flag: bool) {
+    let rem = b.len() - off
+    if off < rem { return }
+    match flag { true => { off = 1u64 }, false => () }
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+fn try_catch_mut_post(mut b: std.bytes.Bytes, mut off: u64, boom: bool) {
+    let rem = b.len() - off
+    if off < rem { return }
+    try { if boom { fail Boom {} } } catch { Boom {} => { off = 1u64 } }
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+fn for_else_after(mut b: std.bytes.Bytes, mut off: u64, n: u64) {
+    let rem = b.len() - off
+    if off < rem { return }
+    for _i in 0u64..n { off = 1u64 } else { b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn errdefer_after_mut(mut b: std.bytes.Bytes, mut off: u64, boom: bool) fails { Boom } {
+    let rem = b.len() - off
+    if off < rem { return }
+    errdefer { b.copy_within(0u64, off, rem); b.truncate(rem) }
+    if boom { off = 1u64; fail Boom {} }
+}
+fn defer_before_guard(mut b: std.bytes.Bytes, off: u64) {
+    let rem = b.len() - off
+    defer { b.copy_within(0u64, off, rem); b.truncate(rem) }
+    if off < rem { return }
+}
+fn is_pat_shadow(mut b: std.bytes.Bytes, off: u64, opt: Option<u64>) {
+    let rem = b.len() - off
+    if off < rem { return }
+    if opt is .Some(off) { b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+"""
+    assert hits_of(invalidations, .EagerFrontCompact) == 21
+
+    let degenerate = """
+namespace app
+struct Owner { buf: std.bytes.Bytes, cap: u64 }
+fn d1(mut b: std.bytes.Bytes, off: u64) {
+    if b.len() + 0u64 > off { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn d2(mut b: std.bytes.Bytes, off: u64) {
+    if b.len() + off > b.len() { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn d3(mut b: std.bytes.Bytes, off: u64, want: u64) {
+    if b.len() + want > want { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn d4(mut b: std.bytes.Bytes, off: u64) {
+    if b.cap() - b.len() <= b.cap() { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn d5(mut b: std.bytes.Bytes, off: u64) {
+    if off >= b.cap() - b.cap() { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn d6(mut b: std.bytes.Bytes, other: Owner, off: u64) {
+    if b.len() > other.cap { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+"""
+    assert hits_of(degenerate, .EagerFrontCompact) == 6
+}
+
+test "EagerFrontCompact: skips amortized, threshold, capacity, zeroize, and custom buffer patterns" {
+    let clean = """
+namespace app
+const COMPACT_MIN: u64 = 4096u64
+struct Owner { buf: std.bytes.Bytes, cap: u64 }
+struct CustomBuf { n: u64 }
+fn CustomBuf.copy_within(mut b: CustomBuf, d: u64, s: u64, c: u64) {}
+fn CustomBuf.truncate(mut b: CustomBuf, n: u64) {}
+struct Counter { n: u64 }
+fn Counter.next(mut c: Counter) -> u64 { c.n += 1; c.n }
+
+fn half(mut b: std.bytes.Bytes, off: u64) {
+    let rem = b.len() - off
+    if off >= rem { b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn half_sub(mut b: std.bytes.Bytes, off: u64) {
+    let total = b.len()
+    if off >= total { b.clear() }
+    else if off > 0u64 && off >= total - off {
+        let rem = total - off
+        b.copy_within(0u64, off, rem)
+        b.truncate(rem)
+    }
+}
+fn early_ret(mut b: std.bytes.Bytes, off: u64) {
+    let rem = b.len() - off
+    if rem > 4u64 && off < rem { return }
+    b.copy_within(0u64, off, rem)
+    b.truncate(rem)
+}
+fn match_ret(mut b: std.bytes.Bytes, off: u64, flag: bool) {
+    let rem = b.len() - off
+    if off < rem { match flag { true => return, false => return } }
+    b.copy_within(0u64, off, rem)
+    b.truncate(rem)
+}
+fn match_guard(mut b: std.bytes.Bytes, off: u64, flag: bool) {
+    let rem = b.len() - off
+    match flag {
+        true if off >= rem => { b.copy_within(0u64, off, rem); b.truncate(rem) }
+        _ => ()
+    }
+}
+fn conjunct(mut b: std.bytes.Bytes, off: u64, mut ready: bool) {
+    let rem = b.len() - off
+    if off >= rem && ready { ready = false; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn inner_shadow_mut(mut b: std.bytes.Bytes, a: u64) {
+    let off = a
+    let rem = b.len() - off
+    if off >= rem { { let off = 0u64; off = 1u64 }; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn ratio(mut b: std.bytes.Bytes, off: u64) {
+    let total = b.len()
+    if off * 2u64 >= total { let rem = total - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn shr(mut b: std.bytes.Bytes, off: u64) {
+    let total = b.len()
+    if off >= (total >> 1u64) { let rem = total - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+}
+fn thresholds(mut b: std.bytes.Bytes, off: u64) {
+    if off > 1u64 { let rem = b.len() - off; b.copy_within(0u64, off, rem); b.truncate(rem) }
+    let rem2 = b.len() - off
+    if rem2 <= 1u64 { b.copy_within(0u64, off, rem2); b.truncate(rem2) }
+    if off >= COMPACT_MIN { let rem3 = b.len() - off; b.copy_within(0u64, off, rem3); b.truncate(rem3) }
+    if b.len() == b.cap() { let rem4 = b.len() - off; b.copy_within(0u64, off, rem4); b.truncate(rem4) }
+}
+fn cap_guards(mut b: std.bytes.Bytes, mut q: Owner, end: u64, need: u64, from: u64, keep: u64, off: u64, want: u64) {
+    if b.cap() - end < need { b.copy_within(0u64, from, keep); b.truncate(keep) }
+    if q.buf.len() >= q.cap { let rem = q.buf.len() - off; q.buf.copy_within(0u64, off, rem); q.buf.truncate(rem) }
+    if off > 0u64 && b.len() + want > COMPACT_MIN { b.copy_within(0u64, off, keep); b.truncate(keep) }
+}
+fn non_matching(mut b: std.bytes.Bytes, mut other: std.bytes.Bytes, mut cb: CustomBuf, mut ctr: Counter, off: u64, rem1: u64, rem2: u64) {
+    let rem = b.len() - off
+    b.copy_within(0u64, off, rem); b.truncate_zeroize(rem)
+    b.copy_within(4u64, off, rem); b.truncate(rem)
+    b.copy_within(0u64, 0u64, rem); b.truncate(rem)
+    b.copy_within(0u64, off, 1u64); b.truncate(1u64)
+    b.copy_within(0u64, off, rem); other.truncate(rem)
+    b.copy_within(0u64, off, rem1); b.truncate(rem2)
+    b.copy_within(0u64, off, ctr.next()); b.truncate(ctr.next())
+    cb.copy_within(0u64, off, rem); cb.truncate(rem)
+}
+fn match_isolated(mut b: std.bytes.Bytes, mut off: u64, flag: bool) {
+    let rem = b.len() - off
+    if off < rem { return }
+    match flag {
+        true => { off = 1u64 }
+        false => { b.copy_within(0u64, off, rem); b.truncate(rem) }
+    }
+}
+fn defer_later(mut b: std.bytes.Bytes, mut off: u64) {
+    let rem = b.len() - off
+    if off < rem { return }
+    defer { off = 1u64 }
+    b.copy_within(0u64, off, rem)
+    b.truncate(rem)
+}
+struct Boom {}
+fn cb_read(mut b: std.bytes.Bytes, off: u64, cb: |u64| -> ()) {
+    let rem = b.len() - off
+    if off < rem { return }
+    cb(off)
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+fn for_seq_read(mut v: Vec<u64>, off: u64) {
+    let total = v.len()
+    for x in v { let _ = x }
+    if off * 2u64 >= total { let rem = v.len() - off; v.copy_within(0u64, off, rem); v.truncate(rem) }
+}
+fn match_arm_exit_mut(mut b: std.bytes.Bytes, mut off: u64, flag: bool) {
+    let rem = b.len() - off
+    if off < rem { return }
+    match flag { true => { off = 1u64; return }, false => () }
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+fn try_catch_exit_mut(mut b: std.bytes.Bytes, mut off: u64, boom: bool) {
+    let rem = b.len() - off
+    if off < rem { return }
+    try { if boom { off = 1u64; fail Boom {} } } catch { Boom {} => { off = 1u64; return } }
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+fn try_shadow_mut(mut b: std.bytes.Bytes, a: u64, boom: bool) {
+    let off = a
+    let rem = b.len() - off
+    if off < rem { return }
+    try { if boom { let off = 0u64; off = 1u64; fail Boom {} } }
+    catch { Boom {} => { b.copy_within(0u64, off, rem); b.truncate(rem) } }
+}
+fn errdefer_mut_later(mut b: std.bytes.Bytes, mut off: u64, boom: bool) fails { Boom } {
+    let rem = b.len() - off
+    if off < rem { return }
+    errdefer { off = 1u64 }
+    if boom { fail Boom {} }
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+fn errdefer_post_normal(mut b: std.bytes.Bytes, mut off: u64, boom: bool) fails { Boom } {
+    let rem = b.len() - off
+    if off < rem { return }
+    { errdefer { off = 1u64 }; if boom { fail Boom {} } }
+    b.copy_within(0u64, off, rem); b.truncate(rem)
+}
+"""
+    assert hits_of(clean, .EagerFrontCompact) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 5. ReversePopDrain
+// ---------------------------------------------------------------------------
+
+test "ReversePopDrain: flags reverse followed by repeating pop drain loop" {
+    // Upstream example.
+    let ex = """
+namespace app
+fn drain(mut input: Vec<u8>) -> u8 fails { std.NotFound } {
+    let out: u8 = 0
+    input.reverse()
+    while input.len() > 0 { out += input.pop()? }
+    out
+}
+"""
+    assert hits_of(ex, .ReversePopDrain) == 1
+
+    let variants = """
+namespace app
+struct Bag { items: Vec<u64> }
+fn use_u64(x: u64) { let _ = x }
+fn step() -> u64 fails { std.NotFound } { 0u64 }
+fn check(x: Option<u64>) fails { std.NotFound } { let _ = x }
+
+fn p_loop(mut v: Vec<u64>) {
+    v.reverse()
+    loop { match v.try_pop() { .Some(x) => use_u64(x), .None => break } }
+}
+fn p_for(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..4u64 { let _ = v.try_pop() }
+}
+fn p_for_len(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..v.len() { let _ = v.try_pop() }
+}
+fn p_field(mut b: Bag) {
+    b.items.reverse()
+    loop { if b.items.try_pop() is .None { break } }
+}
+fn p_inc_two(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0u64..=1u64 { let _ = v.try_pop() }
+}
+fn p_inc_neg_two(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in -2..=-1 { let _ = v.try_pop() }
+}
+fn p_continue_break(mut v: Vec<u64>) {
+    v.reverse()
+    loop { if v.try_pop() is .Some { value: x } { use_u64(x); continue }; break }
+}
+fn p_try_resume(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..4u64 { try { let _ = v.try_pop(); fail std.NotFound {} } catch { _ => () } }
+}
+fn p_coalesce_continue(mut v: Vec<u64>) {
+    v.reverse()
+    loop { check(v.try_pop()) ?? continue; break }
+}
+fn p_non_unit_with_continue(mut v: Vec<u64>, cond: bool) -> Option<u64> {
+    v.reverse()
+    loop { let x = v.try_pop(); if cond { continue }; x }
+}
+fn p_inner_loop_breaks(mut v: Vec<u64>, cond: bool) {
+    v.reverse()
+    loop { let _ = v.try_pop(); loop { break }; if cond { break } }
+}
+struct ErrA {}
+struct ErrB {}
+fn p_try_pass_outer_resume(mut v: Vec<u64>, cond: bool) {
+    v.reverse()
+    for _i in 0..4u64 {
+        try {
+            try { if cond { let _ = v.try_pop(); fail ErrB {} } else { fail ErrA {} } }
+            catch { ErrA {} => (), _ => ? }
+        } catch { _ => () }
+    }
+}
+fn p_try_pass_only_resume(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..4u64 {
+        try { try { let _ = v.try_pop(); fail ErrA {} } catch { _ => ? } } catch { _ => () }
+    }
+}
+fn p_try_propagate_cont(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..4u64 { try { let _ = v.try_pop(); let _ = step()? } catch { _ => continue }; break }
+}
+fn p_try_propagate_arg_cont(mut v: Vec<u64>) {
+    v.reverse()
+    loop { try { check(v.try_pop())? } catch { _ => continue }; break }
+}
+fn p_try_break_outer_caught(mut v: Vec<u64>) {
+    v.reverse()
+    for i in 0..4u64 {
+        try {
+            try { if i == 0u64 { fail std.NotFound {} }; let _ = v.try_pop() } catch { _ => break }
+            fail ErrA {}
+        } catch { _ => () }
+    }
+}
+fn p_errdefer_other_pop(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..4u64 { errdefer { use_u64(1u64) }; let _ = v.try_pop() }
+}
+fn p_coalesce_other_pop(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..4u64 { let _ = step() ?? 0u64; let _ = v.try_pop() }
+}
+"""
+    assert hits_of(variants, .ReversePopDrain) == 18
+}
+
+test "ReversePopDrain: skips worklists, mutations, custom types, error handlers, and single-pop loops" {
+    let clean = """
+namespace app
+struct Bag { items: Vec<u64> }
+fn Bag.reverse(mut b: Bag) {}
+fn Bag.try_pop(mut b: Bag) -> Option<u64> { .None }
+fn use_u64(x: u64) { let _ = x }
+fn reset(mut v: Vec<u64>) -> u64 { v.push(0); 1 }
+fn bump(mut x: u64) { x += 1 }
+fn mk() -> Option<Vec<u64>> { .None }
+fn step() -> u64 fails { std.NotFound } { 0 }
+fn check(x: Option<u64>) fails { std.NotFound } { let _ = x }
+
+fn ok_worklist(mut v: Vec<u64>) { v.reverse(); while v.len() > 0 { let _ = v.try_pop(); v.push(1) } }
+fn ok_diff(mut a: Vec<u64>, mut b: Vec<u64>) { a.reverse(); while b.len() > 0 { let _ = b.try_pop() } }
+fn ok_no_pop(mut v: Vec<u64>) { v.reverse(); for i in 0..4 { use_u64(i) } }
+fn ok_custom(mut b: Bag) { b.reverse(); loop { if b.try_pop() is .None { break } } }
+fn ok_reassign(mut v: Vec<u64>) { v.reverse(); loop { let _ = v.try_pop(); v = []; break } }
+fn ok_match_shadow(mut v: Vec<u64>) { v.reverse(); for _i in 0..2 { match mk() { .Some(v) => { let _ = v.try_pop() }, .None => () } } }
+fn ok_iter_mut(mut v: Vec<u64>) { v.reverse(); for _i in 0..reset(mut v) { let _ = v.try_pop() } }
+fn ok_is_shadow(mut v: Vec<u64>) { v.reverse(); for _i in 0..2 { if mk() is .Some(v) { let _ = v.try_pop() } } }
+fn ok_closure_inout(mut v: Vec<u64>, cb: |mut Vec<u64>| -> ()) { v.reverse(); loop { cb(mut v); if v.try_pop() is .None { break } } }
+fn ok_index_inout(mut v: Vec<u64>) { v.reverse(); loop { bump(mut v[0]); if v.try_pop() is .None { break } } }
+fn ok_index_dot(mut v: Vec<Bag>) { v.reverse(); loop { v[0].reverse(); if v.try_pop() is .None { break } } }
+fn ok_errdefer_pop(mut v: Vec<u64>) { v.reverse(); for _i in 0..4 { errdefer { let _ = v.try_pop() }; () } }
+fn ok_errdefer_push(mut v: Vec<u64>) { v.reverse(); for _i in 0..4 { errdefer { v.push(1) }; let _ = v.try_pop() } }
+fn ok_try_catch_push(mut v: Vec<u64>) { v.reverse(); for _i in 0..4 { try { let _ = v.try_pop(); let _ = step()? } catch { _ => v.push(1) } } }
+fn ok_coalesce_pop(mut v: Vec<u64>) { v.reverse(); for _i in 0..4 { let _ = step() ?? { let _ = v.try_pop(); break } } }
+fn ok_return_pop(mut v: Vec<u64>) -> Option<u64> { v.reverse(); for _i in 0..4 { return v.try_pop() }; .None }
+fn ok_break_pop(mut v: Vec<u64>) -> Option<u64> { v.reverse(); loop { break v.try_pop() } }
+fn ok_let_break_pop(mut v: Vec<u64>) -> Option<u64> { v.reverse(); loop { let x = v.try_pop(); break x } }
+fn ok_if_exit_pop(mut v: Vec<u64>, cond: bool) { v.reverse(); for _i in 0..4 { if cond { let _ = v.try_pop(); break } } }
+fn ok_single_iter(mut v: Vec<u64>) { v.reverse(); for _i in 0..1u64 { let _ = v.try_pop() } }
+fn ok_zero_iter(mut v: Vec<u64>) { v.reverse(); for _i in 2..2u64 { let _ = v.try_pop() } }
+fn ok_inc_single(mut v: Vec<u64>) { v.reverse(); for _i in 2u64..=2u64 { let _ = v.try_pop() } }
+fn ok_inc_neg_single(mut v: Vec<u64>) { v.reverse(); for _i in -2..=-2 { let _ = v.try_pop() } }
+fn ok_try_fail_break(mut v: Vec<u64>) { v.reverse(); for _i in 0..4 { try { let _ = v.try_pop(); fail std.NotFound {} } catch { _ => break } } }
+fn ok_pop_before_break(mut v: Vec<u64>, cond: bool) { v.reverse(); loop { if cond { use_u64(1); continue }; let _ = v.try_pop(); break } }
+fn ok_pop_else_cont(mut v: Vec<u64>, cond: bool) { v.reverse(); loop { if cond { let _ = v.try_pop() } else { continue }; break } }
+fn ok_coalesce_break(mut v: Vec<u64>) { v.reverse(); loop { check(v.try_pop()) ?? break; break } }
+fn ok_non_unit_tail(mut v: Vec<u64>) -> Option<u64> { v.reverse(); loop { let x = v.try_pop(); x } }
+fn ok_pop_after_cont(mut v: Vec<u64>, cond: bool) -> Option<u64> { v.reverse(); loop { if cond { continue }; let x = v.try_pop(); x } }
+fn ok_inner_ret(mut v: Vec<u64>) { v.reverse(); loop { let _ = v.try_pop(); loop { return () } } }
+fn ok_outer_wrap(mut v: Vec<u64>) { for _i in 0..4 { v.reverse(); loop { let _ = v.try_pop(); break } } }
+struct ErrA {}
+struct ErrB {}
+fn ok_try_mixed_catch(mut v: Vec<u64>, cond: bool) {
+    v.reverse()
+    for _i in 0..4u64 {
+        try { if cond { let _ = v.try_pop(); fail ErrA {} } else { fail ErrB {} } }
+        catch { ErrA {} => break, ErrB {} => () }
+    }
+}
+fn ok_try_pass_on_fail(mut v: Vec<u64>, cond: bool) fails { ErrB } {
+    v.reverse()
+    for _i in 0..4u64 {
+        try { if cond { let _ = v.try_pop(); fail ErrB {} } else { fail ErrA {} } }
+        catch { ErrA {} => (), _ => ? }
+    }
+}
+fn ok_try_pass_only_top(mut v: Vec<u64>) fails { ErrA } {
+    v.reverse()
+    for _i in 0..4u64 { try { let _ = v.try_pop(); fail ErrA {} } catch { _ => ? } }
+}
+fn ok_try_cont_outer_fail(mut v: Vec<u64>) fails { ErrA } {
+    v.reverse()
+    for i in 0..4u64 {
+        try { if i == 0u64 { fail std.NotFound {} }; let _ = v.try_pop() } catch { _ => continue }
+        fail ErrA {}
+    }
+}
+fn ok_opt_prop_in_try(mut v: Vec<u64>) -> Option<u64> {
+    v.reverse()
+    for i in 0..4u64 {
+        try { if i == 0u64 { fail std.NotFound {} }; let _ = v.try_pop()? } catch { _ => continue }
+        break
+    }
+    .None
+}
+fn ok_let_else_pop(mut v: Vec<u64>) {
+    v.reverse()
+    for _i in 0..4u64 { let .Some(_) = mk() else { let _ = v.try_pop(); break } }
+}
+"""
+    assert hits_of(clean, .ReversePopDrain) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 6. WhilePushGrow
+// ---------------------------------------------------------------------------
+
+test "WhilePushGrow: flags unreserved pure-fill grow loops and skips reserved, impure, small, or custom" {
+    // Upstream example.
+    let ex = """
+namespace app
+pub fn main() { let v: Vec<u8> = []; while v.len() < 30 { v.push(1) }; assert v.len() == 30 }
+"""
+    assert hits_of(ex, .WhilePushGrow) == 1
+
+    let bad = """
+namespace app
+struct Slot { x: u64 }
+struct S { items: Vec<u64>, limit: u64 }
+fn f1(mut v: Vec<u64>, i: u64) { while v.len() <= i { v.push(0u64) } }
+fn f2(mut v: Vec<Option<u64>>, n: u64) { while v.len() < n { v.push(.None) } }
+fn f3(mut v: Vec<Slot>, n: u64) { while n > v.len() { v.push(Slot { x: 0u64 }) } }
+fn f4(mut v: Vec<u64>, n: u64) { while v.len() < n + 1u64 { v.push(0u64) } }
+fn f5(mut s: S) { while s.items.len() < s.limit { s.items.push(0u64) } }
+fn f6(n: u64) -> Vec<u64> { let v = Vec.with_capacity<u64>(0u64); while v.len() < n { v.push(0u64) }; v }
+fn f7(n: u64) -> Vec<u64> { let v = Vec.with_capacity<u64>(n); let v = Vec.with_capacity<u64>(0u64); while v.len() < n { v.push(0u64) }; v }
+fn f8(mut v: Vec<u64>) { while v.len() < 2u64 { v.push(0u64) } }
+fn f9(mut v: Vec<u64>, n: u64, flag: bool) { match flag { true => while v.len() < n { v.push(0u64) }, false => () } }
+fn f10(mut v: Vec<u64>, n: u64) { v.reserve(0); while v.len() < n { v.push(0u64) } }
+"""
+    assert hits_of(bad, .WhilePushGrow) == 10
+
+    let clean = """
+namespace app
+struct Buf2 {}
+fn Buf2.len(b: Buf2) -> u64 { 0 }
+fn Buf2.push(mut b: Buf2, x: u64) {}
+fn next_val() -> u64 { 1 }
+fn ok_reserved(mut v: Vec<u64>, n: u64) { if v.len() < n { v.reserve(n - v.len()); while v.len() < n { v.push(0u64) } } }
+fn ok_reserved_let(mut v: Vec<u64>, n: u64) { v.reserve(n); let fill = 0u64; while v.len() < n { v.push(fill) } }
+fn ok_with_cap(n: u64) -> Vec<u64> { let v = Vec.with_capacity<u64>(n); while v.len() < n { v.push(0u64) }; v }
+fn ok_with_cap_let(n: u64) -> Vec<u64> { let v = Vec.with_capacity<u64>(n); let fill = 0u64; while v.len() < n { v.push(fill) }; v }
+fn ok_with_cap_assign(n: u64) -> Vec<u64> { let v: Vec<u64> = []; v = Vec.with_capacity<u64>(n); while v.len() < n { v.push(0u64) }; v }
+fn ok_impure_fill(mut v: Vec<u64>, n: u64) { while v.len() < n { v.push(next_val()) } }
+fn ok_impure_bound(mut v: Vec<u64>) { while v.len() < next_val() { v.push(0u64) } }
+fn ok_multi(mut v: Vec<u64>, mut w: Vec<u64>, n: u64) { while v.len() <= n { v.push(0u64); w.push(1u64) } }
+fn ok_self_bound(mut v: Vec<u64>) { while v.len() <= v.len() { v.push(0u64) } }
+fn ok_custom(mut b: Buf2, n: u64) { while b.len() <= n { b.push(0u64) } }
+fn ok_diff(v: Vec<u64>, mut w: Vec<u64>, n: u64) { while v.len() <= n { w.push(0u64) } }
+fn ok_small_lt(mut v: Vec<u64>) { while v.len() < 1u64 { v.push(0u64) } }
+fn ok_small_le(mut v: Vec<u64>) { while v.len() <= 0u64 { v.push(0u64) } }
+"""
+    assert hits_of(clean, .WhilePushGrow) == 0
+}
+
+test "collections rules keep the types that a file declares" {
+    // Bounds joined with `+`, a namespaced struct, a destructured struct and `std.mem.replace`.
+    let grows = """
+namespace app
+struct std.sys.Heap { pos: Vec<u32> }
+struct std.sys.Raw { pos: buf<u32> }
+struct Timer { pos: Vec<u32> }
+fn bounded<I: std.Eq + std.Clone>(mut rows: Vec<Option<I>>, i: u64) { while rows.len() <= i { rows.push(Option<I>.None) } }
+fn spaced(mut h: std.sys.Heap, i: u64) { while h.pos.len() <= i { h.pos.push(0) } }
+fn ok_namesake(mut h: std.sys.Timer, i: u64) { while h.pos.len() <= i { h.pos.push(0) } }
+fn raw(mut h: std.sys.Raw, i: u64) { while h.pos.len() <= i { h.pos.push(0) }; h.pos[i] = 1 }
+fn raw_param(mut b: buf<u32>, i: u64) { while b.len() <= i { b.push(0) }; b[i] = 1 }
+"""
+    assert hits_of(grows, .WhilePushGrow) == 2
+
+    let drains = """
+namespace app
+struct Rows { ids: Vec<u64>, names: Vec<str>, total: u64 }
+struct Queue { ops: Vec<u64> }
+struct Odd { ids: Pile, names: Vec<str> }
+struct Pile {}
+fn Pile.reverse(mut p: Pile) {}
+fn Pile.pop(mut p: Pile) -> Option<u64> { .None }
+fn use_u64(x: u64) { let _ = x }
+fn short(move r: Rows) { let Rows { ids, .. } = move r; ids.reverse(); loop { use_u64(ids.pop() ?? break) } }
+fn renamed(move r: Rows) { let Rows { total: ids, ids: list, .. } = move r; list.reverse(); loop { use_u64(list.pop() ?? break) } }
+fn staged<K: std.Eq + std.Hash>(mut q: Queue, k: K) { let ops = std.mem.replace<Vec<u64>>(mut q.ops, []); ops.reverse(); loop { use_u64(ops.pop() ?? break) } }
+fn ok_other(move o: Odd) { let Odd { ids, .. } = move o; ids.reverse(); loop { use_u64(ids.pop() ?? break) } }
+fn ok_variant(move s: far.Shape) { let far.Shape.Rows { ids, .. } = move s else { return }; ids.reverse(); loop { use_u64(ids.pop() ?? break) } }
+fn ok_label(move o: Odd) { let Odd { names: _, ids: names } = move o; names.reverse(); loop { use_u64(names.pop() ?? break) } }
+"""
+    assert hits_of(drains, .ReversePopDrain) == 3
+}
+
+test "WhilePushGrow: an index proves that a value declared elsewhere is a Vec" {
+    let bad = """
+namespace app
+fn after(mut s: far.Server, i: u64) { while s.clients.len() <= i { s.clients.push(.None) }; s.clients[i] = .Some(1) }
+fn deep(mut m: far.Machine, n: u64) { if n > 0 { while m.rec.nums.len() < n { m.rec.nums.push(0.0) }; m.rec.nums[n - 1] = 1.0 } }
+fn local() { let a = std.os.args(); while a.len() < 8 { a.push("") }; match a[0] { "x" => (), _ => () } }
+fn ensure(mut env: far.Env, need: u64) { while env.ops.len() < need { env.ops.push(far.Op {}) } }
+fn read_op(e: far.Env, i: u64) -> bool { i > 0 && e.ops[i].live }
+"""
+    assert hits_of(bad, .WhilePushGrow) == 4
+
+    let clean = """
+namespace app
+fn unknown(mut s: far.Server, i: u64) { while s.clients.len() <= i { s.clients.push(.None) } }
+fn other_type(s: far.Client, i: u64) -> u64 { s.clients[i] }
+fn other_field(s: far.Server, i: u64) -> u64 { s.names[i] + s.pool.clients[i] }
+fn other_root(mut s: far.Server, t: far.Server, i: u64) { while s.rows.len() <= i { s.rows.push(0) }; use(t.rows.at[i]) }
+fn pad(mut t: far.Text, n: u64) -> str { while t.body.len() < n { t.body.push(" ") }; t.body[0..n].to_owned() }
+fn rebound(n: u64) { let a = far.pile(); while a.len() < n { a.push(0) }; let a = far.list(); use(a[0]) }
+fn rebound_pat(n: u64, o: Option<Vec<u64>>) { let a = far.pile(); while a.len() < n { a.push(0) }; if o is .Some(a) { use(a[0]) } }
+fn rebound_for(n: u64, o: Vec<Vec<u64>>) { let a = far.pile(); while a.len() < n { a.push(0) }; for a in o { use(a[0]) } }
+fn rebound_closure(n: u64) { let a = far.pile(); while a.len() < n { a.push(0) }; far.each(|a: Vec<u64>| a[0]) }
+fn next_line(mut s: far.Next, n: u64) -> [u64; 1] {
+    while s.rows.len() < n { s.rows.push(0) }
+    let _ = s.rows
+    [1]
+}
+fn quoted(n: u64) { let a = far.pile(); while a.len() < n { a.push(0) }; let _ = quote { a[0] } }
+"""
+    assert hits_of(clean, .WhilePushGrow) == 0
+
+    // Only a plain name is one type wherever it stands.
+    let types = """
+namespace app
+struct A { rows: far.Pile }
+struct B { rows: Vec<u64> }
+fn A.grow(mut s: Self, n: u64) { while s.rows.len() < n { s.rows.push(0) } }
+fn B.at(s: Self, i: u64) -> u64 { s.rows[i] }
+fn lent(mut s: view far.A, n: u64) { while s.items.len() < n { s.items.push(0) } }
+fn lent_at(s: view far.B, i: u64) -> u64 { s.items[i] }
+fn boxed(mut s: far.Box<far.Pile>, n: u64) { while s.item.len() < n { s.item.push(0) } }
+fn boxed_at(s: far.Box<Vec<u64>>, i: u64) -> u64 { s.item[i] }
+"""
+    assert hits_of(types, .WhilePushGrow) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 7. MapDoubleProbe
+// ---------------------------------------------------------------------------
+
+test "MapDoubleProbe: flags contains followed by same-key read across branches, conjuncts, and literals" {
+    // Upstream example.
+    let ex = """
+namespace app
+fn lookup(m: Map<u8,u8>, k: u8) -> u8 {
+    if m.contains(k) { m.get(k) ?? 0 } else { 0 }
+}
+"""
+    assert hits_of(ex, .MapDoubleProbe) == 1
+
+    let bad = """
+namespace app
+struct Pair { a: Option<u64>, z: Option<u64> }
+struct Cache { m: Map<str, u64> }
+fn touch(mut m: Map<u64, u64>) -> bool { m.insert(0, 0); true }
+
+fn p_and(m: Map<u64, u64>, k: u64, ok: bool) -> Option<u64> {
+    if ok && m.contains(k) { m.lookup(k) } else { .None }
+}
+fn p_not(m: Map<u64, u64>, k: u64) -> Option<u64> {
+    if !m.contains(k) { .None } else { m.lookup(k) }
+}
+fn p_lit_mixed(m: Map<u64, u64>) -> Option<u64> {
+    if m.contains(7) { m.lookup(7u64) } else { .None }
+}
+fn p_u64_max(m: Map<u64, u64>) -> Option<u64> {
+    if m.contains(18446744073709551615u64) { m.lookup(18446744073709551615) } else { .None }
+}
+fn p_i64_neg(m: Map<i64, u64>) -> Option<u64> {
+    if m.contains(-1) { m.lookup(-1i64) } else { .None }
+}
+fn p_i64_min(m: Map<i64, u64>) -> Option<u64> {
+    if m.contains(-9223372036854775808) { m.lookup(-9223372036854775808i64) } else { .None }
+}
+fn p_str(m: Map<str, u64>) -> Option<u64> {
+    if m.contains("k") { m.lookup("k") } else { .None }
+}
+fn p_same_and(m: Map<u64, u64>, k: u64) -> bool fails { std.NotFound } {
+    if m.contains(k) && m.get(k)? == 1u64 { true } else { false }
+}
+fn p_assign_rhs(m: Map<u64, u64>, mut k: u64) -> u64 fails { std.NotFound } {
+    if m.contains(k) { k = m.get(k)?; k } else { 0u64 }
+}
+fn p_dup_conj(m: Map<u64, u64>, k: u64) -> Option<u64> {
+    if m.contains(k) && m.contains(k) { m.lookup(k) } else { .None }
+}
+fn p_nested_if(m: Map<u64, u64>, k: u64) -> Option<u64> {
+    if m.contains(k) { if m.contains(k) { m.lookup(k) } else { .None } } else { .None }
+}
+fn p_read_before_defer(mut m: Map<u64, u64>, k: u64) -> Option<u64> {
+    if m.contains(k) { defer { m.insert(k, 2) }; m.lookup(k) } else { .None }
+}
+fn p_errdefer_body(mut m: Map<u64, u64>, k: u64) -> Option<u64> {
+    if m.contains(k) { errdefer { m.insert(k, 2) }; m.lookup(k) } else { .None }
+}
+fn p_right_and(mut m: Map<u64, u64>, k: u64, ready: bool) -> Option<u64> {
+    if touch(mut m) && (m.contains(k) && ready) { m.lookup(k) } else { .None }
+}
+fn p_struct_order(m: Map<u64, u64>, mut k: u64) {
+    if m.contains(k) { let _ = Pair { z: m.lookup(k), a: { k = 2; .None } } }
+}
+fn p_struct_update(m: Map<u64, u64>, mut k: u64, p: Pair) {
+    if m.contains(k) { let _ = Pair { a: m.lookup(k), ..{ k = 2; p } } }
+}
+fn p_field_map(c: Cache, k: str) -> Option<u64> {
+    if c.m.contains_str(k) { c.m.get_cloned_str(k) } else { .None }
+}
+fn p_index(m: Map<u64, u64>, k: u64) -> u64 {
+    if m.contains(k) { m[k] } else { 0 }
+}
+fn p_assign_idx_pure(mut out: [u64; 2], m: Map<u64, u64>, k: u64) fails { std.NotFound } {
+    if m.contains(k) { out[0] = m.get(k)? }
+}
+fn p_else_after_then_mut(mut m: Map<u64, u64>, k: u64, cond: bool) -> Option<u64> {
+    if m.contains(k) { if cond { m.insert(k, 1); .None } else { m.lookup(k) } } else { .None }
+}
+fn p_match_other_arm(m: Map<u64, u64>, k: u64, opt: Option<u64>) -> Option<u64> {
+    if m.contains(k) { match opt { .Some(k) => .Some(k), .None => m.lookup(k) } } else { .None }
+}
+fn p_insert_arg_read(mut m: Map<u64, u64>, k: u64) fails { std.NotFound } {
+    if m.contains(k) { m.insert(k, m.get(k)? + 1) }
+}
+"""
+    assert hits_of(bad, .MapDoubleProbe) == 22
+}
+
+test "MapDoubleProbe: skips mutations, shadowing, non-Map receivers, defer/errdefer, and field order" {
+    let clean = """
+namespace app
+struct SetLike {}
+fn SetLike.contains(s: SetLike, k: u64) -> bool { false }
+fn SetLike.get(s: SetLike, k: u64) -> u64 { k }
+struct Pair { a: Option<u64>, z: u64 }
+fn touch(mut m: Map<u64, u64>) -> bool { m.insert(0, 0); true }
+fn touch_idx(mut m: Map<u64, u64>) -> u64 { m.insert(0, 0); 0 }
+fn advance(mut k: u64) -> u64 { k += 1; 0 }
+fn bump(mut x: u64) { x += 1 }
+
+fn ok_insert(mut m: Map<u64, u64>, k: u64) { if !m.contains(k) { m.insert(k, 1) } }
+fn ok_mut_before(mut m: Map<u64, u64>, k: u64) -> Option<u64> { if m.contains(k) { m.insert(k, 2); m.lookup(k) } else { .None } }
+fn ok_diff_key(m: Map<u64, u64>, a: u64, b: u64) -> Option<u64> { if m.contains(a) { m.lookup(b) } else { .None } }
+fn ok_else_branch(m: Map<u64, u64>, k: u64) -> Option<u64> { if m.contains(k) { .None } else { m.lookup(k) } }
+fn ok_custom(s: SetLike, k: u64) -> u64 { if s.contains(k) { s.get(k) } else { 0 } }
+fn ok_shadow_mut(mut m: Map<u64, u64>, k: u64) -> Option<u64> { if m.contains(k) { { let k = 1; m.insert(k, 2) }; m.lookup(k) } else { .None } }
+fn ok_destr_shadow(m: Map<u64, u64>, k: u64) -> Option<u64> { if m.contains(k) { let (k, _) = (1, 2); m.lookup(k) } else { .None } }
+fn ok_for_shadow(m: Map<u64, u64>, k: u64) { if m.contains(k) { for k in 0..2 { let _ = m.lookup(k) } } }
+fn ok_loop_mut(m: Map<u64, u64>, mut k: u64) { if m.contains(k) { for i in 0..2 { if i > 0 { let _ = m.lookup(k) }; k = i } } }
+fn ok_is_shadow(m: Map<u64, u64>, k: u64, opt: Option<u64>) -> Option<u64> { if m.contains(k) && opt is .Some(k) { m.lookup(k) } else { .None } }
+fn ok_closure_inout(mut m: Map<u64, u64>, k: u64, cb: |mut Map<u64, u64>| -> ()) -> Option<u64> { if m.contains(k) { cb(mut m); m.lookup(k) } else { .None } }
+fn ok_defer_after_mut(mut m: Map<u64, u64>, k: u64) { if m.contains(k) { defer { let _ = m.lookup(k) }; m.insert(k, 2) } }
+fn ok_inner_defer_mut(mut m: Map<u64, u64>, k: u64) -> Option<u64> { if m.contains(k) { { defer { m.insert(k, 2) }; () }; m.lookup(k) } else { .None } }
+fn ok_errdefer_read(m: Map<u64, u64>, k: u64) { if m.contains(k) { errdefer { let _ = m.lookup(k) }; () } }
+fn ok_errdefer_outer_defer(mut m: Map<u64, u64>, k: u64) { if m.contains(k) { defer { let _ = m.lookup(k) }; errdefer { m.insert(k, 2) }; () } }
+fn ok_errdefer_mut_outer(mut m: Map<u64, u64>, k: u64) -> Option<u64> { if m.contains(k) { { errdefer { m.insert(k, 2) }; () }; m.lookup(k) } else { .None } }
+fn ok_assign_idx_key(mut out: [u64; 2], m: Map<u64, u64>, mut k: u64) fails { std.NotFound } { if m.contains(k) { out[advance(mut k)] = m.get(k)? } }
+fn ok_assign_idx_map(mut out: [u64; 2], mut m: Map<u64, u64>, k: u64) fails { std.NotFound } { if m.contains(k) { out[touch_idx(mut m)] = m.get(k)? } }
+fn ok_lit_diff(m: Map<u64, u64>) -> Option<u64> { if m.contains(7) { m.lookup(8u64) } else { .None } }
+fn ok_right_and_mut(mut m: Map<u64, u64>, k: u64, ok: bool) -> Option<u64> { if ok && (m.contains(k) && touch(mut m)) { m.lookup(k) } else { .None } }
+fn ok_struct_mut(m: Map<u64, u64>, mut k: u64) { if m.contains(k) { let _ = Pair { z: { k = 2; 0 }, a: m.lookup(k) } } }
+fn ok_struct_upd_mut(m: Map<u64, u64>, mut k: u64, p: Pair) { if m.contains(k) { let _ = Pair { z: { k = 2; 0 }, ..{ let _ = m.lookup(k); p } } } }
+fn SetLike.bump(mut s: SetLike) {}
+fn ok_index_inout(mut m: Map<u64, u64>, k: u64) -> Option<u64> { if m.contains(k) { bump(mut m.values[0]); m.lookup(k) } else { .None } }
+fn ok_index_dot(mut m: Map<u64, SetLike>, k: u64) -> Option<SetLike> { if m.contains(k) { m.values[0].bump(); m.lookup(k) } else { .None } }
+"""
+    assert hits_of(clean, .MapDoubleProbe) == 0
+}
+
+test "MapDoubleProbe: a comprehension's filter guards its element" {
+    let bad = """
+namespace app
+fn kept(m: Map<str, u64>, ids: Vec<str>) -> Vec<u64> { [m.get_cloned(id) ?? 0 for id in ids if m.contains(id)] }
+fn both(m: Map<str, u64>, ids: Vec<str>, ok: bool) -> Vec<u64> { [m.get(id) ?? 0 for id in ids if ok && m.contains(id)] }
+"""
+    assert hits_of(bad, .MapDoubleProbe) == 2
+
+    let clean = """
+namespace app
+fn absent(m: Map<str, u64>, ids: Vec<str>) -> Vec<u64> { [m.get(id) ?? 0 for id in ids if !m.contains(id)] }
+fn other(m: Map<str, u64>, n: Map<str, u64>, ids: Vec<str>) -> Vec<u64> { [n.get(id) ?? 0 for id in ids if m.contains(id)] }
+fn shadow(m: Map<str, u64>, ms: Vec<Set<str>>, k: str) -> Vec<bool> { [m.contains(k) for m in ms if m.contains(k)] }
+fn plain(m: Map<str, u64>, ids: Vec<str>) -> Vec<str> { [id.clone() for id in ids if m.contains(id)] }
+"""
+    assert hits_of(clean, .MapDoubleProbe) == 0
+}
+
+// ---------------------------------------------------------------------------
+// 8. Test exclusions, quotes, deep nesting, and malformed inputs
+// ---------------------------------------------------------------------------
+
+test "collections rules skip test files, test definitions, and quoted blocks" {
+    let all_seven = """
+namespace app
+fn bad(mut v: Vec<u8>, mut b: std.bytes.Bytes, m: Map<u8, u8>, k: u8, n: u64, used: u64) -> u8 fails { std.NotFound } {
+    for _ in 0..n {
+        let tmp = std.bytes.Bytes.zeroed(64)
+        let _ = tmp.len()
+        let _ = v.remove(0) ?? 0
+    }
+    let _ = "v = $$k"
+    let rem = b.len() - used
+    b.copy_within(0, used, rem)
+    b.truncate(rem)
+    v.reverse()
+    while v.len() > 0 { let _ = v.pop()? }
+    while v.len() < 30 { v.push(1) }
+    if m.contains(k) { m.get(k) ?? 0 } else { 0 }
+}
+"""
+    let hits = all_hits(all_seven, "main.blood")
+    assert hits.len() == 7
+    for h in hits {
+        assert h.line > 0 && h.message.len() > 0
+    }
+    assert all_hits(all_seven, "app_tests.blood").len() == 0
+    assert all_hits(all_seven, "tests/helpers.blood").len() == 0
+
+    let in_test_item = """
+namespace app
+test "inside test" {
+    let v: Vec<u8> = [1, 2]
+    let b = std.bytes.Bytes.zeroed(8)
+    let m = Map.new<u8, u8>()
+    for _ in 0..3 { let tmp = std.Vec.with_capacity<u8>(8); let _ = tmp.len(); let _ = v.remove(0) ?? 0 }
+    let _ = "v=$$b"
+    let rem = b.len() - 2
+    b.copy_within(0, 2, rem)
+    b.truncate(rem)
+    v.reverse()
+    while v.len() > 0 { let _ = v.try_pop() }
+    while v.len() < 10 { v.push(1) }
+    let _ = if m.contains(1) { m.get(1) ?? 0 } else { 0 }
+}
+"""
+    assert all_hits(in_test_item).len() == 0
+
+    let in_quote = """
+namespace app
+fn emit() {
+    let _ = quote {
+        for _ in 0..n { let b = std.bytes.Bytes.zeroed(64); let _ = v.remove(0) }
+        let _ = "val=$$x"
+        while v.len() < 30 { v.push(1) }
+        if m.contains(k) { m.get(k) ?? 0 } else { 0 }
+    }
+}
+"""
+    assert all_hits(in_quote).len() == 0
+}
+
+test "collections rules handle malformed syntax and deep nesting without panicking" {
+    let malformed = [
+        ""
+        "namespace app\nfn broken("
+        "namespace app\nfn f() { let = ; if { while { for in { match { } } } } }"
+        "namespace app\nfn f(mut v: Vec<u8>) { v.remove( ; v.copy_within(0, ; v.reverse( }"
+        "namespace app\nfn f(m: Map<u8, u8>) { if ! { } else if m.contains( ) { m.get( ) } }"
+    ]
+    for src in malformed {
+        assert all_hits(src).len() == 0
+    }
+
+    // Build deeply nested blocks/ifs (> MAX_DEPTH) and confirm bounded termination.
+    let b = std.text.Builder.new()
+    b.push_str("namespace app\nfn deep(mut v: Vec<u8>, mut buf: std.bytes.Bytes, m: Map<u8, u8>, k: u8) {\n")
+    for _ in 0..80 { b.push_str("if true { ") }
+    b.push_str("let _ = v.remove(0); buf.copy_within(0, 2, buf.len() - 2); buf.truncate(buf.len() - 2); if m.contains(k) { let _ = m.lookup(k) }")
+    for _ in 0..80 { b.push_str(" }") }
+    b.push_str("\n}\n")
+    assert all_hits(b.finish()).len() == 0
+}
+
+test "collection checks follow loop exits, trailing indices and map probes" {
+    let src = """
+namespace app
+pub fn discard_break(xs: Vec<str>, ok: bool) -> u64 {
+    let keep = xs.clone()
+    let n = keep.len()
+    for _ in 0..n {
+        if ok { break xs.clone() }
+    }
+    n
+}
+pub fn discard_coalesce(a: Option<str>, s: str) {
+    let _ = a ?? s.clone()
+}
+pub fn trailing_index(mut v: Vec<u64>, n: u64) -> u64 {
+    while v.len() < n {
+        v.push(0)
+    }
+    v[0]
+}
+pub fn double_probe_defer(m: Map<u64, u64>, k: u64, ok: bool) -> u64 {
+    let out: u64 = 0
+    if ok && m.contains(k) {
+        defer { let _ = out }
+        out = m.lookup(k) ?? 0
+    }
+    out
+}
+pub fn double_probe_comp(m: Map<u64, u64>, ks: Vec<u64>) -> Vec<u64> {
+    [m.lookup(k) ?? 0 for k in ks if m.contains(k)]
+}
+"""
+    let hits = all_hits(src)
+    assert [h.line for h in hits if h.rule == .DiscardedAllocatingCall] == [6, 11]
+    assert [h.line for h in hits if h.rule == .WhilePushGrow] == [14]
+    assert [h.line for h in hits if h.rule == .MapDoubleProbe] == [23, 28]
+}

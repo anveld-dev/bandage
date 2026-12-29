@@ -28,3 +28,16 @@ test "a workspace.blood is a manifest or a module by how it begins" {
 test "a path with a dotted part is one load would skip" {
     assert is_skipped(".git/x.blood") && is_skipped("a/.cache/x.blood") && !is_skipped("a.b/x.blood")
 }
+
+test "test and fixture classification works with both source extensions" {
+    for ext in ENDINGS {
+        for path in ["foo_tests", "foo_test", "foo_spec", "tests", "pkg/tests", "tests/extra", "pkg/tests/extra"] {
+            assert is_test_path("$path$ext")
+        }
+        assert !is_test_path("src/tests_old$ext", true)
+        assert !is_test_path("src/example_fixtures$ext")
+        assert is_test_path("src/example_fixtures$ext", true)
+        assert is_fixture("src/example_fixtures$ext")
+        assert !is_fixture("src/example_fixtures$ext.bak")
+    }
+}

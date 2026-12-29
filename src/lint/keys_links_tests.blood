@@ -1,0 +1,77 @@
+namespace bandage.check
+
+test "cache keys: follow hash methods across files and exclude unrelated finish and id methods" {
+    let use = """
+namespace app
+fn apply(move items: Vec<u64>) {
+    let h = begin()
+    let other = writer()
+    other.finish(); h.finish()
+    items.sort()
+}
+fn id_in_helper() {
+    let first = latest()
+    let second = latest()
+    first.id()
+    second.id()
+}
+fn delegated() {
+    id_in_helper()
+    let _ = blood.zero_hash()
+}
+fn unrelated(move items: Vec<u64>) {
+    let w = writer()
+    let _ = blood.hash_from_bytes(w.finish())
+    w.id()
+    items.sort()
+    let _ = blood.zero_hash()
+}
+"""
+    let lib = """
+namespace app
+struct Writer {}
+fn Writer.finish(w: Writer) -> [u8; 32] { [0; 32] }
+fn Writer.id(w: Writer) -> u64 { 3 }
+fn writer() -> Writer { Writer {} }
+fn begin() -> std.hash.Blake3 { std.hash.Blake3 {} }
+fn latest() -> blood_core.Snapshot { blood_core.Snapshot {} }
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("compiler/demo.blood", use)
+        ("lib.blood", lib)
+        ("std/hash.blood", "pub struct std.hash.Blake3 {}\npub fn std.hash.Blake3.finish(h: std.hash.Blake3) -> [u8; 32] { [0; 32] }")
+        ("pkg/core/types.blood", "namespace blood_core\npub struct Snapshot {}\npub fn Snapshot.id(s: Snapshot) -> u64 { 5 }")
+    ]
+    let config = bandage.config.Config.new()
+    config.cache_keys = true
+    let report = check(files, config, [.Lint])?
+    assert [f.line for f in report.findings if f.rule is .CacheKeyRawBlake3] == [5]
+    assert [f.line for f in report.findings if f.rule is .CacheKeySortInHash] == [6]
+    assert [f.line for f in report.findings if f.rule is .CacheKeyZeroHashInHash] == [16]
+}
+
+test "cache keys: report the sort in a helper once when only a linked receiver proves it hashes" {
+    let use = """
+namespace app
+fn caller(move items: Vec<u64>) {
+    let _ = blood.digest(DOMAIN, raw)
+    helper(move items)
+}
+fn helper(move items: Vec<u64>) {
+    let h = begin()
+    h.finish()
+    items.sort()
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("compiler/demo.blood", use)
+        ("lib.blood", "namespace app\nfn begin() -> std.hash.Blake3 { std.hash.Blake3 {} }")
+        ("std/hash.blood", "pub struct std.hash.Blake3 {}")
+    ]
+    let config = bandage.config.Config.new()
+    config.cache_keys = true
+    let report = check(files, config, [.Lint, .Dead])?
+    assert [f.line for f in report.findings if f.rule is .CacheKeySortInHash] == [9]
+}

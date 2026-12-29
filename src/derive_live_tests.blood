@@ -1,0 +1,150 @@
+/// A project that stays loaded while the code of a derive changes, or what that code calls, may use and is on.
+namespace bandage.live
+
+const KEEPS: str = "@deriver(keep_it, outputs: [\"fn {T}.load\"], uses: [app.A, app.B])\npub trait Keeps {}"
+
+/// The derive of `Keeps`. Its `body` says what `Row.load` returns.
+fn keep_it(body: str) -> str {
+    "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {\nlet b = std.meta.builder(s)\nlet info = std.meta.def_info(s, s.target)\nlet name = info.name\n$body\n}"
+}
+
+/// Finds the definition of `app.$name` in the code of a derive.
+fn def(name: str) -> str { "std.meta.declared_use(s, \"app.$name\")?" }
+
+/// Gives the file at `path` one text after another, where `kit` has the code of the derive. After each, a loaded project must
+/// say what a fresh one does: that nothing uses the method `go` of the type beside the text, or of neither.
+fn check_edits(kit: str, path: str, edits: [(str, str)]) needs { std.tasks.Tasks, std.test.Asserts } fails { bandage.project.Bad } {
+    let config = bandage.config.Config.new()
+    // Fill a linking batch so that the call in `main` is in a different batch from the edit.
+    let names = std.text.join(["x$i()" for i in 0..160], "\n")
+    let large = std.text.join(["fn large$i() {\n$names\n}" for i in 0..160], "\n")
+    for groups in [[bandage.rules.Group.Dead].to_vec(), bandage.rules.EVERYTHING.to_vec()] {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+            ("item.blood", "namespace app\n@derive(app.Keeps)\nstruct Row { it: u64 }")
+            ("keeps.blood", "namespace app\n$KEEPS")
+            ("kit.blood", "namespace app\n$kit")
+            ("large.blood", "namespace app\n$large")
+            ("main.blood", "namespace app\npub fn main() { let _ = Row.load().go() + A { n: 1 }.n + B { n: 1 }.n }")
+            ("types.blood", "namespace app\nstruct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }")
+        ]
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), config, groups)? }
+        for (text, idle) in edits {
+            put(mut files, path, "namespace app\n$text")
+            l.named.insert(path.clone())
+            let want = if idle == "" { "" } else { "app.$idle.go" }
+            provide { bandage.source.Held(files.clone()) } {
+                let _ = l.follow(bandage.source.of(files), config)?
+                let fresh = Live.open(bandage.source.of(files), config, groups)?
+                std.test.assert_eq_str("fresh: $text", idle_of(mut fresh), want)
+            }
+            std.test.assert_eq_str("loaded: $text", idle_of(mut l), want)
+        }
+    }
+}
+
+test "an edit of the code of a derive changes what the call in another file means" {
+    let push = "items.push(${bandage.check.WRITES})"
+    let all = "let items: Vec<std.meta.Item> = []"
+    let (a, b) = (bandage.check.makes(def("A")), bandage.check.makes(def("B")))
+    let edits = [("${keep_it(body)}\nstruct Held { target: std.meta.Def }", idle.clone()) for (body, idle) in [
+        (bandage.check.one(def("B")), "A")
+        ("let held = Held { target: ${def("A")} }\n${bandage.check.one("held.target")}", "B")
+        ("$all\nlet ty = $a\nlet tys = [$b]\nfor ty in tys { $push }\nstd.meta.items(b, items)", "A")
+        ("$all\nlet ty = $b\nlet some: Option<std.meta.Ty> = .Some($a)\nif some is .Some(ty) { $push }\nstd.meta.items(b, items)", "B")
+        ("let part = \"$$name.Part\"\nlet ta = $a\nlet tb = $b\nstd.meta.items(b, [.Fn { name: \"$$part.load\", params: [], return_type: ta }, .Fn { name: \"$$name.load\", params: [], return_type: tb }])", "A")
+        ("let full = \"$$name.load\"\nlet ty = $a\nstd.meta.items(b, [.Fn { name: \"$$full\", params: [], return_type: ty }])", "B")
+        (bandage.check.one("outside(s)"), "")
+        (bandage.check.one(def("A")), "B")
+    ]]
+    provide { std.tasks.PoolTasks } { check_edits("", "kit.blood", edits)? }
+}
+
+/// Functions that build an item with one of the two types that they are given.
+const WRITES: str = "fn writes(move name: str, ty: std.meta.Ty, other: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type: HERE } }"
+const ADDS: str = "struct Plan { items: Vec<std.meta.Item> }\nfn Plan.add(mut p: Plan, name: str, ty: std.meta.Ty, other: std.meta.Ty) { p.items.push(writes(name.clone(), ty, other)) }"
+const MAKES: str = "struct One { n: u64 }\ntrait Makes { fn item(m: Self, name: str, ty: std.meta.Ty, other: std.meta.Ty) -> std.meta.Item }\nimpl Makes for One { fn item(m: Self, name: str, ty: std.meta.Ty, other: std.meta.Ty) -> std.meta.Item { writes(name.clone(), ty, other) } }"
+
+test "an edit of what the code of a derive calls changes what the call in another file means" {
+    let types = "let ty = ${bandage.check.makes(def("A"))}\nlet other = ${bandage.check.makes(def("B"))}"
+    let fails_with = "-> std.meta.Def fails { std.meta.Refused } { HERE }"
+    let by_name = "std.meta.declared_use(s, \"app.$$name\")?"
+    let ways: Vec<(str, str)> = [("ty", "B"), ("other", "A"), ("outside(ty)", ""), ("ty", "B")]
+    let cases: Vec<(str, str, Vec<(str, str)>)> = [
+        (bandage.check.one("used(s, \"B\")?"), "fn used(s: std.meta.Schema, name: str) $fails_with", [
+            (by_name.clone(), "A"), ("let other = if name == \"B\" { \"A\" } else { \"B\" }\nstd.meta.declared_use(s, \"app.$$other\")?", "B")
+            ("outside(s, name)", ""), (by_name.clone(), "A"), ("if name == \"B\" { return s.uses[0] }\n$by_name", "B")
+        ])
+        (bandage.check.one("declared_use(s, \"app.B\")?"), "fn declared_use(s: std.meta.Schema, _: str) $fails_with", [(def("A"), "B"), (def("B"), "A"), ("outside(s)", ""), (def("A"), "B")])
+        ("let ty = push_ty(mut b, .Named { def: ${def("B")}, args: [] }, ${def("A")})\nstd.meta.items(b, [${bandage.check.WRITES}])", "fn push_ty(mut b: std.meta.Builder, node: std.meta.TyNode, def: std.meta.Def) -> std.meta.Ty { HERE }",
+            [(bandage.check.makes("def"), "B"), ("std.meta.push_ty(mut b, node)", "A"), ("outside(node)", ""), (bandage.check.makes("def"), "B")])
+        ("$types\nstd.meta.items(b, [writes(\"$$name.load\", ty, other)])", WRITES.clone(), ways.clone())
+        ("$types\nlet p = Plan { items: [] }\np.add(\"$$name.load\", ty, other)\nstd.meta.items(b, p.items)", "$ADDS\n$WRITES", ways.clone())
+        ("$types\nlet it = One { n: 1 }\nstd.meta.items(b, [it.item(\"$$name.load\", ty, other)])", "$MAKES\n$WRITES", ways.clone())
+    ]
+    provide { std.tasks.PoolTasks } {
+        for (body, help, texts) in cases { check_edits(keep_it(body), "help.blood", [(help.replace("HERE", text), idle.clone()) for (text, idle) in texts])? }
+    }
+}
+
+test "another order of what a derive may use changes what the call in another file means" {
+    let kit = "${keep_it(bandage.check.one("used(s, \"B\")?"))}\nfn used(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } {\nif name == \"B\" { return s.uses[0] }\nstd.meta.declared_use(s, \"app.$$name\")?\n}"
+    let edits = [(KEEPS.replace("app.A, app.B", uses), idle.clone()) for (uses, idle) in [("app.B, app.A", "A"), ("app.A, app.B", "B"), ("app.Nowhere, app.B", ""), ("app.B, app.A", "A")]]
+    provide { std.tasks.PoolTasks } { check_edits(kit, "keeps.blood", edits)? }
+}
+
+test "an edit of what a derive is on changes what the call in another file means" {
+    let kit = "${keep_it("if info.shape is .Enum { .. } { return load_it(s) }\n${bandage.check.one(def("B"))}")}\n@deriver(load_it, outputs: [\"fn {T}.load\"], uses: [app.A])\npub trait Loads {}\n${bandage.check.writer("load_it", "A")}"
+    let (row, service) = ("struct Row { it: u64 }", "service Row { fn all() -> u64 }")
+    provide { std.tasks.PoolTasks } {
+        check_edits(kit, "item.blood", [
+            ("@derive(app.Keeps)\n$row", "A"), ("@derive(app.Loads)\n$row", "B"), ("@derive(app.Keeps)\n$service", "A"), ("@derive(app.Loads)\n$service", "B")
+            (service.clone(), ""), ("@derive(app.Keeps)\nenum Row { One, Two }", "B"), ("@derive(app.Keeps)\n$row", "A")
+        ])?
+    }
+}
+
+test "adding or removing a struct field changes what a derive's field count selects in another batch" {
+    let body = "let wide = match info.shape { .Struct { fields, .. } => fields.len() >= 2, _ => false }\nlet ty = if wide { ${bandage.check.makes(def("A"))} } else { ${bandage.check.makes(def("B"))} }\nstd.meta.items(b, [${bandage.check.WRITES}])"
+    provide { std.tasks.PoolTasks } {
+        check_edits(keep_it(body), "item.blood", [
+            ("@derive(app.Keeps)\nstruct Row { it: u64 }", "A")
+            ("@derive(app.Keeps)\nstruct Row { it: u64, n: u64 }", "B")
+            ("@derive(app.Keeps)\nstruct Row { it: u64 }", "A")
+            ("@derive(app.Keeps)\nstruct Row { it: u64, more: u64 }", "B")
+            ("@derive(app.Keeps)\nstruct Row { it: u64 }", "A")
+        ])?
+    }
+}
+
+test "an edit of a derive can start reaching an untouched forwarding helper in another file" {
+    let config = bandage.config.Config.new()
+    let put_fn = "pub struct Out { items: Vec<std.meta.Item>, name: str, ty: std.meta.Ty }\npub fn put(mut o: Out) { o.items.push(.Fn { name: \"$${o.name}.load\", params: [], return_type: o.ty }) }\n"
+    let via_a = keep_it("let ty = ${bandage.check.makes(def("A"))}\nlet out = Out { items: [], name: name.clone(), ty }\napp.extra.fwd(mut out)\nstd.meta.items(b, out.items)")
+    let via_b = keep_it(bandage.check.one(def("B")))
+    provide { std.tasks.PoolTasks } {
+        for groups in [[bandage.rules.Group.Dead].to_vec(), bandage.rules.EVERYTHING.to_vec()] {
+            let files: Vec<(str, str)> = [
+                ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+                ("item.blood", "namespace app\n@derive(app.Keeps)\nstruct Row { it: u64 }")
+                ("keeps.blood", "namespace app\n$KEEPS")
+                ("kit.blood", "namespace app\n$put_fn$via_b")
+                ("extra.blood", "namespace app.extra\npub fn fwd(mut x: app.Out) { app.put(mut x) }")
+                ("main.blood", "namespace app\npub fn main() { let _ = Row.load().go() + A { n: 1 }.n + B { n: 1 }.n }")
+                ("types.blood", "namespace app\nstruct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }")
+            ]
+            let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), config, groups)? }
+            std.test.assert_eq_str("initial", idle_of(mut l), "app.A.go")
+            // The new body calls a helper in a file that has not changed.
+            put(mut files, "kit.blood", "namespace app\n$put_fn$via_a")
+            l.named.insert("kit.blood")
+            provide { bandage.source.Held(files.clone()) } { let _ = l.follow(bandage.source.of(files), config)? }
+            std.test.assert_eq_str("reached untouched forwarder", idle_of(mut l), "app.B.go")
+            // Now edit extra.blood itself to call a different target.
+            put(mut files, "extra.blood", "namespace app.extra\npub fn fwd(mut x: app.Out) { app.missing(mut x) }")
+            l.named.insert("extra.blood")
+            provide { bandage.source.Held(files.clone()) } { let _ = l.follow(bandage.source.of(files), config)? }
+            std.test.assert_eq_str("edited forwarder", idle_of(mut l), "")
+        }
+    }
+}

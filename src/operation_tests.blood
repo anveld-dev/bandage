@@ -1,0 +1,46 @@
+namespace bandage.check
+
+const GIVES: str = "trait Gives { fn give(x: Self) -> B; fn again(x: Self) -> Self; fn also(x: Self) -> B { outside() } }\nstruct Car { n: u64 }\n"
+
+test "what an impl gives a type is known by its own signature" {
+    for (uses, more) in [
+        ("car().give().go()", "impl Gives for Car { fn give(x: Car) -> B { outside() } }")
+        // One it leaves out is as the trait has it.
+        ("car().also().go()", "impl Gives for Car { fn give(x: Car) -> B { outside() } }")
+        ("car().again().give().go()", "impl Gives for Car { fn give(x: Car) -> B { outside() }\nfn again(x: Car) -> Car { x } }")
+        ("car().again().give().go()", "impl Gives for Car { fn give(x: Car) -> B { outside() }\nfn again(x: Self) -> Self { x } }")
+        ("boxed().held().go()", "trait Holds<T> { fn held(x: Self) -> T }\nimpl<U> Holds<U> for Box<U> { fn held(x: Box<U>) -> U { x.it } }")
+    ] { std.test.assert_eq_str("$uses\n$more", idle(uses, "fn car() -> Car { outside() }\n$GIVES$more"), "A") }
+}
+
+test "what a type parameter with a trait gives is known by the trait" {
+    for more in [
+        "fn read<T: Gives>(x: T) { x.give().go() }"
+        "fn read<T: app.Gives>(x: T) { let y = x.again()\ny.give().go() }"
+        "struct Store<S: Gives> { it: S }\nfn read<S: Gives>(s: Store<S>) { s.it.give().go() }"
+        "trait Reads<T> { fn one(x: Self) -> T }\nfn read<R: Reads<B>>(x: R) { x.one().go() }"
+        "trait Shuts { fn shut(x: Self) -> B }\nfn read<S: Shuts, R: std.Eq>(x: S, y: R) { x.shut().go() }"
+        "trait Twice { fn give(x: Self) -> B\nfn both(x: Self) { x.give().go() } }\nfn read<T: Twice>(x: T) { x.both() }"
+    ] {
+        let given = if more.contains("trait Twice") { more.clone() } else { "$GIVES$more" }
+        std.test.assert_eq_str(more, idle("read(outside())", given), "A")
+    }
+}
+
+test "an operation that may be another is unknown" {
+    let car = "fn car() -> Car { outside() }\n$GIVES"
+    let gives = "impl Gives for Car { fn give(x: Car) -> B { outside() } }"
+    for (uses, more) in [
+        ("car().give().go()", "$gives\ntrait Hands { fn give(x: Self) -> A }\nimpl Hands for Car { fn give(x: Car) -> A { outside() } }")
+        ("car().give().go()", "$gives\nfn Gives.give<T: Gives>(x: T) -> A { outside() }")
+        ("car().give().go()", "impl far.Gives for Car { fn other(x: Car) -> B { outside() } }")
+        ("read(car())", "trait Hands { fn give(x: Self) -> A }\nfn read<T: Gives + Hands>(x: T) { x.give().go() }")
+    ] { std.test.assert_eq_str("$uses\n$more", idle(uses, "$car$more"), "") }
+    // Its own function goes first.
+    std.test.assert_eq_str("own", idle("car().give().go()", "$car$gives\nfn Car.give(c: Car) -> A { outside() }"), "B")
+}
+
+test "an operation of a service is no method of a value" {
+    let cache = "service Cache { fn get(key: u64) -> u64 }\nfn Cache.first(n: u64) -> u64 { n }"
+    std.test.assert_eq_str("list", idle("list().get(0)?.go()", cache), "A")
+}

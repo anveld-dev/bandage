@@ -2,22 +2,22 @@ namespace bandage.audit
 
 const MANIFEST: str = "Package { name: \"app\", entry: \"app.main\" }"
 
-fn findings(source: bandage.source.Source) -> Vec<bandage.finding.Finding> needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
-    let config = bandage.config.Config.new()
-    let everything = bandage.check.EVERYTHING.to_vec()
+fn findings(source: bandage.source.Source, config: bandage.config.Config) -> Vec<bandage.finding.Finding> needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
+    let everything = bandage.rules.EVERYTHING.to_vec()
     bandage.check.run(bandage.project.build(source, config, everything)?).findings
 }
 
 /// What an audit reports for `now`, given how it differs from the base.
-fn worse(now: Vec<(str, str)>, change: Change) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+fn worse(now: Vec<(str, str)>, change: Change, rules: str = "") -> str needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
     let source = bandage.source.of(now)
+    let config = bandage.config.parse(rules)?
     let (newer, k) = provide { bandage.source.Held(now.clone()) } {
-        let newer = findings(source)?
-        let older = provide { bandage.source.Swapped(texts_before(change)) } { findings(before(source, change))? }
+        let newer = findings(source, config)?
+        let older = provide { bandage.source.Swapped(texts_before(change)) } { findings(before(source, change), config)? }
         let (k, _) = known(older, newer, source, change)
         (newer, k)
     }
-    let _ = bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut newer)
+    let _ = bandage.baseline.apply(k, bandage.rules.EVERYTHING.to_vec(), mut newer)
     std.text.join([f.id() for f in newer], "\n")
 }
 
@@ -33,7 +33,7 @@ fn compared(was: Vec<(str, str)>, now: Vec<(str, str)>, rules: str) -> (bandage.
     let source = bandage.source.of(now)
     let config = bandage.config.parse("[rules]\n$rules\n")?
     provide { bandage.source.Held(now.clone()) } {
-        let raw = bandage.project.read_raw(source, config, bandage.check.EVERYTHING.to_vec())?
+        let raw = bandage.project.read_raw(source, config, bandage.rules.EVERYTHING.to_vec())?
         let (p, delta) = bandage.project.finish_pair(move raw, source, before(source, change), move touched, texts_before(change))
         let (newer, old) = bandage.check.audit_pair(mut p, move delta)
         let .Some(older) = move old else { return (newer, bandage.check.run(bandage.project.Project.empty())) }
@@ -90,12 +90,13 @@ fn with(name: str, deps: str) -> str { "Package { name: \"$name\", entry: \"$nam
 test "a like finding that is gone elsewhere does not hide a new one" {
     provide { std.tasks.PoolTasks } {
         let main = "namespace app\npub fn main() {}"
+        let grouped = "[rules]\nunused-file = \"error\""
         let now: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", main.clone()), ("b/help.blood", dead("c", "d"))]
-        std.test.assert_eq_str("other code", worse(now, Change { added: ["b/help.blood"], before: [("a/help.blood", dead("a", "b"))] })?, "unused-file:b/help.blood:b/help.blood")
+        std.test.assert_eq_str("other code", worse(now, Change { added: ["b/help.blood"], before: [("a/help.blood", dead("a", "b"))] }, grouped)?, "unused-file:b/help.blood:b/help.blood")
         let same: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", main.clone()), ("b/help.blood", "${dead("a", "b")}fn c() {}\n")]
-        std.test.assert_eq_str("same code", worse(same, Change { added: ["b/help.blood"], before: [("a/help.blood", dead("a", "b"))] })?, "")
+        std.test.assert_eq_str("same code", worse(same, Change { added: ["b/help.blood"], before: [("a/help.blood", dead("a", "b"))] }, grouped)?, "")
         let named: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", main.clone()), ("aid.blood", dead("a", "b"))]
-        std.test.assert_eq_str("same text", worse(named, Change { added: ["aid.blood"], before: [("help.blood", dead("a", "b"))] })?, "")
+        std.test.assert_eq_str("same text", worse(named, Change { added: ["aid.blood"], before: [("help.blood", dead("a", "b"))] }, grouped)?, "")
     }
 }
 
@@ -114,7 +115,7 @@ fn copies(names: Vec<str>, body: str) -> str {
     "namespace app\npub fn main() {\n$calls\n}\n${std.text.join(["fn $n(x: u32) -> u32 {\n${body}k\n}\n" for n in names], "")}"
 }
 
-fn clones_after(now: str, was: str) -> u64 needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+fn clones_after(now: str, was: str) -> u64 needs { std.tasks.Tasks } fails { bandage.project.Bad, bandage.config.Bad } {
     worse([("package.blood", MANIFEST), ("main.blood", now.clone())], Change { added: [], before: [("main.blood", was.clone())] })?.split("dup:").len() - 1
 }
 
@@ -144,7 +145,7 @@ fn pair_and_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.con
     // Standalone `project.build` runs have no `before` snapshot and therefore never run pair-only `new-access`.
     let cfg = config.clone()
     cfg.severity[bandage.rules.Rule.NewAccess.index()] = .Off
-    let groups = bandage.check.EVERYTHING.to_vec()
+    let groups = bandage.rules.EVERYTHING.to_vec()
     let now_src = bandage.source.of(now)
     let old_src = before(now_src, change)
     let touched: Set<str> = Set.new()
@@ -168,7 +169,7 @@ fn pair_and_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.con
 fn sides(move now: bandage.check.Report, move old: Option<bandage.check.Report>, now_src: bandage.source.Source, change: Change) -> str needs { bandage.source.Files } {
     let newer = now.findings.clone()
     let (k, _) = known(match old { .Some(r) => r.findings.clone(), .None => [] }, newer, now_src, change)
-    let _ = bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut newer)
+    let _ = bandage.baseline.apply(k, bandage.rules.EVERYTHING.to_vec(), mut newer)
     let before = match move old { .Some(r) => bandage.world.told(move r), .None => "none" }
     "now ${bandage.world.told(move now)}\nbefore $before\nnew ${std.text.join([f.id() for f in newer], "\n")}"
 }
@@ -305,7 +306,7 @@ test "a copy is told where the change made it, and an old one is not told again"
         let glue = "namespace app.b\npub ${JOIN.replace("join", "glue").replace("part", "x")}"
         let now: Vec<(str, str)> = [("package.blood", MANIFEST), ("a.blood", "namespace app\n$JOIN"), ("b.blood", glue), ("main.blood", main)]
         let change = Change { added: ["b.blood"], before: [] }
-        let found = provide { bandage.source.Held(now.clone()) } { findings(bandage.source.of(now))? }
+        let found = provide { bandage.source.Held(now.clone()) } { findings(bandage.source.of(now), bandage.config.Config.new())? }
         assert found.len() == 1 && found[0].rule is .DuplicateFunction && found[0].path == "a.blood"
         show_at_change(change, mut found)
         assert found[0].path == "b.blood" && found[0].line == 2 && finding_text(found[0]) == "the same function as `app.join` at a.blood:2"
@@ -319,7 +320,7 @@ test "a copy is told where the change made it, and an old one is not told again"
         assert worse(now, Change { added: [], before: [("b.blood", now[2].1.replace("glue", "paste"))] })? == ""
         // In one file it is the one that was not there.
         let one: Vec<(str, str)> = [("package.blood", MANIFEST), ("a.blood", "namespace app\n$JOIN${JOIN.replace("join", "glue")}"), ("main.blood", "namespace app\npub fn main() { let _ = join([], \"\") + glue([], \"\") }\n")]
-        let both = provide { bandage.source.Held(one.clone()) } { findings(bandage.source.of(one))? }
+        let both = provide { bandage.source.Held(one.clone()) } { findings(bandage.source.of(one), bandage.config.Config.new())? }
         assert both.len() == 1 && both[0].line == 2
         show_at_change(Change { added: [], before: [("a.blood", "namespace app\n$JOIN")] }, mut both)
         assert both[0].line == 7 && finding_text(both[0]) == "the same function as `app.join` at a.blood:2"

@@ -1,0 +1,457 @@
+/// Workspace resolution for deferred `dead-provide-arena` and `unused-pure-result` candidates.
+/// Joins per-file `Late` facts with `Links.told` and `Graph` without re-lexing any file.
+namespace bandage.check.effects
+
+priv const LATE_MAX_DEPTH: u32 = 8
+priv const LATE_MAX_TYPES: u64 = 64
+
+/// Shared workspace state for late arena and pure-result resolution.
+priv struct LateJudge {
+    find: bandage.graph.Resolver
+    is_whole: bool
+    /// Graph node of `std.mem.Arena`, or `NONE` when `std` is outside the workspace.
+    arena_node: u32
+    /// Symbol ID of `"Arena"` in `p.names`, or `NONE`.
+    arena_sym: u32
+    /// Whether any `impl` operation across the workspace (or an unread file with impls) may need `Arena`.
+    impls_need_arena: bool
+    /// Function/method last names that may need `std.mem.Arena` anywhere in the workspace.
+    arena_methods: Set<u32>
+    /// A bundle can occur in many branches of the same provider graph. Reuse
+    /// only complete proofs, and keep a layer's needs separate from its exports.
+    safe_needs: Set<u32>
+    safe_providers: Set<u32>
+}
+
+/// Resolves deferred `dead-provide-arena` and `unused-pure-result` checks across the workspace.
+pub fn judge_late(p: bandage.project.Project, g: bandage.graph.Graph, catalog: Catalog, mut sink: bandage.finding.Sink) {
+    let any_arenas = false
+    let any_calls = false
+    for f in p.files {
+        if f.effects.late.arenas.len() > 0 { any_arenas = true }
+        if f.effects.late.calls.len() > 0 { any_calls = true }
+    }
+    if !any_arenas && !any_calls { return }
+    let lj = LateJudge {
+        find: bandage.graph.Resolver.new()
+        is_whole: catalog.is_whole
+        arena_node: find_arena_node(p, g)
+        arena_sym: p.names.find("Arena") ?? bandage.lint.effects.NONE
+        impls_need_arena: false
+        safe_needs: Set.new(), safe_providers: Set.new()
+        arena_methods: Set.new()
+    }
+    if any_arenas {
+        // A generated method may need any service.
+        for w in catalog.written.items_view() { let _ = lj.arena_methods.insert(w) }
+        lj.prepare_arena(p, g)
+    }
+    for i in 0..p.files.len() {
+        let f: view bandage.project.File = p.files[i]
+        let late: view bandage.lint.effects.Late = f.effects.late
+        if late.arenas.len() == 0 && late.calls.len() == 0 { continue }
+        let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+        for a in late.arenas {
+            if a.item.to_u64() >= f.parsed.items.len() || a.hit.to_u64() >= f.lints.len() { continue }
+            let here = g.nodes[(g.first[i] + a.item).to_u64()]
+            if a.check_shadow && shadowed(g, here, lj.arena_sym, lj.arena_node) { continue }
+            if lj.arena_asks_use_arena(p, g, late, ids, a, here) { continue }
+            let h: view bandage.lint.Hit = f.lints[a.hit.to_u64()]
+            sink.lint(f.path, h, a.hit.to_u64(), h.message)
+        }
+        for call in late.calls {
+            if call.item.to_u64() >= f.parsed.items.len() { continue }
+            let here = g.nodes[(g.first[i] + call.item).to_u64()]
+            let words = late_in_project(late, ids, call.path)
+            if words.len() == 0 { continue }
+            if !lj.call_is_pure(p, g, words.view_of(), here) { continue }
+            let last_name = p.names.text_of(words[words.len() - 1])
+            let message = "`$last_name` only returns a value, and nothing uses it here"
+            let hit = bandage.lint.Hit {
+                rule: .UnusedPureResult, line: call.line, name: call.name.clone(), message: message.clone()
+                advisory: false, edit: .None
+            }
+            sink.lint(f.path, hit, 0, message)
+        }
+    }
+}
+
+priv fn late_in_project(late: bandage.lint.effects.Late, ids: Vec<u32>, path: bandage.lint.effects.Path) -> Vec<u32> {
+    [ids[w.to_u64()] for w in late.words_of(path)]
+}
+
+/// Finds the unique `std.mem.Arena` service node in `g`, or `NONE` if `std` is absent.
+priv fn find_arena_node(p: bandage.project.Project, g: bandage.graph.Graph) -> u32 {
+    let .Some(mem) = p.names.find("mem") else { return bandage.lint.effects.NONE }
+    let .Some(arena) = p.names.find("Arena") else { return bandage.lint.effects.NONE }
+    let .Some(std_at) = g.trie.find(0, bandage.lex.STD) else { return bandage.lint.effects.NONE }
+    let .Some(mem_at) = g.trie.find(std_at, mem) else { return bandage.lint.effects.NONE }
+    let .Some(at) = g.trie.find(mem_at, arena) else { return bandage.lint.effects.NONE }
+    let d = g.trie.first_def[at.to_u64()]
+    if d != bandage.graph.NONE && g.trie.next_def[d.to_u64()] == bandage.graph.NONE && g.nodes[d.to_u64()].kind is .Service {
+        d
+    } else {
+        bandage.lint.effects.NONE
+    }
+}
+
+/// Precomputes whether any impl operation needs `std.mem.Arena` and which method names may need it.
+priv fn LateJudge.prepare_arena(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph) {
+    let wanted = Set.new<u32>()
+    for f in p.files {
+        let late: view bandage.lint.effects.Late = f.effects.late
+        for ask in late.arena_asks {
+            if ask.kind is .MethodAny && ask.path.len == 1 {
+                let word = late.words[ask.path.at.to_u64()]
+                let _ = wanted.insert(p.ids[f.batch.to_u64()][word.to_u64()])
+            }
+        }
+    }
+    for i in 0..p.files.len() {
+        let f: view bandage.project.File = p.files[i]
+        let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+        if !f.effects.is_read {
+            for item in f.parsed.items {
+                if item.kind is .Impl { lj.impls_need_arena = true }
+                else if item.kind is .Fn {
+                    let path = f.parsed.path(item)
+                    if path.len() > 0 { let _ = lj.arena_methods.insert(path[path.len() - 1]) }
+                }
+            }
+            continue
+        }
+        if !lj.impls_need_arena && f.effects.of_impls.from < f.effects.of_impls.to && f.parsed.items.len() > 0 {
+            let here = g.nodes[g.first[i].to_u64()]
+            for path in f.effects.paths_of(f.effects.of_impls) {
+                let words = in_project(f.effects, ids, path)
+                if lj.needs_entry_is_arena(p, g, words.view_of(), here, 0) {
+                    lj.impls_need_arena = true
+                    break
+                }
+            }
+        }
+        for t in f.effects.told {
+            if t.needs.from == t.needs.to || t.item.to_u64() >= f.parsed.items.len() { continue }
+            let item = f.parsed.items[t.item.to_u64()]
+            if !(item.kind is .Fn) { continue }
+            let path = f.parsed.path(item)
+            if path.len() == 0 || !wanted.contains(path[path.len() - 1]) { continue }
+            let n = g.nodes[(g.first[i] + t.item).to_u64()]
+            for np in f.effects.paths_of(t.needs) {
+                let words = in_project(f.effects, ids, np)
+                if lj.needs_entry_is_arena(p, g, words.view_of(), n, 0) {
+                    let _ = lj.arena_methods.insert(path[path.len() - 1])
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Does a visible type or namespace in scope hide a prelude name?
+priv fn shadowed(g: bandage.graph.Graph, here: bandage.graph.Node, name: u32, except: u32) -> bool {
+    if name == bandage.lint.effects.NONE { return true }
+    if here.space != 0 && shadow_in(g, here.space, here, name, except) { return true }
+    if here.at != bandage.graph.NONE {
+        let up = g.trie.up[here.at.to_u64()]
+        if up != 0 && up != here.space && shadow_in(g, up, here, name, except) { return true }
+    }
+    shadow_in(g, 0, here, name, except)
+}
+
+priv fn is_visible(to: bandage.graph.Node, here: bandage.graph.Node) -> bool {
+    !(to.vis is .Priv) || (to.pkg == here.pkg && (to.file == here.file || !to.is_local()))
+}
+
+priv fn shadow_in(g: bandage.graph.Graph, scope: u32, here: bandage.graph.Node, name: u32, except: u32) -> bool {
+    let .Some(at) = g.trie.find(scope, name) else { return false }
+    if g.trie.space[at.to_u64()] { return true }
+    let d = g.trie.first_def[at.to_u64()]
+    while d != bandage.graph.NONE {
+        if d != except && is_visible(g.nodes[d.to_u64()], here) { return true }
+        d = g.trie.next_def[d.to_u64()]
+    }
+    false
+}
+
+/// Follows aliases up to `LATE_MAX_DEPTH` to resolve `words` from `from`.
+priv fn LateJudge.resolve_follow(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], from: bandage.graph.Node) -> Option<u32> {
+    let d = lj.find.exact(g, words, from)?
+    for _ in 0..LATE_MAX_DEPTH {
+        let n = g.nodes[d.to_u64()]
+        if !(n.kind is .Alias) { return .Some(d) }
+        let path = stands_for(p, n)
+        if path.len() == 0 { return .None }
+        d = lj.find.exact(g, path.view_of(), n)?
+    }
+    .None
+}
+
+/// Whether any ask inside `a` requires (or conservatively may require) `std.mem.Arena`.
+priv fn LateJudge.arena_asks_use_arena(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph,
+                                       late: bandage.lint.effects.Late, ids: Vec<u32>,
+                                       a: bandage.lint.effects.PendingArena, here: bandage.graph.Node) -> bool {
+    for ask in late.arena_asks.view_of()[a.asks_from.to_u64()..a.asks_to.to_u64()] {
+        let words = late_in_project(late, ids, ask.path)
+        if words.len() == 0 { return true }
+        match ask.kind {
+            .Call => if lj.call_uses_arena(p, g, words.view_of(), here) { return true }
+            .Prelude => if shadowed(g, here, words[0], bandage.graph.NONE) && lj.call_uses_arena(p, g, words.view_of(), here) { return true }
+            .Provider => if lj.provider_path_needs_arena(p, g, words.view_of(), here) { return true }
+            .Needs(item) => {
+                let owner = g.nodes[(g.first[here.file.to_u64()] + item).to_u64()]
+                if lj.needs_entry_is_arena(p, g, words.view_of(), owner, 0) { return true }
+            }
+            .MethodAny => if lj.arena_methods.contains(words[words.len() - 1]) { return true }
+        }
+    }
+    false
+}
+
+priv fn LateJudge.function_needs_arena(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node) -> bool {
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    if !f.effects.is_read { return true }
+    // Generic callees can demand `std.mem.Arena` through concrete trait impl evidence.
+    if fn_has_type_params(p, n) && (lj.impls_need_arena || !lj.is_whole) { return true }
+    let .Some(told) = f.effects.of_item(n.item) else { return false }
+    let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+    for np in f.effects.paths_of(told.needs) {
+        let nw = in_project(f.effects, ids, np)
+        if lj.needs_entry_is_arena(p, g, nw.view_of(), n, 0) { return true }
+    }
+    false
+}
+
+/// Whether a call to `words` from `here` uses (or may use) `std.mem.Arena`. Fails closed on unknown/ambiguous calls.
+priv fn LateJudge.call_uses_arena(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], here: bandage.graph.Node) -> bool {
+    if lj.resolve_follow(p, g, words, here) is .Some(d) {
+        let n = g.nodes[d.to_u64()]
+        match n.kind {
+            .Fn => return lj.function_needs_arena(p, g, n)
+            .Service => return d == lj.arena_node
+            .Layer | .Bundle => return lj.provider_node_needs_arena(p, g, d, 0)
+            .Struct | .Enum => return false
+            _ => return true
+        }
+    }
+    // Check service operation `Service.op` or `Type.method` via alias.
+    if words.len() >= 2 {
+        let name = words[words.len() - 1]
+        if lj.resolve_follow(p, g, words[..words.len() - 1], here) is .Some(owner) {
+            let on = g.nodes[owner.to_u64()]
+            if on.kind is .Service {
+                if owner == lj.arena_node { return true }
+                let sig = subject(p, on)
+                let start = operations(sig)
+                return start == 0 || operation(sig, start, name) is .None
+            }
+            if on.kind is .Trait {
+                if !lj.is_whole || lj.impls_need_arena { return true }
+                let sig = subject(p, on)
+                let start = operations(sig)
+                if start == 0 { return true }
+                let .Some((first, end)) = operation(sig, start, name) else { return true }
+                for i in first..end { if sig[i] == bandage.lex.NEEDS { return true } }
+                return false
+            }
+            if on.kind is .Struct | .Enum {
+                if g.trie.find(on.at, name) is .Some(at) && g.trie.first_def[at.to_u64()] != bandage.graph.NONE {
+                    let fd = g.trie.first_def[at.to_u64()]
+                    if g.trie.next_def[fd.to_u64()] == bandage.graph.NONE && g.nodes[fd.to_u64()].kind is .Fn {
+                        let target = g.nodes[fd.to_u64()]
+                        if !is_visible(target, here) { return true }
+                        return lj.function_needs_arena(p, g, target)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// For a `.Fn` item, `Parsed.subject` starts with one call-shape word before `<T, ...>`.
+priv fn fn_has_type_params(p: bandage.project.Project, n: bandage.graph.Node) -> bool {
+    let sig = subject(p, n)
+    sig.len() > 2 && sig[1] == bandage.lex.LT && sig[2] != bandage.lex.GT
+}
+
+/// Whether a `needs` clause entry `words` (resolved in `from`) is or expands to `std.mem.Arena`.
+priv fn LateJudge.needs_entry_is_arena(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], from: bandage.graph.Node, depth: u32) -> bool {
+    if words.len() == 0 || depth >= LATE_MAX_DEPTH { return true }
+    if lj.resolve_follow(p, g, words, from) is .Some(d) {
+        let n = g.nodes[d.to_u64()]
+        if d == lj.arena_node { return true }
+        if n.kind is .Service { return false }
+        if n.kind is .Layer | .Bundle {
+            if lj.safe_needs.contains(d) { return false }
+            let f: view bandage.project.File = p.files[n.file.to_u64()]
+            if !f.effects.is_read { return true }
+            let .Some(told) = f.effects.of_item(n.item) else { return true }
+            let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+            for gp in f.effects.paths_of(told.gives) {
+                let gw = in_project(f.effects, ids, gp)
+                if lj.needs_entry_is_arena(p, g, gw.view_of(), n, depth + 1) { return true }
+            }
+            let _ = lj.safe_needs.insert(d)
+            return false
+        }
+        return true
+    }
+    // External `std` service/bundle when `std` is outside the workspace.
+    if !g.trie.has_root_child(bandage.lex.STD) && words[0] == bandage.lex.STD && words.len() == 3 {
+        let area = p.names.text_of(words[1])
+        let name = p.names.text_of(words[2])
+        if area == "mem" && name == "Arena" { return true }
+        if bandage.lint.effects.is_std_service_name(area, name) { return false }
+        if (area == "os" && name == "Libc") || (area == "sys" && name == "Host") { return false }
+    }
+    true
+}
+
+/// Whether an inner `provide { path }` requires `std.mem.Arena`.
+priv fn LateJudge.provider_path_needs_arena(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], here: bandage.graph.Node) -> bool {
+    if words.len() == 0 { return true }
+    if lj.resolve_follow(p, g, words, here) is .Some(d) {
+        return lj.provider_node_needs_arena(p, g, d, 0)
+    }
+    if !g.trie.has_root_child(bandage.lex.STD) && words[0] == bandage.lex.STD && words.len() >= 3 {
+        let area = p.names.text_of(words[1])
+        let kind = p.names.text_of(words[2])
+        let name = p.names.text_of(words[words.len() - 1])
+        if area == "mem" && name == "Arena" { return true }
+        if bandage.lint.effects.std_layer_gives(area, kind, name, words.len() > 3) != "?" { return false }
+    }
+    true
+}
+
+priv fn LateJudge.provider_node_needs_arena(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, d: u32, depth: u32) -> bool {
+    if lj.safe_providers.contains(d) { return false }
+    if depth >= LATE_MAX_DEPTH { return true }
+    let n = g.nodes[d.to_u64()]
+    if n.kind is .Service { return d == lj.arena_node }
+    if !(n.kind is .Layer | .Bundle) { return true }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    if !f.effects.is_read { return true }
+    let .Some(told) = f.effects.of_item(n.item) else { return true }
+    let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+    // Both a bundle declaration and a layer alias can provide other layers.
+    if told.is_bundle || n.kind is .Bundle {
+        for path in f.effects.paths_of(told.gives) {
+            let words = in_project(f.effects, ids, path)
+            let .Some(child) = lj.resolve_follow(p, g, words.view_of(), n) else { return true }
+            if lj.provider_node_needs_arena(p, g, child, depth + 1) { return true }
+        }
+    } else {
+        for path in f.effects.paths_of(told.needs) {
+            let words = in_project(f.effects, ids, path)
+            if lj.needs_entry_is_arena(p, g, words.view_of(), n, 0) { return true }
+        }
+    }
+    let _ = lj.safe_providers.insert(d)
+    false
+}
+
+/// Whether the statement-position call `words` from `here` unambiguously resolves to a pure function.
+priv fn LateJudge.call_is_pure(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], here: bandage.graph.Node) -> bool {
+    let .Some(d) = lj.find.exact(g, words, here) else { return false }
+    let n = g.nodes[d.to_u64()]
+    if !(n.kind is .Fn) { return false }
+    if is_std_side_effect_fn(p, n) { return false }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    if !f.effects.late.is_read { return false }
+    let .Some(fp) = f.effects.late.of_fn(n.item) else { return false }
+    if fp.type_refs.from == fp.type_refs.to { return true }
+    let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+    let seen: Vec<u32> = []
+    for tp in f.effects.late.paths_of(fp.type_refs) {
+        let tw = late_in_project(f.effects.late, ids, tp)
+        if !lj.type_path_is_plain(p, g, tw.view_of(), n, mut seen) { return false }
+    }
+    true
+}
+
+/// Excludes standard-library functions that perform runtime side effects with empty `needs {}`.
+priv fn is_std_side_effect_fn(p: bandage.project.Project, n: bandage.graph.Node) -> bool {
+    if p.packages[n.pkg.to_u64()].name != "std" { return false }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    let full = f.parsed.full_name(p.names, f.parsed.items[n.item.to_u64()])
+    full == "std.dbg" || full == "std.mem.trim_heap"
+}
+
+/// Whether `n` is a built-in concurrency or runtime cell type that mutates behind a shared view.
+priv fn is_std_interior_mut(p: bandage.project.Project, n: bandage.graph.Node) -> bool {
+    if p.packages[n.pkg.to_u64()].name != "std" { return false }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    let full = f.parsed.full_name(p.names, f.parsed.items[n.item.to_u64()])
+    full is "std.sync.Mutex" | "std.sync.Channel" | "std.sync.Sink" | "std.sync.Receiver" | "std.sync.Atomic" | "std.rt.AtomicCell"
+}
+
+/// Whether `n` is a known plain standard-library container or byte-buffer type.
+priv fn is_std_plain_container(p: bandage.project.Project, n: bandage.graph.Node) -> bool {
+    if !(n.kind is .Struct | .Enum) || p.packages[n.pkg.to_u64()].name != "std" { return false }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    let full = f.parsed.full_name(p.names, f.parsed.items[n.item.to_u64()])
+    full is "std.Vec" | "std.Option" | "std.Result" | "std.Map" | "std.Set" | "std.Box" | "std.bytes.Bytes"
+}
+
+priv fn is_plain_std_container_name(name: view str) -> bool {
+    name is "Vec" | "Option" | "Result" | "Map" | "Set" | "Box"
+}
+
+/// Matches external `std` prelude or qualified plain container paths when `std` is outside the workspace.
+priv fn is_external_std_plain_type(p: bandage.project.Project, words: [u32]) -> bool {
+    if words.len() == 1 { return is_plain_std_container_name(p.names.text_of(words[0])) }
+    if words.len() == 2 && words[0] == bandage.lex.STD { return is_plain_std_container_name(p.names.text_of(words[1])) }
+    words.len() == 3 && words[0] == bandage.lex.STD && p.names.text_of(words[1]) == "bytes" && p.names.text_of(words[2]) == "Bytes"
+}
+
+/// Whether `words` (or a prefix of it) resolves to any visible definition in `from`'s namespace,
+/// enclosing item scope, or root, preventing fallback to external `std` names.
+priv fn has_visible_type_shadow(g: bandage.graph.Graph, words: [u32], from: bandage.graph.Node) -> bool {
+    if from.space != 0 && scope_has_visible_path(g, from.space, words, from) { return true }
+    if from.at != bandage.graph.NONE {
+        let up = g.trie.up[from.at.to_u64()]
+        if up != 0 && up != from.space && scope_has_visible_path(g, up, words, from) { return true }
+    }
+    scope_has_visible_path(g, 0, words, from)
+}
+
+priv fn scope_has_visible_path(g: bandage.graph.Graph, scope: u32, words: [u32], from: bandage.graph.Node) -> bool {
+    let at = scope
+    for w in words {
+        let .Some(next) = g.trie.find(at, w) else { return false }
+        at = next
+        let d = g.trie.first_def[at.to_u64()]
+        while d != bandage.graph.NONE {
+            if is_visible(g.nodes[d.to_u64()], from) { return true }
+            d = g.trie.next_def[d.to_u64()]
+        }
+    }
+    false
+}
+
+/// Transitively verifies that the type named by `words` in `from` is a plain struct, enum, or alias.
+priv fn LateJudge.type_path_is_plain(mut lj: LateJudge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], from: bandage.graph.Node, mut seen: Vec<u32>) -> bool {
+    if words.len() == 0 { return false }
+    let .Some(d) = lj.find.exact(g, words, from) else {
+        return !g.trie.has_root_child(bandage.lex.STD)
+            && !has_visible_type_shadow(g, words, from)
+            && is_external_std_plain_type(p, words)
+    }
+    if seen.contains(d) { return true }
+    if seen.len() >= LATE_MAX_TYPES { return false }
+    let n = g.nodes[d.to_u64()]
+    if !(n.kind is .Struct | .Enum | .Alias) { return false }
+    if is_std_interior_mut(p, n) { return false }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    if !f.effects.late.is_read { return is_std_plain_container(p, n) }
+    let .Some(tp) = f.effects.late.of_type(n.item) else { return false }
+    seen.push(d)
+    if tp.type_refs.from == tp.type_refs.to { return true }
+    let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+    for sub in f.effects.late.paths_of(tp.type_refs) {
+        let sw = late_in_project(f.effects.late, ids, sub)
+        if !lj.type_path_is_plain(p, g, sw.view_of(), n, mut seen) { return false }
+    }
+    true
+}

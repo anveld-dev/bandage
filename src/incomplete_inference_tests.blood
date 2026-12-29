@@ -1,0 +1,126 @@
+/// Regression tests for crashes, out-of-bounds accesses, recursion, and blowups on incomplete or complex source.
+namespace bandage.check
+
+test "incomplete try, provide, and unbalanced generic brackets do not trap scope joins" {
+    for body in [
+        "let a: u32 = 1\nlet b: u32 = 2\nlet x = a + try\nb\nlet _ = x.foo()"
+        "let a: u32 = 1\nlet b: u32 = 2\nlet _ = \"$${let x = a + try\nb; x.foo()}\""
+        "let x = [Box<for z in] >.make()\nlet _ = x.foo()"
+        "let x = (try foo<a)>(|y| y).bar()\nlet _ = x.baz()"
+        "let x = outer(|z| try foo<a)>(|y| y).bar()\nlet _ = x.baz()"
+        "let x = !ext.make(a).map(|e| e.foo()) != !try provide { a } { b }.foo(a\nb: |c| c)\nlet _ = x.baz()"
+        "let s = \"$${ ( ] }\""
+    ] {
+        let dead = found(app(body, "fn live() {}\nfn dead() {}"), [.Dead])
+        assert dead.contains("unused-function:main.blood:app.dead")
+    }
+}
+
+test "type arguments on scalar, vector, or bound generic parameters do not trap" {
+    let files = app("""
+        let a: u32<u32> = outside()
+        let b: u32 = 1u32
+        let _ = (a + b).popcount()
+        let _ = (bad(b) + b).popcount()
+        let v: simd<u64, 4> = outside()
+        let _ = (bad(v) == v).any()
+        """, """
+        struct S0 { x: u32 }
+        struct S1 { x: (S0, S0, S0, S0, S0, S0, S0, S0, S0, S0) }
+        fn bad<T>(x: T) -> T<u32> { x }
+        fn keep_s(s: S1) { let _ = s }
+        """)
+    files.push(simd_std_file())
+    let dead = found(files, [.Dead])
+    assert dead.contains("unused-function:main.blood:app.keep_s")
+}
+
+test "recursive alias over foreign generic does not recurse infinitely in field lookup" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"ext\", source: .Blood }] }")
+        ("main.blood", """
+            namespace app
+            type A = ext.Wrap<A> from { foo: u32 }
+            pub fn main(x: ext.Wrap<A>) {
+                let _ = x.foo.bar()
+            }
+            fn dead() {}
+            """)
+    ]
+    let dead = found(files, [.Dead])
+    assert dead.contains("unused-function:main.blood:app.dead")
+}
+
+test "deep bounds, nested try chains, nested literals, and wide calls stay bounded" {
+    let open_lt = std.text.repeat("A<", 600)
+    let close_gt = std.text.repeat(" >", 600)
+    let trys = std.text.repeat("try ", 300)
+    let lit_open = std.text.repeat("ext.B { x: ", 120)
+    let lit_close = std.text.repeat(" }", 120)
+    let many_args = std.text.repeat("s, ", 200)
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"ext\", source: .Blood }] }")
+        ("main.blood", """
+            namespace app
+            struct S { n: u32 }
+            fn bound_f<T: ${open_lt}u32${close_gt}>() {
+                let x = ext.make<T>()
+                let _ = x.foo()
+            }
+            pub fn main(s: S) {
+                bound_f<u32>()
+                let x = g(${trys}s)
+                let _ = x.foo()
+                let y = g(${lit_open}1${lit_close})
+                let _ = y.foo()
+                let z = std.foo.bar(${many_args}s)
+                let _ = z.foo()
+            }
+            fn dead() {}
+            """)
+    ]
+    let dead = found(files, [.Dead])
+    assert dead.contains("unused-function:main.blood:app.dead")
+}
+
+test "deeply shared tuple DAGs, large catch blocks, and derived push_ty DAGs stay fast" {
+    let arms = std.text.repeat("E {} => 1\n", 150)
+    let tails = std.text.repeat("e => e.foo()\n", 150)
+    let files = app("""
+        let t0: u32 = 1
+        let t1 = dup(t0)
+        let t2 = dup(t1)
+        let t3 = dup(t2)
+        let t4 = dup(t3)
+        let t5 = dup(t4)
+        let t6 = dup(t5)
+        let t7 = dup(t6)
+        let t8 = dup(t7)
+        let r = std.foo.bar(t8)
+        let _ = r.baz()
+        let _ = try { fallible()? } catch {
+            ${arms}
+            ${tails}
+        }
+        """, """
+        struct E { a: u32 }
+        struct F { b: u32 }
+        fn fallible() -> u32 fails { E, F } { 1 }
+        fn dup<T>(x: T) -> (T, T, T, T, T, T, T, T, T, T, T, T, T, T, T, T) {
+            (x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+        }
+        fn gen(info: Info) {
+            let d0 = std.meta.push_ty(mut b, .Str)
+            let d1 = std.meta.push_ty(mut b, .Named { def: info.target, args: [d0, d0, d0, d0, d0, d0, d0, d0] })
+            let d2 = std.meta.push_ty(mut b, .Named { def: info.target, args: [d1, d1, d1, d1, d1, d1, d1, d1] })
+            let d3 = std.meta.push_ty(mut b, .Named { def: info.target, args: [d2, d2, d2, d2, d2, d2, d2, d2] })
+            let d4 = std.meta.push_ty(mut b, .Named { def: info.target, args: [d3, d3, d3, d3, d3, d3, d3, d3] })
+            let d5 = std.meta.push_ty(mut b, .Named { def: info.target, args: [d4, d4, d4, d4, d4, d4, d4, d4] })
+            let d6 = std.meta.push_ty(mut b, .Named { def: info.target, args: [d5, d5, d5, d5, d5, d5, d5, d5] })
+            let d7 = std.meta.push_ty(mut b, .Named { def: info.target, args: [d6, d6, d6, d6, d6, d6, d6, d6] })
+            let _ = .Fn { name: "$${info.name}.foo", return_type: d7 }
+        }
+        """)
+    let dead = found(files, [.Dead])
+    assert dead.contains("unused-function:main.blood:app.gen")
+}

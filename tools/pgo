@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Build ./bandage for a release: Clang arranges the code by what a first build of it was seen to do.
+#
+# usage: tools/pgo [WORKSPACE..]        what to watch it on; its own source if not given
+#
+# Needs the llvm-profdata that belongs to Clang, and on Linux the profile runtime: `sudo apt install llvm libclang-rt-18-dev`
+# on Ubuntu 24.04.
+set -euo pipefail
+workspaces=()
+for w in "$@"; do workspaces+=("$(cd "$w" && pwd)"); done
+cd "$(dirname "$0")/.."
+[ ${#workspaces[@]} -gt 0 ] || workspaces=("$PWD")
+
+if [ "$(uname)" = Darwin ]; then
+    profdata=(xcrun llvm-profdata)
+else
+    clang=$(readlink -f "$(command -v "${BLOOD_CC:-clang}")")
+    profdata=("$(dirname "$clang")/llvm-profdata")
+fi
+"${profdata[@]}" merge --help > /dev/null
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# bandage ends without giving its memory back, and so without writing what was seen. The build to watch may not.
+exits='^    std\.sys\.Process\.exit(code)$'
+[ "$(grep -c "$exits" main.blood)" = 1 ] || { echo "tools/pgo: main.blood ends in another way now" >&2; exit 1; }
+mkdir "$work/source"
+cp -R src package.blood package.lock "$work/source"
+grep -v "$exits" main.blood > "$work/source/main.blood"
+(cd "$work/source" && blood build --release --pgo "generate=$work/raw" -o "$work/watched")
+
+# Cores that count at once get in each other's way: with four it takes less work than with all.
+export BLOOD_THREADS=4 LLVM_PROFILE_FILE="$work/raw/%m.profraw"
+for workspace in "${workspaces[@]}"; do
+    for command in "" lint dead-code "dead-code --open-world" duplication complexity; do
+        echo "watching: bandage $command $workspace"
+        # shellcheck disable=SC2086 # no command is no argument
+        "$work/watched" $command "$workspace" --fail-on never > /dev/null
+    done
+done
+unset BLOOD_THREADS
+"${profdata[@]}" merge -o "$work/bandage.profdata" "$work"/raw/*.profraw
+blood build --release --pgo "use=$work/bandage.profdata"

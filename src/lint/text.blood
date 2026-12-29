@@ -1,0 +1,4039 @@
+/// Native text lints: bare string-interpolation accesses (`BareInterpAccess`) and
+/// unproven `std.text.push_byte` / `str.push_byte` calls (`UnsafeTextPushByte`).
+namespace bandage.lint.text
+
+priv const NO_ID: u32 = bandage.lex.NO_ID
+priv const MAX_DEPTH: u32 = 48
+priv const MAX_MUT_TOKENS: u32 = 4096
+priv const DISJ_MAX_ARMS: u64 = 64
+priv const GUARD_BUDGET: u32 = 256
+/// Operands and branches a type is looked for in before it counts as unknown.
+priv const INFER_DEPTH: u32 = 16
+/// An `if` in the condition of another, and so on.
+priv const BRANCH_DEPTH: u32 = 8
+priv const IDENT_MAX: u64 = 128
+
+/// Entry point called by `bandage.lint` for every parsed file.
+pub fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
+    let do_interp = c.enabled(.BareInterpAccess) && has_access(c.input.source)
+    let push_sym = c.t.names.find("push_byte") ?? NO_ID
+    let do_push = c.enabled(.UnsafeTextPushByte) && push_sym != NO_ID && c.input.source.contains("push_byte")
+    if !do_interp && !do_push { return }
+    // Most dollar signs belong to ordinary strings. Delay the file-wide type
+    // index until a literal or a call in a declaration could actually need it.
+    for i in 0..c.parsed.items.len() {
+        let item = c.parsed.items[i]
+        if range_needs_scan(c, push_sym, item.from, item.to, do_interp, do_push) {
+            let info = build_file_info(c, push_sym)
+            scan_items(c, info, i, do_interp, do_push, mut out)
+            return
+        }
+    }
+}
+
+/// A bare access must contain a dollar, a name and a dot or bracket. Check
+/// those bytes before indexing the declarations. Escapes, comments and
+/// interpolation holes are left to the lexical scan.
+priv fn has_access(bytes: [u8]) -> bool {
+    let end = bytes.len()
+    let at: u64 = 0
+    while at < end {
+        at = std.bytes.find_byte(bytes, at, end, '$')
+        if at + 2 >= end { break }
+        at += 1
+        if !is_ident_start(bytes[at]) { continue }
+        at += 1
+        while at < end && is_ident_byte(bytes[at]) { at += 1 }
+        if at < end && (bytes[at] == '.' || bytes[at] == '[') { return true }
+    }
+    false
+}
+
+/// Whether `tok` is an untagged normal or block string literal containing `$`.
+priv fn is_interp_str_tok(names: bandage.lex.Names, tok: bandage.lex.Token) -> bool {
+    if !(tok.kind() is .Str) || tok.is_tagged() { return false }
+    let text = names.text_of(tok.sym)
+    text.len() >= 4 && text.byte(0) == '"' && text.contains("$")
+}
+
+// ============================================================================
+// File-level type, struct, const, and function index
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum TyTag {
+    Unknown,
+    Str,
+    Ascii,
+    U8,
+    Uint,
+    Prim,
+    Indexable,
+    Tuple,
+    Struct,
+    Union,
+    Enum,
+    NonAccess,
+    External,
+}
+
+@derive(Copy, Eq)
+priv struct TyKind { tag: TyTag, data: u32 }
+
+priv fn TyKind.is_unsigned(t: TyKind) -> bool { t.tag is .U8 | .Uint | .Ascii }
+
+priv fn ty_unknown() -> TyKind { TyKind { tag: .Unknown, data: 0 } }
+priv fn ty_of(tag: TyTag, data: u32 = 0) -> TyKind { TyKind { tag, data } }
+
+@derive(Copy)
+priv struct Bound { lo: u32, hi: u32 }
+
+@inline
+priv fn make_bound(lo: u32, hi: u32) -> Option<Bound> {
+    if lo <= hi && hi <= 255 { .Some(Bound { lo, hi }) } else { .None }
+}
+
+priv fn bound_union(a: Option<Bound>, b: Option<Bound>) -> Option<Bound> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => make_bound(std.num.min(x.lo, y.lo), std.num.max(x.hi, y.hi))
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct FieldDef { name: u32, ty: TyKind }
+
+@derive(Copy)
+priv struct StructDef { is_union: bool, fields_from: u32, fields_to: u32 }
+
+@derive(Copy)
+priv struct ConstInfo {
+    ty: TyKind
+    has_bound: bool
+    lo: u32
+    hi: u32
+    nonneg: bool
+    unsigned: bool
+}
+
+@derive(Copy)
+priv struct FnMeta {
+    ret: TyKind
+    first_mut: bool
+    ret_ascii: bool
+    multi_arg: bool
+}
+
+priv struct FileInfo {
+    push_sym: u32
+    structs: Vec<StructDef>
+    struct_by_sym: Map<u32, u64>
+    fields: Vec<FieldDef>
+    enums: Set<u32>
+    aliases: Map<u32, TyKind>
+    consts: Map<u32, ConstInfo>
+    funcs: Map<u32, FnMeta>
+    ascii_shadowed: bool
+    char_shadowed: bool
+    bad_ascii_preds: Set<u32>
+}
+
+priv fn build_file_info(c: bandage.lint.Code, push_sym: u32) -> FileInfo {
+    let info = FileInfo {
+        push_sym,
+        structs: [],
+        struct_by_sym: Map.new(),
+        fields: [],
+        enums: Set.new(),
+        aliases: Map.new(),
+        consts: Map.new(),
+        funcs: Map.new(),
+        ascii_shadowed: false,
+        char_shadowed: false,
+        bad_ascii_preds: Set.new(),
+    }
+    // Pass 1: register struct/enum names and detect shadowed `std.text.Ascii` and `std.text.Char`.
+    for item in c.parsed.items {
+        let path = c.parsed.path(item)
+        if path.len() == 0 { continue }
+        let leaf = path[path.len() - 1]
+        match item.kind {
+            .Struct => {
+                if !info.struct_by_sym.contains(leaf) {
+                    let idx = info.structs.len()
+                    let is_union = has_repr_union(c, item.from, item.name_at)
+                    info.structs.push(StructDef { is_union, fields_from: 0, fields_to: 0 })
+                    info.struct_by_sym.insert(leaf, idx)
+                }
+            }
+            .Enum => { let _ = info.enums.insert(leaf) }
+            .Alias => {
+                if is_std_text_alias(c, item, path, "Ascii") && !alias_is_u8_ascii(c, item) { info.ascii_shadowed = true }
+                if is_std_text_alias(c, item, path, "Char") && c.t.text(alias_base_at(c, item)) != "u32" { info.char_shadowed = true }
+            }
+            _ => {}
+        }
+    }
+    // Pass 2: resolve type aliases (two rounds for chained aliases).
+    for _ in 0..2 {
+        for item in c.parsed.items {
+            if !(item.kind is .Alias) { continue }
+            let path = c.parsed.path(item)
+            if path.len() == 0 { continue }
+            let leaf = path[path.len() - 1]
+            let ty = parse_alias_target(c, info, item)
+            if !(ty.tag is .Unknown) { info.aliases.insert(leaf, ty) }
+        }
+    }
+    // Pass 3: populate struct fields, const values, and function signatures.
+    let empty_gen: Vec<u32> = []
+    for item in c.parsed.items {
+        match item.kind {
+            .Struct => record_struct_fields(c, mut info, item)
+            .Const => record_const(c, mut info, item)
+            .Fn => record_fn_meta(c, mut info, item, item.from, item.name_at, item.to, ty_unknown(), empty_gen)
+            .Impl | .Trait | .Service | .Layer => record_container_fns(c, mut info, item)
+            _ => {}
+        }
+    }
+    info
+}
+
+priv fn has_repr_union(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    let i = from
+    while i < to {
+        if c.t.sym(i) == bandage.lex.AT && c.t.sym(i + 1) == bandage.lex.REPR && c.t.sym(i + 2) == bandage.lex.LPAREN {
+            let close = safe_partner(c, i + 2)
+            for k in i + 3..close {
+                if c.t.text(k) == "union" { return true }
+            }
+            i = close + 1
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether `item` declares `std.text.<name>` itself.
+priv fn is_std_text_alias(c: bandage.lint.Code, item: bandage.syntax.Item, path: [u32], name: view str) -> bool {
+    if c.t.names.text_of(path[path.len() - 1]) != name { return false }
+    if path.len() == 3 && c.t.names.text_of(path[0]) == "std" && c.t.names.text_of(path[1]) == "text" { return true }
+    path.len() == 1 && ns_is_std_text(c, item.ns)
+}
+
+priv fn ns_is_std_text(c: bandage.lint.Code, ns_idx: u32) -> bool {
+    if ns_idx.to_u64() >= c.parsed.namespaces.len() { return false }
+    let ns = c.parsed.namespaces[ns_idx.to_u64()]
+    ns.len() == 2 && c.t.names.text_of(ns[0]) == "std" && c.t.names.text_of(ns[1]) == "text"
+}
+
+/// The first token of the type an alias names, or the end of `item` when it has none.
+priv fn alias_base_at(c: bandage.lint.Code, item: bandage.syntax.Item) -> u32 {
+    let eq = find_top_sym(c, item.name_at, item.to, bandage.lex.ASSIGN)
+    if eq < item.to { skip_type_mods(c, eq + 1, item.to) } else { item.to }
+}
+
+priv fn alias_is_u8_ascii(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    let ty_at = alias_base_at(c, item)
+    if ty_at >= item.to || c.t.text(ty_at) != "u8" { return false }
+    let w = find_where_in(c, ty_at + 1, item.to)
+    if w >= item.to { return false }
+    where_proves_ascii(c, w + 1, item.to)
+}
+
+priv fn find_where_in(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    let i = from
+    while i < to {
+        if c.t.is_word(i) && c.t.text(i) == "where" { return i }
+        i = step_over(c, i, to)
+    }
+    to
+}
+
+/// Whether a refinement or postcondition implies `subject < 128`. Every part of an `&&` holds,
+/// while an `||` or a negation promises nothing about either side.
+priv fn clause_proves_ascii(c: bandage.lint.Code, subject: view str, from: u32, to: u32, depth: u32 = 16) -> bool {
+    let (a, b) = unwrap_parens(c, from, to)
+    if depth == 0 || a + 3 > b || find_top_sym(c, a, b, bandage.lex.OR) < b { return false }
+    let and_at = find_top_sym(c, a, b, bandage.lex.AND)
+    if and_at < b {
+        return clause_proves_ascii(c, subject, a, and_at, depth - 1) || clause_proves_ascii(c, subject, and_at + 1, b, depth - 1)
+    }
+    if a + 3 != b || c.t.text(a) != subject { return false }
+    let .Some((v, _)) = parse_u8_lit(c, a + 2) else { return false }
+    match c.t.sym(a + 1) {
+        bandage.lex.LT => v <= 128
+        bandage.lex.LE => v <= 127
+        _ => false
+    }
+}
+
+priv fn where_proves_ascii(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    clause_proves_ascii(c, "self", from, trim_trailing_semi(c, from, to))
+}
+
+priv fn parse_alias_target(c: bandage.lint.Code, info: FileInfo, item: bandage.syntax.Item) -> TyKind {
+    let eq = find_top_sym(c, item.name_at, item.to, bandage.lex.ASSIGN)
+    if eq >= item.to { return ty_unknown() }
+    let w = find_where_in(c, eq + 1, item.to)
+    let empty_gen: Vec<u32> = []
+    let base = parse_type(c, info, empty_gen, ty_unknown(), item.ns, eq + 1, w)
+    if base.tag is .U8 && w < item.to && where_proves_ascii(c, w + 1, item.to) {
+        return ty_of(.Ascii)
+    }
+    base
+}
+
+priv fn record_struct_fields(c: bandage.lint.Code, mut info: FileInfo, item: bandage.syntax.Item) {
+    let path = c.parsed.path(item)
+    if path.len() == 0 { return }
+    let .Some(sidx) = info.struct_by_sym.get_cloned(path[path.len() - 1]) else { return }
+    let generics = collect_generics(c, after_item_path(c, item.name_at, item.to), item.to)
+    let open = find_top_sym(c, item.name_at, item.to, bandage.lex.LBRACE)
+    if open >= item.to { return }
+    let close = safe_partner(c, open)
+    if close <= open { return }
+    let from = info.fields.len().to_u32()
+    let i = open + 1
+    while i < close {
+        if c.t.sym(i) == bandage.lex.AT { i = skip_attr(c, i, close); continue }
+        if c.t.sym(i) is bandage.lex.PUB | bandage.lex.PRIV | bandage.lex.COMMA | bandage.lex.SEMI { i += 1; continue }
+        if c.t.is_word(i) && c.t.sym(i + 1) == bandage.lex.COLON {
+            let fname = c.t.sym(i)
+            let fend = field_type_end(c, i + 2, close)
+            let fty = parse_type(c, info, generics, ty_of(.Struct, sidx.to_u32()), item.ns, i + 2, fend)
+            info.fields.push(FieldDef { name: fname, ty: fty })
+            i = skip_to_field_sep(c, fend, close)
+            continue
+        }
+        i = step_over(c, i, close)
+    }
+    let to = info.fields.len().to_u32()
+    info.structs[sidx] = StructDef { is_union: info.structs[sidx].is_union, fields_from: from, fields_to: to }
+}
+
+priv fn field_type_end(c: bandage.lint.Code, from: u32, close: u32) -> u32 {
+    let i = from
+    let angle: u32 = 0
+    while i < close {
+        let s = c.t.sym(i)
+        if angle == 0 && (s is bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.ASSIGN) { return i }
+        if i > from && angle == 0 && c.t.starts_line(i) && looks_like_field_start(c, i, close) { return i }
+        if s == bandage.lex.LT { angle += 1 }
+        else if s == bandage.lex.GT { angle -= std.num.min(angle, 1) }
+        else if s == bandage.lex.SHR { angle -= std.num.min(angle, 2) }
+        i = step_over(c, i, close)
+    }
+    close
+}
+
+priv fn looks_like_field_start(c: bandage.lint.Code, at: u32, close: u32) -> bool {
+    let i = at
+    if c.t.sym(i) == bandage.lex.AT { return true }
+    if c.t.sym(i) is bandage.lex.PUB | bandage.lex.PRIV { i += 1 }
+    i + 1 < close && c.t.is_word(i) && c.t.sym(i + 1) == bandage.lex.COLON
+}
+
+priv fn skip_to_field_sep(c: bandage.lint.Code, from: u32, close: u32) -> u32 {
+    let i = from
+    while i < close {
+        let s = c.t.sym(i)
+        if s is bandage.lex.COMMA | bandage.lex.SEMI { return i + 1 }
+        if i > from && c.t.starts_line(i) && looks_like_field_start(c, i, close) { return i }
+        i = step_over(c, i, close)
+    }
+    close
+}
+
+priv fn record_const(c: bandage.lint.Code, mut info: FileInfo, item: bandage.syntax.Item) {
+    let path = c.parsed.path(item)
+    if path.len() == 0 { return }
+    let leaf = path[path.len() - 1]
+    let after_name = after_item_path(c, item.name_at, item.to)
+    let eq = find_top_sym(c, after_name, item.to, bandage.lex.ASSIGN)
+    let empty_gen: Vec<u32> = []
+    let ty = if c.t.sym(after_name) == bandage.lex.COLON {
+        parse_type(c, info, empty_gen, ty_unknown(), item.ns, after_name + 1, eq)
+    } else {
+        ty_unknown()
+    }
+    let bnd: Option<Bound> = if ty.tag is .Ascii { make_bound(0, 127) } else { .None }
+    let nonneg = ty.tag is .Ascii | .U8 | .Uint
+    let unsigned = ty.tag is .Ascii | .U8 | .Uint
+    if eq < item.to {
+        let init_from = eq + 1
+        let init_to = trim_trailing_semi(c, init_from, item.to)
+        if ty.tag is .Unknown {
+            ty = infer_simple_expr_ty(c, info, init_from, init_to)
+            if ty.tag is .U8 | .Uint { unsigned = true; nonneg = true }
+        }
+        let (eb, en, eu) = eval_const_expr(c, info, init_from, init_to, 16)
+        if eb is .Some(b) { bnd = .Some(b); nonneg = true }
+        if en { nonneg = true }
+        if eu { unsigned = true; nonneg = true }
+    }
+    let (has_bound, lo, hi) = match bnd {
+        .Some(b) => (true, b.lo, b.hi)
+        .None => (false, 0u32, 255u32)
+    }
+    info.consts.insert(leaf, ConstInfo { ty, has_bound, lo, hi, nonneg, unsigned })
+}
+
+/// The body of an `impl`, `trait`, `service` or `layer`, and the types its functions can name.
+priv struct Container { open: u32, close: u32, generics: Vec<u32>, self_ty: TyKind }
+
+priv fn read_container(c: bandage.lint.Code, info: FileInfo, item: bandage.syntax.Item) -> Option<Container> {
+    let open = find_header_brace(c, item.name_at, item.to)
+    if open >= item.to { return .None }
+    let generics = collect_container_generics(c, item, open)
+    let self_ty = if item.kind is .Impl { impl_target_type(c, info, generics, item, open) } else { ty_unknown() }
+    .Some(Container { open, close: safe_partner(c, open), generics, self_ty })
+}
+
+/// One function declared in a container, from its attributes to one past its body.
+@derive(Copy)
+priv struct FnSpan { from: u32, name_at: u32, to: u32 }
+
+/// The function whose `fn` is at `at`. Its span always ends past `at`.
+priv fn container_fn_at(c: bandage.lint.Code, k: Container, at: u32) -> Option<FnSpan> {
+    if c.t.sym(at) != bandage.lex.FN || !c.t.is_word(at + 1) { return .None }
+    let end = find_fn_body_or_end(c, after_item_path(c, at + 1, k.close), k.close)
+    let has_body = end < k.close && c.t.sym(end) == bandage.lex.LBRACE
+    let to = if has_body { safe_partner(c, end) + 1 } else { std.num.min(end + 1, k.close) }
+    .Some(FnSpan { from: fn_decl_start(c, k.open + 1, at), name_at: at + 1, to: std.num.max(to, at + 1) })
+}
+
+priv fn record_container_fns(c: bandage.lint.Code, mut info: FileInfo, item: bandage.syntax.Item) {
+    let .Some(k) = read_container(c, info, item) else { return }
+    let i = k.open + 1
+    while i < k.close {
+        if container_fn_at(c, k, i) is .Some(f) {
+            record_fn_meta(c, mut info, item, f.from, f.name_at, f.to, k.self_ty, k.generics)
+            i = f.to
+            continue
+        }
+        i = step_over(c, i, k.close)
+    }
+}
+
+priv fn record_fn_meta(
+    c: bandage.lint.Code,
+    mut info: FileInfo,
+    item: bandage.syntax.Item,
+    decl_from: u32,
+    name_at: u32,
+    decl_to: u32,
+    enclosing_self: TyKind,
+    enclosing_gen: Vec<u32>,
+) {
+    let name_end = after_item_path(c, name_at, decl_to)
+    if name_end <= name_at { return }
+    let leaf = c.t.sym(name_end - 1)
+    let fn_gens = collect_generics(c, name_end, decl_to)
+    let gens = merge_syms(enclosing_gen, fn_gens)
+    let lparen = skip_generics(c, name_end, decl_to)
+    if lparen >= decl_to || c.t.sym(lparen) != bandage.lex.LPAREN { return }
+    let rparen = safe_partner(c, lparen)
+    let (param_count, first_mut, first_ty_u8) = inspect_fn_params(c, lparen, rparen)
+    let self_ty = if enclosing_self.tag is .Unknown {
+        companion_self_type(c, info, gens, item.ns, name_at, name_end)
+    } else {
+        enclosing_self
+    }
+    let body_at = find_fn_body_or_end(c, rparen + 1, decl_to)
+    let ret = parse_return_type(c, info, gens, self_ty, item.ns, rparen + 1, body_at)
+    let ret_ascii = ret.tag is .Ascii || has_ensures_ascii(c, rparen + 1, body_at)
+
+    // Detect malformed or shadowing definitions of `std.text.is_ascii_*`.
+    let leaf_text = c.t.names.text_of(leaf)
+    if is_std_ascii_pred_leaf(leaf_text) && is_std_text_fn_decl(c, item, decl_from, name_at, name_end) {
+        let is_priv = decl_is_priv(c, decl_from, name_at)
+        let ok_ret = ret.tag is .Prim && ret_text_is_bool(c, rparen + 1, body_at)
+        if is_priv || fn_gens.len() > 0 || param_count != 1 || first_mut || !first_ty_u8 || !ok_ret {
+            let _ = info.bad_ascii_preds.insert(leaf)
+        }
+    }
+
+    let meta = FnMeta { ret, first_mut, ret_ascii, multi_arg: param_count > 1 }
+    if info.funcs.get_cloned(leaf) is .Some(prev) {
+        let merged_ret = if prev.ret == meta.ret { prev.ret } else { ty_unknown() }
+        info.funcs.insert(leaf, FnMeta {
+            ret: merged_ret,
+            first_mut: prev.first_mut || meta.first_mut,
+            ret_ascii: prev.ret_ascii && meta.ret_ascii,
+            multi_arg: prev.multi_arg || meta.multi_arg,
+        })
+    } else {
+        info.funcs.insert(leaf, meta)
+    }
+}
+
+priv fn inspect_fn_params(c: bandage.lint.Code, lparen: u32, rparen: u32) -> (u32, bool, bool) {
+    let count: u32 = 0
+    let first_mut = false
+    let first_u8 = false
+    let i = lparen + 1
+    while i < rparen {
+        let end = bandage.tokens.param_end(c.t.tokens.view_of(), c.t.pairs.view_of(), i, rparen)
+        if end > i {
+            if count == 0 {
+                let k = i
+                if c.t.sym(k) is bandage.lex.MUT | bandage.lex.MOVE { first_mut = true; k += 1 }
+                else if c.t.sym(k) == bandage.lex.VIEW { k += 1 }
+                if k + 2 < end && c.t.is_word(k) && c.t.sym(k + 1) == bandage.lex.COLON {
+                    let tpos = skip_type_mods(c, k + 2, end)
+                    first_u8 = c.t.text(tpos) == "u8"
+                }
+            }
+            count += 1
+        }
+        let next = bandage.tokens.next_param(c.t.tokens.view_of(), end)
+        i = if next > i { next } else { i + 1 }
+    }
+    (count, first_mut, first_u8)
+}
+
+priv fn is_std_text_fn_decl(c: bandage.lint.Code, item: bandage.syntax.Item, decl_from: u32, name_at: u32, name_end: u32) -> bool {
+    let _ = decl_from
+    if name_end >= name_at + 5 && c.t.text(name_at) == "std" && c.t.sym(name_at + 1) == bandage.lex.DOT && c.t.text(name_at + 2) == "text" {
+        return true
+    }
+    name_end == name_at + 1 && ns_is_std_text(c, item.ns)
+}
+
+priv fn decl_is_priv(c: bandage.lint.Code, from: u32, name_at: u32) -> bool {
+    for i in from..name_at {
+        if c.t.sym(i) == bandage.lex.PRIV { return true }
+    }
+    false
+}
+
+priv fn ret_text_is_bool(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    let arr = find_top_sym(c, from, to, bandage.lex.ARROW)
+    arr < to && c.t.text(arr + 1) == "bool"
+}
+
+priv fn has_ensures_ascii(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    let i = from
+    while i < to {
+        if c.t.sym(i) != bandage.lex.ENSURES { i = step_over(c, i, to); continue }
+        let end = i + 1
+        while end < to && !(c.t.sym(end) is bandage.lex.LBRACE | bandage.lex.REQUIRES | bandage.lex.ENSURES | bandage.lex.NEEDS | bandage.lex.FAILS) {
+            end = step_over(c, end, to)
+        }
+        if clause_proves_ascii(c, "result", i + 1, end) { return true }
+        i = end
+    }
+    false
+}
+
+priv fn parse_return_type(
+    c: bandage.lint.Code,
+    info: FileInfo,
+    gens: Vec<u32>,
+    self_ty: TyKind,
+    ns: u32,
+    from: u32,
+    to: u32,
+) -> TyKind {
+    let arr = find_top_sym(c, from, to, bandage.lex.ARROW)
+    if arr >= to { return ty_unknown() }
+    let end = arr + 1
+    while end < to {
+        let s = c.t.sym(end)
+        if s is bandage.lex.LBRACE | bandage.lex.FROM | bandage.lex.NEEDS | bandage.lex.FAILS
+            | bandage.lex.REQUIRES | bandage.lex.ENSURES | bandage.lex.ASSIGN | bandage.lex.SEMI {
+            break
+        }
+        if c.t.is_word(end) && c.t.text(end) == "where" { break }
+        end = step_over(c, end, to)
+    }
+    parse_type(c, info, gens, self_ty, ns, arr + 1, end)
+}
+
+priv fn indexable_elem_code(elem: TyKind) -> u32 {
+    match elem.tag {
+        .Str => 1
+        .U8 | .Ascii => 2
+        .Uint => 3
+        _ => 0
+    }
+}
+
+priv fn elem_code_to_ty(code: u32) -> TyKind {
+    match code {
+        1 => ty_of(.Str)
+        2 => ty_of(.U8)
+        3 => ty_of(.Uint)
+        _ => ty_unknown()
+    }
+}
+
+priv fn parse_type(
+    c: bandage.lint.Code,
+    info: FileInfo,
+    gens: Vec<u32>,
+    self_ty: TyKind,
+    ns: u32,
+    from: u32,
+    to: u32,
+    depth: u32 = 8,
+) -> TyKind {
+    if depth == 0 || from >= to { return ty_unknown() }
+    let i = skip_type_mods(c, from, to)
+    if i >= to { return ty_unknown() }
+    let s = c.t.sym(i)
+    if s == bandage.lex.LBRACKET {
+        let close = safe_partner(c, i)
+        let elem_end = find_top_sym(c, i + 1, close, bandage.lex.SEMI)
+        let elem = parse_type(c, info, gens, self_ty, ns, i + 1, elem_end, depth - 1)
+        return ty_of(.Indexable, indexable_elem_code(elem))
+    }
+    if s == bandage.lex.LPAREN {
+        let close = safe_partner(c, i)
+        if close <= i + 1 { return ty_of(.Prim) }
+        let (count, has_comma) = count_tuple_items(c, i + 1, close)
+        if count == 1 && !has_comma {
+            return parse_type(c, info, gens, self_ty, ns, i + 1, close, depth - 1)
+        }
+        return if count > 0 { ty_of(.Tuple, count) } else { ty_of(.Prim) }
+    }
+    if s == bandage.lex.SELF_TYPE { return self_ty }
+    if !c.t.is_word(i) { return ty_unknown() }
+    resolve_named_type(c, info, gens, self_ty, ns, i, to, depth)
+}
+
+priv fn resolve_named_type(
+    c: bandage.lint.Code,
+    info: FileInfo,
+    gens: Vec<u32>,
+    self_ty: TyKind,
+    ns: u32,
+    i: u32,
+    to: u32,
+    depth: u32,
+) -> TyKind {
+    let path_end = after_item_path(c, i, to)
+    let seg_count = (path_end - i + 1) / 2
+    let last_sym = c.t.sym(path_end - 1)
+    let last_text = c.t.names.text_of(last_sym)
+
+    if seg_count == 1 {
+        if classify_single_type_word(last_text) is .Some(k) {
+            return if k.tag is .Indexable { classify_vec_elem(c, info, gens, self_ty, ns, path_end, to, depth) } else { k }
+        }
+        if contains_sym(gens, last_sym) { return ty_of(.NonAccess) }
+    }
+    if seg_count == 2 && c.t.text(i) == "std" {
+        if last_text == "Vec" { return classify_vec_elem(c, info, gens, self_ty, ns, path_end, to, depth) }
+        if last_text is "Option" | "Result" { return ty_of(.Enum) }
+    }
+    if !info.char_shadowed && is_std_text_type_path(c, i, path_end, seg_count, ns, "Char") { return ty_of(.Uint) }
+    if is_std_text_type_path(c, i, path_end, seg_count, ns, "Ascii") {
+        if !info.ascii_shadowed { return ty_of(.Ascii) }
+        return info.aliases.get_cloned(last_sym) ?? ty_unknown()
+    }
+    if seg_count >= 2 && c.t.text(i) == "std" && is_std_non_access_type(last_text) {
+        return ty_of(.NonAccess)
+    }
+    if info.struct_by_sym.get_cloned(last_sym) is .Some(sidx) {
+        return if info.structs[sidx].is_union { ty_of(.Union) } else { ty_of(.Struct, sidx.to_u32()) }
+    }
+    if info.enums.contains(last_sym) { return ty_of(.Enum) }
+    if info.aliases.get_cloned(last_sym) is .Some(a) { return a }
+    if seg_count == 1 && is_std_non_access_type(last_text) { return ty_of(.NonAccess) }
+    if c.t.names.is_upper(last_sym) { ty_of(.External, last_sym) } else { ty_unknown() }
+}
+
+priv fn classify_single_type_word(w: view str) -> Option<TyKind> {
+    match w {
+        "str" => .Some(ty_of(.Str))
+        "u8" => .Some(ty_of(.U8))
+        "u16" | "u32" | "u64" | "u128" | "usize" => .Some(ty_of(.Uint))
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "bf16" | "bool" | "char" => .Some(ty_of(.Prim))
+        "Vec" | "buf" => .Some(ty_of(.Indexable))
+        "Option" | "Result" => .Some(ty_of(.Enum))
+        _ => .None
+    }
+}
+
+priv fn classify_vec_elem(
+    c: bandage.lint.Code,
+    info: FileInfo,
+    gens: Vec<u32>,
+    self_ty: TyKind,
+    ns: u32,
+    at: u32,
+    to: u32,
+    depth: u32,
+) -> TyKind {
+    if at < to && c.t.sym(at) == bandage.lex.LT {
+        let gt = skip_generics(c, at, to)
+        if gt > at + 1 {
+            let elem = parse_type(c, info, gens, self_ty, ns, at + 1, gt - 1, depth - 1)
+            return ty_of(.Indexable, indexable_elem_code(elem))
+        }
+    }
+    ty_of(.Indexable, 0)
+}
+
+priv fn is_std_text_type_path(c: bandage.lint.Code, from: u32, path_end: u32, seg_count: u32, ns: u32, name: view str) -> bool {
+    if c.t.text(path_end - 1) != name { return false }
+    if seg_count == 3 && c.t.text(from) == "std" && c.t.text(from + 2) == "text" { return true }
+    seg_count == 1 && ns_is_std_text(c, ns)
+}
+
+priv fn is_std_non_access_type(w: view str) -> bool {
+    w is "Bytes" | "Builder" | "Map" | "Set" | "Hash" | "Path" | "Duration" | "Instant"
+        | "Error" | "Ordering" | "Ptr" | "MutPtr" | "Atomic" | "Box" | "Mutex" | "RwLock"
+        | "Char" | "Tape" | "Writer" | "Reader" | "IpAddr" | "SocketAddr" | "Uuid"
+}
+
+priv fn count_tuple_items(c: bandage.lint.Code, from: u32, close: u32) -> (u32, bool) {
+    let count: u32 = 0
+    let has_comma = false
+    let has_item = false
+    let angle: u32 = 0
+    let i = from
+    while i < close {
+        let s = c.t.sym(i)
+        if angle == 0 && s == bandage.lex.COMMA {
+            has_comma = true
+            if has_item { count += 1; has_item = false }
+            i += 1
+            continue
+        }
+        has_item = true
+        if s == bandage.lex.LT { angle += 1 }
+        else if s == bandage.lex.GT { angle -= std.num.min(angle, 1) }
+        else if s == bandage.lex.SHR { angle -= std.num.min(angle, 2) }
+        i = step_over(c, i, close)
+    }
+    if has_item { count += 1 }
+    (count, has_comma)
+}
+
+priv fn struct_has_field(info: FileInfo, sidx: u32, field_sym: u32) -> bool {
+    if sidx.to_u64() >= info.structs.len() { return false }
+    let sd = info.structs[sidx.to_u64()]
+    if sd.is_union { return false }
+    for i in sd.fields_from.to_u64()..sd.fields_to.to_u64() {
+        if info.fields[i].name == field_sym { return true }
+    }
+    false
+}
+
+priv fn struct_field_type(info: FileInfo, sidx: u32, field_sym: u32) -> TyKind {
+    if sidx.to_u64() >= info.structs.len() { return ty_unknown() }
+    let sd = info.structs[sidx.to_u64()]
+    for i in sd.fields_from.to_u64()..sd.fields_to.to_u64() {
+        if info.fields[i].name == field_sym { return info.fields[i].ty }
+    }
+    ty_unknown()
+}
+
+// ============================================================================
+// Top-level item dispatcher
+// ============================================================================
+
+priv fn scan_items(c: bandage.lint.Code, info: FileInfo, first: u64, do_interp: bool, do_push: bool, mut out: Vec<bandage.lint.Hit>) {
+    let empty_gen: Vec<u32> = []
+    for i in first..c.parsed.items.len() {
+        let item = c.parsed.items[i]
+        if i != first && !range_needs_scan(c, info.push_sym, item.from, item.to, do_interp, do_push) { continue }
+        match item.kind {
+            .Fn => scan_fn_item(c, info, item, item.from, item.name_at, item.to, ty_unknown(), empty_gen, do_interp, do_push, mut out)
+            .Test => scan_test_item(c, info, item, do_interp, do_push, mut out)
+            .Const => scan_const_item(c, info, item, do_interp, do_push, mut out)
+            .Impl | .Trait | .Service | .Layer => scan_container_item(c, info, item, do_interp, do_push, mut out)
+            .Struct => if do_interp || do_push { scan_struct_defaults(c, info, item, do_interp, do_push, mut out) }
+            _ => {}
+        }
+    }
+}
+
+priv fn range_needs_scan(c: bandage.lint.Code, push_sym: u32, from: u32, to: u32, do_interp: bool, do_push: bool) -> bool {
+    let limit = std.num.min(to, c.t.tokens.len().to_u32())
+    for i in from..limit {
+        let tok = c.t.tokens[i.to_u64()]
+        if do_push && tok.sym == push_sym && tok.kind() is .Word { return true }
+        if do_interp && is_interp_str_tok(c.t.names, tok) && has_access(c.t.names.text_of(tok.sym)) { return true }
+    }
+    if do_push {
+        for h in c.lexed.holes {
+            if h.owner < from || h.owner >= limit { continue }
+            for k in h.from.to_u64()..h.to.to_u64() {
+                if c.lexed.hole_tokens[k].sym == push_sym { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn scan_fn_item(
+    c: bandage.lint.Code,
+    info: FileInfo,
+    item: bandage.syntax.Item,
+    decl_from: u32,
+    name_at: u32,
+    decl_to: u32,
+    enclosing_self: TyKind,
+    enclosing_gen: Vec<u32>,
+    do_interp: bool,
+    do_push: bool,
+    mut out: Vec<bandage.lint.Hit>,
+) {
+    if !range_needs_scan(c, info.push_sym, decl_from, decl_to, do_interp, do_push) { return }
+    let name_end = after_item_path(c, name_at, decl_to)
+    let fn_gens = collect_generics(c, name_end, decl_to)
+    let gens = merge_syms(enclosing_gen, fn_gens)
+    let self_ty = if enclosing_self.tag is .Unknown {
+        companion_self_type(c, info, gens, item.ns, name_at, name_end)
+    } else {
+        enclosing_self
+    }
+    let lparen = skip_generics(c, name_end, decl_to)
+    let body_at = find_fn_body_or_end(c, lparen, decl_to)
+    if body_at >= decl_to || c.t.sym(body_at) != bandage.lex.LBRACE { return }
+    let body_close = safe_partner(c, body_at)
+    let wrapping = has_overflow_wrap(c, decl_from, name_at) || has_overflow_wrap(c, item.from, item.name_at)
+
+    let ctx = make_body_ctx(c, info, item.ns, gens, self_ty, wrapping, do_interp, do_push, body_at + 1, body_close)
+    if lparen < body_at && c.t.sym(lparen) == bandage.lex.LPAREN {
+        let rparen = safe_partner(c, lparen)
+        seed_params(mut ctx, lparen + 1, rparen)
+        seed_requires(mut ctx, rparen + 1, body_at)
+    }
+    scan_block_contents(mut ctx, body_at + 1, body_close, MAX_DEPTH, mut out)
+}
+
+priv fn scan_test_item(c: bandage.lint.Code, info: FileInfo, item: bandage.syntax.Item, do_interp: bool, do_push: bool, mut out: Vec<bandage.lint.Hit>) {
+    // Skip test/prop title string at `item.name_at`.
+    let after_name = item.name_at + 1
+    let body_at = find_fn_body_or_end(c, after_name, item.to)
+    if body_at >= item.to || c.t.sym(body_at) != bandage.lex.LBRACE { return }
+    let body_close = safe_partner(c, body_at)
+    let wrapping = has_overflow_wrap(c, item.from, item.name_at)
+    let empty_gen: Vec<u32> = []
+    let ctx = make_body_ctx(c, info, item.ns, empty_gen, ty_unknown(), wrapping, do_interp, do_push, body_at + 1, body_close)
+    if after_name < body_at && c.t.sym(after_name) == bandage.lex.LPAREN {
+        let rparen = safe_partner(c, after_name)
+        seed_params(mut ctx, after_name + 1, rparen)
+        let w = find_where_in(c, rparen + 1, body_at)
+        if w < body_at {
+            let _ = scan_expr(mut ctx, w + 1, body_at, MAX_DEPTH, mut out)
+            apply_guard(mut ctx, w + 1, body_at, true, MAX_DEPTH)
+        }
+    }
+    scan_block_contents(mut ctx, body_at + 1, body_close, MAX_DEPTH, mut out)
+}
+
+priv fn scan_const_item(c: bandage.lint.Code, info: FileInfo, item: bandage.syntax.Item, do_interp: bool, do_push: bool, mut out: Vec<bandage.lint.Hit>) {
+    let eq = find_top_sym(c, item.name_at, item.to, bandage.lex.ASSIGN)
+    if eq >= item.to { return }
+    let from = eq + 1
+    let to = trim_trailing_semi(c, from, item.to)
+    let wrapping = has_overflow_wrap(c, item.from, item.name_at)
+    let empty_gen: Vec<u32> = []
+    let ctx = make_body_ctx(c, info, item.ns, empty_gen, ty_unknown(), wrapping, do_interp, do_push, from, to)
+    let _ = scan_expr(mut ctx, from, to, MAX_DEPTH, mut out)
+}
+
+priv fn scan_struct_defaults(c: bandage.lint.Code, info: FileInfo, item: bandage.syntax.Item, do_interp: bool, do_push: bool, mut out: Vec<bandage.lint.Hit>) {
+    let open = find_top_sym(c, item.name_at, item.to, bandage.lex.LBRACE)
+    if open >= item.to { return }
+    let close = safe_partner(c, open)
+    let empty_gen: Vec<u32> = []
+    let i = open + 1
+    while i < close {
+        if c.t.sym(i) == bandage.lex.ASSIGN {
+            let end = skip_to_field_sep(c, i + 1, close)
+            let expr_end = if end > i + 1 && (c.t.sym(end - 1) is bandage.lex.COMMA | bandage.lex.SEMI) { end - 1 } else { end }
+            if range_needs_scan(c, info.push_sym, i + 1, expr_end, do_interp, do_push) {
+                let ctx = make_body_ctx(c, info, item.ns, empty_gen, ty_unknown(), false, do_interp, do_push, i + 1, expr_end)
+                let _ = scan_expr(mut ctx, i + 1, expr_end, MAX_DEPTH, mut out)
+            }
+            i = end
+            continue
+        }
+        i = step_over(c, i, close)
+    }
+}
+
+priv fn scan_container_item(c: bandage.lint.Code, info: FileInfo, item: bandage.syntax.Item, do_interp: bool, do_push: bool, mut out: Vec<bandage.lint.Hit>) {
+    let .Some(k) = read_container(c, info, item) else { return }
+
+    // Layer items can have parameters and `let` / `defer` setup statements before `fn` operations.
+    let layer_lparen = if item.kind is .Layer {
+        let p = skip_generics(c, after_item_path(c, item.name_at, k.open), k.open)
+        if p < k.open && c.t.sym(p) == bandage.lex.LPAREN { p } else { k.open }
+    } else {
+        k.open
+    }
+
+    let i = k.open + 1
+    while i < k.close {
+        if container_fn_at(c, k, i) is .Some(f) {
+            scan_fn_item(c, info, item, f.from, f.name_at, f.to, k.self_ty, k.generics, do_interp, do_push, mut out)
+            i = f.to
+            continue
+        }
+        if item.kind is .Layer && (c.t.sym(i) is bandage.lex.LET | bandage.lex.DEFER | bandage.lex.ERRDEFER) {
+            i = scan_layer_step(c, info, item, i, k.close, layer_lparen, k.open, k.generics, k.self_ty, do_interp, do_push, mut out)
+            continue
+        }
+        i = step_over(c, i, k.close)
+    }
+}
+
+priv fn scan_layer_step(
+    c: bandage.lint.Code,
+    info: FileInfo,
+    item: bandage.syntax.Item,
+    at: u32,
+    close: u32,
+    layer_lparen: u32,
+    open: u32,
+    generics: Vec<u32>,
+    self_ty: TyKind,
+    do_interp: bool,
+    do_push: bool,
+    mut out: Vec<bandage.lint.Hit>,
+) -> u32 {
+    let stmt_end = find_stmt_end(c, at, close)
+    if range_needs_scan(c, info.push_sym, at, stmt_end, do_interp, do_push) {
+        let ctx = make_body_ctx(c, info, item.ns, generics, self_ty, false, do_interp, do_push, at, stmt_end)
+        if layer_lparen < open { seed_params(mut ctx, layer_lparen + 1, safe_partner(c, layer_lparen)) }
+        scan_block_contents(mut ctx, at, stmt_end, MAX_DEPTH, mut out)
+    }
+    if stmt_end > at { stmt_end } else { at + 1 }
+}
+
+priv fn has_overflow_wrap(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    let i = from
+    while i + 3 < to {
+        if c.t.sym(i) == bandage.lex.AT && c.t.text(i + 1) == "overflow" && c.t.sym(i + 2) == bandage.lex.LPAREN {
+            let close = safe_partner(c, i + 2)
+            for k in i + 3..close {
+                if c.t.text(k) == "wrap" { return true }
+            }
+            i = close + 1
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+// ============================================================================
+// Per-body analysis state: lexical facts + observed field/index evidence
+// ============================================================================
+
+@derive(Copy)
+priv struct Fact {
+    sym: u32
+    ty: TyKind
+    lo_known: bool
+    hi_known: bool
+    lo: u32
+    hi: u32
+}
+
+priv fn Fact.unknown(sym: u32, ty: TyKind) -> Fact {
+    Fact { sym, ty, lo_known: false, hi_known: false, lo: 0, hi: 255 }
+}
+
+priv fn Fact.is_unsigned(f: Fact) -> bool { f.ty.is_unsigned() }
+priv fn Fact.is_byte_sized(f: Fact) -> bool { f.ty.tag is .U8 | .Ascii }
+priv fn Fact.is_text(f: Fact) -> bool { f.ty.tag is .Str }
+
+priv struct BodyCtx {
+    c: bandage.lint.Code
+    info: view FileInfo
+    ns: u32
+    gens: view Vec<u32>
+    self_ty: TyKind
+    wrapping: bool
+    do_interp: bool
+    do_push: bool
+    facts: Vec<Fact>
+    seen_fields: Vec<(u32, u32)>
+    seen_tuples: Vec<(u32, u64)>
+    seen_indexed: Vec<u32>
+    deferred_muts: MutSet
+    hole_cursor: u64
+}
+
+priv fn make_body_ctx(
+    c: bandage.lint.Code,
+    info: view FileInfo,
+    ns: u32,
+    gens: view Vec<u32>,
+    self_ty: TyKind,
+    wrapping: bool,
+    do_interp: bool,
+    do_push: bool,
+    body_from: u32,
+    body_to: u32,
+) -> BodyCtx from { c, info, gens } {
+    let seen_fields: Vec<(u32, u32)> = []
+    let seen_tuples: Vec<(u32, u64)> = []
+    let seen_indexed: Vec<u32> = []
+    if do_interp {
+        collect_body_accesses(c, body_from, body_to, mut seen_fields, mut seen_tuples, mut seen_indexed)
+    }
+    BodyCtx {
+        c,
+        info,
+        ns,
+        gens,
+        self_ty,
+        wrapping,
+        do_interp,
+        do_push,
+        facts: [],
+        seen_fields,
+        seen_tuples,
+        seen_indexed,
+        deferred_muts: MutSet {},
+        hole_cursor: bandage.syntax.first_hole(c.lexed.holes, body_from),
+    }
+}
+
+/// Collect direct `x.field`, `x.0`, and `x[i]` accesses outside strings and `quote` templates
+/// so unannotated locals or external types have high-confidence field/index evidence.
+priv fn collect_body_accesses(
+    c: bandage.lint.Code,
+    from: u32,
+    to: u32,
+    mut seen_fields: Vec<(u32, u32)>,
+    mut seen_tuples: Vec<(u32, u64)>,
+    mut seen_indexed: Vec<u32>,
+) {
+    let i = from
+    while i < to {
+        let s = c.t.sym(i)
+        if s == bandage.lex.QUOTE && !c.t.tokens[i.to_u64()].raw() && i + 1 < to && c.t.sym(i + 1) == bandage.lex.LBRACE && !is_cond_before_quote(c, i) {
+            i = safe_partner(c, i + 1) + 1
+            continue
+        }
+        if c.t.is_word(i) && (i == from || c.t.sym(i - 1) != bandage.lex.DOT) {
+            record_access_at(c, i, to, mut seen_fields, mut seen_tuples, mut seen_indexed)
+        }
+        i += 1
+    }
+}
+
+priv fn record_access_at(
+    c: bandage.lint.Code,
+    i: u32,
+    to: u32,
+    mut seen_fields: Vec<(u32, u32)>,
+    mut seen_tuples: Vec<(u32, u64)>,
+    mut seen_indexed: Vec<u32>,
+) {
+    let var_sym = c.t.sym(i)
+    if i + 2 < to && c.t.sym(i + 1) == bandage.lex.DOT {
+        if c.t.is_word(i + 2) && (i + 3 >= to || c.t.sym(i + 3) != bandage.lex.LPAREN) {
+            if seen_fields.len() < 128 { add_pair_unique(mut seen_fields, var_sym, c.t.sym(i + 2)) }
+        } else if c.t.kind(i + 2) is .Number && parse_tuple_index_str(c.t.text(i + 2)) is .Some(idx) && seen_tuples.len() < 64 {
+            add_tuple_unique(mut seen_tuples, var_sym, idx)
+        }
+        return
+    }
+    if i + 1 < to && c.t.sym(i + 1) == bandage.lex.LBRACKET && !c.t.starts_line(i + 1) {
+        let close = safe_partner(c, i + 1)
+        if close > i + 2 && !bracket_has_range(c, i + 1, close) && seen_indexed.len() < 64 {
+            add_sym_unique(mut seen_indexed, var_sym)
+        }
+    }
+}
+
+priv fn bracket_has_range(c: bandage.lint.Code, open: u32, close: u32) -> bool {
+    let i = open + 1
+    while i < close {
+        if c.t.sym(i) == bandage.lex.DOTDOT { return true }
+        i = step_over(c, i, close)
+    }
+    false
+}
+
+priv fn BodyCtx.find_fact(ctx: BodyCtx, sym: u32) -> Option<Fact> {
+    let i = ctx.facts.len()
+    while i > 0 {
+        i -= 1
+        if ctx.facts[i].sym == sym { return .Some(ctx.facts[i]) }
+    }
+    .None
+}
+
+priv fn BodyCtx.bind_var(mut ctx: BodyCtx, sym: u32, ty: TyKind, bnd: Option<Bound>) {
+    if sym == bandage.lex.BLANK || sym == NO_ID { return }
+    if ty.tag is .Ascii {
+        let (lo, hi) = match bnd {
+            .Some(b) => (b.lo, std.num.min(b.hi, 127))
+            .None => (0u32, 127u32)
+        }
+        if lo <= hi {
+            ctx.facts.push(Fact { sym, ty, lo_known: true, hi_known: true, lo, hi })
+            return
+        }
+    }
+    match bnd {
+        .Some(b) => ctx.facts.push(Fact { sym, ty, lo_known: true, hi_known: true, lo: b.lo, hi: b.hi })
+        .None => ctx.facts.push(Fact.unknown(sym, ty))
+    }
+}
+
+priv fn BodyCtx.narrow(mut ctx: BodyCtx, sym: u32, add_lo: bool, lo: u32, add_hi: bool, hi: u32) {
+    narrow_facts(mut ctx.facts, sym, add_lo, lo, add_hi, hi)
+}
+
+priv fn BodyCtx.invalidate_sym(mut ctx: BodyCtx, sym: u32) {
+    let .Some(cur) = ctx.find_fact(sym) else { return }
+    if !cur.lo_known && !cur.hi_known { return }
+    ctx.facts.push(Fact.unknown(sym, cur.ty))
+}
+
+priv fn BodyCtx.invalidate_all_bounds(mut ctx: BodyCtx) {
+    for f in mut ctx.facts {
+        f.lo_known = false
+        f.hi_known = false
+        f.lo = 0
+        f.hi = 255
+    }
+}
+
+priv fn BodyCtx.invalidate_muts(mut ctx: BodyCtx, m: MutSet) {
+    if m.exhausted {
+        ctx.invalidate_all_bounds()
+        return
+    }
+    for sym in m.syms { ctx.invalidate_sym(sym) }
+}
+
+priv fn seed_params(mut ctx: BodyCtx, from: u32, to: u32) {
+    let i = from
+    while i < to {
+        let end = bandage.tokens.param_end(ctx.c.t.tokens.view_of(), ctx.c.t.pairs.view_of(), i, to)
+        seed_one_param(mut ctx, i, end)
+        let next = bandage.tokens.next_param(ctx.c.t.tokens.view_of(), end)
+        i = if next > i { next } else { i + 1 }
+    }
+}
+
+priv fn seed_one_param(mut ctx: BodyCtx, from: u32, end: u32) {
+    let k = from
+    while k < end && (ctx.c.t.sym(k) is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.VIEW | bandage.lex.AT) {
+        k = if ctx.c.t.sym(k) == bandage.lex.AT { skip_attr(ctx.c, k, end) } else { k + 1 }
+    }
+    if k >= end || !ctx.c.t.is_word(k) { return }
+    let sym = ctx.c.t.sym(k)
+    if k + 1 < end && ctx.c.t.sym(k + 1) == bandage.lex.COLON {
+        let ty_end = find_top_sym(ctx.c, k + 2, end, bandage.lex.ASSIGN)
+        let ty = parse_type(ctx.c, ctx.info, ctx.gens, ctx.self_ty, ctx.ns, k + 2, ty_end)
+        ctx.bind_var(sym, ty, .None)
+    } else if ctx.c.t.text(k) == "self" {
+        ctx.bind_var(sym, ctx.self_ty, .None)
+    } else {
+        ctx.bind_var(sym, ty_unknown(), .None)
+    }
+}
+
+priv fn seed_requires(mut ctx: BodyCtx, from: u32, to: u32) {
+    let i = from
+    while i < to {
+        if ctx.c.t.sym(i) == bandage.lex.REQUIRES {
+            let end = i + 1
+            while end < to {
+                let s = ctx.c.t.sym(end)
+                if s is bandage.lex.LBRACE | bandage.lex.REQUIRES | bandage.lex.ENSURES | bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM {
+                    if s == bandage.lex.LBRACE && !brace_ends_header_clause(ctx.c, end, to) {
+                        end = safe_partner(ctx.c, end) + 1
+                        continue
+                    }
+                    break
+                }
+                end = step_over(ctx.c, end, to)
+            }
+            apply_guard(mut ctx, i + 1, end, true, MAX_DEPTH)
+            i = end
+            continue
+        }
+        i = step_over(ctx.c, i, to)
+    }
+}
+
+priv fn brace_ends_header_clause(c: bandage.lint.Code, open: u32, to: u32) -> bool {
+    let after = safe_partner(c, open) + 1
+    if after >= to { return true }
+    !(c.t.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE)
+}
+
+// ============================================================================
+// Mutation collector over balanced token ranges
+// ============================================================================
+
+priv struct MutSet {
+    syms: Vec<u32> = []
+    recurs: bool = false
+    exhausted: bool = false
+}
+
+priv fn MutSet.add(mut m: MutSet, sym: u32) {
+    if m.exhausted || sym == NO_ID || sym == bandage.lex.BLANK { return }
+    for existing in m.syms { if existing == sym { return } }
+    if m.syms.len() >= 64 {
+        m.exhausted = true
+        return
+    }
+    m.syms.push(sym)
+}
+
+priv fn MutSet.merge(mut dst: MutSet, src: MutSet) {
+    if src.recurs { dst.recurs = true }
+    if src.exhausted { dst.exhausted = true; return }
+    for s in src.syms { dst.add(s) }
+}
+
+priv fn collect_mutations(c: bandage.lint.Code, info: FileInfo, from: u32, to: u32) -> MutSet {
+    let m = MutSet {}
+    let steps: u32 = 0
+    let i = from
+    while i < to {
+        steps += 1
+        if steps > MAX_MUT_TOKENS {
+            m.exhausted = true
+            return m
+        }
+        let s = c.t.sym(i)
+        if s == bandage.lex.QUOTE && !c.t.tokens[i.to_u64()].raw() && i + 1 < to && c.t.sym(i + 1) == bandage.lex.LBRACE && !is_cond_before_quote(c, i) {
+            m.exhausted = true
+            return m
+        }
+        if s == bandage.lex.LET {
+            let eq = find_let_assign(c, i + 1, to)
+            i = if eq < to { eq + 1 } else { i + 1 }
+            continue
+        }
+        note_mutation_at(c, info, from, to, i, s, mut m)
+        i += 1
+    }
+    m
+}
+
+priv fn note_mutation_at(c: bandage.lint.Code, info: FileInfo, from: u32, to: u32, i: u32, s: u32, mut m: MutSet) {
+    if s == bandage.lex.ASSIGN && i > from && c.t.sym(i - 1) != bandage.lex.DOTDOT {
+        let lhs = if bandage.tokens.arithmetic_level(c.t.sym(i - 1)) != 0 && i >= from + 2 { i - 2 } else { i - 1 }
+        if c.t.is_word(lhs) && (lhs == from || c.t.sym(lhs - 1) != bandage.lex.DOT) && (lhs + 1 >= to || c.t.sym(lhs + 1) != bandage.lex.COLON) {
+            m.add(c.t.sym(lhs))
+        }
+        return
+    }
+    if (s == bandage.lex.MUT || s == bandage.lex.MOVE) && i + 1 < to && c.t.is_word(i + 1) {
+        let after = i + 2
+        if after >= to || !(c.t.sym(after) is bandage.lex.COLON | bandage.lex.FAT_ARROW) {
+            m.add(c.t.sym(i + 1))
+        }
+        return
+    }
+    if s == bandage.lex.DOT && i > from && i + 2 < to && c.t.is_word(i - 1) && c.t.is_word(i + 1) && c.t.sym(i + 2) == bandage.lex.LPAREN {
+        if (i < from + 2 || c.t.sym(i - 2) != bandage.lex.DOT) && !is_method_known_readonly(c, info, c.t.sym(i + 1)) {
+            m.add(c.t.sym(i - 1))
+        }
+        return
+    }
+    if (s == bandage.lex.CONTINUE && i + 1 < to && c.t.sym(i + 1) == bandage.lex.LPAREN) || (c.t.is_word(i) && c.t.text(i) == "recur") {
+        m.recurs = true
+    }
+}
+
+priv fn is_method_known_readonly(c: bandage.lint.Code, info: FileInfo, method_sym: u32) -> bool {
+    if info.funcs.get_cloned(method_sym) is .Some(meta) {
+        return !meta.first_mut
+    }
+    let name = c.t.names.text_of(method_sym)
+    name is "to_u8" | "to_u16" | "to_u32" | "to_u64" | "to_u128" | "to_usize"
+        | "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_i128" | "to_isize"
+        | "ascii_lower" | "ascii_upper" | "clone" | "to_owned" | "len" | "is_empty"
+        | "byte" | "eq" | "cmp" | "hash" | "min" | "max" | "view_of" | "contains"
+        | "starts_with" | "ends_with" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+        | "saturating_add" | "saturating_sub" | "leading_zeros" | "trailing_zeros" | "popcount" | "swap_bytes"
+}
+
+// ============================================================================
+// Block and statement walker (shared by both rules)
+// ============================================================================
+
+priv fn scan_block_contents(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let _ = scan_block_value(mut ctx, from, to, depth, mut out)
+}
+
+/// Scans statements inside `{ from .. to }` and returns the tail expression's proven byte bound.
+priv fn scan_block_value(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) -> Option<Bound> {
+    if depth == 0 || from >= to { return .None }
+    let mark = ctx.facts.len()
+    let prev_deferred = move ctx.deferred_muts
+    ctx.deferred_muts = MutSet {}
+
+    let last_bound: Option<Bound> = .None
+    let i = from
+    while i < to {
+        let s = ctx.c.t.sym(i)
+        if s == bandage.lex.SEMI { i += 1; last_bound = .None; continue }
+        if s == bandage.lex.LET {
+            let end = find_stmt_end(ctx.c, i, to)
+            scan_let_stmt(mut ctx, i, end, depth - 1, mut out)
+            last_bound = .None
+            i = if end > i { end } else { i + 1 }
+            continue
+        }
+        if s is bandage.lex.DEFER | bandage.lex.ERRDEFER {
+            let end = find_stmt_end(ctx.c, i, to)
+            scan_defer_stmt(mut ctx, i + 1, end, to, depth - 1, mut out)
+            last_bound = .None
+            i = if end > i { end } else { i + 1 }
+            continue
+        }
+        let end = find_stmt_end(ctx.c, i, to)
+        let expr_end = if end > i && ctx.c.t.sym(end - 1) == bandage.lex.SEMI { end - 1 } else { end }
+        let bnd = scan_expr(mut ctx, i, expr_end, depth - 1, mut out)
+        let has_semi = end > i && ctx.c.t.sym(end - 1) == bandage.lex.SEMI
+        last_bound = if end >= to && !has_semi { bnd } else { .None }
+        i = if end > i { end } else { i + 1 }
+    }
+
+    let own_deferred = move ctx.deferred_muts
+    ctx.deferred_muts = move prev_deferred
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+    ctx.invalidate_muts(own_deferred)
+    last_bound
+}
+
+priv fn scan_let_stmt(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let end = trim_trailing_semi(ctx.c, from, to)
+    let pat_from = from + 1
+    let eq = find_let_assign(ctx.c, pat_from, end)
+    if eq >= end {
+        bind_pattern_unknown(mut ctx, pat_from, end)
+        return
+    }
+    let (init_end, else_open) = split_let_else(ctx.c, eq + 1, end)
+    let init_bound = scan_expr(mut ctx, eq + 1, init_end, depth, mut out)
+    if else_open < end {
+        let else_close = safe_partner(ctx.c, else_open)
+        scan_isolated_block(mut ctx, else_open + 1, else_close, depth, mut out)
+    }
+
+    // Simple `let name [: Type] = init` binding vs destructuring pattern.
+    let colon = find_top_sym(ctx.c, pat_from, eq, bandage.lex.COLON)
+    let pat_end = if colon < eq { colon } else { eq }
+    let p0 = pat_from
+    while p0 < pat_end && (ctx.c.t.sym(p0) is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.VIEW) { p0 += 1 }
+    if p0 + 1 == pat_end && ctx.c.t.is_word(p0) {
+        let sym = ctx.c.t.sym(p0)
+        let ty = if colon < eq {
+            parse_type(ctx.c, ctx.info, ctx.gens, ctx.self_ty, ctx.ns, colon + 1, eq)
+        } else {
+            infer_expr_ty_in_ctx(ctx, eq + 1, init_end)
+        }
+        ctx.bind_var(sym, ty, init_bound)
+    } else {
+        bind_pattern_unknown(mut ctx, pat_from, pat_end)
+    }
+}
+
+/// Where a `let` initializer ends, and the brace of the `else` block that belongs to the `let`.
+/// An `if` or `for` in the initializer takes the next `else` for itself.
+priv fn split_let_else(c: bandage.lint.Code, from: u32, to: u32) -> (u32, u32) {
+    let unpaired: u32 = 0
+    let i = from
+    while i < to {
+        let s = c.t.sym(i)
+        if s is bandage.lex.IF | bandage.lex.FOR {
+            unpaired += 1
+        } else if s == bandage.lex.ELSE {
+            if unpaired == 0 && i + 1 < to && c.t.sym(i + 1) == bandage.lex.LBRACE { return (i, i + 1) }
+            unpaired -= std.num.min(unpaired, 1)
+        }
+        i = step_over(c, i, to)
+    }
+    (to, to)
+}
+
+priv fn scan_defer_stmt(mut ctx: BodyCtx, action_from: u32, action_to: u32, block_to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let end = trim_trailing_semi(ctx.c, action_from, action_to)
+    // Defer runs at block exit (or early return), so remainder mutations invalidate entry facts,
+    // while remainder refinements are NOT visible inside the deferred action.
+    let rem_muts = if ctx.do_push { collect_mutations(ctx.c, ctx.info, action_to, block_to) } else { MutSet {} }
+    let act_muts = if ctx.do_push { collect_mutations(ctx.c, ctx.info, action_from, end) } else { MutSet {} }
+    let saved = ctx.facts.clone()
+    ctx.invalidate_muts(rem_muts)
+    let _ = scan_expr(mut ctx, action_from, end, depth, mut out)
+    ctx.facts = move saved
+    ctx.deferred_muts.merge(act_muts)
+}
+
+priv fn scan_isolated_block(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let mark = ctx.facts.len()
+    let m = if ctx.do_push { collect_mutations(ctx.c, ctx.info, from, to) } else { MutSet {} }
+    scan_block_contents(mut ctx, from, to, depth, mut out)
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+    ctx.invalidate_muts(m)
+}
+
+priv fn scan_isolated_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let mark = ctx.facts.len()
+    let m = if ctx.do_push { collect_mutations(ctx.c, ctx.info, from, to) } else { MutSet {} }
+    let _ = scan_expr(mut ctx, from, to, depth, mut out)
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+    ctx.invalidate_muts(m)
+}
+
+// ============================================================================
+// Expression scanner (range analysis + push_byte + bare interpolation)
+// ============================================================================
+
+priv fn scan_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) -> Option<Bound> {
+    if depth == 0 || from >= to { return .None }
+    let (a, b) = unwrap_parens(ctx.c, from, to)
+    if a >= b { return .None }
+
+    // Control-flow leading forms.
+    let head = ctx.c.t.sym(a)
+    match head {
+        bandage.lex.IF | bandage.lex.MATCH => {
+            let end = branch_end(ctx.c, a, b)
+            let bnd = if head == bandage.lex.IF { scan_if_expr(mut ctx, a, end, depth - 1, mut out) } else { scan_match_expr(mut ctx, a, end, depth - 1, mut out) }
+            if end == b { return bnd }
+            // An operator or method after the last brace applies to the value of the whole expression.
+            let _ = scan_expr(mut ctx, end + 1, b, depth - 1, mut out)
+            return .None
+        }
+        bandage.lex.FOR => { scan_for_expr(mut ctx, a, b, depth - 1, mut out); return .None }
+        bandage.lex.WHILE => { scan_while_expr(mut ctx, a, b, depth - 1, mut out); return .None }
+        bandage.lex.LOOP => { scan_loop_expr(mut ctx, a, b, depth - 1, mut out); return .None }
+        bandage.lex.TRY => { scan_try_expr(mut ctx, a, b, depth - 1, mut out); return .None }
+        bandage.lex.PROVIDE => { scan_provide_expr(mut ctx, a, b, depth - 1, mut out); return .None }
+        bandage.lex.FORK => { scan_fork_expr(mut ctx, a, b, depth - 1, mut out); return .None }
+        bandage.lex.QUOTE => {
+            if !ctx.c.t.tokens[a.to_u64()].raw() && a + 1 < b && ctx.c.t.sym(a + 1) == bandage.lex.LBRACE {
+                scan_quote_expr(mut ctx, a + 1, safe_partner(ctx.c, a + 1), depth - 1, mut out)
+                return .None
+            }
+        }
+        bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.FAIL => {
+            let _ = scan_expr(mut ctx, a + 1, b, depth - 1, mut out)
+            return .None
+        }
+        bandage.lex.CONTINUE => {
+            if a + 1 < b && ctx.c.t.sym(a + 1) == bandage.lex.LPAREN {
+                scan_call_args_only(mut ctx, a + 1, safe_partner(ctx.c, a + 1), depth - 1, mut out)
+            }
+            return .None
+        }
+        _ => {}
+    }
+
+    // Check top-level assignment (`place = value` or `place += value`).
+    if find_top_assign(ctx.c, a, b) is .Some((op_at, val_at)) {
+        let _ = scan_expr(mut ctx, a, op_at, depth - 1, mut out)
+        let _ = scan_expr(mut ctx, val_at, b, depth - 1, mut out)
+        if op_at == a + 1 && ctx.c.t.is_word(a) {
+            ctx.invalidate_sym(ctx.c.t.sym(a))
+        }
+        return .None
+    }
+
+    // Check top-level binary operators by lowest precedence first.
+    if find_lowest_binop(ctx.c, a, b) is .Some((op_at, prec)) {
+        return scan_binop_expr(mut ctx, a, op_at, b, prec, depth - 1, mut out)
+    }
+
+    // Leading unary prefix operators (`!`, `-`, `~`, `mut`, `move`, `copy`).
+    if head is bandage.lex.BANG | bandage.lex.MINUS | bandage.lex.TILDE {
+        let _ = scan_expr(mut ctx, a + 1, b, depth - 1, mut out)
+        return .None
+    }
+    if head is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.COPY {
+        return scan_expr(mut ctx, a + 1, b, depth - 1, mut out)
+    }
+
+    scan_postfix_expr(mut ctx, a, b, depth - 1, mut out)
+}
+
+priv fn scan_binop_expr(
+    mut ctx: BodyCtx,
+    from: u32,
+    op_at: u32,
+    to: u32,
+    prec: u32,
+    depth: u32,
+    mut out: Vec<bandage.lint.Hit>,
+) -> Option<Bound> {
+    let op = ctx.c.t.sym(op_at)
+    if op == bandage.lex.COALESCE || op == bandage.lex.AND || op == bandage.lex.OR {
+        let _ = scan_expr(mut ctx, from, op_at, depth, mut out)
+        scan_isolated_expr(mut ctx, op_at + 1, to, depth, mut out)
+        return .None
+    }
+    if op == bandage.lex.IS {
+        let _ = scan_expr(mut ctx, from, op_at, depth, mut out)
+        return .None
+    }
+    let lhs_b = scan_expr(mut ctx, from, op_at, depth, mut out)
+    let rhs_b = scan_expr(mut ctx, op_at + 1, to, depth, mut out)
+    if !ctx.do_push || prec < 3 { return .None }
+    let sign_matters = if op == bandage.lex.PERCENT { rhs_b is .Some(_) } else { ctx.wrapping && (op == bandage.lex.PLUS || op == bandage.lex.STAR) }
+    let any_unsigned = sign_matters && (expr_is_unsigned(ctx, from, op_at) || expr_is_unsigned(ctx, op_at + 1, to))
+    let rem_nonneg = op == bandage.lex.PERCENT && rhs_b is .Some(_)
+        && rem_lhs_nonneg(ctx, from, op_at, lhs_b, any_unsigned)
+    let res = apply_binop_bound(ctx, from, op_at, op, lhs_b, rhs_b, rem_nonneg)
+    if ctx.wrapping && (op == bandage.lex.PLUS || op == bandage.lex.STAR) {
+        if res is .Some(r) && r.hi > 127 && !any_unsigned { return .None }
+    }
+    res
+}
+
+priv fn rem_lhs_nonneg(ctx: BodyCtx, from: u32, to: u32, lhs_b: Option<Bound>, any_unsigned: bool) -> bool {
+    if lhs_b is .Some(x) && (!ctx.wrapping || x.hi <= 127) { return true }
+    if any_unsigned { return true }
+    let (a, b) = unwrap_parens(ctx.c, from, to)
+    if a + 1 == b {
+        if parse_nonneg_lit(ctx.c, a) is .Some(_) { return true }
+        if ctx.c.t.is_word(a) {
+            let sym = ctx.c.t.sym(a)
+            if ctx.find_fact(sym) is .Some(f) { return f.lo_known || f.is_unsigned() }
+            if ctx.info.consts.get_cloned(sym) is .Some(ci) { return ci.nonneg }
+        }
+    }
+    false
+}
+
+/// Whether an integer expression has an unsigned type. Blood never mixes signed and unsigned
+/// operands, so one unsigned operand is enough.
+priv fn expr_is_unsigned(ctx: BodyCtx, from: u32, to: u32, depth: u32 = INFER_DEPTH) -> bool {
+    let (a, b) = unwrap_parens(ctx.c, from, to)
+    if a >= b || depth == 0 { return false }
+    if a + 1 == b {
+        if parse_u8_lit(ctx.c, a) is .Some((_, is_u)) && is_u { return true }
+        if ctx.c.t.kind(a) is .Number && has_unsigned_suffix(ctx.c.t.text(a)) { return true }
+        if ctx.c.t.is_word(a) {
+            let sym = ctx.c.t.sym(a)
+            if ctx.find_fact(sym) is .Some(f) { return f.is_unsigned() }
+            if ctx.info.consts.get_cloned(sym) is .Some(ci) { return ci.unsigned }
+        }
+        return false
+    }
+    if find_lowest_binop(ctx.c, a, b) is .Some((op_at, prec)) {
+        if prec >= 4 {
+            return expr_is_unsigned(ctx, a, op_at, depth - 1) || expr_is_unsigned(ctx, op_at + 1, b, depth - 1)
+        }
+    }
+    infer_expr_ty_in_ctx(ctx, a, b, depth - 1).is_unsigned()
+}
+
+priv fn apply_binop_bound(
+    ctx: BodyCtx,
+    lhs_from: u32,
+    lhs_to: u32,
+    op: u32,
+    a: Option<Bound>,
+    b: Option<Bound>,
+    lhs_nonneg: bool,
+) -> Option<Bound> {
+    // Allow `b >> k` and `b / k` on a `u8` variable whose implicit range is `[0, 255]`.
+    let eff_a: Option<Bound> = match a {
+        .Some(_) => a
+        .None => if op is bandage.lex.SHR | bandage.lex.SLASH && expr_is_u8(ctx, lhs_from, lhs_to) { make_bound(0, 255) } else { .None }
+    }
+    combine_binop_bounds(op, eff_a, b, lhs_nonneg)
+}
+
+priv fn combine_binop_bounds(op: u32, a: Option<Bound>, b: Option<Bound>, lhs_nonneg: bool) -> Option<Bound> {
+    if op == bandage.lex.AMP {
+        return match (a, b) {
+            (.Some(x), .Some(y)) => make_bound(0, std.num.min(x.hi, y.hi))
+            (.Some(x), .None) => make_bound(0, x.hi)
+            (.None, .Some(y)) => make_bound(0, y.hi)
+            _ => .None
+        }
+    }
+    if op == bandage.lex.PERCENT {
+        return match b {
+            .Some(y) if lhs_nonneg && y.lo <= y.hi && y.hi > 0 => make_bound(0, y.hi - 1)
+            _ => .None
+        }
+    }
+    let (.Some(x), .Some(y)) = (a, b) else { return .None }
+    combine_pair_bound(op, x, y)
+}
+
+priv fn combine_pair_bound(op: u32, x: Bound, y: Bound) -> Option<Bound> {
+    match op {
+        bandage.lex.PLUS => make_bound(x.lo + y.lo, x.hi + y.hi)
+        bandage.lex.MINUS => if x.lo >= y.hi { make_bound(x.lo - y.hi, x.hi - y.lo) } else { .None }
+        bandage.lex.STAR => make_bound(x.lo * y.lo, x.hi * y.hi)
+        bandage.lex.SLASH => if y.lo > 0 { make_bound(x.lo / y.hi, x.hi / y.lo) } else { .None }
+        bandage.lex.SHR => if y.hi < 8 { make_bound(x.lo >> y.hi, x.hi >> y.lo) } else { .None }
+        bandage.lex.SHL => if y.hi < 8 { make_bound(x.lo << y.lo, x.hi << y.hi) } else { .None }
+        bandage.lex.PIPE | bandage.lex.CARET => if x.hi <= 127 && y.hi <= 127 { make_bound(0, 127) } else { make_bound(0, 255) }
+        _ => .None
+    }
+}
+
+priv fn expr_is_u8(ctx: BodyCtx, from: u32, to: u32) -> bool {
+    let (a, b) = unwrap_parens(ctx.c, from, to)
+    if a + 1 != b || !ctx.c.t.is_word(a) { return false }
+    if ctx.find_fact(ctx.c.t.sym(a)) is .Some(f) { return f.is_byte_sized() }
+    false
+}
+
+// ============================================================================
+// Postfix expressions, calls, `push_byte`, and primary literals/strings
+// ============================================================================
+
+priv fn scan_postfix_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) -> Option<Bound> {
+    if depth == 0 || from >= to { return .None }
+    let end = to
+    // Peel trailing `?` propagation (does not preserve byte bound).
+    if ctx.c.t.sym(end - 1) == bandage.lex.QUEST {
+        let _ = scan_postfix_expr(mut ctx, from, end - 1, depth - 1, mut out)
+        return .None
+    }
+    // Check trailing call `callee(args)` or `recv.method(args)`.
+    if ctx.c.t.sym(end - 1) == bandage.lex.RPAREN {
+        let lparen = safe_partner(ctx.c, end - 1)
+        if lparen > from && lparen < end - 1 {
+            return scan_call_expr(mut ctx, from, lparen, end - 1, depth - 1, mut out)
+        }
+    }
+    // Check trailing index `base[idx]`.
+    if ctx.c.t.sym(end - 1) == bandage.lex.RBRACKET {
+        let lbrack = safe_partner(ctx.c, end - 1)
+        if lbrack > from && lbrack < end - 1 {
+            let _ = scan_postfix_expr(mut ctx, from, lbrack, depth - 1, mut out)
+            let _ = scan_expr(mut ctx, lbrack + 1, end - 1, depth - 1, mut out)
+            return .None
+        }
+    }
+    // Check trailing struct literal `Name { field: expr, ... }`.
+    if ctx.c.t.sym(end - 1) == bandage.lex.RBRACE {
+        let lbrace = safe_partner(ctx.c, end - 1)
+        if lbrace > from && lbrace < end - 1 {
+            scan_struct_lit_fields(mut ctx, lbrace + 1, end - 1, depth - 1, mut out)
+            return .None
+        }
+    }
+    // Check trailing field access `base.field`.
+    if find_last_top_dot(ctx.c, from, end) is .Some(dot) {
+        if dot > from {
+            let _ = scan_postfix_expr(mut ctx, from, dot, depth - 1, mut out)
+            return .None
+        }
+    }
+
+    scan_primary_expr(mut ctx, from, end, depth - 1, mut out)
+}
+
+priv fn scan_primary_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) -> Option<Bound> {
+    if from >= to { return .None }
+    let s = ctx.c.t.sym(from)
+    if s == bandage.lex.LBRACE && safe_partner(ctx.c, from) + 1 == to {
+        if find_closure_arrow(ctx.c, from, to - 1) is .Some(arrow) {
+            scan_closure_expr(mut ctx, from, arrow, to - 1, depth, mut out)
+            return .None
+        }
+        return scan_block_value(mut ctx, from + 1, to - 1, depth, mut out)
+    }
+    if s == bandage.lex.LBRACKET && safe_partner(ctx.c, from) + 1 == to {
+        scan_list_expr(mut ctx, from + 1, to - 1, depth, mut out)
+        return .None
+    }
+    if s == bandage.lex.LPAREN && safe_partner(ctx.c, from) + 1 == to {
+        scan_tuple_or_group(mut ctx, from + 1, to - 1, depth, mut out)
+        return .None
+    }
+    if from + 1 == to {
+        let tok = ctx.c.t.tokens[from.to_u64()]
+        match tok.kind() {
+            .Str => {
+                check_string_token(mut ctx, from, mut out)
+                return .None
+            }
+            .Char | .Number => {
+                if parse_u8_lit(ctx.c, from) is .Some((v, _)) { return make_bound(v, v) }
+                return .None
+            }
+            .Word => {
+                let sym = tok.sym
+                if ctx.find_fact(sym) is .Some(f) {
+                    return if f.lo_known && f.hi_known { make_bound(f.lo, f.hi) } else { .None }
+                }
+                if ctx.info.consts.get_cloned(sym) is .Some(ci) && ci.has_bound {
+                    return make_bound(ci.lo, ci.hi)
+                }
+                return .None
+            }
+            _ => return .None
+        }
+    }
+    // Qualified const or fallback scan for any strings/calls inside complex primary expressions.
+    let i = from
+    while i < to {
+        if ctx.c.t.kind(i) is .Str { check_string_token(mut ctx, i, mut out) }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_tuple_or_group(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let i = from
+    while i < to {
+        let end = find_top_comma(ctx.c, i, to)
+        let _ = scan_expr(mut ctx, i, end, depth, mut out)
+        i = if end < to { end + 1 } else { to }
+    }
+}
+
+priv fn scan_struct_lit_fields(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let i = from
+    while i < to {
+        let end = find_top_comma(ctx.c, i, to)
+        let item_start = i
+        if ctx.c.t.sym(item_start) == bandage.lex.DOTDOT {
+            let _ = scan_expr(mut ctx, item_start + 1, end, depth, mut out)
+        } else if item_start + 1 < end && ctx.c.t.is_word(item_start) && ctx.c.t.sym(item_start + 1) == bandage.lex.COLON {
+            let _ = scan_expr(mut ctx, item_start + 2, end, depth, mut out)
+        } else {
+            let _ = scan_expr(mut ctx, item_start, end, depth, mut out)
+        }
+        i = if end < to { end + 1 } else { to }
+    }
+}
+
+priv fn scan_list_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let for_at = find_top_sym(ctx.c, from, to, bandage.lex.FOR)
+    if for_at < to {
+        // List comprehension: `[body for pat in src [if flt]]`.
+        let in_at = find_top_sym(ctx.c, for_at + 1, to, bandage.lex.IN)
+        if in_at < to {
+            let if_at = find_top_sym(ctx.c, in_at + 1, to, bandage.lex.IF)
+            let src_end = if if_at < to { if_at } else { to }
+            let _ = scan_expr(mut ctx, in_at + 1, src_end, depth, mut out)
+            let m = if ctx.do_push {
+                let cm = collect_mutations(ctx.c, ctx.info, from, for_at)
+                if if_at < to { cm.merge(collect_mutations(ctx.c, ctx.info, if_at + 1, to)) }
+                cm
+            } else {
+                MutSet {}
+            }
+            let mark = ctx.facts.len()
+            bind_pattern_unknown(mut ctx, for_at + 1, in_at)
+            ctx.invalidate_muts(m)
+            if if_at < to { scan_isolated_expr(mut ctx, if_at + 1, to, depth, mut out) }
+            scan_isolated_expr(mut ctx, from, for_at, depth, mut out)
+            if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+            ctx.invalidate_muts(m)
+            return
+        }
+    }
+    let semi = find_top_sym(ctx.c, from, to, bandage.lex.SEMI)
+    if semi < to {
+        // Array repeat `[val; count]`.
+        scan_isolated_expr(mut ctx, from, semi, depth, mut out)
+        let _ = scan_expr(mut ctx, semi + 1, to, depth, mut out)
+        return
+    }
+    let i = from
+    while i < to {
+        let end = find_top_comma(ctx.c, i, to)
+        let colon = find_top_sym(ctx.c, i, end, bandage.lex.COLON)
+        if colon < end {
+            let _ = scan_expr(mut ctx, i, colon, depth, mut out)
+            let _ = scan_expr(mut ctx, colon + 1, end, depth, mut out)
+        } else {
+            let _ = scan_expr(mut ctx, i, end, depth, mut out)
+        }
+        i = if end < to { end + 1 } else { to }
+    }
+}
+
+priv fn scan_closure_expr(mut ctx: BodyCtx, open: u32, arrow: u32, close: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let m = if ctx.do_push { collect_mutations(ctx.c, ctx.info, arrow + 1, close) } else { MutSet {} }
+    let mark = ctx.facts.len()
+    seed_params(mut ctx, open + 1, arrow)
+    ctx.invalidate_muts(m)
+    scan_block_contents(mut ctx, arrow + 1, close, depth, mut out)
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+    ctx.invalidate_muts(m)
+}
+
+priv fn scan_call_args_only(mut ctx: BodyCtx, lparen: u32, rparen: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let i = lparen + 1
+    while i < rparen {
+        let end = find_top_comma(ctx.c, i, rparen)
+        let _ = scan_expr(mut ctx, i, end, depth, mut out)
+        i = if end < rparen { end + 1 } else { rparen }
+    }
+}
+
+priv fn scan_call_expr(
+    mut ctx: BodyCtx,
+    from: u32,
+    lparen: u32,
+    rparen: u32,
+    depth: u32,
+    mut out: Vec<bandage.lint.Hit>,
+) -> Option<Bound> {
+    // Strip trailing turbofish `::<...>` or `<...>` before `(`.
+    let callee_end = strip_call_generics(ctx.c, from, lparen)
+    let dot = find_last_top_dot(ctx.c, from, callee_end)
+    let is_dot = dot is .Some(_) && callee_end > from
+    let method_at = match dot {
+        .Some(d) => d + 1
+        .None => from
+    }
+    let method_sym = if method_at < callee_end { ctx.c.t.sym(method_at) } else { NO_ID }
+
+    // Distinguish receiver-dot call (`recv.method(args)`) from static/module path (`std.text.push_byte(args)`).
+    let is_static_path = is_dot && is_module_or_type_path(ctx, from, dot ?? from)
+    let recv_bound: Option<Bound> = if is_dot && !is_static_path {
+        scan_expr(mut ctx, from, dot ?? from, depth, mut out)
+    } else {
+        .None
+    }
+
+    // Parse and scan arguments.
+    let arg_starts: Vec<u32> = []
+    let arg_ends: Vec<u32> = []
+    let arg_bounds: Vec<Option<Bound>> = []
+    let i = lparen + 1
+    while i < rparen {
+        let end = find_top_comma(ctx.c, i, rparen)
+        let astart = i
+        // Named argument `label: expr`.
+        if astart + 1 < end && ctx.c.t.is_word(astart) && ctx.c.t.sym(astart + 1) == bandage.lex.COLON {
+            astart += 2
+        }
+        if astart < end {
+            arg_starts.push(astart)
+            arg_ends.push(end)
+            arg_bounds.push(scan_expr(mut ctx, astart, end, depth, mut out))
+        }
+        i = if end < rparen { end + 1 } else { rparen }
+    }
+
+    // Check `UnsafeTextPushByte`.
+    if ctx.do_push && method_sym == ctx.info.push_sym {
+        check_push_byte_call(ctx, from, dot, is_static_path, method_at, arg_starts, arg_ends, arg_bounds, mut out)
+    }
+    if ctx.do_push {
+        invalidate_call_effects(mut ctx, from, dot, is_dot && !is_static_path, method_sym, arg_starts, arg_ends)
+    }
+
+    if !ctx.do_push { return .None }
+    call_result_bound(ctx, from, callee_end, is_dot && !is_static_path, method_sym, recv_bound, arg_bounds)
+}
+
+priv fn invalidate_call_effects(
+    mut ctx: BodyCtx,
+    from: u32,
+    dot: Option<u32>,
+    is_method: bool,
+    method_sym: u32,
+    arg_starts: Vec<u32>,
+    arg_ends: Vec<u32>,
+) {
+    for ai in 0..arg_starts.len() {
+        let s0 = ctx.c.t.sym(arg_starts[ai])
+        if (s0 is bandage.lex.MUT | bandage.lex.MOVE) && arg_starts[ai] + 2 == arg_ends[ai] && ctx.c.t.is_word(arg_starts[ai] + 1) {
+            ctx.invalidate_sym(ctx.c.t.sym(arg_starts[ai] + 1))
+        }
+    }
+    if is_method && !is_method_known_readonly(ctx.c, ctx.info, method_sym) {
+        let (ra, rb) = unwrap_parens(ctx.c, from, dot ?? from)
+        if ra + 1 == rb && ctx.c.t.is_word(ra) { ctx.invalidate_sym(ctx.c.t.sym(ra)) }
+    }
+}
+
+priv fn is_module_or_type_path(ctx: BodyCtx, from: u32, to: u32) -> bool {
+    if from >= to { return false }
+    // Walk `seg0.seg1...` — if every piece is a word and the first word is NOT a bound local/param/const,
+    // or is `std`, or starts uppercase, treat as a static/module path.
+    let i = from
+    while i < to {
+        if !ctx.c.t.is_word(i) { return false }
+        i += 1
+        if i < to {
+            if ctx.c.t.sym(i) != bandage.lex.DOT { return false }
+            i += 1
+        }
+    }
+    let first = ctx.c.t.sym(from)
+    if first == bandage.lex.STD || ctx.c.t.names.is_upper(first) { return true }
+    if ctx.find_fact(first) is .Some(_) || ctx.info.consts.contains(first) { return false }
+    true
+}
+
+priv fn check_push_byte_call(
+    ctx: BodyCtx,
+    from: u32,
+    dot: Option<u32>,
+    is_static_path: bool,
+    method_at: u32,
+    arg_starts: Vec<u32>,
+    arg_ends: Vec<u32>,
+    arg_bounds: Vec<Option<Bound>>,
+    mut out: Vec<bandage.lint.Hit>,
+) {
+    // The byte is the last argument of every form of the call.
+    let arg = arg_starts.len()
+    let is_target = false
+
+    if dot is .Some(d) {
+        if is_static_path {
+            // Qualified call: must be `std.text.push_byte(out, b)` (2 args).
+            if arg_starts.len() == 2 && path_eq_std_text(ctx.c, from, d) {
+                is_target = true
+            }
+        } else {
+            // Dot call: `recv.push_byte(b)` (1 arg) where `recv` is proven `str`.
+            if arg_starts.len() == 1 && expr_is_text(ctx, from, d, 8) {
+                is_target = true
+            }
+        }
+    } else {
+        // Unqualified `push_byte(out, b)`: only `std.text.push_byte` inside `namespace std.text`.
+        if arg_starts.len() == 2 && ns_is_std_text(ctx.c, ctx.ns) && expr_is_text_or_untyped_mut(ctx, arg_starts[0], arg_ends[0]) {
+            is_target = true
+        }
+    }
+
+    if !is_target { return }
+    let safe = match arg_bounds[arg - 1] {
+        .Some(b) => b.hi <= 127
+        // The parameter is a `u8`, so a variable passed as it stands is never negative.
+        .None => ctx.find_fact(simple_var_sym(ctx.c, arg_starts[arg - 1], arg_ends[arg - 1])) is .Some(f) && f.hi_known && f.hi <= 127
+    }
+    if !safe {
+        ctx.c.flag(
+            .UnsafeTextPushByte,
+            method_at,
+            "`std.text.push_byte` gets a byte not proven ASCII (< 128); a non-ASCII byte traps at runtime — prove `< 128` (literal, `b & 127`, guard, or `std.text.Ascii`), copy slices with `push`, or use `std.bytes.Bytes` / `push_char`",
+            mut out,
+        )
+    }
+}
+
+priv fn path_eq_std_text(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    to == from + 3 && c.t.sym(from) == bandage.lex.STD && c.t.sym(from + 1) == bandage.lex.DOT && c.t.text(from + 2) == "text"
+}
+
+priv fn expr_is_text_or_untyped_mut(ctx: BodyCtx, from: u32, to: u32) -> bool {
+    let a = if from < to && (ctx.c.t.sym(from) is bandage.lex.MUT | bandage.lex.MOVE) { from + 1 } else { from }
+    if expr_is_text(ctx, a, to, 8) { return true }
+    // Allow unknown receiver only inside `namespace std.text` if not proven non-`str`.
+    if a + 1 == to && ctx.c.t.is_word(a) {
+        if ctx.find_fact(ctx.c.t.sym(a)) is .Some(f) { return f.ty.tag is .Unknown | .Str }
+    }
+    false
+}
+
+priv fn str_tok_is_text(c: bandage.lint.Code, at: u32) -> bool {
+    if !(c.t.kind(at) is .Str) { return false }
+    let text = c.t.text(at)
+    text.len() > 0 && !(text.byte(0) is 'b' | 'c')
+}
+
+priv fn expr_is_text(ctx: BodyCtx, from: u32, to: u32, depth: u32) -> bool {
+    if depth == 0 || from >= to { return false }
+    let (a, b) = unwrap_parens(ctx.c, from, to)
+    if a >= b { return false }
+    if a + 1 == b {
+        if str_tok_is_text(ctx.c, a) { return true }
+        if ctx.c.t.is_word(a) {
+            let sym = ctx.c.t.sym(a)
+            if ctx.find_fact(sym) is .Some(f) { return f.is_text() }
+            if ctx.info.consts.get_cloned(sym) is .Some(ci) { return ci.ty.tag is .Str }
+        }
+        return false
+    }
+    if find_last_top_dot(ctx.c, a, b) is .Some(dot) && dot + 2 == b && ctx.c.t.is_word(dot + 1) {
+        let recv_ty = resolve_place_type(ctx, a, dot, depth - 1)
+        if recv_ty.tag is .Struct {
+            return struct_field_type(ctx.info, recv_ty.data, ctx.c.t.sym(dot + 1)).tag is .Str
+        }
+    }
+    if ctx.c.t.sym(b - 1) == bandage.lex.RBRACKET {
+        let lbrack = safe_partner(ctx.c, b - 1)
+        if lbrack > a {
+            let base_ty = resolve_place_type(ctx, a, lbrack, depth - 1)
+            if base_ty.tag is .Indexable && base_ty.data == 1 { return true }
+        }
+    }
+    if ctx.c.t.sym(b - 1) == bandage.lex.RPAREN {
+        let lp = safe_partner(ctx.c, b - 1)
+        if lp > a { return call_is_text(ctx, a, lp, depth - 1) }
+    }
+    false
+}
+
+priv fn call_is_text(ctx: BodyCtx, a: u32, lp: u32, depth: u32) -> bool {
+    let ce = strip_call_generics(ctx.c, a, lp)
+    if find_last_top_dot(ctx.c, a, ce) is .Some(dot) {
+        let m = ctx.c.t.text(dot + 1)
+        if m is "clone" | "to_owned" { return expr_is_text(ctx, a, dot, depth) }
+        if is_text_method_name(m) { return true }
+        if path_eq_std_text(ctx.c, a, dot) && is_std_text_ctor(m) { return true }
+    }
+    ce > a && ctx.info.funcs.get_cloned(ctx.c.t.sym(ce - 1)) is .Some(meta) && meta.ret.tag is .Str
+}
+
+priv fn resolve_place_type(ctx: BodyCtx, from: u32, to: u32, depth: u32) -> TyKind {
+    if depth == 0 || from >= to { return ty_unknown() }
+    let (a, b) = unwrap_parens(ctx.c, from, to)
+    if a + 1 == b && ctx.c.t.is_word(a) {
+        let sym = ctx.c.t.sym(a)
+        if ctx.find_fact(sym) is .Some(f) { return f.ty }
+        if ctx.info.consts.get_cloned(sym) is .Some(ci) { return ci.ty }
+        return ty_unknown()
+    }
+    if find_last_top_dot(ctx.c, a, b) is .Some(dot) {
+        if dot + 2 == b && ctx.c.t.is_word(dot + 1) {
+            let base = resolve_place_type(ctx, a, dot, depth - 1)
+            if base.tag is .Struct {
+                return struct_field_type(ctx.info, base.data, ctx.c.t.sym(dot + 1))
+            }
+            if (base.tag is .Str | .Indexable) && ctx.c.t.text(dot + 1) == "len" { return ty_of(.Uint) }
+        }
+    }
+    ty_unknown()
+}
+
+priv fn is_text_method_name(m: view str) -> bool {
+    m is "lower" | "upper" | "trim" | "repeat" | "replace" | "concat" | "camel_case"
+}
+
+priv fn is_std_text_ctor(m: view str) -> bool {
+    m is "with_capacity" | "from_utf8_lossy" | "lower" | "upper" | "trim" | "repeat"
+        | "replace" | "concat" | "join" | "camel_case" | "from_scalar"
+        | "ascii_lower_str" | "replace_ascii_byte"
+}
+
+priv fn call_result_bound(
+    ctx: BodyCtx,
+    from: u32,
+    callee_end: u32,
+    is_method: bool,
+    method_sym: u32,
+    recv_bound: Option<Bound>,
+    arg_bounds: Vec<Option<Bound>>,
+) -> Option<Bound> {
+    let leaf = ctx.c.t.names.text_of(method_sym)
+    // Safe unary casts and ASCII case folding (exact arity 1 only!).
+    let total_args = arg_bounds.len() + if is_method { 1 } else { 0 }
+    if total_args == 1 {
+        let a0 = if is_method { recv_bound } else { arg_bounds[0] }
+        if a0 is .Some(b) {
+            if leaf == "to_u8" {
+                return if b.lo > b.hi { .None } else if b.hi <= 255 { make_bound(b.lo, b.hi) } else { make_bound(0, 255) }
+            }
+            if leaf is "to_u16" | "to_u32" | "to_u64" | "to_usize" {
+                return make_bound(b.lo, b.hi)
+            }
+            if leaf is "ascii_lower" | "ascii_upper" {
+                return if b.hi <= 127 { make_bound(0, 127) } else { .None }
+            }
+        }
+    }
+    // `std.enc.hex_digit_*` always produces an ASCII hex digit (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`).
+    if is_std_hex_digit_call(ctx.c, from, callee_end, leaf) {
+        return make_bound(48, 102)
+    }
+    // Same-file user function returning `std.text.Ascii` or `ensures result < 128`.
+    if ctx.info.funcs.get_cloned(method_sym) is .Some(meta) && meta.ret_ascii {
+        return make_bound(0, 127)
+    }
+    .None
+}
+
+priv fn is_std_hex_digit_call(c: bandage.lint.Code, from: u32, callee_end: u32, leaf: view str) -> bool {
+    if !(leaf is "hex_digit_lower" | "hex_digit_upper" | "hex_digit_in") { return false }
+    callee_end == from + 5 && c.t.sym(from) == bandage.lex.STD && c.t.sym(from + 1) == bandage.lex.DOT && c.t.text(from + 2) == "enc"
+}
+
+// ============================================================================
+// Control-flow expressions (`if`, `match`, `for`, `while`, `loop`, `try`, `quote`)
+// ============================================================================
+
+priv fn scan_if_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) -> Option<Bound> {
+    let then_open = find_cond_brace(ctx.c, from + 1, to)
+    if then_open >= to { return .None }
+    let then_close = safe_partner(ctx.c, then_open)
+    let cond_from = from + 1
+    let cond_to = then_open
+
+    let _ = scan_expr(mut ctx, cond_from, cond_to, depth, mut out)
+
+    let has_else = then_close + 1 < to && ctx.c.t.sym(then_close + 1) == bandage.lex.ELSE
+    let else_from = then_close + 2
+    let td = block_diverges(ctx.c, then_open + 1, then_close, 16)
+    let ed = if has_else { expr_diverges(ctx.c, else_from, to, 16) } else { false }
+
+    let mt = if ctx.do_push && !td { collect_mutations(ctx.c, ctx.info, then_open + 1, then_close) } else { MutSet {} }
+    let me = if ctx.do_push && has_else && !ed { collect_mutations(ctx.c, ctx.info, else_from, to) } else { MutSet {} }
+
+    let mark = ctx.facts.len()
+    // Names an `is` binds hide outer ones, and the rest of the condition may then narrow them.
+    let binds = bind_is_guard_patterns(mut ctx, cond_from, cond_to)
+    apply_guard(mut ctx, cond_from, cond_to, true, depth)
+    let a = scan_block_value(mut ctx, then_open + 1, then_close, depth, mut out)
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+
+    let b: Option<Bound> = if has_else {
+        apply_guard(mut ctx, cond_from, cond_to, false, depth)
+        let r = if else_from < to && ctx.c.t.sym(else_from) == bandage.lex.LBRACE && safe_partner(ctx.c, else_from) + 1 == to {
+            scan_block_value(mut ctx, else_from + 1, to - 1, depth, mut out)
+        } else {
+            scan_expr(mut ctx, else_from, to, depth, mut out)
+        }
+        if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+        r
+    } else {
+        .None
+    }
+
+    // One diverging branch leaves the surviving branch's entry guard in scope afterwards. A guard
+    // that binds names may be about those, and they end with the `if`.
+    if binds { () }
+    else if td && !ed { apply_guard(mut ctx, cond_from, cond_to, false, depth) }
+    else if ed && !td { apply_guard(mut ctx, cond_from, cond_to, true, depth) }
+    ctx.invalidate_muts(mt)
+    ctx.invalidate_muts(me)
+    // A branch that leaves gives the expression no value.
+    if !has_else { .None } else if td { b } else if ed { a } else { bound_union(a, b) }
+}
+
+priv fn scan_match_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) -> Option<Bound> {
+    let open = find_cond_brace(ctx.c, from + 1, to)
+    if open >= to { return .None }
+    let close = safe_partner(ctx.c, open)
+    let _ = scan_expr(mut ctx, from + 1, open, depth, mut out)
+    let scrut_sym = simple_var_sym(ctx.c, from + 1, open)
+
+    let acc: Option<Bound> = .None
+    let first = true
+    let all_muts = MutSet {}
+    let i = open + 1
+    while next_arm(ctx.c, i, close) is .Some(arm) {
+        let has_guard = arm.guard < arm.arrow
+        let mark = ctx.facts.len()
+        bind_pattern_unknown(mut ctx, arm.from, arm.guard)
+        if scrut_sym != NO_ID {
+            if pattern_literal_bound(ctx.c, ctx.info, arm.from, arm.guard) is .Some(pb) {
+                ctx.narrow(scrut_sym, true, pb.lo, true, pb.hi)
+            }
+        }
+        if has_guard {
+            let _ = scan_expr(mut ctx, arm.guard + 1, arm.arrow, depth, mut out)
+            apply_guard(mut ctx, arm.guard + 1, arm.arrow, true, depth)
+        }
+        let arm_b = scan_expr(mut ctx, arm.arrow + 1, arm.to, depth, mut out)
+        if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+
+        i = arm.to
+        if !ctx.do_push { continue }
+        if has_guard && !expr_diverges(ctx.c, arm.guard + 1, arm.arrow, 16) {
+            ctx.invalidate_muts(collect_mutations(ctx.c, ctx.info, arm.guard + 1, arm.arrow))
+        }
+        // An arm that leaves gives the `match` no value and nothing after it runs.
+        if expr_diverges(ctx.c, arm.arrow + 1, arm.to, 16) { continue }
+        all_muts.merge(collect_mutations(ctx.c, ctx.info, arm.arrow + 1, arm.to))
+        acc = if first { arm_b } else { bound_union(acc, arm_b) }
+        first = false
+    }
+    ctx.invalidate_muts(all_muts)
+    acc
+}
+
+priv fn scan_for_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let in_at = find_top_sym(ctx.c, from + 1, to, bandage.lex.IN)
+    if in_at >= to { return }
+    let body_open = find_cond_brace(ctx.c, in_at + 1, to)
+    if body_open >= to { return }
+    let body_close = safe_partner(ctx.c, body_open)
+
+    let colon = find_top_sym(ctx.c, from + 1, in_at, bandage.lex.COLON)
+    let binder_end = if colon < in_at { colon } else { in_at }
+    let binder_ty = if colon < in_at {
+        parse_type(ctx.c, ctx.info, ctx.gens, ctx.self_ty, ctx.ns, colon + 1, in_at)
+    } else {
+        ty_unknown()
+    }
+
+    let (eff_ty, range_bound) = scan_for_source(mut ctx, in_at + 1, body_open, binder_ty, depth, mut out)
+
+    let m = if ctx.do_push { collect_mutations(ctx.c, ctx.info, body_open + 1, body_close) } else { MutSet {} }
+    let mark = ctx.facts.len()
+    if from + 2 == binder_end && ctx.c.t.is_word(from + 1) {
+        ctx.bind_var(ctx.c.t.sym(from + 1), eff_ty, range_bound)
+    } else {
+        bind_pattern_unknown(mut ctx, from + 1, binder_end)
+    }
+    ctx.invalidate_muts(m)
+    scan_block_contents(mut ctx, body_open + 1, body_close, depth, mut out)
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+    ctx.invalidate_muts(m)
+
+    if body_close + 2 < to && ctx.c.t.sym(body_close + 1) == bandage.lex.ELSE && ctx.c.t.sym(body_close + 2) == bandage.lex.LBRACE {
+        let ec = safe_partner(ctx.c, body_close + 2)
+        scan_isolated_block(mut ctx, body_close + 3, ec, depth, mut out)
+    }
+}
+
+priv fn scan_for_source(
+    mut ctx: BodyCtx,
+    src_from: u32,
+    src_to: u32,
+    binder_ty: TyKind,
+    depth: u32,
+    mut out: Vec<bandage.lint.Hit>,
+) -> (TyKind, Option<Bound>) {
+    let dots = find_top_sym(ctx.c, src_from, src_to, bandage.lex.DOTDOT)
+    if dots < src_to {
+        let inclusive = dots + 1 < src_to && ctx.c.t.sym(dots + 1) == bandage.lex.ASSIGN
+        let end_from = if inclusive { dots + 2 } else { dots + 1 }
+        let start_b = scan_expr(mut ctx, src_from, dots, depth, mut out)
+        let end_b = scan_expr(mut ctx, end_from, src_to, depth, mut out)
+        let unsigned = binder_ty.is_unsigned() || (ctx.do_push && (expr_is_unsigned(ctx, src_from, dots) || expr_is_unsigned(ctx, end_from, src_to)))
+        let start_nonneg = unsigned || start_b is .Some(_)
+            || (src_from + 1 == dots && parse_nonneg_lit(ctx.c, src_from) is .Some(_))
+        let bnd: Option<Bound> = match end_b {
+            .Some(eb) if start_nonneg => if inclusive { make_bound(0, eb.hi) } else if eb.hi >= 1 { make_bound(0, eb.hi - 1) } else { .None }
+            _ => .None
+        }
+        let eff_ty = if !(binder_ty.tag is .Unknown) { binder_ty } else if unsigned { ty_of(.Uint) } else { ty_of(.Prim) }
+        return (eff_ty, bnd)
+    }
+    let _ = scan_expr(mut ctx, src_from, src_to, depth, mut out)
+    if binder_ty.tag is .Unknown {
+        let seq_ty = infer_expr_ty_in_ctx(ctx, src_from, src_to)
+        if seq_ty.tag is .Indexable && seq_ty.data != 0 {
+            return (elem_code_to_ty(seq_ty.data), .None)
+        }
+    }
+    (binder_ty, .None)
+}
+
+priv fn scan_while_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let open = find_cond_brace(ctx.c, from + 1, to)
+    if open >= to { return }
+    let close = safe_partner(ctx.c, open)
+    let m = if ctx.do_push { collect_mutations(ctx.c, ctx.info, from + 1, close) } else { MutSet {} }
+    ctx.invalidate_muts(m)
+    let _ = scan_expr(mut ctx, from + 1, open, depth, mut out)
+    let mark = ctx.facts.len()
+    let _ = bind_is_guard_patterns(mut ctx, from + 1, open)
+    apply_guard(mut ctx, from + 1, open, true, depth)
+    scan_block_contents(mut ctx, open + 1, close, depth, mut out)
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+    ctx.invalidate_muts(m)
+}
+
+priv fn scan_loop_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let mark = ctx.facts.len()
+    let init_syms: Vec<u32> = []
+    let init_muts = MutSet {}
+    let cur = from + 1
+    if cur < to && ctx.c.t.sym(cur) == bandage.lex.LPAREN {
+        let rp = safe_partner(ctx.c, cur)
+        let i = cur + 1
+        while i < rp {
+            let end = find_top_comma(ctx.c, i, rp)
+            let eq = find_top_sym(ctx.c, i, end, bandage.lex.ASSIGN)
+            if eq < end && ctx.c.t.is_word(i) {
+                let sym = ctx.c.t.sym(i)
+                let ty = if i + 1 < eq && ctx.c.t.sym(i + 1) == bandage.lex.COLON {
+                    parse_type(ctx.c, ctx.info, ctx.gens, ctx.self_ty, ctx.ns, i + 2, eq)
+                } else {
+                    infer_expr_ty_in_ctx(ctx, eq + 1, end)
+                }
+                if ctx.do_push { init_muts.merge(collect_mutations(ctx.c, ctx.info, eq + 1, end)) }
+                let bnd = scan_expr(mut ctx, eq + 1, end, depth, mut out)
+                ctx.bind_var(sym, ty, bnd)
+                init_syms.push(sym)
+            }
+            i = if end < rp { end + 1 } else { rp }
+        }
+        cur = rp + 1
+    }
+    if cur >= to || ctx.c.t.sym(cur) != bandage.lex.LBRACE {
+        if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+        return
+    }
+    let close = safe_partner(ctx.c, cur)
+    let m = if ctx.do_push { collect_mutations(ctx.c, ctx.info, cur + 1, close) } else { MutSet {} }
+    if m.recurs {
+        for sym in init_syms { ctx.invalidate_sym(sym) }
+    }
+    ctx.invalidate_muts(m)
+    scan_block_contents(mut ctx, cur + 1, close, depth, mut out)
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+    ctx.invalidate_muts(init_muts)
+    ctx.invalidate_muts(m)
+}
+
+priv fn scan_try_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let catch_at = find_top_sym(ctx.c, from + 1, to, bandage.lex.CATCH)
+    let body_end = if catch_at < to { catch_at } else { to }
+    if from + 1 < body_end && ctx.c.t.sym(from + 1) == bandage.lex.LBRACE && safe_partner(ctx.c, from + 1) + 1 == body_end {
+        scan_isolated_block(mut ctx, from + 2, body_end - 1, depth, mut out)
+    } else {
+        scan_isolated_expr(mut ctx, from + 1, body_end, depth, mut out)
+    }
+    if catch_at < to {
+        let open = find_cond_brace(ctx.c, catch_at + 1, to)
+        if open < to {
+            let _ = scan_match_expr(mut ctx, catch_at, to, depth, mut out)
+        }
+    }
+}
+
+priv fn scan_provide_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let i = from + 1
+    if i < to && ctx.c.t.sym(i) == bandage.lex.LBRACE {
+        let close = safe_partner(ctx.c, i)
+        if close + 1 < to && ctx.c.t.sym(close + 1) == bandage.lex.LBRACE {
+            let bc = safe_partner(ctx.c, close + 1)
+            scan_block_contents(mut ctx, close + 2, bc, depth, mut out)
+            return
+        }
+    }
+    let open = find_cond_brace(ctx.c, i, to)
+    if open < to {
+        let close = safe_partner(ctx.c, open)
+        scan_block_contents(mut ctx, open + 1, close, depth, mut out)
+    }
+}
+
+priv fn scan_fork_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    let open = find_cond_brace(ctx.c, from + 1, to)
+    if open < to {
+        let close = safe_partner(ctx.c, open)
+        scan_isolated_block(mut ctx, open + 1, close, depth, mut out)
+    }
+}
+
+/// Inside `quote { ... }`, template literals are skipped; host splices `$(...)` run at runtime.
+priv fn scan_quote_expr(mut ctx: BodyCtx, open: u32, close: u32, depth: u32, mut out: Vec<bandage.lint.Hit>) {
+    if ctx.do_push { ctx.invalidate_all_bounds() }
+    let i = open + 1
+    while i < close {
+        if ctx.c.t.kind(i) is .Punct && ctx.c.t.text(i) == "$" && i + 1 < close && ctx.c.t.sym(i + 1) == bandage.lex.LPAREN {
+            let rp = safe_partner(ctx.c, i + 1)
+            scan_isolated_expr(mut ctx, i + 2, rp, depth, mut out)
+            i = rp + 1
+            continue
+        }
+        i += 1
+    }
+    if ctx.do_push { ctx.invalidate_all_bounds() }
+}
+
+// ============================================================================
+// Guard refinement (`if`, `while`, `requires`, `match if`, De Morgan & `||`)
+// ============================================================================
+
+priv fn apply_guard(mut ctx: BodyCtx, from: u32, to: u32, truth: bool, depth: u32) {
+    if !ctx.do_push { return }
+    let budget = GUARD_BUDGET
+    apply_guard_budget(ctx.c, ctx.info, mut ctx.facts, from, to, truth, depth, mut budget)
+}
+
+priv fn apply_guard_budget(c: bandage.lint.Code, info: FileInfo, mut facts: Vec<Fact>, from: u32, to: u32, truth: bool, depth: u32, mut budget: u32) {
+    if depth == 0 || budget == 0 || from >= to { return }
+    budget -= 1
+    let (a, b) = unwrap_parens(c, from, to)
+    if a >= b { return }
+    // What a nested `if` or `match` tests need not hold for the whole condition.
+    if find_top_sym(c, a, b, bandage.lex.IF) < b || find_top_sym(c, a, b, bandage.lex.MATCH) < b { return }
+
+    // Leading `!e` (only when `!` applies to the entire expression, not `!a && b`).
+    if c.t.sym(a) == bandage.lex.BANG && find_lowest_logic_or_cmp(c, a, b) is .None {
+        apply_guard_budget(c, info, mut facts, a + 1, b, !truth, depth - 1, mut budget)
+        return
+    }
+
+    // Logical `||` / `&&`.
+    if find_top_sym_opt(c, a, b, bandage.lex.OR) is .Some(or_at) {
+        if !truth {
+            apply_guard_budget(c, info, mut facts, a, or_at, false, depth - 1, mut budget)
+            invalidate_facts_vec(mut facts, collect_mutations(c, info, or_at + 1, b))
+            apply_guard_budget(c, info, mut facts, or_at + 1, b, false, depth - 1, mut budget)
+        } else {
+            apply_disjunction(c, info, mut facts, bandage.lex.OR, a, b, true, depth - 1, mut budget)
+        }
+        return
+    }
+    if find_top_sym_opt(c, a, b, bandage.lex.AND) is .Some(and_at) {
+        if truth {
+            apply_guard_budget(c, info, mut facts, a, and_at, true, depth - 1, mut budget)
+            invalidate_facts_vec(mut facts, collect_mutations(c, info, and_at + 1, b))
+            apply_guard_budget(c, info, mut facts, and_at + 1, b, true, depth - 1, mut budget)
+        } else {
+            apply_disjunction(c, info, mut facts, bandage.lex.AND, a, b, false, depth - 1, mut budget)
+        }
+        return
+    }
+
+    // `var is pat` pattern guard.
+    if find_top_sym_opt(c, a, b, bandage.lex.IS) is .Some(is_at) {
+        if truth {
+            for i in is_at + 1..b {
+                if is_binder(c, i, is_at + 1, b) { facts.push(Fact.unknown(c.t.sym(i), ty_unknown())) }
+            }
+            let var_sym = simple_var_sym(c, a, is_at)
+            if var_sym != NO_ID {
+                if pattern_literal_bound(c, info, is_at + 1, b) is .Some(pb) {
+                    narrow_facts(mut facts, var_sym, true, pb.lo, true, pb.hi)
+                }
+            }
+        }
+        return
+    }
+
+    if find_top_cmp(c, a, b) is .Some(cmp_at) {
+        apply_cmp_guard(c, info, mut facts, a, cmp_at, b, truth)
+        return
+    }
+    apply_pred_guard(c, info, mut facts, a, b, truth)
+}
+
+priv fn apply_cmp_guard(c: bandage.lint.Code, info: FileInfo, mut facts: Vec<Fact>, a: u32, cmp_at: u32, b: u32, truth: bool) {
+    let op = c.t.sym(cmp_at)
+    let lhs_var = simple_var_sym(c, a, cmp_at)
+    let rhs_var = simple_var_sym(c, cmp_at + 1, b)
+    if lhs_var != NO_ID {
+        let (rb, _, ru) = eval_const_expr(c, info, cmp_at + 1, b, 8)
+        if rb is .Some(cval) { apply_compare(mut facts, lhs_var, op, cval, truth, ru) }
+    } else if rhs_var != NO_ID {
+        let (lb, _, lu) = eval_const_expr(c, info, a, cmp_at, 8)
+        if lb is .Some(cval) { apply_compare(mut facts, rhs_var, flip_cmp(op), cval, truth, lu) }
+    }
+}
+
+priv fn apply_pred_guard(c: bandage.lint.Code, info: FileInfo, mut facts: Vec<Fact>, a: u32, b: u32, truth: bool) {
+    if !truth || c.t.sym(b - 1) != bandage.lex.RPAREN { return }
+    let lp = safe_partner(c, b - 1)
+    if lp > a && is_trusted_ascii_pred_call(c, info, a, lp) {
+        let arg_sym = simple_var_sym(c, lp + 1, b - 1)
+        if arg_sym != NO_ID && !arg_is_mut_or_move(c, lp + 1, b - 1) {
+            narrow_facts(mut facts, arg_sym, true, 0, true, 127)
+        }
+    }
+}
+
+priv fn narrow_facts(mut facts: Vec<Fact>, sym: u32, add_lo: bool, lo: u32, add_hi: bool, hi: u32) {
+    let cur = find_fact_in(facts, sym) ?? Fact.unknown(sym, ty_unknown())
+    let eff_hi = add_hi && hi <= 255
+    let eff_lo_0 = !cur.lo_known && !add_lo && cur.is_unsigned()
+    let eff_hi_255 = !cur.hi_known && !eff_hi && cur.is_byte_sized()
+    let lk = cur.lo_known || add_lo || eff_lo_0
+    let hk = cur.hi_known || eff_hi || eff_hi_255
+    if !lk && !hk { return }
+    let l = if cur.lo_known && add_lo { std.num.max(cur.lo, lo) } else if add_lo { lo } else if cur.lo_known { cur.lo } else { 0u32 }
+    let h = if cur.hi_known && eff_hi { std.num.min(cur.hi, hi) } else if eff_hi { hi } else if cur.hi_known { cur.hi } else { 255u32 }
+    if lk && hk && l > h { return }
+    facts.push(Fact { sym, ty: cur.ty, lo_known: lk, hi_known: hk, lo: if lk { l } else { 0 }, hi: if hk { h } else { 255 } })
+}
+
+priv fn arg_is_mut_or_move(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    from < to && (c.t.sym(from) is bandage.lex.MUT | bandage.lex.MOVE)
+}
+
+priv fn is_std_ascii_pred_leaf(name: view str) -> bool {
+    name is "is_ascii_space" | "is_ascii_digit" | "is_ascii_upper" | "is_ascii_lower"
+        | "is_ascii_alpha" | "is_ascii_alnum" | "is_ascii_hexdigit"
+}
+
+priv fn is_trusted_ascii_pred_call(c: bandage.lint.Code, info: FileInfo, from: u32, lparen: u32) -> bool {
+    // Require exact `std.text.is_ascii_*` (no generic `<...>`, no shadowing/malformed decl in file).
+    if lparen != from + 5 { return false }
+    if c.t.sym(from) != bandage.lex.STD || c.t.sym(from + 1) != bandage.lex.DOT || c.t.text(from + 2) != "text" || c.t.sym(from + 3) != bandage.lex.DOT {
+        return false
+    }
+    let leaf_sym = c.t.sym(from + 4)
+    if !is_std_ascii_pred_leaf(c.t.names.text_of(leaf_sym)) { return false }
+    !info.bad_ascii_preds.contains(leaf_sym)
+}
+
+priv fn flip_cmp(op: u32) -> u32 {
+    match op {
+        bandage.lex.LT => bandage.lex.GT
+        bandage.lex.LE => bandage.lex.GE
+        bandage.lex.GT => bandage.lex.LT
+        bandage.lex.GE => bandage.lex.LE
+        _ => op
+    }
+}
+
+priv fn apply_compare(mut facts: Vec<Fact>, sym: u32, op: u32, cval: Bound, truth: bool, rhs_unsigned: bool) {
+    let add_lo = false
+    let add_hi = false
+    let lo: u32 = 0
+    let hi: u32 = 255
+    match op {
+        bandage.lex.LT => if truth {
+            if cval.hi == 0 { return }
+            add_hi = true; hi = cval.hi - 1
+        } else { add_lo = true; lo = cval.lo }
+        bandage.lex.LE => if truth { add_hi = true; hi = cval.hi } else {
+            if cval.lo == 255 { return }
+            add_lo = true; lo = cval.lo + 1
+        }
+        bandage.lex.GT => if truth {
+            if cval.lo == 255 { return }
+            add_lo = true; lo = cval.lo + 1
+        } else { add_hi = true; hi = cval.hi }
+        bandage.lex.GE => if truth { add_lo = true; lo = cval.lo } else {
+            if cval.hi == 0 { return }
+            add_hi = true; hi = cval.hi - 1
+        }
+        bandage.lex.EQUAL => if truth { add_lo = true; lo = cval.lo; add_hi = true; hi = cval.hi }
+        bandage.lex.UNEQUAL => if !truth { add_lo = true; lo = cval.lo; add_hi = true; hi = cval.hi }
+        _ => {}
+    }
+    if !add_lo && !add_hi { return }
+    if rhs_unsigned && !add_lo { add_lo = true; lo = 0 }
+    narrow_facts(mut facts, sym, add_lo, lo, add_hi, hi)
+}
+
+priv fn collect_disj_arms(c: bandage.lint.Code, op: u32, from: u32, to: u32, depth: u64, mut arms: Vec<(u32, u32)>) -> bool {
+    if depth == 0 || from >= to { return false }
+    let (a, b) = unwrap_parens(c, from, to)
+    if find_top_sym_opt(c, a, b, op) is .Some(at) {
+        return collect_disj_arms(c, op, a, at, depth - 1, mut arms)
+            && collect_disj_arms(c, op, at + 1, b, depth - 1, mut arms)
+    }
+    if arms.len() >= DISJ_MAX_ARMS { return false }
+    arms.push((a, b))
+    true
+}
+
+priv fn apply_disjunction(c: bandage.lint.Code, info: FileInfo, mut facts: Vec<Fact>, op: u32, from: u32, to: u32, truth: bool, depth: u32, mut budget: u32) {
+    let arms: Vec<(u32, u32)> = []
+    if !collect_disj_arms(c, op, from, to, DISJ_MAX_ARMS, mut arms) || arms.len() == 0 {
+        invalidate_facts_vec(mut facts, collect_mutations(c, info, from, to))
+        return
+    }
+    let fallthrough = facts.clone()
+    let m0 = collect_mutations(c, info, arms[0].0, arms[0].1)
+    invalidate_facts_vec(mut facts, m0)
+    if m0.exhausted { return }
+    invalidate_facts_vec(mut fallthrough, m0)
+
+    let cands: Vec<Fact> = []
+    if budget > 0 {
+        let arm0 = fallthrough.clone()
+        let mark = arm0.len()
+        apply_guard_budget(c, info, mut arm0, arms[0].0, arms[0].1, truth, depth, mut budget)
+        cands = collect_arm_cands(arm0, mark)
+    }
+    if cands.len() > 0 && budget > 0 {
+        apply_guard_budget(c, info, mut fallthrough, arms[0].0, arms[0].1, !truth, depth, mut budget)
+    }
+
+    for k in 1..arms.len() {
+        let mk = collect_mutations(c, info, arms[k].0, arms[k].1)
+        invalidate_facts_vec(mut facts, mk)
+        if mk.exhausted { return }
+        invalidate_facts_vec(mut fallthrough, mk)
+        if cands.len() == 0 { continue }
+        if budget == 0 { cands.clear(); continue }
+
+        let arm_facts = fallthrough.clone()
+        apply_guard_budget(c, info, mut arm_facts, arms[k].0, arms[k].1, truth, depth, mut budget)
+        cands = intersect_disj_cands(cands, arm_facts)
+
+        if k + 1 < arms.len() && cands.len() > 0 && budget > 0 {
+            apply_guard_budget(c, info, mut fallthrough, arms[k].0, arms[k].1, !truth, depth, mut budget)
+        }
+    }
+
+    for cand in cands {
+        narrow_facts(mut facts, cand.sym, cand.lo_known, cand.lo, cand.hi_known, cand.hi)
+    }
+}
+
+priv fn intersect_disj_cands(cands: Vec<Fact>, arm_facts: Vec<Fact>) -> Vec<Fact> {
+    let next_cands: Vec<Fact> = []
+    for cand in cands {
+        let .Some(v) = find_fact_in(arm_facts, cand.sym) else { continue }
+        let lk = cand.lo_known && v.lo_known
+        let hk = cand.hi_known && v.hi_known
+        if !lk && !hk { continue }
+        let lo = if lk { std.num.min(cand.lo, v.lo) } else { 0u32 }
+        let hi = if hk { std.num.max(cand.hi, v.hi) } else { 255u32 }
+        next_cands.push(Fact { sym: cand.sym, ty: cand.ty, lo_known: lk, hi_known: hk, lo, hi })
+    }
+    next_cands
+}
+
+priv fn find_fact_in(facts: Vec<Fact>, sym: u32) -> Option<Fact> {
+    let i = facts.len()
+    while i > 0 {
+        i -= 1
+        if facts[i].sym == sym { return .Some(facts[i]) }
+    }
+    .None
+}
+
+priv fn invalidate_facts_vec(mut facts: Vec<Fact>, m: MutSet) {
+    if m.exhausted {
+        for f in mut facts { f.lo_known = false; f.hi_known = false; f.lo = 0; f.hi = 255 }
+        return
+    }
+    for sym in m.syms {
+        if find_fact_in(facts, sym) is .Some(cur) && (cur.lo_known || cur.hi_known) {
+            facts.push(Fact.unknown(sym, cur.ty))
+        }
+    }
+}
+
+priv fn collect_arm_cands(arm: Vec<Fact>, mark: u64) -> Vec<Fact> {
+    let cands: Vec<Fact> = []
+    let seen: Vec<u32> = []
+    for i in mark..arm.len() {
+        let sym = arm[i].sym
+        if contains_sym(seen, sym) { continue }
+        seen.push(sym)
+        if find_fact_in(arm, sym) is .Some(v) && (v.lo_known || v.hi_known) {
+            cands.push(v)
+        }
+    }
+    cands
+}
+
+/// Evaluates `pat` when it consists strictly of byte literals, ranges (`'a'..='z'`), and `|` alternatives.
+priv fn pattern_literal_bound(c: bandage.lint.Code, info: FileInfo, from: u32, to: u32) -> Option<Bound> {
+    if from >= to { return .None }
+    let acc: Option<Bound> = .None
+    let first = true
+    let i = from
+    while i < to {
+        let end = find_top_sym(c, i, to, bandage.lex.PIPE)
+        let part = single_pat_bound(c, info, i, end)
+        let .Some(_) = part else { return .None }
+        acc = if first { part } else { bound_union(acc, part) }
+        first = false
+        i = if end < to { end + 1 } else { to }
+    }
+    acc
+}
+
+priv fn single_pat_bound(c: bandage.lint.Code, info: FileInfo, from: u32, to: u32) -> Option<Bound> {
+    let (a, b) = unwrap_parens(c, from, to)
+    if a >= b { return .None }
+    let dots = find_top_sym(c, a, b, bandage.lex.DOTDOT)
+    if dots < b {
+        let inc = dots + 1 < b && c.t.sym(dots + 1) == bandage.lex.ASSIGN
+        let hi_from = if inc { dots + 2 } else { dots + 1 }
+        let (lb, _, _) = eval_const_expr(c, info, a, dots, 4)
+        let (hb, _, _) = eval_const_expr(c, info, hi_from, b, 4)
+        return match (lb, hb) {
+            (.Some(l), .Some(h)) => if inc { make_bound(l.lo, h.hi) } else if h.hi >= 1 { make_bound(l.lo, h.hi - 1) } else { .None }
+            _ => .None
+        }
+    }
+    let (v, _, _) = eval_const_expr(c, info, a, b, 4)
+    v
+}
+
+// ============================================================================
+// BareInterpAccess: real lexed string scanner + nested holes
+// ============================================================================
+
+priv fn check_string_token(mut ctx: BodyCtx, tok_idx: u32, mut out: Vec<bandage.lint.Hit>) {
+    let tok = ctx.c.t.tokens[tok_idx.to_u64()]
+    if ctx.do_interp && is_interp_str_tok(ctx.c.t.names, tok) {
+        scan_raw_string_for_bare_interp(ctx, tok_idx, ctx.c.t.names.text_of(tok.sym), mut out)
+    }
+    // Also inspect braced interpolation holes owned by this string token.
+    while ctx.hole_cursor < ctx.c.lexed.holes.len() && ctx.c.lexed.holes[ctx.hole_cursor].owner < tok_idx {
+        ctx.hole_cursor += 1
+    }
+    let h = ctx.hole_cursor
+    while h < ctx.c.lexed.holes.len() && ctx.c.lexed.holes[h].owner == tok_idx {
+        let hole = ctx.c.lexed.holes[h]
+        scan_hole_tokens(mut ctx, tok_idx, hole.from.to_u64(), hole.to.to_u64(), mut out)
+        h += 1
+    }
+    ctx.hole_cursor = h
+}
+
+priv struct HoleQuoteState {
+    quote_depth: u32 = 0
+    splice_depth: u32 = 0
+    brace_stack: Vec<bool> = []
+    paren_stack: Vec<bool> = []
+}
+
+priv fn step_hole_quote(c: bandage.lint.Code, from: u64, i: u64, s: u32, mut st: HoleQuoteState) {
+    if s == bandage.lex.LBRACE {
+        let starts_q = i > from && c.lexed.hole_tokens[i - 1].sym == bandage.lex.QUOTE && !c.lexed.hole_tokens[i - 1].raw()
+        st.brace_stack.push(starts_q)
+        if starts_q { st.quote_depth += 1 }
+    } else if s == bandage.lex.RBRACE {
+        if st.brace_stack.try_pop() is .Some(true) && st.quote_depth > 0 { st.quote_depth -= 1 }
+    } else if s == bandage.lex.LPAREN {
+        let starts_sp = st.quote_depth > 0 && i > from && c.lexed.hole_tokens[i - 1].kind() is .Punct && c.t.names.text_of(c.lexed.hole_tokens[i - 1].sym) == "$"
+        st.paren_stack.push(starts_sp)
+        if starts_sp { st.splice_depth += 1 }
+    } else if s == bandage.lex.RPAREN {
+        if st.paren_stack.try_pop() is .Some(true) && st.splice_depth > 0 { st.splice_depth -= 1 }
+    }
+}
+
+/// Scans tokens inside a braced `${ ... }` hole for nested string literals (and `push_byte` calls).
+priv fn scan_hole_tokens(mut ctx: BodyCtx, owner: u32, from: u64, to: u64, mut out: Vec<bandage.lint.Hit>) {
+    if from >= to || to > ctx.c.lexed.hole_tokens.len() { return }
+    let mark = ctx.facts.len()
+    let st = HoleQuoteState {}
+    let i = from
+    while i < to {
+        let tok = ctx.c.lexed.hole_tokens[i]
+        let s = tok.sym
+        step_hole_quote(ctx.c, from, i, s, mut st)
+        if st.quote_depth == 0 || st.splice_depth > 0 {
+            if ctx.do_interp && is_interp_str_tok(ctx.c.t.names, tok) {
+                scan_raw_string_for_bare_interp(ctx, owner, ctx.c.t.names.text_of(tok.sym), mut out)
+            }
+            if ctx.do_push && s == ctx.info.push_sym && tok.kind() is .Word {
+                check_hole_push_byte(ctx, owner, from, to, i, mut out)
+            }
+            if s == bandage.lex.LET && i + 1 < to && ctx.c.lexed.hole_tokens[i + 1].kind() is .Word {
+                let name_sym = ctx.c.lexed.hole_tokens[i + 1].sym
+                let ty = infer_hole_let_ty(ctx, i + 2, to)
+                ctx.bind_var(name_sym, ty, .None)
+            }
+        }
+        i += 1
+    }
+    if mark < ctx.facts.len() { ctx.facts.truncate(mark) }
+}
+
+priv fn infer_hole_let_ty(ctx: BodyCtx, from: u64, to: u64) -> TyKind {
+    let htoks = ctx.c.lexed.hole_tokens
+    if from < to && htoks[from].sym == bandage.lex.COLON && from + 1 < to {
+        let w = ctx.c.t.names.text_of(htoks[from + 1].sym)
+        if classify_single_type_word(w) is .Some(k) { return k }
+        let sym = htoks[from + 1].sym
+        if ctx.info.struct_by_sym.get_cloned(sym) is .Some(sidx) {
+            return if ctx.info.structs[sidx].is_union { ty_of(.Union) } else { ty_of(.Struct, sidx.to_u32()) }
+        }
+    }
+    ty_unknown()
+}
+
+priv fn check_hole_push_byte(
+    ctx: BodyCtx,
+    owner: u32,
+    from: u64,
+    to: u64,
+    at: u64,
+    mut out: Vec<bandage.lint.Hit>,
+) {
+    let htoks = ctx.c.lexed.hole_tokens
+    if at < from + 4 || at + 3 >= to { return }
+    if htoks[at - 4].sym != bandage.lex.STD || htoks[at - 3].sym != bandage.lex.DOT
+        || ctx.c.t.names.text_of(htoks[at - 2].sym) != "text" || htoks[at - 1].sym != bandage.lex.DOT
+        || htoks[at + 1].sym != bandage.lex.LPAREN {
+        return
+    }
+    let (comma, close) = find_hole_call_second_arg(htoks, at + 2, to)
+    if comma == 0 || close <= comma + 1 { return }
+    if comma + 2 == close && hole_arg_is_ascii(ctx, htoks[comma + 1]) { return }
+    ctx.c.flag(
+        .UnsafeTextPushByte,
+        owner,
+        "`std.text.push_byte` gets a byte not proven ASCII (< 128); a non-ASCII byte traps at runtime — prove `< 128` (literal, `b & 127`, guard, or `std.text.Ascii`), copy slices with `push`, or use `std.bytes.Bytes` / `push_char`",
+        mut out,
+    )
+}
+
+priv fn find_hole_call_second_arg(htoks: Vec<bandage.lex.Token>, from: u64, to: u64) -> (u64, u64) {
+    let comma: u64 = 0
+    let depth: u32 = 0
+    for k in from..to {
+        let s = htoks[k].sym
+        if bandage.lex.is_open(s) { depth += 1 }
+        else if bandage.lex.is_close(s) {
+            if depth == 0 { return (comma, k) }
+            depth -= 1
+        } else if depth == 0 && s == bandage.lex.COMMA && comma == 0 {
+            comma = k
+        }
+    }
+    (comma, 0)
+}
+
+priv fn hole_arg_is_ascii(ctx: BodyCtx, arg: bandage.lex.Token) -> bool {
+    if arg.kind() is .Char | .Number {
+        return parse_lit_text(ctx.c.t.names.text_of(arg.sym), arg.kind()) is .Some((v, _)) && v <= 127
+    }
+    if arg.kind() is .Word {
+        if ctx.find_fact(arg.sym) is .Some(f) && f.hi_known && f.hi <= 127 { return true }
+        if ctx.info.consts.get_cloned(arg.sym) is .Some(ci) && ci.has_bound && ci.hi <= 127 { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum InterpTail {
+    Index,
+    Field { disp_end: u64, name_start: u64, name_end: u64, followed_by_call: bool },
+    TupleIndex { disp_end: u64, index: u64 },
+}
+
+/// Scans the raw lexed text of one normal `"..."` or block `"""..."""` string literal for bare
+/// `$name.field`, `$name.0`, or `$name[...]` interpolations.
+priv fn scan_raw_string_for_bare_interp(ctx: BodyCtx, tok_idx: u32, raw: view str, mut out: Vec<bandage.lint.Hit>) {
+    let delim: u64 = if raw.len() >= 6 && raw.starts_with("\"\"\"") && raw.ends_with("\"\"\"") {
+        3
+    } else if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        1
+    } else {
+        return
+    }
+    let content = raw[delim..raw.len() - delim]
+    if !content.contains("$") { return }
+    let bytes: [u8] = content
+    let end = bytes.len()
+    let p: u64 = 0
+    while p < end {
+        p = std.bytes.find_byte2(bytes, p, end, '\\', '$')
+        if p >= end { break }
+        if bytes[p] == '\\' {
+            p = std.num.min(p + 2, end)
+            continue
+        }
+        if p + 1 >= end { break }
+        let next = bytes[p + 1]
+        if next == '$' {
+            p += 2
+            continue
+        }
+        if next == '{' {
+            p = skip_braced_in_str(bytes, p + 1, end, 64)
+            continue
+        }
+        if !is_ident_start(next) {
+            p += 1
+            continue
+        }
+        let id_start = p + 1
+        let id_end = id_start + 1
+        while id_end < end && is_ident_byte(bytes[id_end]) { id_end += 1 }
+        if id_end < end && (bytes[id_end] == '.' || bytes[id_end] == '[') {
+            let var_name = content[id_start..id_end]
+            let tail = content[id_end..end]
+            if parse_interp_tail(tail) is .Some(access) {
+                maybe_flag_bare_interp(ctx, tok_idx, content, p, var_name, tail, access, mut out)
+            }
+        }
+        p = id_end
+    }
+}
+
+priv fn parse_interp_tail(tail: view str) -> Option<InterpTail> {
+    let bytes: [u8] = tail
+    let n = bytes.len()
+    if n == 0 { return .None }
+    if bytes[0] == '[' {
+        return if n >= 2 && bytes[1] == ']' { .None } else { .Some(.Index) }
+    }
+    if bytes[0] != '.' || n < 2 { return .None }
+    let ch = bytes[1]
+    if is_ident_start(ch) { return parse_interp_field_tail(bytes, ch) }
+    if ch >= '0' && ch <= '9' { return parse_interp_tuple_tail(tail, bytes) }
+    .None
+}
+
+priv fn parse_interp_field_tail(bytes: [u8], ch: u8) -> Option<InterpTail> {
+    let n = bytes.len()
+    let name_start: u64 = if ch == 'r' && n >= 4 && bytes[2] == '#' && is_ident_start(bytes[3]) { 3 } else { 1 }
+    let end = name_start + 1
+    while end < n && is_ident_byte(bytes[end]) { end += 1 }
+    if end - name_start > IDENT_MAX { return .None }
+    .Some(.Field { disp_end: end, name_start, name_end: end, followed_by_call: end < n && bytes[end] == '(' })
+}
+
+priv fn parse_interp_tuple_tail(tail: view str, bytes: [u8]) -> Option<InterpTail> {
+    let n = bytes.len()
+    let end: u64 = 2
+    while end < n && bytes[end] >= '0' && bytes[end] <= '9' { end += 1 }
+    if (end < n && is_ident_byte(bytes[end])) || end - 1 > IDENT_MAX { return .None }
+    let .Some(idx) = parse_tuple_index_str(tail[1..end]) else { return .None }
+    .Some(.TupleIndex { disp_end: end, index: idx })
+}
+
+priv fn maybe_flag_bare_interp(
+    ctx: BodyCtx,
+    tok_idx: u32,
+    content: view str,
+    dollar_pos: u64,
+    var_name: view str,
+    tail: view str,
+    access: InterpTail,
+    mut out: Vec<bandage.lint.Hit>,
+) {
+    let .Some(var_sym) = ctx.c.t.names.find(var_name.to_owned()) else { return }
+    let var_ty = match ctx.find_fact(var_sym) {
+        .Some(f) => f.ty
+        .None => match ctx.info.consts.get_cloned(var_sym) {
+            .Some(ci) => ci.ty
+            .None => return
+        }
+    }
+
+    let should_flag = match var_ty.tag {
+        .Str | .Ascii | .U8 | .Uint | .Prim | .Union | .Enum | .NonAccess => false
+        .Struct => match access {
+            .Field { name_start, name_end, .. } => match ctx.c.t.names.find(tail[name_start..name_end]) {
+                .Some(fsym) => struct_has_field(ctx.info, var_ty.data, fsym)
+                .None => false
+            }
+            _ => false
+        }
+        .Tuple => match access {
+            .TupleIndex { index, .. } => index < var_ty.data.to_u64()
+            _ => false
+        }
+        .Indexable => access is .Index
+        .External => match access {
+            .Field { name_start, name_end, followed_by_call, .. } => {
+                let name: view str = tail[name_start..name_end]
+                if has_seen_field_name(ctx, var_sym, name) {
+                    !followed_by_call
+                } else {
+                    !followed_by_call
+                        && name.len() > 0
+                        && !is_ascii_upper(name.byte(0))
+                        && !is_literal_extension(name)
+                        && !is_path_context(content, dollar_pos)
+                }
+            }
+            .Index => contains_sym(ctx.seen_indexed, var_sym)
+            .TupleIndex { index, .. } => has_seen_tuple(ctx.seen_tuples, var_sym, index)
+        }
+        .Unknown => match access {
+            .Field { name_start, name_end, followed_by_call, .. } => !followed_by_call && has_seen_field_name(ctx, var_sym, tail[name_start..name_end])
+            .Index => contains_sym(ctx.seen_indexed, var_sym)
+            .TupleIndex { index, .. } => has_seen_tuple(ctx.seen_tuples, var_sym, index)
+        }
+    }
+
+    if !should_flag { return }
+    let msg = match access {
+        .Field { disp_end, .. } => {
+            let display: view str = tail[1..disp_end]
+            "`$$${var_name}.${display}` prints all of `${var_name}`, then `.${display}`: write `$${${var_name}.${display}}` (or `$${${var_name}}.${display}` for literal `.${display}`)"
+        }
+        .TupleIndex { disp_end, .. } => {
+            let display: view str = tail[1..disp_end]
+            "`$$${var_name}.${display}` prints all of `${var_name}`, then `.${display}`: write `$${${var_name}.${display}}` (or `$${${var_name}}.${display}` for literal `.${display}`)"
+        }
+        .Index => match bracket_preview(tail) {
+            .Some(br) => "`$$${var_name}${br}` prints all of `${var_name}`, then `${br}`: write `$${${var_name}${br}}` (or `$${${var_name}}[` for literal `[`)"
+            .None => "`$$${var_name}[` prints all of `${var_name}`, then `[`: write `$${${var_name}[...]}` (or `$${${var_name}}[` for literal `[`)"
+        }
+    }
+    ctx.c.flag(.BareInterpAccess, tok_idx, msg, mut out)
+}
+
+priv fn bracket_preview(tail: view str) -> Option<view str> from { tail } {
+    let bytes: [u8] = tail
+    let close: Option<u64> = .None
+    for i in 1..bytes.len() {
+        let b = bytes[i]
+        if b == '[' || b == '$' { return .None }
+        if b == ']' { close = .Some(i); break }
+    }
+    let .Some(end) = close else { return .None }
+    if end <= 1 || end > 32 { return .None }
+    for i in 0..=end {
+        if bytes[i] < 32 || bytes[i] > 126 { return .None }
+    }
+    .Some(tail[0..end + 1])
+}
+
+priv fn is_path_context(content: view str, dollar_pos: u64) -> bool {
+    if dollar_pos == 0 { return false }
+    let prev = content.byte(dollar_pos - 1)
+    prev is '/' | '\\'
+}
+
+/// Common filename, domain, and artifact extensions kept quiet for external types without field evidence.
+priv fn is_literal_extension(name: view str) -> bool {
+    let lower = std.text.lower(name)
+    lower is "txt" | "json" | "jsonl" | "ndjson" | "blood" | "rs" | "md" | "toml" | "yaml" | "yml"
+        | "xml" | "html" | "htm" | "css" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "rb" | "go"
+        | "c" | "h" | "cc" | "cpp" | "hpp" | "o" | "a" | "so" | "dylib" | "dll" | "lib" | "exe" | "wasm" | "wat"
+        | "pdb" | "tbd" | "dsym" | "ll" | "bc" | "s" | "asm" | "d" | "rlib" | "rmeta"
+        | "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "pdf" | "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst"
+        | "csv" | "tsv" | "log" | "lock" | "bak" | "tmp" | "out" | "bin" | "hex" | "dat" | "db" | "sqlite" | "sql"
+        | "sh" | "bash" | "zsh" | "bat" | "ps1" | "env" | "cfg" | "ini" | "conf" | "diff" | "patch"
+        | "meta" | "cache" | "trace" | "stock" | "git" | "orig" | "old" | "new" | "part" | "pid" | "sock" | "sarif"
+        | "pem" | "crt" | "key" | "pub" | "sig" | "sha256" | "blake3" | "proto" | "pb" | "opt" | "busy" | "interrupted"
+        | "com" | "org" | "net" | "io" | "dev" | "gov" | "edu" | "local" | "internal" | "example" | "main"
+}
+
+priv fn has_seen_field_name(ctx: BodyCtx, var_sym: u32, field_name: view str) -> bool {
+    let .Some(fsym) = ctx.c.t.names.find(field_name.to_owned()) else { return false }
+    for (v, f) in ctx.seen_fields {
+        if v == var_sym && f == fsym { return true }
+    }
+    false
+}
+
+priv fn has_seen_tuple(tuples: Vec<(u32, u64)>, var_sym: u32, idx: u64) -> bool {
+    for (v, k) in tuples {
+        if v == var_sym && k == idx { return true }
+    }
+    false
+}
+
+/// Skips balanced `{ ... }` starting at `open` inside a string literal's raw bytes.
+priv fn skip_braced_in_str(bytes: [u8], open: u64, end: u64, depth: u32) -> u64 {
+    if depth == 0 || open >= end { return end }
+    let braces: u32 = 1
+    let p = open + 1
+    while p < end && braces > 0 {
+        let b = bytes[p]
+        if b == '{' { braces += 1; p += 1; continue }
+        if b == '}' { braces -= 1; p += 1; continue }
+        if b == '/' && p + 1 < end && bytes[p + 1] == '/' {
+            p = std.bytes.find_byte2(bytes, p + 2, end, '\n', '\r')
+            continue
+        }
+        if b == '\'' {
+            p += 1
+            while p < end && bytes[p] != '\n' {
+                if bytes[p] == '\\' { p = std.num.min(p + 2, end); continue }
+                if bytes[p] == '\'' { p += 1; break }
+                p += 1
+            }
+            continue
+        }
+        if b == 'r' && p + 1 < end && (bytes[p + 1] == '"' || bytes[p + 1] == '#') {
+            if try_skip_raw_in_bytes(bytes, p, end) is .Some(after_raw) { p = after_raw; continue }
+        }
+        if b == '"' {
+            let prefixed_raw_bytes = p > open + 1 && (bytes[p - 1] is 'b' | 'c') && (p == open + 2 || !is_ident_byte(bytes[p - 2]))
+            p = skip_quoted_in_bytes(bytes, p, end, depth - 1, !prefixed_raw_bytes)
+            continue
+        }
+        p += 1
+    }
+    p
+}
+
+priv fn try_skip_raw_in_bytes(bytes: [u8], at: u64, end: u64) -> Option<u64> {
+    let i = at + 1
+    while i < end && bytes[i] == '#' { i += 1 }
+    if i >= end || bytes[i] != '"' { return .None }
+    let hashes = i - at - 1
+    let p = i + 1
+    while p < end {
+        p = std.bytes.find_byte(bytes, p, end, '"')
+        if p >= end { return .Some(end) }
+        let n: u64 = 0
+        while n < hashes && p + 1 + n < end && bytes[p + 1 + n] == '#' { n += 1 }
+        if n == hashes { return .Some(p + 1 + hashes) }
+        p += 1
+    }
+    .Some(end)
+}
+
+priv fn skip_quoted_in_bytes(bytes: [u8], at: u64, end: u64, depth: u32, allow_holes: bool) -> u64 {
+    let block = allow_holes && at + 2 < end && bytes[at + 1] == '"' && bytes[at + 2] == '"'
+    let p = if block { at + 3 } else { at + 1 }
+    while p < end {
+        p = std.bytes.find_byte3(bytes, p, end, '"', '\\', '$')
+        if p >= end { return end }
+        let b = bytes[p]
+        if b == '\\' { p = std.num.min(p + 2, end); continue }
+        if b == '"' {
+            if !block { return p + 1 }
+            if p + 2 < end && bytes[p + 1] == '"' && bytes[p + 2] == '"' { return p + 3 }
+            p += 1
+            continue
+        }
+        if allow_holes && p + 1 < end && bytes[p + 1] == '{' {
+            p = skip_braced_in_str(bytes, p + 1, end, depth)
+            continue
+        }
+        p = std.num.min(p + if allow_holes && p + 1 < end && bytes[p + 1] == '$' { 2 } else { 1 }, end)
+    }
+    end
+}
+
+// ============================================================================
+// Constant & literal parsing, expression type inference, and token helpers
+// ============================================================================
+
+priv fn eval_const_expr(c: bandage.lint.Code, info: FileInfo, from: u32, to: u32, depth: u32) -> (Option<Bound>, bool, bool) {
+    if depth == 0 || from >= to { return (.None, false, false) }
+    let (a, b) = unwrap_parens(c, from, to)
+    if a >= b { return (.None, false, false) }
+    if a + 1 == b {
+        if parse_u8_lit(c, a) is .Some((v, is_u)) { return (make_bound(v, v), true, is_u) }
+        if parse_nonneg_lit(c, a) is .Some(v64) {
+            return (if v64 <= 255 { make_bound(v64.to_u32(), v64.to_u32()) } else { .None }, true, has_unsigned_suffix(c.t.text(a)))
+        }
+        if c.t.is_word(a) && info.consts.get_cloned(c.t.sym(a)) is .Some(ci) {
+            let bnd: Option<Bound> = if ci.has_bound { make_bound(ci.lo, ci.hi) } else { .None }
+            return (bnd, ci.nonneg, ci.unsigned)
+        }
+        return (.None, false, false)
+    }
+    if find_lowest_binop(c, a, b) is .Some((op_at, prec)) && prec >= 3 {
+        return eval_const_binop(c, info, a, op_at, b, depth - 1)
+    }
+    (.None, false, false)
+}
+
+priv fn eval_const_binop(c: bandage.lint.Code, info: FileInfo, a: u32, op_at: u32, b: u32, depth: u32) -> (Option<Bound>, bool, bool) {
+    let (lb, ln, lu) = eval_const_expr(c, info, a, op_at, depth)
+    let (rb, _, ru) = eval_const_expr(c, info, op_at + 1, b, depth)
+    let any_u = lu || ru
+    let res = combine_binop_bounds(c.t.sym(op_at), lb, rb, ln || any_u)
+    (res, res is .Some(_) || any_u, any_u)
+}
+
+/// Parses an integer or character literal in `0..=255`, returning `(value, explicitly_unsigned)`.
+priv fn parse_u8_lit(c: bandage.lint.Code, at: u32) -> Option<(u32, bool)> {
+    parse_lit_text(c.t.text(at), c.t.kind(at))
+}
+
+priv fn parse_lit_text(text: view str, kind: bandage.lex.Kind) -> Option<(u32, bool)> {
+    match kind {
+        .Char => match parse_char_code(text) {
+            .Some(code) => if code <= 255 { .Some((code, false)) } else { .None }
+            .None => .None
+        }
+        .Number => match parse_int_literal(text) {
+            .Some((v, is_u)) => if v <= 255 { .Some((v.to_u32(), is_u)) } else { .None }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_nonneg_lit(c: bandage.lint.Code, at: u32) -> Option<u64> {
+    if !(c.t.kind(at) is .Number) { return .None }
+    match parse_int_literal(c.t.text(at)) {
+        .Some((v, _)) => .Some(v)
+        .None => .None
+    }
+}
+
+priv fn has_unsigned_suffix(text: view str) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n < 2 { return false }
+    if text.ends_with("usize") { return true }
+    let i = n
+    while i > 0 && bytes[i - 1] >= '0' && bytes[i - 1] <= '9' { i -= 1 }
+    i > 0 && i < n && bytes[i - 1] == 'u'
+}
+
+priv fn parse_int_literal(text: view str) -> Option<(u64, bool)> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n == 0 || bytes[0] < '0' || bytes[0] > '9' { return .None }
+    let (radix, start): (u64, u64) = if n >= 2 && bytes[0] == '0' {
+        match bytes[1] {
+            'x' | 'X' => (16, 2)
+            'b' | 'B' => (2, 2)
+            'o' | 'O' => (8, 2)
+            _ => (10, 0)
+        }
+    } else {
+        (10, 0)
+    }
+    let end = strip_int_suffix(text, bytes, start, radix)
+    if end <= start { return .None }
+    let val: u64 = 0
+    let digits = false
+    for i in start..end {
+        let b = bytes[i]
+        if b == '_' { continue }
+        let d = digit_value(b)
+        if d >= radix { return .None }
+        if val > (std.u64.MAX - d) / radix { return .None }
+        val = val * radix + d
+        digits = true
+    }
+    if !digits { return .None }
+    let is_u = end < n && bytes[end] == 'u'
+    .Some((val, is_u))
+}
+
+priv fn strip_int_suffix(text: view str, bytes: [u8], start: u64, radix: u64) -> u64 {
+    let n = bytes.len()
+    for i in start..n {
+        if bytes[i] == '.' { return 0 }
+        if radix == 10 && (bytes[i] is 'e' | 'E') { return 0 }
+    }
+    if n >= start + 5 && (text.ends_with("usize") || text.ends_with("isize")) { return n - 5 }
+    let i = n
+    while i > start && bytes[i - 1] >= '0' && bytes[i - 1] <= '9' { i -= 1 }
+    if i < n && i > start {
+        if bytes[i - 1] is 'u' | 'i' { return i - 1 }
+        if radix == 10 && bytes[i - 1] == 'f' { return 0 }
+    }
+    n
+}
+
+priv fn digit_value(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+    else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
+    else { 99 }
+}
+
+priv fn parse_char_code(text: view str) -> Option<u32> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n < 3 || bytes[0] != '\'' || bytes[n - 1] != '\'' { return .None }
+    let inner = bytes[1..n - 1]
+    if inner.len() == 0 { return .None }
+    if inner[0] != '\\' {
+        return if inner.len() == 1 && inner[0] < 128 { .Some(inner[0].to_u32()) } else { .None }
+    }
+    parse_char_escape(inner)
+}
+
+priv fn parse_char_escape(inner: [u8]) -> Option<u32> {
+    if inner.len() < 2 { return .None }
+    if inner.len() == 2 {
+        return match inner[1] {
+            'n' => .Some(10)
+            'r' => .Some(13)
+            't' => .Some(9)
+            '\\' => .Some(92)
+            '\'' => .Some(39)
+            '"' => .Some(34)
+            '0' => .Some(0)
+            _ => .None
+        }
+    }
+    if inner[1] == 'x' && inner.len() == 4 {
+        let (hi, lo) = (digit_value(inner[2]), digit_value(inner[3]))
+        return if hi < 16 && lo < 16 { .Some((hi * 16 + lo).to_u32()) } else { .None }
+    }
+    if inner[1] == 'u' && inner.len() >= 5 && inner[2] == '{' && inner[inner.len() - 1] == '}' {
+        let v: u32 = 0
+        for i in 3..inner.len() - 1 {
+            let d = digit_value(inner[i])
+            if d >= 16 || v > 0x10_FFFF / 16 { return .None }
+            v = v * 16 + d.to_u32()
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn parse_tuple_index_str(s: view str) -> Option<u64> {
+    let bytes: [u8] = s
+    if bytes.len() == 0 { return .None }
+    let val: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 { return .None }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+priv fn infer_simple_expr_ty(c: bandage.lint.Code, info: FileInfo, from: u32, to: u32) -> TyKind {
+    let (a, b) = unwrap_parens(c, from, to)
+    if a >= b { return ty_unknown() }
+    if a + 1 == b { return infer_atom_ty(c, info, a) }
+    let s = c.t.sym(a)
+    if s == bandage.lex.LBRACKET && safe_partner(c, a) + 1 == b { return ty_of(.Indexable) }
+    if s == bandage.lex.LPAREN && safe_partner(c, a) + 1 == b {
+        let (cnt, has_comma) = count_tuple_items(c, a + 1, b - 1)
+        if cnt >= 2 || has_comma { return ty_of(.Tuple, cnt) }
+    }
+    if c.t.sym(b - 1) == bandage.lex.RBRACE {
+        let lb = safe_partner(c, b - 1)
+        if lb > a && c.t.is_word(lb - 1) && info.struct_by_sym.get_cloned(c.t.sym(lb - 1)) is .Some(sidx) {
+            return if info.structs[sidx].is_union { ty_of(.Union) } else { ty_of(.Struct, sidx.to_u32()) }
+        }
+    }
+    if c.t.sym(b - 1) == bandage.lex.RPAREN {
+        let lp = safe_partner(c, b - 1)
+        if lp > a { return infer_call_expr_ty(c, info, a, lp) }
+    }
+    ty_unknown()
+}
+
+priv fn infer_atom_ty(c: bandage.lint.Code, info: FileInfo, a: u32) -> TyKind {
+    match c.t.kind(a) {
+        .Str => {
+            let text = c.t.text(a)
+            if text.len() > 0 && text.byte(0) == 'b' { ty_of(.Indexable, 2) } else if text.len() > 0 && text.byte(0) == 'c' { ty_of(.NonAccess) } else { ty_of(.Str) }
+        }
+        .Char => ty_of(.Prim)
+        .Number => {
+            let text = c.t.text(a)
+            if text.ends_with("u8") { ty_of(.U8) } else if has_unsigned_suffix(text) { ty_of(.Uint) } else { ty_of(.Prim) }
+        }
+        .Word => {
+            if c.t.text(a) is "true" | "false" { return ty_of(.Prim) }
+            if info.consts.get_cloned(c.t.sym(a)) is .Some(ci) { ci.ty } else { ty_unknown() }
+        }
+        _ => ty_unknown()
+    }
+}
+
+priv fn infer_call_expr_ty(c: bandage.lint.Code, info: FileInfo, a: u32, lp: u32) -> TyKind {
+    let ce = strip_call_generics(c, a, lp)
+    if find_last_top_dot(c, a, ce) is .Some(dot) {
+        let m = c.t.text(dot + 1)
+        // A method this file declares under one of the names below may give a signed number.
+        if info.funcs.get_cloned(c.t.sym(dot + 1)) is .Some(own) && (own.ret.tag is .Prim | .External | .Unknown) { return own.ret }
+        if m == "byte" || m == "to_u8" { return ty_of(.U8) }
+        if m == "bytes" { return ty_of(.Indexable, 2) }
+        if m is "to_u16" | "to_u32" | "to_u64" | "to_u128" | "to_usize" | "len" { return ty_of(.Uint) }
+        if (c.t.text(a) == "Vec" || (dot >= a + 2 && c.t.text(a) == "std" && c.t.text(a + 2) == "Vec")) && (m is "new" | "with_capacity" | "filled") {
+            return ty_of(.Indexable)
+        }
+        if path_eq_std_text(c, a, dot) && is_std_text_ctor(m) { return ty_of(.Str) }
+    }
+    if ce > a && info.funcs.get_cloned(c.t.sym(ce - 1)) is .Some(meta) { return meta.ret }
+    ty_unknown()
+}
+
+/// The type of an expression whose names mean what they do in `ctx`.
+priv fn infer_expr_ty_in_ctx(ctx: BodyCtx, from: u32, to: u32, depth: u32 = INFER_DEPTH) -> TyKind {
+    let (a, b) = unwrap_parens(ctx.c, from, to)
+    if a >= b || depth == 0 { return ty_unknown() }
+    if a + 1 == b && ctx.c.t.is_word(a) {
+        if ctx.find_fact(ctx.c.t.sym(a)) is .Some(f) { return f.ty }
+    }
+    if ctx.do_push {
+        let ty = infer_unsigned_ty(ctx, a, b, depth)
+        if ty.is_unsigned() { return ty }
+    }
+    if expr_is_text(ctx, a, b, 6) { return ty_of(.Str) }
+    // `bytes[i]` -> element type when not a slice `..`.
+    if ctx.c.t.sym(b - 1) == bandage.lex.RBRACKET {
+        let lb = safe_partner(ctx.c, b - 1)
+        if lb > a && !bracket_has_range(ctx.c, lb, b - 1) {
+            let base_ty = infer_expr_ty_in_ctx(ctx, a, lb, depth - 1)
+            if base_ty.tag is .Indexable && base_ty.data != 0 { return elem_code_to_ty(base_ty.data) }
+        }
+    }
+    let base = infer_simple_expr_ty(ctx.c, ctx.info, a, b)
+    if !(base.tag is .Unknown) { return base }
+    let place = resolve_place_type(ctx, a, b, 6)
+    if !(place.tag is .Unknown) { return place }
+    if ctx.c.t.sym(b - 1) == bandage.lex.RPAREN {
+        let lp = safe_partner(ctx.c, b - 1)
+        if lp > a {
+            let ce = strip_call_generics(ctx.c, a, lp)
+            if find_last_top_dot(ctx.c, a, ce) is .Some(dot) && (ctx.c.t.text(dot + 1) is "clone" | "to_owned" | "view_of") {
+                return infer_expr_ty_in_ctx(ctx, a, dot, depth - 1)
+            }
+        }
+    }
+    ty_unknown()
+}
+
+/// The unsigned type of an `if`, a `match` or an arithmetic expression; anything else is unknown.
+priv fn infer_unsigned_ty(ctx: BodyCtx, from: u32, to: u32, depth: u32) -> TyKind {
+    match ctx.c.t.sym(from) {
+        bandage.lex.IF => infer_if_ty(ctx, from, to, depth)
+        bandage.lex.MATCH => infer_match_ty(ctx, from, to, depth)
+        // A shift amount can be narrower than the value it shifts, so the width stays open.
+        _ => if find_lowest_binop(ctx.c, from, to) is .Some((_, prec)) && prec >= 5 && expr_is_unsigned(ctx, from, to, depth) { ty_of(.Uint) } else { ty_unknown() }
+    }
+}
+
+/// Every arm of an `if` or `match` has exactly one type, so any arm that is understood decides.
+/// Names bound by a pattern could hide the ones in `ctx`: such an arm is not looked at.
+priv fn infer_if_ty(ctx: BodyCtx, from: u32, to: u32, depth: u32) -> TyKind {
+    let open = find_cond_brace(ctx.c, from + 1, to)
+    if open >= to || branch_end(ctx.c, from, to) != to { return ty_unknown() }
+    let else_at = safe_partner(ctx.c, open) + 1
+    if else_at >= to || tests_bind_names(ctx.c, from + 1, open) { return ty_unknown() }
+    let ty = infer_arm_ty(ctx, open, else_at, depth)
+    if ty.is_unsigned() { ty } else { infer_arm_ty(ctx, else_at + 1, to, depth) }
+}
+
+priv fn infer_match_ty(ctx: BodyCtx, from: u32, to: u32, depth: u32) -> TyKind {
+    let open = find_cond_brace(ctx.c, from + 1, to)
+    if open >= to || safe_partner(ctx.c, open) + 1 != to { return ty_unknown() }
+    let i = open + 1
+    while next_arm(ctx.c, i, to - 1) is .Some(arm) {
+        i = arm.to
+        if pattern_binds_names(ctx.c, arm.from, arm.guard) { continue }
+        let ty = infer_arm_ty(ctx, arm.arrow + 1, arm.to, depth)
+        if ty.is_unsigned() { return ty }
+    }
+    ty_unknown()
+}
+
+/// The unsigned type of an arm that is one expression, in braces or not. The value of an arm with
+/// statements may name one of its own locals, and an arm that leaves has no value.
+priv fn infer_arm_ty(ctx: BodyCtx, from: u32, to: u32, depth: u32) -> TyKind {
+    let c = ctx.c
+    let braced = from < to && c.t.sym(from) == bandage.lex.LBRACE && safe_partner(c, from) + 1 == to
+    let (a, b) = if braced { (from + 1, to - 1) } else { (from, to) }
+    if depth == 0 || a >= b || expr_diverges(c, a, b, 16) { return ty_unknown() }
+    if braced && ((c.t.sym(a) is bandage.lex.LET | bandage.lex.DEFER | bandage.lex.ERRDEFER) || find_stmt_end(c, a, b) != b) { return ty_unknown() }
+    let ty = infer_expr_ty_in_ctx(ctx, a, b, depth - 1)
+    // The refinement of one arm's value says nothing about the others.
+    if ty.tag is .Ascii { ty_of(.U8) } else if ty.is_unsigned() { ty } else { ty_unknown() }
+}
+
+/// Whether the token at `i` of the pattern `from..to` names a new local.
+priv fn is_binder(c: bandage.lint.Code, i: u32, from: u32, to: u32) -> bool {
+    if !c.t.is_word(i) { return false }
+    let sym = c.t.sym(i)
+    let is_kw = sym is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.VIEW | bandage.lex.IS | bandage.lex.IN | bandage.lex.LET | bandage.lex.BLANK
+        || (c.t.text(i) is "true" | "false")
+    let is_path_or_label = c.t.names.is_upper(sym)
+        || (i > from && c.t.sym(i - 1) == bandage.lex.DOT)
+        || (i + 1 < to && (c.t.sym(i + 1) is bandage.lex.COLON | bandage.lex.DOT))
+    !is_kw && !is_path_or_label
+}
+
+priv fn pattern_binds_names(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    for i in from..to { if is_binder(c, i, from, to) { return true } }
+    false
+}
+
+priv fn bind_pattern_unknown(mut ctx: BodyCtx, from: u32, to: u32) {
+    for i in from..to {
+        if is_binder(ctx.c, i, from, to) { ctx.bind_var(ctx.c.t.sym(i), ty_unknown(), .None) }
+    }
+}
+
+/// The pattern of the first `is` in `from..to`, in parentheses or not.
+priv fn next_is_pattern(c: bandage.lint.Code, from: u32, to: u32) -> Option<(u32, u32)> {
+    let i = from
+    while i < to && c.t.sym(i) != bandage.lex.IS {
+        i = if c.t.sym(i) == bandage.lex.LPAREN { i + 1 } else { step_over(c, i, to) }
+    }
+    if i >= to { return .None }
+    let end = i + 1
+    while end < to && !(c.t.sym(end) is bandage.lex.AND | bandage.lex.OR) && !bandage.lex.is_close(c.t.sym(end)) {
+        end = step_over(c, end, to)
+    }
+    .Some((i + 1, end))
+}
+
+priv fn tests_bind_names(c: bandage.lint.Code, from: u32, to: u32) -> bool {
+    let i = from
+    while next_is_pattern(c, i, to) is .Some((a, b)) {
+        if pattern_binds_names(c, a, b) { return true }
+        i = b
+    }
+    false
+}
+
+/// Binds the names a condition's `is` tests introduce, and says whether there were any.
+priv fn bind_is_guard_patterns(mut ctx: BodyCtx, from: u32, to: u32) -> bool {
+    let i = from
+    while next_is_pattern(ctx.c, i, to) is .Some((a, b)) {
+        bind_pattern_unknown(mut ctx, a, b)
+        i = b
+    }
+    tests_bind_names(ctx.c, from, to)
+}
+
+// ============================================================================
+// Divergence checks for early-exit guard propagation
+// ============================================================================
+
+priv fn block_diverges(c: bandage.lint.Code, from: u32, to: u32, depth: u32) -> bool {
+    if depth == 0 || from >= to { return false }
+    let i = from
+    while i < to {
+        if c.t.sym(i) == bandage.lex.SEMI { i += 1; continue }
+        let end = find_stmt_end(c, i, to)
+        let expr_end = trim_trailing_semi(c, i, end)
+        if expr_diverges(c, i, expr_end, depth - 1) { return true }
+        i = if end > i { end } else { i + 1 }
+    }
+    false
+}
+
+priv fn expr_diverges(c: bandage.lint.Code, from: u32, to: u32, depth: u32) -> bool {
+    if depth == 0 || from >= to { return false }
+    let (a, b) = unwrap_parens(c, from, to)
+    if a >= b { return false }
+    let s = c.t.sym(a)
+    if c.t.tokens[a.to_u64()].raw() { return false }
+    if s is bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.CONTINUE | bandage.lex.FAIL { return true }
+    if c.t.is_word(a) && c.t.text(a) == "recur" { return true }
+    if s == bandage.lex.LBRACE && safe_partner(c, a) + 1 == b {
+        return block_diverges(c, a + 1, b - 1, depth - 1)
+    }
+    if s == bandage.lex.IF {
+        let open = find_cond_brace(c, a + 1, b)
+        if open >= b { return false }
+        let close = safe_partner(c, open)
+        if close + 1 >= b || c.t.sym(close + 1) != bandage.lex.ELSE { return false }
+        return block_diverges(c, open + 1, close, depth - 1) && expr_diverges(c, close + 2, b, depth - 1)
+    }
+    false
+}
+
+// ============================================================================
+// Low-level balanced-token navigation helpers (all bounds-safe, never panic)
+// ============================================================================
+
+@inline
+priv fn safe_partner(c: bandage.lint.Code, idx: u32) -> u32 {
+    if idx.to_u64() >= c.t.pairs.len() { return idx }
+    let p = c.t.pairs[idx.to_u64()]
+    if p.to_u64() >= c.t.tokens.len() { idx } else { p }
+}
+
+@inline
+priv fn step_over(c: bandage.lint.Code, i: u32, limit: u32) -> u32 {
+    if i >= limit { return limit }
+    if bandage.lex.is_open(c.t.sym(i)) {
+        let p = safe_partner(c, i)
+        if p >= i && p < limit { return p + 1 }
+    }
+    i + 1
+}
+
+priv fn unwrap_parens(c: bandage.lint.Code, from: u32, to: u32) -> (u32, u32) {
+    let a = from
+    let b = to
+    let steps: u32 = 0
+    while steps < 32 && a + 2 < b && c.t.sym(a) == bandage.lex.LPAREN && safe_partner(c, a) + 1 == b
+        && find_top_comma(c, a + 1, b - 1) == b - 1 {
+        a += 1
+        b -= 1
+        steps += 1
+    }
+    (a, b)
+}
+
+priv fn trim_trailing_semi(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    if to > from && c.t.sym(to - 1) == bandage.lex.SEMI { to - 1 } else { to }
+}
+
+priv fn simple_var_sym(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    let (a, b) = unwrap_parens(c, from, to)
+    if a + 1 == b && c.t.is_word(a) { c.t.sym(a) } else { NO_ID }
+}
+
+priv fn skip_type_mods(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    let i = from
+    while i < to && (c.t.sym(i) is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.LINEAR) { i += 1 }
+    i
+}
+
+priv fn skip_attr(c: bandage.lint.Code, at: u32, limit: u32) -> u32 {
+    let i = after_item_path(c, at + 1, limit)
+    if i < limit && c.t.sym(i) == bandage.lex.LPAREN && !c.t.starts_line(i) {
+        return safe_partner(c, i) + 1
+    }
+    if i > at { i } else { at + 1 }
+}
+
+priv fn after_item_path(c: bandage.lint.Code, at: u32, limit: u32) -> u32 {
+    let i = at
+    while i < limit && c.t.is_word(i) {
+        i += 1
+        if i + 1 >= limit || c.t.sym(i) != bandage.lex.DOT || !c.t.is_word(i + 1) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn skip_generics(c: bandage.lint.Code, at: u32, limit: u32) -> u32 {
+    if at >= limit || c.t.sym(at) != bandage.lex.LT { return at }
+    let depth: u32 = 0
+    let i = at
+    while i < limit {
+        let s = c.t.sym(i)
+        if s == bandage.lex.LT { depth += 1 }
+        else if s == bandage.lex.GT { depth -= 1 }
+        else if s == bandage.lex.SHR { depth -= std.num.min(depth, 2) }
+        i = step_over(c, i, limit)
+        if depth == 0 { return i }
+    }
+    limit
+}
+
+priv fn strip_call_generics(c: bandage.lint.Code, from: u32, lparen: u32) -> u32 {
+    if lparen <= from + 1 { return lparen }
+    let prev = c.t.sym(lparen - 1)
+    if !(prev is bandage.lex.GT | bandage.lex.SHR) { return lparen }
+    let depth: u32 = 0
+    let i = lparen
+    while i > from {
+        i -= 1
+        let s = c.t.sym(i)
+        if s == bandage.lex.GT { depth += 1 }
+        else if s == bandage.lex.SHR { depth += 2 }
+        else if s == bandage.lex.LT {
+            depth -= std.num.min(depth, 1)
+            if depth == 0 {
+                // Also peel `::` before `<` if written as turbofish `::<T>`.
+                let end = i
+                if end >= from + 2 && c.t.sym(end - 1) == bandage.lex.COLON && c.t.sym(end - 2) == bandage.lex.COLON {
+                    end -= 2
+                }
+                return end
+            }
+        }
+    }
+    lparen
+}
+
+priv fn collect_generics(c: bandage.lint.Code, at: u32, limit: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if at >= limit || c.t.sym(at) != bandage.lex.LT { return out }
+    let end = skip_generics(c, at, limit)
+    if end <= at + 1 { return out }
+    let i = at + 1
+    let depth: u32 = 0
+    let expect_name = true
+    while i < end - 1 {
+        let s = c.t.sym(i)
+        if depth == 0 && s == bandage.lex.COMMA { expect_name = true; i += 1; continue }
+        if depth == 0 && expect_name && c.t.is_word(i) {
+            out.push(c.t.sym(i))
+            expect_name = false
+            i += 1
+            continue
+        }
+        if s == bandage.lex.LT { depth += 1 }
+        else if s == bandage.lex.GT { depth -= std.num.min(depth, 1) }
+        else if s == bandage.lex.SHR { depth -= std.num.min(depth, 2) }
+        i = step_over(c, i, end - 1)
+    }
+    out
+}
+
+priv fn collect_container_generics(c: bandage.lint.Code, item: bandage.syntax.Item, open: u32) -> Vec<u32> {
+    if item.kind is .Impl {
+        return collect_generics(c, item.name_at + 1, open)
+    }
+    let after = after_item_path(c, item.name_at, open)
+    collect_generics(c, after, open)
+}
+
+priv fn impl_target_type(c: bandage.lint.Code, info: FileInfo, gens: Vec<u32>, item: bandage.syntax.Item, open: u32) -> TyKind {
+    let for_at = find_top_sym(c, item.name_at, open, bandage.lex.FOR)
+    if for_at >= open { return ty_unknown() }
+    let end = find_where_in(c, for_at + 1, open)
+    parse_type(c, info, gens, ty_unknown(), item.ns, for_at + 1, end)
+}
+
+priv fn companion_self_type(c: bandage.lint.Code, info: FileInfo, gens: Vec<u32>, ns: u32, name_at: u32, name_end: u32) -> TyKind {
+    if name_end < name_at + 3 { return ty_unknown() }
+    parse_type(c, info, gens, ty_unknown(), ns, name_at, name_end - 2)
+}
+
+priv fn fn_decl_start(c: bandage.lint.Code, floor: u32, fn_at: u32) -> u32 {
+    let i = fn_at
+    while i > floor {
+        let prev = i - 1
+        let s = c.t.sym(prev)
+        if s is bandage.lex.PUB | bandage.lex.PRIV | bandage.lex.EXTERN | bandage.lex.LINEAR | bandage.lex.COPY {
+            i = prev
+            continue
+        }
+        if s == bandage.lex.RPAREN {
+            let lp = safe_partner(c, prev)
+            if lp >= floor + 2 && c.t.sym(lp - 2) == bandage.lex.AT { i = lp - 2; continue }
+        }
+        if prev > floor && c.t.sym(prev - 1) == bandage.lex.AT { i = prev - 1; continue }
+        break
+    }
+    i
+}
+
+priv fn find_header_brace(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    let i = skip_generics(c, from, to)
+    while i < to {
+        let s = c.t.sym(i)
+        if s == bandage.lex.LBRACE {
+            if !brace_ends_header_clause(c, i, to) { i = safe_partner(c, i) + 1; continue }
+            return i
+        }
+        if s is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM | bandage.lex.ENSURES | bandage.lex.PROVIDE {
+            if i + 1 < to && c.t.sym(i + 1) == bandage.lex.LBRACE { i = safe_partner(c, i + 1) + 1; continue }
+        }
+        i = step_over(c, i, to)
+    }
+    to
+}
+
+priv fn find_fn_body_or_end(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    let i = skip_generics(c, from, to)
+    while i < to {
+        let s = c.t.sym(i)
+        if s == bandage.lex.LBRACE {
+            if !brace_ends_header_clause(c, i, to) { i = safe_partner(c, i) + 1; continue }
+            return i
+        }
+        if s is bandage.lex.SEMI | bandage.lex.ASSIGN { return i }
+        if s is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM | bandage.lex.ENSURES | bandage.lex.PROVIDE {
+            if i + 1 < to && c.t.sym(i + 1) == bandage.lex.LBRACE { i = safe_partner(c, i + 1) + 1; continue }
+        }
+        i = step_over(c, i, to)
+    }
+    to
+}
+
+priv fn find_cond_brace(c: bandage.lint.Code, from: u32, to: u32, depth: u32 = BRANCH_DEPTH) -> u32 {
+    let i = from
+    while i < to {
+        if c.t.sym(i) == bandage.lex.IF && depth > 0 { i = branch_end(c, i, to, depth - 1); continue }
+        if c.t.sym(i) == bandage.lex.LBRACE {
+            let after = safe_partner(c, i) + 1
+            if after < to && brace_continues_cond(c.t.sym(after)) {
+                i = after
+                continue
+            }
+            return i
+        }
+        i = step_over(c, i, to)
+    }
+    to
+}
+
+priv fn brace_continues_cond(s: u32) -> bool {
+    s is bandage.lex.LBRACE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE
+        | bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE
+        | bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT
+        | bandage.lex.AMP | bandage.lex.CARET | bandage.lex.DOT | bandage.lex.IS | bandage.lex.QUEST | bandage.lex.COALESCE
+}
+
+priv fn find_top_sym(c: bandage.lint.Code, from: u32, to: u32, want: u32) -> u32 {
+    let i = from
+    while i < to {
+        if c.t.sym(i) == want { return i }
+        i = step_over(c, i, to)
+    }
+    to
+}
+
+priv fn find_top_sym_opt(c: bandage.lint.Code, from: u32, to: u32, want: u32) -> Option<u32> {
+    let at = find_top_sym(c, from, to, want)
+    if at < to { .Some(at) } else { .None }
+}
+
+priv fn find_top_comma(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    find_top_sym(c, from, to, bandage.lex.COMMA)
+}
+
+priv fn find_let_assign(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    let i = from
+    let angle: u32 = 0
+    while i < to {
+        let s = c.t.sym(i)
+        if angle == 0 && s == bandage.lex.ASSIGN && (i == from || c.t.sym(i - 1) != bandage.lex.DOTDOT) {
+            return i
+        }
+        if angle == 0 && s == bandage.lex.SEMI { return to }
+        if s == bandage.lex.LT { angle += 1 }
+        else if s == bandage.lex.GT { angle -= std.num.min(angle, 1) }
+        else if s == bandage.lex.SHR { angle -= std.num.min(angle, 2) }
+        i = step_over(c, i, to)
+    }
+    to
+}
+
+priv fn find_top_assign(c: bandage.lint.Code, from: u32, to: u32) -> Option<(u32, u32)> {
+    let i = from
+    while i < to {
+        let s = c.t.sym(i)
+        if s == bandage.lex.ASSIGN && i > from && c.t.sym(i - 1) != bandage.lex.DOTDOT {
+            let op_start = if bandage.tokens.arithmetic_level(c.t.sym(i - 1)) != 0 && i > from + 1 { i - 1 } else { i }
+            return .Some((op_start, i + 1))
+        }
+        i = step_over(c, i, to)
+    }
+    .None
+}
+
+priv fn binop_prec(s: u32) -> u32 {
+    match s {
+        bandage.lex.COALESCE => 1
+        bandage.lex.OR => 2
+        bandage.lex.AND => 3
+        bandage.lex.IS | bandage.lex.EQUAL | bandage.lex.UNEQUAL
+        | bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE => 4
+        bandage.lex.PIPE => 5
+        bandage.lex.CARET => 6
+        bandage.lex.AMP => 7
+        bandage.lex.SHL | bandage.lex.SHR => 8
+        bandage.lex.PLUS | bandage.lex.MINUS => 9
+        bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT => 10
+        _ => 0
+    }
+}
+
+priv fn is_unary_position(c: bandage.lint.Code, from: u32, at: u32) -> bool {
+    if at == from { return true }
+    let prev = c.t.sym(at - 1)
+    binop_prec(prev) > 0 || (prev is bandage.lex.BANG | bandage.lex.TILDE | bandage.lex.ASSIGN | bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.FAIL | bandage.lex.DOTDOT | bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.FAT_ARROW)
+}
+
+/// Finds the lowest-precedence (and rightmost for left-associative ops) top-level binary operator.
+priv fn find_lowest_binop(c: bandage.lint.Code, from: u32, to: u32) -> Option<(u32, u32)> {
+    let best_at: u32 = to
+    let best_prec: u32 = 99
+    let i = from
+    while i < to {
+        let s = c.t.sym(i)
+        // The operators of a condition belong to the `if` or `match`, not to this expression.
+        if s is bandage.lex.IF | bandage.lex.MATCH { i = std.num.max(branch_end(c, i, to), i + 1); continue }
+        let p = binop_prec(s)
+        if p > 0 && !(s == bandage.lex.MINUS && is_unary_position(c, from, i)) {
+            // Skip `<...>` generic angle brackets after a word or `::` when followed by `(` or `.`.
+            if s == bandage.lex.LT && looks_like_generic_call_lt(c, from, i, to) {
+                i = skip_generics(c, i, to)
+                continue
+            }
+            if p <= best_prec {
+                best_prec = p
+                best_at = i
+            }
+        }
+        i = step_over(c, i, to)
+    }
+    if best_at < to { .Some((best_at, best_prec)) } else { .None }
+}
+
+priv fn looks_like_generic_call_lt(c: bandage.lint.Code, from: u32, lt: u32, to: u32) -> bool {
+    if lt == from { return false }
+    let turbo = lt >= from + 2 && c.t.sym(lt - 1) == bandage.lex.COLON && c.t.sym(lt - 2) == bandage.lex.COLON
+    if turbo { return true }
+    if !c.t.is_word(lt - 1) { return false }
+    let after = skip_generics(c, lt, to)
+    after < to && (c.t.sym(after) is bandage.lex.LPAREN | bandage.lex.DOT)
+}
+
+priv fn find_lowest_logic_or_cmp(c: bandage.lint.Code, from: u32, to: u32) -> Option<u32> {
+    let i = from
+    while i < to {
+        let s = c.t.sym(i)
+        let p = binop_prec(s)
+        if p >= 1 && p <= 4 { return .Some(i) }
+        i = step_over(c, i, to)
+    }
+    .None
+}
+
+priv fn find_top_cmp(c: bandage.lint.Code, from: u32, to: u32) -> Option<u32> {
+    let i = from
+    while i < to {
+        let s = c.t.sym(i)
+        if s is bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE {
+            if s == bandage.lex.LT && looks_like_generic_call_lt(c, from, i, to) {
+                i = skip_generics(c, i, to)
+                continue
+            }
+            return .Some(i)
+        }
+        i = step_over(c, i, to)
+    }
+    .None
+}
+
+priv fn find_last_top_dot(c: bandage.lint.Code, from: u32, to: u32) -> Option<u32> {
+    let last: u32 = to
+    let i = from
+    while i < to {
+        if c.t.sym(i) == bandage.lex.DOT { last = i }
+        i = step_over(c, i, to)
+    }
+    if last < to { .Some(last) } else { .None }
+}
+
+priv fn find_closure_arrow(c: bandage.lint.Code, open: u32, close: u32) -> Option<u32> {
+    let i = open + 1
+    while i < close {
+        let s = c.t.sym(i)
+        if s == bandage.lex.FAT_ARROW { return .Some(i) }
+        if s is bandage.lex.SEMI | bandage.lex.LET | bandage.lex.IF | bandage.lex.MATCH
+            | bandage.lex.FOR | bandage.lex.WHILE | bandage.lex.LOOP | bandage.lex.RETURN
+            | bandage.lex.ASSIGN | bandage.lex.LBRACE {
+            return .None
+        }
+        i = step_over(c, i, close)
+    }
+    .None
+}
+
+/// Finds the end of one statement in a block (respecting `;`, newlines, `else`, `catch`, and continuations).
+priv fn find_stmt_end(c: bandage.lint.Code, from: u32, to: u32) -> u32 {
+    let i = from
+    while i < to {
+        let s = c.t.sym(i)
+        if s == bandage.lex.SEMI { return i + 1 }
+        if i > from && c.t.starts_line(i) && !stmt_continues_across_newline(c, i - 1, i) {
+            return i
+        }
+        if s == bandage.lex.LBRACE {
+            let after = safe_partner(c, i) + 1
+            if after >= to { return to }
+            let next_s = c.t.sym(after)
+            if next_s == bandage.lex.SEMI { return after + 1 }
+            if next_s is bandage.lex.ELSE | bandage.lex.CATCH {
+                i = after + 1
+                continue
+            }
+            if !brace_continues_stmt(c, after, next_s) { return after }
+            i = after
+            continue
+        }
+        i = step_over(c, i, to)
+    }
+    to
+}
+
+priv fn brace_continues_stmt(c: bandage.lint.Code, after: u32, next_s: u32) -> bool {
+    if c.t.starts_line(after) { return stmt_continues_across_newline(c, after - 1, after) }
+    stmt_continues_across_newline(c, after - 1, after)
+        || (next_s is bandage.lex.LBRACE | bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.MINUS | bandage.lex.ASSIGN | bandage.lex.IS | bandage.lex.DOTDOT)
+}
+
+priv fn stmt_continues_across_newline(c: bandage.lint.Code, prev: u32, cur: u32) -> bool {
+    let ps = c.t.sym(prev)
+    let cs = c.t.sym(cur)
+    if cs is bandage.lex.ELSE | bandage.lex.CATCH | bandage.lex.DOT | bandage.lex.AND | bandage.lex.OR
+        | bandage.lex.COALESCE | bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.LT | bandage.lex.LE
+        | bandage.lex.GT | bandage.lex.GE | bandage.lex.PLUS | bandage.lex.STAR | bandage.lex.SLASH
+        | bandage.lex.PERCENT | bandage.lex.AMP | bandage.lex.PIPE | bandage.lex.CARET | bandage.lex.SHL
+        | bandage.lex.SHR | bandage.lex.QUEST {
+        return true
+    }
+    ps is bandage.lex.ASSIGN | bandage.lex.AND | bandage.lex.OR | bandage.lex.COALESCE
+        | bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE
+        | bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT
+        | bandage.lex.AMP | bandage.lex.PIPE | bandage.lex.CARET | bandage.lex.SHL | bandage.lex.SHR
+        | bandage.lex.DOT | bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.FAT_ARROW | bandage.lex.ARROW
+        | bandage.lex.IS | bandage.lex.IN | bandage.lex.ELSE | bandage.lex.CATCH | bandage.lex.DOTDOT
+}
+
+/// One past the last brace of the `if` chain or `match` at `from`.
+priv fn branch_end(c: bandage.lint.Code, from: u32, to: u32, depth: u32 = BRANCH_DEPTH) -> u32 {
+    let at = from
+    loop {
+        let open = find_cond_brace(c, at + 1, to, depth)
+        // A brace followed by an operator is taken for part of the condition unless it is the last.
+        if open >= to { open = find_top_sym(c, at + 1, to, bandage.lex.LBRACE) }
+        if open >= to { return to }
+        let after = safe_partner(c, open) + 1
+        if c.t.sym(at) != bandage.lex.IF || after + 1 >= to || c.t.sym(after) != bandage.lex.ELSE { return std.num.min(after, to) }
+        if c.t.sym(after + 1) == bandage.lex.IF { at = after + 1; continue }
+        return if c.t.sym(after + 1) == bandage.lex.LBRACE { std.num.min(safe_partner(c, after + 1) + 1, to) } else { to }
+    }
+}
+
+/// One arm of a `match`, `pattern [if guard] => body`. `guard` is `arrow` when there is none.
+@derive(Copy)
+priv struct Arm { from: u32, guard: u32, arrow: u32, to: u32 }
+
+priv fn next_arm(c: bandage.lint.Code, at: u32, close: u32) -> Option<Arm> {
+    let from = at
+    while from < close && (c.t.sym(from) is bandage.lex.COMMA | bandage.lex.SEMI) { from += 1 }
+    let arrow = find_top_sym(c, from, close, bandage.lex.FAT_ARROW)
+    if arrow >= close { return .None }
+    .Some(Arm { from, guard: find_top_sym(c, from, arrow, bandage.lex.IF), arrow, to: find_match_arm_end(c, arrow + 1, close) })
+}
+
+priv fn find_match_arm_end(c: bandage.lint.Code, from: u32, close: u32) -> u32 {
+    if from >= close { return close }
+    let i = from
+    if c.t.sym(from) == bandage.lex.LBRACE {
+        i = safe_partner(c, from) + 1
+        // `{ a } + b` on one line is still the same arm.
+        if i >= close || c.t.starts_line(i) || binop_prec(c.t.sym(i)) == 0 { return std.num.min(i, close) }
+    }
+    while i < close {
+        let s = c.t.sym(i)
+        if s == bandage.lex.COMMA { return i }
+        if i > from && c.t.starts_line(i) && line_starts_match_arm(c, i, close) {
+            return i
+        }
+        i = step_over(c, i, close)
+    }
+    close
+}
+
+priv fn line_starts_match_arm(c: bandage.lint.Code, from: u32, close: u32) -> bool {
+    let i = from
+    while i < close {
+        let s = c.t.sym(i)
+        if s == bandage.lex.FAT_ARROW { return true }
+        if s == bandage.lex.COMMA || (i > from && c.t.starts_line(i)) { return false }
+        i = step_over(c, i, close)
+    }
+    false
+}
+
+priv fn is_cond_before_quote(c: bandage.lint.Code, quote_at: u32) -> bool {
+    if quote_at == 0 { return false }
+    let prev = c.t.sym(quote_at - 1)
+    prev is bandage.lex.IF | bandage.lex.WHILE | bandage.lex.MATCH | bandage.lex.IN | bandage.lex.AND | bandage.lex.OR
+        | bandage.lex.BANG | bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.DOT
+}
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+@inline
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+priv fn contains_sym(xs: Vec<u32>, sym: u32) -> bool {
+    for x in xs { if x == sym { return true } }
+    false
+}
+
+priv fn merge_syms(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    for x in a { out.push(x) }
+    for x in b { if !contains_sym(out, x) { out.push(x) } }
+    out
+}
+
+priv fn add_sym_unique(mut xs: Vec<u32>, sym: u32) {
+    if !contains_sym(xs, sym) { xs.push(sym) }
+}
+
+priv fn add_pair_unique(mut xs: Vec<(u32, u32)>, a: u32, b: u32) {
+    for (x, y) in xs { if x == a && y == b { return } }
+    xs.push((a, b))
+}
+
+priv fn add_tuple_unique(mut xs: Vec<(u32, u64)>, a: u32, b: u64) {
+    for (x, y) in xs { if x == a && y == b { return } }
+    xs.push((a, b))
+}

@@ -1,0 +1,178 @@
+namespace bandage.lex
+
+test "Names.intern handles lengths 0..17, NUL bytes, and Keywords-to-All cache upgrades" {
+    let names = Names.new()
+    // Empty, short (1..8), medium (9..16), and long (17+) spellings stay distinct and round-trip.
+    let samples = [
+        "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
+        "abcdefghi", "abcdefghij", "abcdefghijklmnop", "abcdefghijklmnopq",
+        "\0", "a\0", "\0a", "a\0b", "abcdefg\0", "abcdefgh\0",
+    ]
+    let ids: Vec<u32> = []
+    for s in samples { ids.push(names.intern(s)) }
+    for i in 0..samples.len() {
+        assert ids[i] != NO_ID
+        assert names.text_of(ids[i]) == samples[i]
+        assert names.intern(samples[i]) == ids[i]
+        assert names.find(samples[i]) == .Some(ids[i])
+        for j in (i + 1)..samples.len() { assert ids[i] != ids[j] }
+    }
+    // `.Keywords` caches NO_ID in `short_id` for unknown <= 8-byte words; a later `.All` pass
+    // on the same `Names` table must miss on NO_ID, intern them, and return the real ids.
+    let shared = Names.new()
+    let kw = lex_keeping("foo bar_1 baz12345 fn", mut shared, .Keywords)
+    assert kw.tokens[0].sym == NO_ID && kw.tokens[1].sym == NO_ID && kw.tokens[2].sym == NO_ID
+    assert kw.tokens[3].sym != NO_ID
+    let full = lex_keeping("foo bar_1 baz12345 foo bar_1 baz12345", mut shared, .All)
+    assert full.tokens[0].sym != NO_ID && full.tokens[1].sym != NO_ID && full.tokens[2].sym != NO_ID
+    assert full.tokens[0].sym == full.tokens[3].sym
+    assert full.tokens[1].sym == full.tokens[4].sym
+    assert full.tokens[2].sym == full.tokens[5].sym
+    assert shared.text_of(full.tokens[0].sym) == "foo"
+    assert shared.text_of(full.tokens[1].sym) == "bar_1"
+    assert shared.text_of(full.tokens[2].sym) == "baz12345"
+}
+
+test "Names.text_of, find, and type_of_number work across own table and merged shares" {
+    let s0: Map<str, ()> = Map.new()
+    let s1: Map<str, ()> = Map.new()
+    let extras = ["u128", "f32", "custom_word", "0xFFu128", "1.5f32", "0x1f32"]
+    for word in extras {
+        if share_of(word, 2) == 0 { s0.insert(word.clone(), ()) } else { s1.insert(word.clone(), ()) }
+    }
+    let merged = Names.merged([move s0, move s1])
+    assert merged.text_of(NO_ID) == ""
+    assert merged.text_of(999_999) == ""
+    for word in extras {
+        let .Some(id) = merged.find(word) else { assert false; break }
+        assert merged.text_of(id) == word
+    }
+    let u128_id = merged.find("u128") ?? NO_ID
+    let f32_id = merged.find("f32") ?? NO_ID
+    assert merged.type_of_number(merged.find("0xFFu128") ?? NO_ID) == .Some(u128_id)
+    assert merged.type_of_number(merged.find("1.5f32") ?? NO_ID) == .Some(f32_id)
+    // In hex, `f` is a hex digit, not a float suffix.
+    assert merged.type_of_number(merged.find("0x1f32") ?? NO_ID) is .None
+    assert merged.type_of_number(NO_ID) is .None
+}
+
+test "pairable operators, comments, and dots match reference across 64-byte block edges" {
+    let ops = [
+        "==", "!=", "<=", ">=", "<<", ">>", "->", "=>", "&&", "||", "??",
+        "..", "...", "..=", "<<=", ">>=", "@#tag", ".", "=", "<", ">", "!",
+        "-", "/", "&", "|", "?", "@", "// hi\na", "/// doc\r\nb",
+    ]
+    for op in ops {
+        for pad in [0u64, 60, 61, 62, 63, 64, 65] {
+            let src = "${" ".repeat(pad)}$op"
+            assert bandage.lex_reference.difference(src) == ""
+            let src2 = "${" ".repeat(pad)}$op x"
+            assert bandage.lex_reference.difference(src2) == ""
+        }
+    }
+    let names = Names.new()
+    let out = lex("== != <= >= << >> -> => && || ?? ..", mut names)
+    let want: [u32; 12] = [EQUAL, UNEQUAL, LE, GE, SHL, SHR, ARROW, FAT_ARROW, AND, OR, COALESCE, DOTDOT]
+    assert out.tokens.len() == want.len()
+    for i in 0..want.len() { assert out.tokens[i].sym == want[i] }
+}
+
+test "words and prefix letters crossing 64-byte and 128-byte boundaries match reference" {
+    let long64 = "a".repeat(64)
+    let long65 = "b".repeat(65)
+    let long130 = "c".repeat(130)
+    let cases = [
+        "r", "b", "c", "rb", "r#in", "r#fn", "r\"raw\"", "r#\"raw\"#", "b\"bytes\"", "c\"cstr\"",
+        "x", "xy", "abcdefgh", "abcdefghi", long64, long65, long130,
+        "${long64}\nz", "${long130} + 1",
+    ]
+    for item in cases {
+        for pad in [0u64, 56, 57, 60, 62, 63, 64] {
+            assert bandage.lex_reference.difference("${" ".repeat(pad)}$item") == ""
+        }
+    }
+}
+
+test "inline digits and typed numbers match reference across all Keep modes" {
+    let src = "0 1 7 8 9 10 42 0u8 12u32 1_0i16 0xFFu8 0x1f32 2f64 1.5 1.5f32 1e+5 1e-3 pair.0.7.8 0..12 0..=7 simd<u8, 4> simd<f32, 16>"
+    for pad in [0u64, 58, 61, 62, 63, 64] {
+        assert bandage.lex_reference.difference("${" ".repeat(pad)}$src") == ""
+    }
+    // Check `Names.type_of_number` works in both `.All` and `.DeadNames` / `.CodeNames`.
+    for keep in [Keep.All, .DeadNames, .CodeNames] {
+        let names = Names.new()
+        let out = lex_keeping("0u8 12u32 0xFFu8 0x1f32 1.5f32 42", mut names, keep)
+        assert names.text_of(names.type_of_number(out.tokens[0].sym) ?? NO_ID) == "u8"
+        assert names.text_of(names.type_of_number(out.tokens[1].sym) ?? NO_ID) == "u32"
+        assert names.text_of(names.type_of_number(out.tokens[2].sym) ?? NO_ID) == "u8"
+        assert names.type_of_number(out.tokens[3].sym) is .None
+        assert names.text_of(names.type_of_number(out.tokens[4].sym) ?? NO_ID) == "f32"
+        assert names.type_of_number(out.tokens[5].sym) is .None
+    }
+    // Single digits 0..7 in `.All` and after `.` in `.DeadNames` resolve to FIRST..LAST.
+    let n_all = Names.new()
+    let all = lex_keeping("0 7 8", mut n_all, .All)
+    assert all.tokens[0].sym == FIRST && all.tokens[1].sym == LAST && n_all.text_of(all.tokens[2].sym) == "8"
+    let n_dead = Names.new()
+    let dead = lex_keeping("pair.0.7.8 + simd<u8, 4>", mut n_dead, .DeadNames)
+    assert dead.tokens[1].sym == DOT && dead.tokens[2].sym == FIRST && dead.tokens[4].sym == LAST
+    assert dead.tokens[6].sym == NO_ID
+    assert n_dead.text_of(dead.tokens[12].sym) == "4"
+}
+
+test "32-byte SIMD string probe and str_symbol handle plain, escaped, interpolated, and EOF-adjacent strings" {
+    let s30 = "a".repeat(30)
+    let s31 = "a".repeat(31)
+    let s32 = "a".repeat(32)
+    let s33 = "a".repeat(33)
+    let cases = [
+        "\"\"", "\"a\"", "\"word\"", "\"two words\"",
+        "\"$s30\"", "\"$s31\"", "\"$s32\"", "\"$s33\"",
+        "\"$s30\\\"x\"", "\"$s30\\\\\"", "\"$s30$$x\"", "\"$s30$${a + 1}\"", "\"$s30\nline2\"",
+        "\"\"\"block\n$$x\"\"\"", "b\"bytes\"", "c\"cstr\"", "r#\"raw\"#",
+        "sql\"word\"", "assert \"word\"",
+    ]
+    for c in cases {
+        // Test right at EOF (triggers `< 33` bytes remaining) and with >= 40 trailing spaces (triggers 32B SIMD probe).
+        assert bandage.lex_reference.difference(c) == ""
+        assert bandage.lex_reference.difference("$c${" ".repeat(40)}") == ""
+    }
+    let names = Names.new()
+    let out = lex_keeping("\"\" \"alpha\" \"a b\" sql\"beta\"${" ".repeat(40)}", mut names, .All)
+    assert out.tokens[0].sym == EMPTY
+    assert out.spelled.len() == 2
+    assert names.text_of(out.spelled[0]) == "\"alpha\""
+    assert names.text_of(out.spelled[1]) == "\"beta\""
+    assert !out.tokens[1].is_tagged() && out.tokens[4].is_tagged()
+}
+
+test "deep bracket nesting, bracket faults, and shallow enum preservation" {
+    // Exceed initial `open` capacity (32) with 70 nested mixed brackets.
+    let open = "({[".repeat(24)
+    let close = "]})".repeat(24)
+    let deep = "${open}x$close"
+    let names = Names.new()
+    let out = lex(deep, mut names)
+    assert out.fault is .None && out.tokens.len() == 145
+    assert out.partner[0] == 144 && out.partner[144] == 0
+    assert out.partner[71] == 73 && out.partner[73] == 71 && out.partner[72] == 72
+    assert out.tokens[0].sym == LPAREN && out.tokens[1].sym == LBRACE && out.tokens[2].sym == LBRACKET
+    assert out.tokens[144].sym == RPAREN && out.tokens[143].sym == RBRACE && out.tokens[142].sym == RBRACKET
+
+    // Multiple bracket errors: first fault wins and matches reference.
+    for bad in ["(\n]\n)", "}\n(", "( [ ) ]", "a\n(\n(\n)"] {
+        assert bandage.lex_reference.difference(bad) == ""
+    }
+
+    // `lex_shallow_decls` keeps enum variant names while skipping fn/struct bodies.
+    let decls = "enum Color { Red, Green(u8) }\nfn paint(c: Color) {\n  let hidden = 123\n}\n"
+    let n1 = Names.new()
+    let sd = lex_shallow_decls(decls, mut n1)
+    assert sd.fault is .None
+    assert n1.find("Red") is .Some(_) && n1.find("Green") is .Some(_)
+    assert n1.find("hidden") is .None
+    let n2 = Names.new()
+    let sh = lex_shallow(decls, mut n2)
+    assert sh.fault is .None
+    assert sh.tokens.len() < sd.tokens.len()
+}

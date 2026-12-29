@@ -90,11 +90,59 @@ test "clones are the ones a search without hashes finds" {
         provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files.clone()) } {
             let p = bandage.project.build(bandage.source.of(files), config, [.Duplication]) ?? bandage.project.Project.empty()
             let c = read(p)
-            let got = listed(settle(c, search(c)))
+            let got = listed(settle(c, search(c, mut SeedCache.new(false))))
             let want = listed(settle(c, search_slowly(c)))
             t.show("got", got)
             t.show("want", want)
             got == want
+        }
+    })
+}
+
+/// Many different words, with copies of `shared` between them.
+priv fn draw_text(mut t: std.Tape, shared: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("const XS = [\n")
+    let from = t.pick(1_000_000)
+    for i in 0..14_000 { out.push_str("${(from + i * i) % 1_000_003}, ") }
+    out.push_str("]\n")
+    for _ in 0..t.pick(5) { out.push_str(shared[t.pick(shared.len())]) }
+    out.finish()
+}
+
+test "a kept index finds what a new one does after any edit" {
+    bandage.world.assert_holds(verify.check(.{ name: "kept index", trials: 25, shrink_replays: 40 }) { mut t =>
+        let shared = ["fn f$k(xs: Vec<u32>) -> u32 {\n${std.text.join(["    let v$i = xs[$i] + ${k * 100 + i}\n" for i in 0..12], "")}    v1\n}\n" for k in 0..4]
+        let files: Vec<(str, str)> = [("package.blood", "Package { name: \"a\" }")]
+        for i in 0..6 { files.push(("f$i.blood", draw_text(mut t, shared))) }
+        let config = bandage.config.Config.new()
+        provide { std.tasks.PoolTasks } {
+            let p = provide { bandage.source.Held(files.clone()) } { bandage.project.build(bandage.source.of(files), config, [.Duplication]) ?? bandage.project.Project.empty() }
+            let kept = SeedCache.new(true)
+            let is_same = true
+            for step in 0..9 {
+                let c = read(p)
+                // With less in it the search has one part, and nothing is kept.
+                if step == 0 { assert c.len > 100_000 }
+                let got = listed(settle(c, search(c, mut kept)))
+                if got != listed(settle(c, search(c, mut SeedCache.new(false)))) { t.show("step", step); is_same = false; break }
+                if step == 8 { break }
+                // Replace a file, insert or edit a copy, shift its tokens, or empty the file.
+                let at = 1 + t.pick(files.len() - 1)
+                let (path, text) = files[at].clone()
+                match t.pick(5) {
+                    0 => text = draw_text(mut t, shared)
+                    1 => text = "$text${shared[t.pick(shared.len())]}"
+                    2 => text = "const FIRST = 1\n$text"
+                    3 => text = text.replace("v3 = xs[3]", "v3 = xs[${t.pick(9)}]")
+                    _ => text = ""
+                }
+                files[at] = (path.clone(), move text)
+                let paths: Set<str> = Set.new()
+                paths.insert(move path)
+                provide { bandage.source.Held(files.clone()) } { let _ = p.update(bandage.source.of(files), paths) }
+            }
+            is_same
         }
     })
 }

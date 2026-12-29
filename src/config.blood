@@ -23,9 +23,21 @@ pub type Count = u32 where self >= 1 && self <= 1_000_000
 pub type Percent = f64 where self >= 0.0 && self <= 100.0
 
 pub struct Config {
+    /// Extend API naming conventions beyond std/ and pkg/.
+    pub lexicon: bool = false
+    /// Audit the Blood compiler's cache-key conventions.
+    pub cache_keys: bool = false
+    /// Types that intentionally require an explicit move.
+    pub affine: Vec<str> = []
+    /// Keep the original text of files with a proposed rewrite only on an explicit --fix run.
+    pub repairs: bool = false
+    pub lint_only: bool = false
+    pub replace_entry: bool = false
     pub ignore: Vec<str>
     pub entry: Vec<str>
     pub public_packages: Vec<str>
+    /// Check reachability from programs, tests and explicitly public APIs.
+    pub closed_world: bool
     pub ignore_dependencies: Vec<str>
     /// Severities in the order of `bandage.rules.TABLE`.
     pub severity: Vec<bandage.rules.Severity>
@@ -45,7 +57,7 @@ pub struct Bad { pub message: str }
 
 pub fn Config.new() -> Config {
     Config {
-        ignore: [], entry: [], public_packages: [], ignore_dependencies: []
+        ignore: [], entry: [], public_packages: [], closed_world: true, ignore_dependencies: []
         severity: [i.default for i in bandage.rules.TABLE]
         is_set: Vec.filled(bandage.rules.COUNT, false)
         min_tokens: 50, min_lines: 5, threshold: .None, include_tests: false
@@ -54,20 +66,32 @@ pub fn Config.new() -> Config {
     }
 }
 
-pub fn Config.severity_of(c: Config, r: bandage.rules.Rule) -> bandage.rules.Severity { c.severity[r.index()] }
+pub fn Config.severity_of(c: Config, r: bandage.rules.Rule) -> bandage.rules.Severity {
+    if c.lint_only && r.group() is .Dead && !(r is .TestOnlyDefinition) { return .Off }
+    // Open workspaces group dead definitions by file unless the user chose otherwise.
+    if r is .UnusedFile && !c.closed_world && !c.is_set[r.index()] { return .Error }
+    c.severity[r.index()]
+}
 
-pub fn parse(text: str) -> Config fails { Bad } {
+/// A workspace may already have Blood's lint policy. Apply it before the Bandage overrides.
+pub fn parse(text: str, policy: Option<str> = .None) -> Config fails { Bad } {
     let root = try { toml.parse(text)? } catch {
         toml.Error { line, col, msg, .. } => fail Bad { message: "line $line, column $col: $msg" }
     }
     let c = Config.new()
+    if policy is .Some(json) { read_policy(json, mut c)? }
     for e in entries(root, "the file")? {
         match e.key {
             "ignore" => { c.ignore = texts(e.value, e.key)? }
             "entry" => { c.entry = texts(e.value, e.key)? }
             "public_packages" => { c.public_packages = texts(e.value, e.key)? }
+            "closed_world" => {
+                let .Bool { v } = e.value else { fail Bad { message: "closed_world: expected true or false" } }
+                c.closed_world = v
+            }
             "ignore_dependencies" => { c.ignore_dependencies = texts(e.value, e.key)? }
             "rules" => read_rules(e.value, mut c)?
+            "lint" => read_lint(e.value, mut c)?
             "duplication" => read_duplication(e.value, mut c)?
             "complexity" => read_complexity(e.value, mut c)?
             "layers" => { c.layers = texts(e.value, e.key)? }
@@ -78,12 +102,67 @@ pub fn parse(text: str) -> Config fails { Bad } {
     c
 }
 
+priv fn read_policy(text: str, mut c: Config) fails { Bad } {
+    try {
+        let input = std.json.Cursor.new(text)
+        let .Some(doc) = input.next_doc()? else { fail Bad { message: "blood-lint.json is empty" } }
+        if !(doc.kind()? is .Object) { fail Bad { message: "blood-lint.json needs an object" } }
+        let seen: Set<str> = Set.new()
+        while doc.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if !seen.insert(key.clone()) { fail Bad { message: "blood-lint.json repeats `$key`" } }
+            let value = field.value
+            match key {
+                "lexicon" => { c.lexicon = value.as_bool()? }
+                "cache_keys" => { c.cache_keys = value.as_bool()? }
+                "allow" | "affine" => {
+                    if !(value.kind()? is .Array) { fail Bad { message: "blood-lint.json `$key` needs a list" } }
+                    while value.next_elem()? is .Some(one) {
+                        let name = one.as_str()?
+                        if key == "affine" { c.affine.push(move name); continue }
+                        disable_lint(mut c, name)?
+                    }
+                }
+                _ => fail Bad { message: "blood-lint.json has unknown key `$key`" }
+            }
+        }
+        if input.next_doc()? is .Some(_) { fail Bad { message: "blood-lint.json needs one object" } }
+    } catch {
+        std.json.Bad { .. } => fail Bad { message: "invalid JSON or setting type in blood-lint.json" }
+        _ => ?
+    }
+}
+
+priv fn disable_lint(mut c: Config, name: str) fails { Bad } {
+    // Blood still accepts the codes of these retired rules in older allow lists.
+    if name is "is_and_fallthrough" | "silent_vec_append" | "indexed_for_mut" |
+        "ui_paired_open_end" | "ui_hoisted_style" | "ui_empty_button_box" { return }
+    if bandage.rules.find(name) is .Some(rule) && (rule.group() is .Lint || rule is .TestOnlyDefinition) {
+        c.severity[rule.index()] = .Off
+        return
+    }
+    fail Bad { message: "blood-lint.json names unknown lint `$name`" }
+}
+
+priv fn read_lint(v: toml.Value, mut c: Config) fails { Bad } {
+    for e in entries(v, "[lint]")? {
+        match e.key {
+            "lexicon" | "cache_keys" => {
+                let .Bool { v: enabled } = e.value else { fail Bad { message: "lint.${e.key}: expected true or false" } }
+                if e.key == "lexicon" { c.lexicon = enabled } else { c.cache_keys = enabled }
+            }
+            "affine" => { c.affine = texts(e.value, e.key)? }
+            _ => fail unknown("lint key", e.key)
+        }
+    }
+}
+
 priv fn read_rules(v: toml.Value, mut c: Config) fails { Bad } {
     for e in entries(v, "[rules]")? {
         let .Some(rule) = bandage.rules.find(e.key) else { fail unknown("rule", e.key) }
         let word = text(e.value, e.key)?
         let .Some(s) = bandage.rules.Severity.parse(word) else {
-            fail Bad { message: "rules.${e.key}: \"$word\" is not a severity; use \"error\", \"warn\" or \"off\"" }
+            fail Bad { message: "rules.${e.key}: \"$word\" is not a severity; use \"error\", \"warn\", \"advice\" or \"off\"" }
         }
         c.severity[rule.index()] = s
         c.is_set[rule.index()] = true

@@ -1,0 +1,44 @@
+namespace bandage.repairs
+
+priv fn remove_clone(dot: u32) -> bandage.lint.Edit { bandage.lint.Edit { from: dot, to: dot + 4, replacement: "" } }
+
+test "lint repairs preserve other bytes, raw identifiers, Unicode and line endings" {
+    let src = "// 🦀\r\nlet r#match = \"café\"\r\nr#match.clone() // keep\r\n"
+    let patch = rewrite(src, [remove_clone(5)])
+    assert patch.after(src) == "// 🦀\r\nlet r#match = \"café\"\r\nr#match // keep\r\n"
+    assert patch.parts.len() == 1
+    assert patch.parts[0].before == ".clone()"
+    assert patch.parts[0].after == ""
+    assert patch.parts[0].line == 3
+}
+
+test "lint repairs reject comment loss, invalid ranges and faulty source" {
+    let text = "v.// about the copy\nclone()"
+    assert rewrite(text, [remove_clone(1)]).parts.len() == 0
+    assert rewrite("v.clone()", [remove_clone(2)]).parts.len() == 0
+    assert rewrite("v.clone() )", [remove_clone(1)]).parts.len() == 0
+    assert rewrite("x", [bandage.lint.Edit { from: 1, to: 1, replacement: "unsafe" }]).parts.len() == 0
+}
+
+test "lint repairs apply disjoint edits in source order and defer overlapping ones" {
+    let src = "a.clone().clone() + b.clone()"
+    let patch = rewrite(src, [remove_clone(11), remove_clone(1), remove_clone(1), remove_clone(5)])
+    assert patch.after(src) == "a + b"
+    assert patch.parts.len() == 3
+}
+
+test "lint repairs keep the unwrapped body verbatim" {
+    let src = "provide { std.mem.Arena } { x // retained\n + y }"
+    let edit = bandage.lint.Edit { from: 0, to: 8, replacement: "" }
+    let patch = rewrite(src, [edit])
+    assert patch.after(src) == "{ x // retained\n + y }"
+    assert patch.parts.len() == 1
+}
+
+test "lint repairs consume one redundant space after an elided prefix without disturbing indentation" {
+    let src = "  provide { std.mem.Arena } { 7 }\r\n"
+    let edit = bandage.lint.Edit { from: 0, to: 8, replacement: "" }
+    assert rewrite(src, [edit.clone()]).after(src) == "  { 7 }\r\n"
+    let wrapped = "provide { std.mem.Arena }\r\n    { 7 }"
+    assert rewrite(wrapped, [edit]).after(wrapped) == "\r\n    { 7 }"
+}

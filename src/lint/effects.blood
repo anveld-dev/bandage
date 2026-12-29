@@ -1,0 +1,1932 @@
+/// Services and failures that a signature lists and its body never uses, arenas that nothing allocates from, and results
+/// that are thrown away. Only one file is known here. A function of another is taken to have every effect
+/// but those that another call of it in this file shows it to be without. What that leaves open goes to `Links`.
+namespace bandage.lint.effects
+
+pub fn collect(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>, mut links: Links) {
+    let want = Wanted {
+        results: c.enabled(.UnusedPureResult), needs: c.enabled(.UnusedNeeds)
+        fails: c.enabled(.UnusedFails), arenas: c.enabled(.DeadProvideArena)
+    }
+    if !(want.results || want.needs || want.fails || want.arenas) { return }
+    let w = World.read(c)
+    let nest = Nest { around: [] }
+    if want.needs || want.fails || want.arenas {
+        links.tell(c, w)
+    }
+    if want.results {
+        links.late.tell(c, w)
+    }
+    if want.needs || want.fails {
+        for d in 0..w.decls.len() { if w.decls[d].kind is .Fn { signature(mut w, c, d, want, mut nest, mut out, mut links) } }
+    }
+    if !want.results && !want.arenas { return }
+    for f in c.parsed.funcs {
+        let ns = c.parsed.items[f.item.to_u64()].ns
+        body(mut w, c, Body { ns, from: past_generics(c, f.name_to, f.body), open: f.body, to: f.to, by: NONE, item: f.item }, want, mut nest, mut out, mut links)
+    }
+    for idx in 0..c.parsed.items.len() {
+        let item = c.parsed.items[idx]
+        if !(item.kind is .Test) || c.t.sym(item.to - 1) != bandage.lex.RBRACE { continue }
+        let open = c.t.partner(item.to - 1)
+        body(mut w, c, Body { ns: item.ns, from: open, open, to: item.to, by: NONE, item: idx.to_u32() }, want, mut nest, mut out, mut links)
+    }
+}
+
+@derive(Copy)
+struct Wanted { results: bool, needs: bool, fails: bool, arenas: bool }
+
+/// The code of a function or test, in the namespace `ns`. Its parameters are after `from`. `by` is the function, or `NONE`.
+@derive(Copy)
+struct Body { ns: u32, from: u32, open: u32, to: u32, by: u32, item: u32 = NONE }
+
+/// Stands for no declaration, in lists that others lead to.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// A named item. Of a function or a layer it has where its clauses open, or 0 for one that it does not have.
+@derive(Copy)
+struct Decl {
+    item: u32
+    kind: bandage.syntax.ItemKind
+    /// Another item with the same last word.
+    next: u32
+    params: u32 = 0
+    returns: u32 = 0
+    needs: u32 = 0
+    fails: u32 = 0
+    contract: u32 = 0
+    open: u32 = 0
+    /// It ends in `fails E`: what it raises is up to the closure it is given.
+    forwards: bool = false
+    /// Whether it does nothing but return a value, once that was asked.
+    pure: Option<bool> = .None
+}
+
+/// The items of the file by their last word, and the words the body at hand has for its own values. The calls that
+/// `is_spared` looks at are only gathered once it has to.
+struct World {
+    decls: Vec<Decl>
+    by_name: Map<u32, u32>
+    names: Map<u32, Name>
+    /// Where the body opens that `names` are of.
+    names_of: u32
+    /// What was around the last call that was looked at, in the block that opens at `nest_of`.
+    nest: Nest
+    nest_of: u32
+    has_calls: bool
+    calls: Vec<Call>
+    /// The last of those with the same last word.
+    last_call: Map<u32, u32>
+}
+
+/// A word that a body may have as the name of a value. It certainly is one if it `is_bound`.
+@derive(Copy)
+struct Name {
+    is_bound: bool = false
+    has_origin: bool = false
+    /// Where its type is written, or 0 if that is nowhere or there are more values of that name.
+    type_at: u32 = 0
+    /// The same for the value it is given, or for that whose elements it is given.
+    value_at: u32 = 0
+}
+
+priv fn World.read(c: bandage.lint.Code) -> World {
+    let w = World {
+        decls: Vec.with_capacity(c.parsed.items.len()), by_name: Map.with_capacity(c.parsed.items.len())
+        names: Map.new(), names_of: NONE, nest: Nest { around: [] }, nest_of: NONE, has_calls: false, calls: [], last_call: Map.new() }
+    let funcs: u64 = 0
+    for n in 0..c.parsed.items.len() {
+        let item = c.parsed.items[n]
+        if item.kind is .Test | .Impl { continue }
+        let path = c.parsed.path(item)
+        let name = path[path.len() - 1]
+        let d = Decl { item: n.to_u32(), kind: item.kind, next: w.by_name.lookup(name) ?? NONE }
+        while funcs < c.parsed.funcs.len() && c.parsed.funcs[funcs].item < d.item { funcs += 1 }
+        if item.kind is .Fn && funcs < c.parsed.funcs.len() && c.parsed.funcs[funcs].item == d.item { d.open = c.parsed.funcs[funcs].body }
+        else if item.kind is .Layer && c.t.sym(item.to - 1) == bandage.lex.RBRACE { d.open = c.t.partner(item.to - 1) }
+        if d.open != 0 { clauses(c, item.name_at + path.len().to_u32() * 2 - 1, mut d) }
+        w.by_name.insert(name, w.decls.len().to_u32())
+        w.decls.push(d)
+    }
+    w
+}
+
+/// The declaration with its clauses, if it is a function without a body.
+fn without_body(c: bandage.lint.Code, declaration: Decl) -> Decl {
+    let item = c.parsed.items[declaration.item.to_u64()]
+    let d = Decl { open: item.to, ..declaration }
+    clauses(c, item.name_at + c.parsed.path(item).len().to_u32() * 2 - 1, mut d)
+    d
+}
+
+/// Notes the clauses between the name that ends before `at` and the body.
+priv fn clauses(c: bandage.lint.Code, at: u32, mut d: Decl) {
+    // `layer Host = { A, B }` has no body of its own.
+    if c.t.sym(at) == bandage.lex.ASSIGN { d.open = 0; return }
+    let i = past_generics(c, at, d.open)
+    if d.kind is .Fn && c.t.sym(i) == bandage.lex.LPAREN { d.params = i; i = c.t.after(i) }
+    while i < d.open {
+        let sym = c.t.sym(i)
+        if c.t.sym(i + 1) == bandage.lex.LBRACE && i + 1 < d.open && sym is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM {
+            if sym == bandage.lex.NEEDS { d.needs = i + 1 } else if sym == bandage.lex.FAILS { d.fails = i + 1 }
+            i = c.t.after(i + 1)
+            continue
+        }
+        if sym == bandage.lex.FAILS { d.forwards = true }
+        else if sym == bandage.lex.ARROW && d.returns == 0 { d.returns = i + 1 }
+        else if sym is bandage.lex.REQUIRES | bandage.lex.ENSURES && d.contract == 0 { d.contract = i }
+        i = if bandage.lex.is_open(sym) { c.t.after(i) } else { i + 1 }
+    }
+}
+
+/// Past the token at `i`, or the whole of the brackets that open there.
+@inline(always)
+fn past(c: bandage.lint.Code, i: u32) -> u32 { if bandage.lex.is_open(c.t.sym(i)) { c.t.after(i) } else { i + 1 } }
+
+/// Past the `<..>` that may open at `at`, and at most `to`.
+fn past_generics(c: bandage.lint.Code, at: u32, to: u32) -> u32 {
+    if c.t.sym(at) != bandage.lex.LT { return at }
+    let depth: u32 = 0
+    let i = at
+    while i < to {
+        let sym = c.t.sym(i)
+        if sym == bandage.lex.LT { depth += 1 } else if sym == bandage.lex.GT { depth -= 1 } else if sym == bandage.lex.SHR { depth -= std.num.min(depth, 2) }
+        i = if bandage.lex.is_open(sym) { c.t.after(i) } else { i + 1 }
+        if depth == 0 { return i }
+    }
+    to
+}
+
+/// It has a value to return, and its signature lists no effect.
+fn Decl.may_be_pure(d: Decl) -> bool { d.kind is .Fn && d.open != 0 && d.returns != 0 && d.needs == 0 && d.fails == 0 && !d.forwards }
+
+/// The one item of the file that the path `first..=last` can mean for code in `ns`.
+fn World.find(w: World, c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32, ns: u32) -> Option<u64> {
+    let found = NONE
+    let at = w.by_name.lookup(tokens[last.to_u64()].sym) ?? NONE
+    while at != NONE {
+        let d = w.decls[at.to_u64()]
+        if is_path_of(c, tokens, first, last, ns, c.parsed.items[d.item.to_u64()]) {
+            // One for each target, of which the build takes its own.
+            if found != NONE { return .None }
+            found = at
+        }
+        at = d.next
+    }
+    if found == NONE { .None } else { .Some(found.to_u64()) }
+}
+
+/// Whether the path is the name of the item: as it is written there, from the same namespace, or in full.
+priv fn is_path_of(c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32, ns: u32, item: bandage.syntax.Item) -> bool {
+    let words = ((last - first) / 2 + 1).to_u64()
+    let path = c.parsed.path(item)
+    let space: [u32] = c.parsed.namespaces[item.ns.to_u64()].view_of()
+    let rest = words - std.num.min(words, path.len())
+    if words < path.len() || !says(tokens, first + rest.to_u32() * 2, path) { return false }
+    if rest == 0 { return item.ns == ns || space == c.parsed.namespaces[ns.to_u64()].view_of() }
+    rest == space.len() && says(tokens, first, space)
+}
+
+/// Whether the words from `at` on, with a dot after each, are these.
+priv fn says(tokens: [bandage.lex.Token], at: u32, words: [u32]) -> bool {
+    for i in 0..words.len() { if tokens[at.to_u64() + i * 2].sym != words[i] { break false } } else { true }
+}
+
+/// Where the path begins that ends at `last`.
+fn path_start(tokens: [bandage.lex.Token], last: u32) -> u32 {
+    let i = last.to_u64()
+    while i >= 2 && tokens[i - 1].sym == bandage.lex.DOT && tokens[i - 2].kind() is .Word { i -= 2 }
+    i.to_u32()
+}
+
+@inline(always)
+fn is_member(tokens: [bandage.lex.Token], i: u32) -> bool { i > 0 && tokens[(i - 1).to_u64()].sym == bandage.lex.DOT }
+
+/// Words before a bracket that call nothing. After a dot they are names like any other.
+fn is_keyword(tokens: [bandage.lex.Token], i: u32) -> bool {
+    let t = tokens[i.to_u64()]
+    if t.raw() || is_member(tokens, i) { return false }
+    match t.sym {
+        bandage.lex.IF | bandage.lex.ELSE | bandage.lex.MATCH | bandage.lex.LOOP | bandage.lex.FOR | bandage.lex.WHILE | bandage.lex.RETURN
+        | bandage.lex.IS | bandage.lex.IN | bandage.lex.LET | bandage.lex.MOVE | bandage.lex.MUT | bandage.lex.FN | bandage.lex.BREAK
+        | bandage.lex.CONTINUE | bandage.lex.ASSERT | bandage.lex.FAIL | bandage.lex.TRY | bandage.lex.CATCH | bandage.lex.DEFER
+        | bandage.lex.ERRDEFER | bandage.lex.PROVIDE | bandage.lex.REQUIRES | bandage.lex.ENSURES => true
+        _ => false
+    }
+}
+
+/// The last word of what is called by the bracket at `open`: the one before it, or before its `<..>`.
+fn callee(tokens: [bandage.lex.Token], open: u32) -> Option<u32> {
+    if open == 0 || tokens[open.to_u64()].newline() { return .None }
+    let i = before_types(tokens, open - 1)?
+    if tokens[i.to_u64()].kind() is .Word { .Some(i) } else { .None }
+}
+
+/// The token before the `<..>` that closes at `i`, or `i` itself if none does.
+fn before_types(tokens: [bandage.lex.Token], i: u32) -> Option<u32> {
+    if !(tokens[i.to_u64()].sym is bandage.lex.GT | bandage.lex.SHR) { return .Some(i) }
+    let at = i
+    let depth: u32 = 0
+    loop {
+        match tokens[at.to_u64()].sym {
+            bandage.lex.GT => { depth += 1 }
+            bandage.lex.SHR => { depth += 2 }
+            bandage.lex.LT => { depth -= std.num.min(depth, 1) }
+            bandage.lex.SEMI | bandage.lex.LBRACE | bandage.lex.RBRACE => return .None
+            _ => {}
+        }
+        if at == 0 { return .None }
+        at -= 1
+        if depth == 0 { return .Some(at) }
+    }
+}
+
+/// Whether the value that ends at `i` can end a statement.
+fn ends_value(c: bandage.lint.Code, i: u32) -> bool {
+    let tokens = c.t.tokens.view_of()
+    match tokens[i.to_u64()].kind() {
+        .Word => !is_keyword(tokens, i)
+        .Punct => tokens[i.to_u64()].sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE | bandage.lex.QUEST
+        _ => true
+    }
+}
+
+/// Whether the statement before `i` is over: a line that opens with an operator, `is` or `.name` goes on with it.
+priv fn ends_before(c: bandage.lint.Code, i: u32) -> bool {
+    let sym = c.t.sym(i)
+    if sym == bandage.lex.SEMI { return true }
+    if !c.t.starts_line(i) { return false }
+    match c.t.kind(i) {
+        .Word => sym != bandage.lex.IS
+        .Punct => sym is bandage.lex.LBRACE | bandage.lex.LPAREN | bandage.lex.LBRACKET || (sym == bandage.lex.DOT && c.t.is_word(i + 1) && c.t.tokens[(i + 1).to_u64()].is_upper())
+        _ => true
+    }
+}
+
+/// The brackets around a token, and which `if`, loop or `match` still waits for its block. With that, `if x { .. }` is
+/// told from the closure in `f { .. }`. `next` is the token that `go_to` goes on with.
+struct Nest { around: Vec<Level>, head: u32 = 0, start: u32 = 0, next: u32 = 0 }
+
+/// An open bracket. `of` is the word whose block it is, if any. The rest is from before it opened.
+@derive(Copy)
+struct Level { open: u32, of: u32, head: u32, start: u32 }
+
+fn Nest.clear(mut n: Nest) { n.around.clear(); n.head = 0; n.start = 0; n.next = 0 }
+
+/// Goes over the token at `i`.
+fn Nest.step(mut n: Nest, c: bandage.lint.Code, i: u32) {
+    let sym = c.t.sym(i)
+    if sym > bandage.lex.WHILE || c.t.tokens[i.to_u64()].raw() { return }
+    match sym {
+        bandage.lex.LPAREN | bandage.lex.LBRACKET => n.push(i, 0)
+        bandage.lex.LBRACE => {
+            let is_expr_block = (i > 0 && c.t.sym(i - 1) is bandage.lex.TRY | bandage.lex.CATCH | bandage.lex.PROVIDE) || provided_by(c, i) is .Some(_)
+            let is_block = n.head != 0 && !is_expr_block && !goes_on(c, c.t.after(i))
+            let of = n.head
+            if is_block { n.head = 0 }
+            n.push(i, if is_block { of } else { 0 })
+        }
+        bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE => {
+            let .Some(l) = n.around.try_pop() else { return }
+            n.head = l.head
+            n.start = l.start
+        }
+        bandage.lex.SEMI | bandage.lex.FAT_ARROW => { n.head = 0 }
+        bandage.lex.IF | bandage.lex.MATCH | bandage.lex.FOR | bandage.lex.WHILE if !is_member(c.t.tokens.view_of(), i) => {
+            if i == 0 || c.t.sym(i - 1) != bandage.lex.ELSE { n.start = i }
+            n.head = i
+        }
+        bandage.lex.ELSE if c.t.sym(i + 1) == bandage.lex.LBRACE => { n.head = i }
+        _ => {}
+    }
+}
+
+/// Goes on to the token at `to` in the block that opens at `open`, past whatever is in brackets that close before that.
+priv fn Nest.go_to(mut n: Nest, c: bandage.lint.Code, open: u32, to: u32) {
+    if n.next <= open || n.next > to { n.clear(); n.next = open + 1 }
+    while n.next < to {
+        let i = n.next
+        n.step(c, i)
+        if bandage.lex.is_open(c.t.sym(i)) && c.t.partner(i) > i && c.t.partner(i) < to { n.next = c.t.partner(i); n.step(c, n.next) }
+        n.next += 1
+    }
+}
+
+/// Whether nothing else is open between the bracket at `open` and the token at `i`, which was gone over.
+fn Nest.is_directly_in(n: Nest, open: u32, i: u32) -> bool {
+    let depth = n.around.len()
+    if depth > 0 && n.around[depth - 1].open == i { depth -= 1 }
+    depth > 0 && n.around[depth - 1].open == open
+}
+
+priv fn Nest.push(mut n: Nest, open: u32, of: u32) {
+    n.around.push(Level { open, of, head: n.head, start: n.start })
+    n.head = 0
+    n.start = 0
+}
+
+/// Whether what comes at `i`, after a `}`, shows that a condition is not over: `if x is .A { n } && y {`.
+priv fn goes_on(c: bandage.lint.Code, i: u32) -> bool { !c.t.starts_line(i) && c.t.sym(i) is bandage.lex.LBRACE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE }
+
+/// A name in a `needs` or `fails` clause, from its first word to its last.
+@derive(Copy)
+struct Entry { sym: u32, first: u32, last: u32, used: bool }
+
+/// The names in the braces that open at `open`.
+fn entries(c: bandage.lint.Code, open: u32) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if open == 0 { return out }
+    let (i, close) = (open + 1, c.t.partner(open))
+    while i < close {
+        if !c.t.is_word(i) { i += 1; continue }
+        let last = i
+        while c.t.sym(last + 1) == bandage.lex.DOT && c.t.is_word(last + 2) { last += 2 }
+        out.push(Entry { sym: c.t.sym(last), first: i, last, used: false })
+        i = past_generics(c, last + 1, close)
+    }
+    out
+}
+
+/// The names of one clause. `hidden` has a bit for each that something around the code at hand takes care of: a layer
+/// for a service, or a `catch` for a failure. `left` is how many are not used yet.
+struct Clause { entries: Vec<Entry>, hidden: u64, left: u64 }
+
+/// The bits of `Clause.hidden` for all there is.
+pub const ALL: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The names after this many are only hidden together.
+priv const MOST_HIDDEN: u64 = 63
+
+fn Clause.of(move entries: Vec<Entry>) -> Clause {
+    let left = entries.len()
+    Clause { entries, hidden: 0, left }
+}
+
+/// The bit of the name at `i`, if it has one of its own.
+@inline(always)
+pub fn bit_of(i: u64) -> u64 { if i < MOST_HIDDEN { 1u64 << i } else { 0 } }
+
+/// Whether the name at `i` is still to be found, and the code at hand could use it.
+@inline(always)
+priv fn Clause.is_open(l: Clause, i: u64) -> bool { !l.entries[i].used && l.hidden != ALL && l.hidden & bit_of(i) == 0 }
+
+fn Clause.use_at(mut l: Clause, i: u64) { if l.is_open(i) { l.entries[i].used = true; l.left -= 1 } }
+
+/// Takes the code to use whatever it can.
+fn Clause.use_all(mut l: Clause) { for i in 0..l.entries.len() { l.use_at(i) } }
+
+/// Marks what is called `sym`, and answers whether anything is.
+priv fn Clause.mark(mut l: Clause, sym: u32) -> bool {
+    let found = false
+    for i in 0..l.entries.len() { if l.entries[i].sym == sym { l.use_at(i); found = true } }
+    found
+}
+
+/// Marks each of `names`, which have a blank between them, and answers how many entries have one of them.
+fn Clause.mark_names(mut l: Clause, c: bandage.lint.Code, names: view str) -> u64 {
+    let found: u64 = 0
+    for i in 0..l.entries.len() { if has_name(names, c.t.names.text_of(l.entries[i].sym)) { l.use_at(i); found += 1 } }
+    found
+}
+
+/// Whether `name` is one of `names`, which have a blank between them.
+pub fn has_name(names: view str, name: view str) -> bool {
+    let from: u64 = 0
+    for i in 0..names.len() + 1 {
+        if i < names.len() && names.byte(i) != ' ' { continue }
+        if i - from == name.len() && names[from..i] == name { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// What a piece of code does with the services and failures it is looked at for.
+struct Use {
+    needs: Clause
+    fails: Clause
+    /// It raises something that is not listed, which may be one of `fails` by another name.
+    unlisted: bool
+    /// It is looked at for an arena, from which a list written as `[..]` can come too.
+    arena: bool
+    /// Where the layers of the `provide` at hand are listed.
+    layers: u32 = 0
+    /// The blocks around the code at hand that hide something, and what was hidden before each.
+    regions: Vec<Region>
+}
+
+@derive(Copy)
+struct Region { end: u32, needs: u64, fails: u64 }
+
+fn Use.enter(mut use: Use, end: u32, needs: u64, fails: u64) {
+    use.regions.push(Region { end, needs: use.needs.hidden, fails: use.fails.hidden })
+    use.needs.hidden |= needs
+    use.fails.hidden |= fails
+}
+
+/// Leaves the blocks that end before `i`.
+fn Use.leave(mut use: Use, i: u32) {
+    while use.regions.len() > 0 && use.regions[use.regions.len() - 1].end <= i {
+        let .Some(r) = use.regions.try_pop() else { return }
+        use.needs.hidden = r.needs
+        use.fails.hidden = r.fails
+    }
+}
+
+/// Notes a failure that no entry of `fails` has the name of.
+priv fn Use.raise_other(mut use: Use, is_own: bool) {
+    if use.fails.hidden == ALL { return }
+    if is_own { use.unlisted = true } else { use.fails.use_all() }
+}
+
+/// Reports what the function's `needs` and `fails` list and its body has no use for, and leaves open what other files
+/// have to tell of.
+priv fn signature(mut w: World, c: bandage.lint.Code, index: u64, want: Wanted, mut nest: Nest, mut out: Vec<bandage.lint.Hit>, mut links: Links) {
+    let d = w.decls[index]
+    let (open, params, contract, item) = (d.open, d.params, d.contract, c.parsed.items[d.item.to_u64()])
+    if open == 0 || params == 0 || (d.needs == 0 && d.fails == 0) { return }
+    let use = Use {
+        needs: Clause.of(if want.needs { entries(c, d.needs) } else { [] }), fails: Clause.of(if want.fails { entries(c, d.fails) } else { [] })
+        unlisted: false, arena: false, regions: []
+    }
+    for i in 0..use.needs.entries.len() { if !w.is_service(c, use.needs.entries[i], item.ns) { use.needs.use_at(i) } }
+    if has_fixed_signature(c, item) { return }
+    if use.needs.left + use.fails.left > 0 {
+        let body = Body { ns: item.ns, from: params, open, to: item.to, by: index.to_u32() }
+        if contract != 0 { walk(mut w, c, body, contract, open, mut nest, mut use) }
+        walk(mut w, c, body, open + 1, item.to - 1, mut nest, mut use)
+    }
+    let head = decl_head(c, item)
+    let (needs, fails): (u64, u64) = (0, 0)
+    for i in 0..use.needs.entries.len() {
+        let e = use.needs.entries[i]
+        if e.used { needs |= bit_of(i) } else { c.flag_at(.UnusedNeeds, head, e.last, unused_need(c.t.text(e.last)), mut out) }
+    }
+    for i in 0..use.fails.entries.len() {
+        let e = use.fails.entries[i]
+        if e.used || (use.unlisted && !w.is_own_type(c, c.t.tokens.view_of(), e.first, e.last, item.ns)) { fails |= bit_of(i) }
+        else { c.flag_at(.UnusedFails, head, e.last, unused_failure(c.t.text(e.last)), mut out) }
+    }
+    if needs | fails != 0 { links.look(mut w, c, index, needs, fails, mut nest) }
+}
+
+/// The token where a declaration header starts: after leading attributes, on `pub`, `priv`, `extern`, or `fn`.
+fn decl_head(c: bandage.lint.Code, item: bandage.syntax.Item) -> u32 {
+    let i = item.from
+    while i < item.name_at && c.t.sym(i) == bandage.lex.AT {
+        i += 2
+        while i < item.name_at && c.t.sym(i) == bandage.lex.DOT { i += 2 }
+        if i < item.name_at && c.t.sym(i) == bandage.lex.LPAREN { i = c.t.after(i) }
+    }
+    if i < item.name_at { i } else { item.name_at }
+}
+
+pub fn unused_need(name: view str) -> str { "nothing in this function uses `$name`, yet every caller has to provide it" }
+
+pub fn unused_failure(name: view str) -> str { "nothing in this function fails with `$name`, yet every caller has to handle it" }
+
+/// Whether something outside the file may depend on what the function says it does: one for each target has to look
+/// the same, and work that is still to be done may need more than what is there.
+fn has_fixed_signature(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    for a in c.parsed.attrs(item) { if !(c.t.names.text_of(a) is "inline" | "cold" | "overflow" | "budget" | "target_feature") { break true } } else { false }
+}
+
+/// Whether the entry is a service that says when it is used. A bundle is used through its parts, and a marker such as
+/// `std.mem.Arena` has no operations to call.
+priv fn World.is_service(w: World, c: bandage.lint.Code, e: Entry, ns: u32) -> bool {
+    let tokens = c.t.tokens.view_of()
+    if is_std_service(c, tokens, e.first, e.last) { return true }
+    let .Some(d) = w.find(c, tokens, e.first, e.last, ns) else { return false }
+    let item = c.parsed.items[w.decls[d].item.to_u64()]
+    if !(item.kind is .Service) { return false }
+    for i in item.from..item.name_at { if c.t.sym(i) == bandage.lex.EXTERN { return false } }
+    for i in item.name_at..item.to { if c.t.sym(i) == bandage.lex.FN { return true } }
+    false
+}
+
+fn is_std_service(c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32) -> bool {
+    last == first + 4 && tokens[first.to_u64()].sym == bandage.lex.STD && is_std_service_name(c.t.names.text_of(tokens[(first + 2).to_u64()].sym), c.t.names.text_of(tokens[last.to_u64()].sym))
+}
+
+/// Whether `std.area.name` is a service.
+pub fn is_std_service_name(area: view str, name: view str) -> bool {
+    match area {
+        "sys" => name is "Clock" | "Fs" | "Stdio" | "Env" | "Process" | "Net" | "Random" | "Poll" | "Tty" | "Signals" | "Unix" | "Caps" | "TlsRoots" | "Dns"
+        "tasks" => name == "Tasks"
+        "test" => name == "Asserts"
+        _ => false
+    }
+}
+
+/// Whether the entry of another function's clause stands for itself only, and not for the parts of a bundle.
+priv fn World.is_single(w: World, c: bandage.lint.Code, e: Entry, ns: u32) -> bool {
+    let tokens = c.t.tokens.view_of()
+    if tokens[e.first.to_u64()].sym == bandage.lex.STD { return !is_std_bundle(c, tokens, e.first, e.last) }
+    w.find(c, tokens, e.first, e.last, ns) is .Some(d) && w.decls[d].kind is .Service
+}
+
+/// `std.sys.Host` stands for all the services of the machine, and what `std.sim` calls the same for most of them.
+fn is_std_bundle(c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32) -> bool {
+    tokens[first.to_u64()].sym == bandage.lex.STD && c.t.names.text_of(tokens[last.to_u64()].sym) is "Host" | "SimHost" | "NetEnv"
+}
+
+/// Whether the path is a struct or an enum and no other name for one. The failures of `std` all are.
+priv fn World.is_own_type(w: World, c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32, ns: u32) -> bool {
+    if tokens[first.to_u64()].sym == bandage.lex.STD { return true }
+    w.find(c, tokens, first, last, ns) is .Some(d) && w.decls[d].kind is .Struct | .Enum
+}
+
+/// Goes over the code in `from..to` and marks what it uses, until there is nothing left to find.
+priv fn walk(mut w: World, c: bandage.lint.Code, body: Body, from: u32, to: u32, mut nest: Nest, mut use: Use) {
+    let tokens = c.t.tokens.view_of()
+    nest.clear()
+    let hole = first_hole(c, from)
+    let i = from
+    while i < to && use.needs.left + use.fails.left > 0 {
+        use.leave(i)
+        nest.step(c, i)
+        // The layers themselves were read at the `provide`. What they are given is code like any other.
+        if use.layers != 0 && nest.is_directly_in(use.layers, i) { i += 1; continue }
+        let t = tokens[i.to_u64()]
+        match t.kind() {
+            .Word => {
+                let _ = use.needs.mark(t.sym)
+                if !t.raw() && !is_member(tokens, i) { i = word(mut w, c, body, i, nest, mut use); continue }
+            }
+            .Str => {
+                // `sql"..."` is a call of `sql`, which has a `?` after it if it can fail.
+                if t.is_tagged() && i > 0 { let _ = called_by_path(mut w, c, body, tokens, path_start(tokens, i - 1), i - 1, i, mut use) }
+                while hole < c.lexed.holes.len() && c.lexed.holes[hole].owner <= i {
+                    if c.lexed.holes[hole].owner == i { in_hole(mut w, c, body, c.lexed.holes[hole], mut use) }
+                    hole += 1
+                }
+            }
+            .Punct => punct(mut w, c, body, i, nest, mut use)
+            _ => {}
+        }
+        i += 1
+    }
+    use.leave(NONE)
+}
+
+/// The first hole of a string at or after `from`.
+fn first_hole(c: bandage.lint.Code, from: u32) -> u64 {
+    let (lo, hi): (u64, u64) = (0, c.lexed.holes.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.lexed.holes[mid].owner < from { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Reads a word that is no member, and answers where to go on.
+priv fn word(mut w: World, c: bandage.lint.Code, body: Body, i: u32, nest: Nest, mut use: Use) -> u32 {
+    let next = c.t.sym(i + 1)
+    let sym = c.t.sym(i)
+    match sym {
+        bandage.lex.FAIL => raise(mut w, c, body, i + 1, nest, mut use)
+        bandage.lex.CATCH if next == bandage.lex.LBRACE => caught(mut w, c, body, i, mut use)
+        bandage.lex.ASSERT => { let _ = use.needs.mark_names(c, "Asserts") }
+        // Its code runs elsewhere.
+        bandage.lex.QUOTE if next == bandage.lex.LBRACE => { use.needs.use_all(); use.fails.use_all() }
+        bandage.lex.PROVIDE if next == bandage.lex.LBRACE => {
+            let after = c.t.after(i + 1)
+            // Another arena, for all that is in it.
+            if use.arena && c.t.sym(after) == bandage.lex.LBRACE && w.is_only_arena(c, body.ns, i + 1) { return c.t.after(after) }
+            layers(mut w, c, body, i + 1, mut use)
+        }
+        _ => {
+            // These fail with what their tasks fail with, or with a timeout, and no `?` says so.
+            if next is bandage.lex.LBRACE | bandage.lex.LPAREN && c.t.text(i) is "all" | "race" | "race_ok" | "with_timeout" | "scope" | "fork" { use.needs.use_all(); use.fails.use_all() }
+            // A function that is handed on brings along what it needs.
+            else if next is bandage.lex.COMMA | bandage.lex.RPAREN && use.needs.left > 0 && !c.t.tokens[i.to_u64()].is_upper() {
+                if w.find(c, c.t.tokens.view_of(), i, i, body.ns) is .Some(d) && w.decls[d].kind is .Fn { asks(w, c, d, mut use) }
+            }
+        }
+    }
+    i + 1
+}
+
+/// Reads a bracket or a mark, which `nest` has gone over.
+priv fn punct(mut w: World, c: bandage.lint.Code, body: Body, i: u32, nest: Nest, mut use: Use) {
+    let tokens = c.t.tokens.view_of()
+    match tokens[i.to_u64()].sym {
+        bandage.lex.LPAREN => {
+            if callee(tokens, i) is .Some(last) { if !is_keyword(tokens, last) { called(mut w, c, body, tokens, last, i, mut use) } }
+            // What a list or another call gives can be anything.
+            else if i > 0 && !c.t.starts_line(i) && c.t.sym(i - 1) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.GT { use.needs.use_all() }
+        }
+        bandage.lex.LBRACE => {
+            if nest.around[nest.around.len() - 1].of != 0 { return }
+            if c.t.sym(i - 1) == bandage.lex.TRY { tried(c, body, i, mut use); return }
+            if provided_by(c, i) is .Some(list) {
+                use.enter(c.t.partner(i), w.given(c, body.ns, list, use.needs, false), 0)
+                return
+            }
+            if callee(tokens, i) is .Some(last) && !is_keyword(tokens, last) && !(c.t.sym(last) is bandage.lex.FROM | bandage.lex.QUOTE) { called(mut w, c, body, tokens, last, i, mut use) }
+        }
+        bandage.lex.LBRACKET => if use.arena && (c.t.starts_line(i) || !ends_value(c, i - 1)) { use.needs.use_all() }
+        bandage.lex.QUEST => if use.fails.left > 0 && !is_passing(c, i) { passed_on(mut w, c, body, i - 1, mut use) }
+        _ => {}
+    }
+}
+
+/// Whether the `?` at `i` stands for itself, as in `_ => ?`: it passes on what the `catch` around it was given.
+priv fn is_passing(c: bandage.lint.Code, i: u32) -> bool { c.t.sym(i - 1) is bandage.lex.FAT_ARROW | bandage.lex.LBRACE | bandage.lex.SEMI }
+
+/// Reads the code in a string. It has no bracket pairs, so a failure or a block in it can be anything.
+priv fn in_hole(mut w: World, c: bandage.lint.Code, body: Body, hole: bandage.lex.Hole, mut use: Use) {
+    let tokens = c.lexed.hole_tokens.view_of()[hole.from.to_u64()..hole.to.to_u64()]
+    for i in 0..tokens.len().to_u32() {
+        let t = tokens[i.to_u64()]
+        if t.is_tagged() { use.needs.use_all() }
+        if t.kind() is .Word { let _ = use.needs.mark(t.sym) }
+        match t.sym {
+            bandage.lex.LPAREN => {
+                if callee(tokens, i) is .Some(last) { if !is_keyword(tokens, last) { called(mut w, c, body, tokens, last, i, mut use) } }
+                else if i > 0 { use.needs.use_all() }
+            }
+            bandage.lex.LBRACE => { use.needs.use_all() }
+            bandage.lex.LBRACKET if use.arena => { use.needs.use_all() }
+            bandage.lex.QUEST | bandage.lex.FAIL | bandage.lex.CATCH => { use.fails.use_all() }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the bracket at `open` gives a struct its fields, or a variant what is in it. Functions can have such names too.
+fn World.makes_value(w: World, c: bandage.lint.Code, body: Body, tokens: [bandage.lex.Token], last: u32, open: u32) -> bool {
+    if !tokens[last.to_u64()].is_upper() { return false }
+    let first = path_start(tokens, last)
+    if is_member(tokens, first) {
+        // `.Some(x)`, but not `f().Some(x)`.
+        if first != last { return false }
+        if first < 2 || tokens[(first - 1).to_u64()].newline() { return true }
+        let before = tokens[(first - 2).to_u64()]
+        return before.kind() is .Punct && !(before.sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE | bandage.lex.QUEST | bandage.lex.GT)
+    }
+    if w.find(c, tokens, first, last, body.ns) is .Some(d) { return !(w.decls[d].kind is .Fn) }
+    if first < last && first > 0 && tokens[(first - 1).to_u64()].sym == bandage.lex.FAIL { return true }
+    let sym = tokens[last.to_u64()].sym
+    if first < last && (c.t.names.text_of(sym) is "Some" | "Ok" | "Err" || w.has_variant(c, tokens, first, last - 2, body.ns, sym) is .Some(true)) { return true }
+    let (i, end) = ((open + 1).to_u64(), tokens.len())
+    if tokens[open.to_u64()].sym != bandage.lex.LBRACE || i + 1 >= end { return false }
+    tokens[i].sym is bandage.lex.RBRACE | bandage.lex.DOTDOT || (tokens[i].kind() is .Word && tokens[i + 1].sym is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.RBRACE)
+}
+
+/// Notes the services that a call may use, by the last word of what it calls.
+priv fn called(mut w: World, c: bandage.lint.Code, body: Body, tokens: [bandage.lex.Token], last: u32, open: u32, mut use: Use) {
+    if use.needs.left == 0 || w.makes_value(c, body, tokens, last, open) { return }
+    let first = path_start(tokens, last)
+    if !is_member(tokens, first) && called_by_path(mut w, c, body, tokens, first, last, open, mut use) { return }
+    if w.callee_of(c, body, tokens, first, last) is .Some(f) && f.method != NONE {
+        if called_on_type(w, c, body, f, mut use) { return }
+        if use.arena { use.needs.use_all(); return }
+    }
+    // A method. The value may be of any type of the file that has one by that name.
+    let at = w.by_name.lookup(tokens[last.to_u64()].sym) ?? NONE
+    while at != NONE {
+        if w.decls[at.to_u64()].kind is .Fn { asks(w, c, at.to_u64(), mut use) }
+        at = w.decls[at.to_u64()].next
+    }
+    // An unresolved receiver may have a user-defined method with a familiar
+    // name. Check other files before offering to remove an arena.
+    if use.arena || !is_harmless(c.t.names.text_of(tokens[last.to_u64()].sym)) { use.needs.use_all() }
+}
+
+/// Notes what a call may use whose path begins with no value, and answers whether this is one.
+priv fn called_by_path(mut w: World, c: bandage.lint.Code, body: Body, tokens: [bandage.lex.Token], first: u32, last: u32, open: u32, mut use: Use) -> bool {
+    let head = tokens[first.to_u64()].sym
+    // A closure brings along the services of whoever wrote it.
+    if first == last && (is_param(c, body, head) || c.t.names.text_of(head) == "dbg") { return true }
+    let is_type = tokens[first.to_u64()].is_upper()
+    if is_type || !w.is_local(c, body, head) {
+        if w.find(c, tokens, first, last, body.ns) is .Some(d) && w.decls[d].kind is .Fn {
+            asks(w, c, d, mut use)
+            if use.arena && w.is_handed_function(c, body, tokens, open) { use.needs.use_all() }
+            return true
+        }
+        if first < last && (w.in_service(c, body.ns, tokens, first, last, mut use) || in_std(c, tokens, first, last, mut use)) { return true }
+        if !w.is_handed_function(c, body, tokens, open) {
+            if use.arena || !(is_type && is_harmless(c.t.names.text_of(tokens[last.to_u64()].sym))) { unknown_service(mut w, c, body, tokens, Callee { first, last }, mut use) }
+            return true
+        }
+    }
+    if first < last && !is_type { return false }
+    // A closure that is kept in a value, or a function of a package or another file.
+    use.needs.use_all()
+    true
+}
+
+/// What is called: the function `first..=last`, or the method of that name of the type `first..=last`.
+@derive(Copy)
+struct Callee { first: u32, last: u32, method: u32 = NONE }
+
+/// What the call of `first..=last` in `tokens` calls, as far as that is written there. The path of a type is always in the
+/// tokens of the file, even if the call is in a string.
+fn World.callee_of(mut w: World, c: bandage.lint.Code, body: Body, tokens: [bandage.lex.Token], first: u32, last: u32) -> Option<Callee> {
+    let head = tokens[first.to_u64()]
+    if is_member(tokens, first) { return .None }
+    if head.is_upper() || !w.is_local(c, body, head.sym) { return .Some(Callee { first, last }) }
+    if last != first + 2 { return .None }
+    let at = w.type_of(head.sym)
+    if at == 0 { return .None }
+    .Some(Callee { first: at, last: type_end(c, at), method: tokens[last.to_u64()].sym })
+}
+
+/// The last token of the path of the type at `at`, or of the type that a call such as `Vec.new()` there makes.
+priv fn type_end(c: bandage.lint.Code, at: u32) -> u32 {
+    let (i, end) = (at, at)
+    while c.t.sym(i + 1) == bandage.lex.DOT && c.t.is_word(i + 2) { i += 2; if c.t.tokens[i.to_u64()].is_upper() { end = i } }
+    end
+}
+
+/// Notes what a method of a type of `std` uses, and answers whether that is known.
+priv fn called_on_type(w: World, c: bandage.lint.Code, body: Body, f: Callee, mut use: Use) -> bool {
+    if w.is_std_value(c, body, f) {
+        // Even a prelude-looking type or method can be shadowed by a sibling.
+        // The arena pass checks the receiver and asks about such methods.
+        return !use.arena
+    }
+    if c.t.sym(f.first) != bandage.lex.STD || f.last < f.first + 2 { return false }
+    let kind: view str = if f.last > f.first + 2 { c.t.text(f.last) } else { "" }
+    let needs: view str = std_needs(c.t.text(f.first + 2), kind, c.t.names.text_of(f.method))
+    if needs == "?" { return false }
+    let _ = use.needs.mark_names(c, needs)
+    true
+}
+
+/// Whether the type or the value `f` is a list, a text, a number or another plain thing that `std` has the methods of.
+fn World.is_std_value(w: World, c: bandage.lint.Code, body: Body, f: Callee) -> bool {
+    match c.t.kind(f.first) {
+        .Word => !w.is_own_param(c, body, c.t.sym(f.first)) && (c.t.names.is_basic(c.t.sym(f.first)) || (f.first == f.last && c.t.text(f.first) is "Vec" | "Map" | "Set" | "Option" | "Result" | "buf"
+            && w.find(c, c.t.tokens.view_of(), f.first, f.last, body.ns) is .None))
+        .Punct => c.t.sym(f.first) == bandage.lex.LBRACKET
+        _ => true
+    }
+}
+
+/// Notes the services of a function that is not in this file.
+priv fn unknown_service(mut w: World, c: bandage.lint.Code, body: Body, tokens: [bandage.lex.Token], f: Callee, mut use: Use) {
+    for i in 0..use.needs.entries.len() { if use.needs.is_open(i) && !w.is_spared(c, body, tokens, f, .Service, use.needs, i) { use.needs.use_at(i) } }
+}
+
+/// Whether the path is an operation of a service, whose own name is marked as one of the words. Another file can add
+/// functions to a service that need more than it.
+fn World.in_service(w: World, c: bandage.lint.Code, ns: u32, tokens: [bandage.lex.Token], first: u32, last: u32, mut use: Use) -> bool {
+    let op = tokens[last.to_u64()].sym
+    if last < first + 2 { return false }
+    if is_std_service(c, tokens, first, last - 2) { let _ = use.needs.mark_names(c, also_needed(c.t.names.text_of(op))); return true }
+    let .Some(d) = w.find(c, tokens, first, last - 2, ns) else { return false }
+    let item = c.parsed.items[w.decls[d].item.to_u64()]
+    item.kind is .Service && for i in item.name_at..item.to { if c.t.sym(i) == bandage.lex.FN && c.t.sym(i + 1) == op { break true } } else { false }
+}
+
+/// What a function that `std` adds to a service needs besides that.
+pub fn also_needed(op: view str) -> view str {
+    match op { "stdin_stat" | "sendfile" => "Fs", "wait_timers" | "lock_path_within" => "Clock", "prompt_no_echo" => "Stdio", _ => "" }
+}
+
+/// Notes the services that a function or a layer of the file lists.
+priv fn asks(w: World, c: bandage.lint.Code, index: u64, mut use: Use) {
+    let d = w.decls[index]
+    let ns = c.parsed.items[d.item.to_u64()].ns
+    // Without a body its clauses are not known.
+    if d.open == 0 { use.needs.use_all(); return }
+    for e in entries(c, d.needs) {
+        // The parts of a bundle may be listed next to it.
+        if (!use.needs.mark(e.sym) && !w.is_single(c, e, ns)) || is_std_bundle(c, c.t.tokens.view_of(), e.first, e.last) { use.needs.use_all() }
+    }
+}
+
+/// Whether the function has a parameter of that name.
+fn is_param(c: bandage.lint.Code, body: Body, sym: u32) -> bool {
+    if c.t.sym(body.from) != bandage.lex.LPAREN { return false }
+    for i in body.from + 1..c.t.partner(body.from) { if c.t.sym(i) == sym && c.t.sym(i + 1) == bandage.lex.COLON { return true } }
+    false
+}
+
+/// Whether the body may have a value of that name: the word is there without being called or leading on to another.
+fn World.is_local(mut w: World, c: bandage.lint.Code, body: Body, sym: u32) -> bool {
+    w.read_names(c, body)
+    w.names.contains(sym)
+}
+
+/// Where the type of the value `sym` is written, or 0 if that is not known.
+fn World.type_of(w: World, sym: u32) -> u32 { if w.names.lookup(sym) is .Some(n) { n.type_at } else { 0 } }
+
+/// Gathers the names of the values that a body may have, and those that it certainly gives to one.
+fn World.read_names(mut w: World, c: bandage.lint.Code, body: Body) {
+    if w.names_of == body.open { return }
+    w.names_of = body.open
+    w.names.clear()
+    let tokens = c.t.tokens.view_of()
+    // Inside the pattern of a `let` or a `for`.
+    let in_pattern = false
+    for i in body.from..body.to {
+        let t = tokens[i.to_u64()]
+        if !(t.kind() is .Word) {
+            if t.sym == bandage.lex.FAT_ARROW { w.read_pattern(c, body, i) } else if t.sym == bandage.lex.ASSIGN { in_pattern = false }
+            continue
+        }
+        if is_member(tokens, i) { continue }
+        if !t.raw() {
+            if t.sym is bandage.lex.LET | bandage.lex.FOR { in_pattern = true; continue }
+            if t.sym == bandage.lex.IN { in_pattern = false; continue }
+            if t.sym == bandage.lex.IS { w.read_tested(c, i + 1); continue }
+        }
+        let next = c.t.sym(i + 1)
+        if next is bandage.lex.LPAREN | bandage.lex.DOT | bandage.lex.LT { continue }
+        let before = c.t.sym(i - 1)
+        let is_bound = in_pattern || next == bandage.lex.COLON || before is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.PIPE || (before == bandage.lex.LPAREN && i > 1 && tokens[(i - 2).to_u64()].is_upper())
+        // A name that a pattern gives to a part of something has no type to be read.
+        if in_pattern || next == bandage.lex.PIPE || before == bandage.lex.PIPE { w.bind(c, t.sym, is_bound, if in_pattern { written_type(c, i) } else { 0 }, if in_pattern { given_value(c, i) } else { 0 }) }
+        else if is_bound { let n = w.names.lookup(t.sym) ?? Name {}; w.names.insert(t.sym, Name { is_bound, ..n }) }
+        else if !w.names.contains(t.sym) { w.names.insert(t.sym, Name {}) }
+    }
+    if c.t.sym(body.from) != bandage.lex.LPAREN { return }
+    let i = body.from + 1
+    while i < c.t.partner(body.from) {
+        if c.t.is_word(i) && c.t.sym(i + 1) == bandage.lex.COLON && !is_member(tokens, i) {
+            let at = i + 2
+            while c.t.sym(at) is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.MOVE { at += 1 }
+            w.bind(c, c.t.sym(i), true, at)
+        }
+        i = past(c, i)
+    }
+}
+
+/// Notes a value `sym` whose type is written at `at`, or nowhere if that is 0. The same goes for its value and `value_at`.
+priv fn World.bind(mut w: World, c: bandage.lint.Code, sym: u32, is_bound: bool, at: u32, value_at: u32 = 0) {
+    let n = w.names.lookup(sym) ?? Name {}
+    let type_at = if !n.has_origin { at } else if same_type_origin(c, n.type_at, at) { n.type_at } else { 0 }
+    let val_at = if !n.has_origin { value_at } else if same_value_origin(c, n.value_at, value_at) { n.value_at } else { 0 }
+    w.names.insert(sym, Name { is_bound: is_bound || n.is_bound, has_origin: true, type_at, value_at: val_at })
+}
+
+/// Where the type of the value that is named at `i` is written, after a `let`: `let x: T`, or `let x = T.new()` with a `T`
+/// of `std`, or a list or a text.
+priv fn written_type(c: bandage.lint.Code, i: u32) -> u32 {
+    let before = c.t.sym(i - 1)
+    if before != bandage.lex.LET && !(before == bandage.lex.MUT && c.t.sym(i - 2) == bandage.lex.LET) { return 0 }
+    if c.t.sym(i + 1) == bandage.lex.COLON { return if c.t.sym(i + 2) == bandage.lex.VIEW { i + 3 } else { i + 2 } }
+    if c.t.sym(i + 1) != bandage.lex.ASSIGN { return 0 }
+    let at = i + 2
+    if c.t.kind(at) is .Str { return if c.t.starts_line(at + 1) || c.t.sym(at + 1) == bandage.lex.SEMI { at } else { 0 } }
+    if c.t.sym(at) == bandage.lex.LBRACKET { return if c.t.starts_line(c.t.after(at)) || c.t.sym(c.t.after(at)) == bandage.lex.SEMI { at } else { 0 } }
+    if c.t.sym(at) != bandage.lex.STD && !(c.t.text(at) is "Vec" | "Map" | "Set") { return 0 }
+    let end = type_end(c, at)
+    if !c.t.tokens[end.to_u64()].is_upper() || c.t.sym(end + 1) != bandage.lex.DOT || !(c.t.text(end + 2) is "new" | "with_capacity") { return 0 }
+    let open = past_generics(c, end + 3, c.t.tokens.len().to_u32())
+    if c.t.sym(open) == bandage.lex.LPAREN && (c.t.starts_line(c.t.after(open)) || c.t.sym(c.t.after(open)) == bandage.lex.SEMI) { at } else { 0 }
+}
+
+/// Notes the names in the pattern at `at`, after an `is`.
+priv fn World.read_tested(mut w: World, c: bandage.lint.Code, at: u32) {
+    let i = at
+    loop {
+        while c.t.sym(i) == bandage.lex.DOT || c.t.is_word(i) && !(c.t.sym(i) == bandage.lex.IF) { i += 1; if c.t.is_word(i) && c.t.is_word(i - 1) { return } }
+        if c.t.sym(i) is bandage.lex.LPAREN | bandage.lex.LBRACE && !c.t.starts_line(i) {
+            for k in i + 1..c.t.partner(i) {
+                let is_name = c.t.is_word(k) && !c.t.tokens[k.to_u64()].is_upper()
+                if is_name && !(c.t.sym(k + 1) is bandage.lex.LPAREN | bandage.lex.DOT) { w.bind(c, c.t.sym(k), false, 0) }
+            }
+            i = c.t.after(i)
+        }
+        if c.t.sym(i) != bandage.lex.PIPE { return }
+        i += 1
+    }
+}
+
+/// Gathers the names in the pattern or the parameters before the arrow at `arrow`, which start on its line or at a brace.
+priv fn World.read_pattern(mut w: World, c: bandage.lint.Code, body: Body, arrow: u32) {
+    let i = arrow
+    while i > body.from + 1 && arrow - i < 64 && !(c.t.sym(i - 1) is bandage.lex.FAT_ARROW | bandage.lex.SEMI) {
+        i -= 1
+        if c.t.is_word(i) && !(c.t.sym(i + 1) is bandage.lex.LPAREN | bandage.lex.DOT | bandage.lex.LBRACE) && !is_member(c.t.tokens.view_of(), i) { w.bind(c, c.t.sym(i), true, 0) }
+        if c.t.starts_line(i) { return }
+    }
+}
+
+/// Whether the call whose arguments open at `open` may be given a function by its name, with all that one does. A closure
+/// has its own code there.
+fn World.is_handed_function(mut w: World, c: bandage.lint.Code, body: Body, tokens: [bandage.lex.Token], open: u32) -> bool {
+    if tokens[open.to_u64()].sym != bandage.lex.LPAREN { return false }
+    let depth: u32 = 0
+    let i = open + 1
+    while i.to_u64() + 1 < tokens.len() {
+        let t = tokens[i.to_u64()]
+        if bandage.lex.is_open(t.sym) { depth += 1 }
+        else if t.sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE { if depth == 0 { return false }; depth -= 1 }
+        else if depth == 0 && t.kind() is .Word && !t.is_upper() && tokens[(i - 1).to_u64()].sym is bandage.lex.LPAREN | bandage.lex.COMMA {
+            let last = i
+            while last.to_u64() + 3 < tokens.len() && tokens[(last + 1).to_u64()].sym == bandage.lex.DOT && tokens[(last + 2).to_u64()].kind() is .Word { last += 2 }
+            if tokens[(last + 1).to_u64()].sym is bandage.lex.COMMA | bandage.lex.RPAREN && !tokens[last.to_u64()].is_upper() {
+                w.read_names(c, body)
+                let is_value = (w.names.lookup(t.sym) is .Some(n) && (n.is_bound || last > i)) || c.t.names.text_of(t.sym) is "true" | "false"
+                if !is_value { return true }
+            }
+            i = last
+        }
+        i += 1
+    }
+    false
+}
+
+fn is_prelude_type(name: view str) -> bool {
+    name is "Vec" | "Map" | "Set" | "Option" | "Result" | "Box" | "buf"
+}
+
+/// Whether the path is a function of `std` whose services are known, which are marked.
+fn in_std(c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32, mut use: Use) -> bool {
+    let head = tokens[first.to_u64()].sym
+    if head != bandage.lex.STD {
+        let name = c.t.names.text_of(head)
+        if c.t.names.is_basic(head) { return true }
+        // A type in this namespace can shadow a prelude collection. Ask the
+        // workspace about its methods before changing an arena provider.
+        return !use.arena && is_prelude_type(name)
+    }
+    if last < first + 4 { return false }
+    let area = tokens[(first + 2).to_u64()].sym
+    if use.arena && c.t.names.text_of(area) is "slice" | "ffi" { return false }
+    let kind: view str = if last > first + 4 { c.t.names.text_of(tokens[(last - 2).to_u64()].sym) } else { "" }
+    let needs: view str = if c.t.names.is_basic(area) { "" } else { std_needs(c.t.names.text_of(area), kind, c.t.names.text_of(tokens[last.to_u64()].sym)) }
+    if needs == "?" { return false }
+    let _ = use.needs.mark_names(c, needs)
+    true
+}
+
+/// Whether the path is a public operation of Blood's standard `bind` codec (`std/bind`), which never needs `std.mem.Arena`.
+fn is_std_bind(c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32) -> bool {
+    let name = c.t.names.text_of(tokens[last.to_u64()].sym)
+    if last == first + 4 {
+        return c.t.names.text_of(tokens[(first + 2).to_u64()].sym) == "Pack" && name is "pack" | "unpack"
+    }
+    if last != first + 2 { return false }
+    name is "reader" | "reader_with_limit" | "reader_with_budget" | "remaining_budget" | "finished"
+        | "expect_header" | "enter" | "enter_record" | "leave" | "charge" | "byte"
+        | "unsigned" | "signed" | "varint_len" | "put_u64_varint" | "read_uleb128"
+        | "svarint_len" | "zigzag" | "unzigzag" | "put_le" | "get_le"
+        | "pack_u8_buf" | "unpack_u8_span" | "unpack_u8_buf" | "pack_u8_vec" | "unpack_u8_vec"
+        | "open_vec_header" | "open_vec_buf" | "charge_empty_item" | "open_tagged"
+}
+
+/// The services that the function `std.area.name` or `std.area.kind.name` uses, or `?` if that is not known.
+pub fn std_needs(area: view str, kind: view str, name: view str) -> view str {
+    match area {
+        "num" | "math" | "text" | "hash" | "iter" | "ffi" | "mem" | "sort" | "enc" | "url" | "mime" | "utf16" | "simd" | "bytes" | "bigint" | "buf" | "slice" | "meta" | "compress" | "bits" | "cell" | "arena"
+        | "Vec" | "Map" | "Set" | "Option" | "Result" | "Box" | "OrderedMap" | "VecDeque" | "BinaryHeap" | "BitSet" | "BTreeMap" | "BTreeSet" | "Ordering" | "SlotMap" | "ReadMap" | "Eq" | "Ord" | "Hash" | "Show" | "dbg" => ""
+        "json" => if name is "decode_secure_map" | "decode_secure_map_bytes" { "Random" } else { "" }
+        "path" => if name is "resolve" | "resolve_link" { "Fs" } else { "" }
+        "time" => if kind == "Timer" || name is "local" | "sleep" | "wall_ns" { "Clock" } else { "" }
+        "crypto" => if name is "random" | "ed25519_keygen" | "ed25519_create_key_file" { "Random" } else { "" }
+        "Uuid" | "uuid" | "SecureMap" | "rand" => "Random Clock"
+        "fs_ops" => "Fs Env"
+        "Log" | "log" => "Log"
+        "tasks" => if name is "scope_cancelled" | "scope_watches" { "" } else { "Tasks Clock" }
+        "test" => match kind {
+            "" => if name is "assert_eq" | "assert_eq_str" | "assert_msg" | "fail_msg" | "fail_msg_tag" | "expect" | "expect_at" | "skip" { "Asserts" } else { "Asserts Fs Env Process" }
+            "TempDir" => if name is "path" | "join" | "keep" { "" } else { "Fs Env" }
+            "MemFs" => ""
+            _ => "?"
+        }
+        "sync" => match kind {
+            "Shared" | "Mutex" | "Atomic" | "WaitFlag" | "Channel" | "Sink" | "Receiver" | "Sender" | "Semaphore" | "CachePadded" | "RwLock" => ""
+            _ => "?"
+        }
+        // The services that C is called through are no concern here.
+        "os" => match kind {
+            "Fd" | "DirFd" | "BorrowedFd" | "BorrowedDirFd" | "DirCursor" | "DirPinPool" | "Libc" => ""
+            "" => if name is "arg_bytes" | "args" | "args_bytes" | "argv0_bytes" | "env" | "env_bytes" | "environ_bytes" | "host_arch" | "uname_arch" { "Env" }
+                else if name.starts_with("term_") { "?" } else { "" }
+            _ => "?"
+        }
+        "sys" => std_sys_needs(kind, name)
+        _ => "?"
+    }
+}
+
+/// The same for `std.sys.name` and `std.sys.kind.name`.
+priv fn std_sys_needs(kind: view str, name: view str) -> view str {
+    match kind {
+        "" => match name {
+            "arg" | "argv_command" | "command" | "io" | "io_of" | "in_dir" | "timeout" | "inherited_env" | "zero_stat" | "decode_utf8_lossy" | "entry_type" | "close_raw" | "wait_exit" => ""
+            "write_text" | "close_quiet" | "set_file_mode" | "set_file_nocache" | "advise_file" | "write_at_non_append_fd" | "mmap_shm_rw_fd" => "Fs"
+            "temp_dir" | "home_dir" | "config_dir" | "cache_dir" | "state_dir" | "env_knob" | "shell_command" | "host_is_windows" => "Env"
+            "which" | "which_for" => "Env Fs"
+            "bind_udp" | "dial_udp" => "Net"
+            "caps_snapshot" => "Caps"
+            _ => if name.starts_with("stat_") { "" } else if name.starts_with("run_") || name.starts_with("spawn_") { "Process" } else { "?" }
+        }
+        "Command" | "SpawnOptions" | "Interest" | "ReadySet" | "EnvMap" | "EnvPatch" | "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "ShBuilder" | "MemFs" => ""
+        "IoChild" | "PipeChild" | "ReadPipeChild" | "SigpipeGuard" => "Process"
+        "AtomicFile" | "Lock" => "Fs"
+        "ColorMode" => "Env Stdio"
+        "Uring" | "UringWake" => "Net"
+        "SignalWatcher" => "Signals"
+        _ => "?"
+    }
+}
+
+/// Methods of `std` that only read or change the value they are called on, by names that others give to the same.
+pub fn is_harmless(name: view str) -> bool {
+    match name {
+        "len" | "is_empty" | "clone" | "to_owned" | "to_vec" | "to_str" | "as_str" | "view_of" | "view_of_mut" | "slice_mut" | "get_view" | "get_view_str"
+        | "get_cloned" | "keys_view" | "values_view" | "items_view" | "contains" | "contains_str" | "starts_with" | "ends_with" | "trim" | "byte" | "chars"
+        | "find_byte" | "find_index" | "eq" | "cmp" | "min" | "max" | "clamp" | "abs" | "sqrt" | "floor" | "ceil" | "is_nan" | "is_finite" | "is_some"
+        | "is_none" | "is_ok" | "is_err" | "unwrap_or" | "push_str" | "push_byte" | "push_bytes" | "push_char" | "push_u64" | "push_i64" | "append_copy" | "append_move"
+        | "truncate" | "reserve" | "to_bits" | "trailing_zeros" | "leading_zeros" | "popcount" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+        | "saturating_add" | "saturating_sub" | "eq_ignore_ascii_case" | "to_u8" | "to_u16" | "to_u32" | "to_u64" | "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_f32" | "to_f64" => true
+        _ => false
+    }
+}
+
+/// Notes what the `fail` before `at` raises.
+priv fn raise(mut w: World, c: bandage.lint.Code, body: Body, at: u32, nest: Nest, mut use: Use) {
+    if use.fails.left == 0 { return }
+    let tokens = c.t.tokens.view_of()
+    if c.t.sym(at) == bandage.lex.DOT && c.t.is_word(at + 1) { raise_variant(w, c, body.ns, c.t.sym(at + 1), mut use.fails); return }
+    if !c.t.is_word(at) || is_keyword(tokens, at) { use.fails.use_all(); return }
+    let last = at
+    let found = use.fails.mark(c.t.sym(at))
+    while c.t.sym(last + 1) == bandage.lex.DOT && c.t.is_word(last + 2) {
+        last += 2
+        if use.fails.mark(c.t.sym(last)) { found = true }
+    }
+    if found || (last == at && is_passed_on(c, nest, c.t.sym(at))) { return }
+    // The last word can be a variant, or a function that returns any failure.
+    let is_type = tokens[last.to_u64()].is_upper()
+    if is_type && (w.is_own_type(c, tokens, at, last, body.ns) || (last > at && w.has_variant(c, tokens, at, last - 2, body.ns, c.t.sym(last)) is .Some(true))) { use.raise_other(true); return }
+    if is_type || c.t.sym(last + 1) != bandage.lex.LPAREN || w.is_local(c, body, c.t.sym(at)) { use.raise_other(false); return }
+    if w.find(c, tokens, at, last, body.ns) is .Some(d) && w.decls[d].kind is .Fn { raise_result(w, c, d, w.decls[d].returns, mut use); return }
+    if c.t.sym(at) == bandage.lex.STD {
+        // If it is not listed as that, some name here is another one for it.
+        let is_io = last == at + 4 && c.t.text(at + 2) == "sys" && c.t.text(last) is "io" | "io_of"
+        if !is_io || use.fails.mark_names(c, "IoError") == 0 { use.raise_other(false) }
+        return
+    }
+    unknown_failure(mut w, c, body, Callee { first: at, last }, .Raised, mut use)
+}
+
+/// Whether `sym` is what a `catch` around the code at hand calls the failure it was given, which was seen where it came from.
+priv fn is_passed_on(c: bandage.lint.Code, nest: Nest, sym: u32) -> bool {
+    for l in nest.around {
+        if c.t.sym(l.open) != bandage.lex.LBRACE || l.open == 0 || c.t.sym(l.open - 1) != bandage.lex.CATCH { continue }
+        let i = l.open + 1
+        while i < c.t.partner(l.open) {
+            if c.t.sym(i) == sym && c.t.sym(i + 1) == bandage.lex.FAT_ARROW { return true }
+            i = past(c, i)
+        }
+    }
+    false
+}
+
+/// Notes the failures of `std` in `names`, or any if that is `?`.
+priv fn Use.raise_names(mut use: Use, c: bandage.lint.Code, names: view str) {
+    if names == "?" { use.raise_other(false) }
+    // One that is not listed as itself may be under another name.
+    else if use.fails.mark_names(c, names) < std.text.count(names, " ") + 1 && names != "" { use.raise_other(true) }
+}
+
+/// Notes the failure that the type `first..=last` in the namespace `ns` is.
+priv fn raise_type(w: World, c: bandage.lint.Code, first: u32, last: u32, ns: u32, mut use: Use) {
+    if !use.fails.mark(c.t.sym(last)) { use.raise_other(w.is_own_type(c, c.t.tokens.view_of(), first, last, ns)) }
+}
+
+/// Notes the type at `at`, which the function `index` returns, as a failure.
+priv fn raise_result(w: World, c: bandage.lint.Code, index: u64, at: u32, mut use: Use) {
+    if at == 0 || !c.t.is_word(at) { use.raise_other(false); return }
+    let last = at
+    while c.t.sym(last + 1) == bandage.lex.DOT && c.t.is_word(last + 2) { last += 2 }
+    raise_type(w, c, at, last, c.parsed.items[w.decls[index].item.to_u64()].ns, mut use)
+}
+
+/// Marks the one listed type that has the variant of `fail .Missing`, or else all of other files.
+priv fn raise_variant(w: World, c: bandage.lint.Code, ns: u32, name: u32, mut fails: Clause) {
+    let tokens = c.t.tokens.view_of()
+    let found = false
+    for i in 0..fails.entries.len() {
+        let e = fails.entries[i]
+        if w.has_variant(c, tokens, e.first, e.last, ns, name) is .Some(true) { fails.use_at(i); found = true }
+    }
+    if found { return }
+    for i in 0..fails.entries.len() {
+        let e = fails.entries[i]
+        if w.has_variant(c, tokens, e.first, e.last, ns, name) is .None { fails.use_at(i) }
+    }
+}
+
+/// Whether the path is an enum with that variant, if it is of this file.
+priv fn World.has_variant(w: World, c: bandage.lint.Code, tokens: [bandage.lex.Token], first: u32, last: u32, ns: u32, name: u32) -> Option<bool> {
+    let .Some(d) = w.find(c, tokens, first, last, ns) else { return .None }
+    let item = c.parsed.items[w.decls[d].item.to_u64()]
+    if item.kind is .Struct { return .Some(false) }
+    if !(item.kind is .Enum) { return .None }
+    for m in c.parsed.members_of(item) { if m.name == name { return .Some(true) } }
+    .Some(false)
+}
+
+/// What the arms of a `catch` do with the failures they get: whether none leaves, and the bits of the listed ones that
+/// do not. The compiler has seen to it that there is an arm for each.
+@derive(Copy)
+struct Arms { takes_all: bool, taken: u64 }
+
+/// Reads the arms in the braces that open at `open`, for code in `ns`.
+priv fn arms(c: bandage.lint.Code, ns: u32, open: u32, fails: Clause) -> Arms {
+    let close = c.t.partner(open)
+    let (taken, passed): (u64, u64) = (0, 0)
+    let (lets_through, knows_passed, has_rest_passed) = (false, true, false)
+    let arrow = next_arrow(c, open + 1, close)
+    let from = open + 1
+    while arrow < close {
+        let next = next_arrow(c, arrow + 1, close)
+        let end = if next < close { pattern_start(c, arrow + 1, next) } else { close }
+        let is_name = from + 1 == arrow && c.t.is_word(from) && !c.t.tokens[from.to_u64()].is_upper()
+        if passes_on(c, arrow + 1, end, if is_name { c.t.sym(from) } else { bandage.lex.BLANK }) {
+            lets_through = true
+            if is_name { has_rest_passed = true } else {
+                let bits = named_in(c, fails, from, arrow)
+                if bits == 0 { knows_passed = false }
+                passed |= bits
+            }
+        } else { taken |= taken_whole(c, ns, fails, from, arrow) }
+        from = end
+        arrow = next
+    }
+    if !lets_through { return Arms { takes_all: true, taken: ALL } }
+    // Without `_ => ?` the arms that pass nothing on have all the rest.
+    if !has_rest_passed && knows_passed { taken = for_each_bit(fails.entries.len()) & ~passed }
+    Arms { takes_all: false, taken: taken & ~passed }
+}
+
+priv fn for_each_bit(count: u64) -> u64 { (1u64 << std.num.min(count, MOST_HIDDEN)) - 1 }
+
+/// The next `=>` that is not inside other brackets, or `close`.
+priv fn next_arrow(c: bandage.lint.Code, from: u32, close: u32) -> u32 {
+    let i = from
+    while i < close && c.t.sym(i) != bandage.lex.FAT_ARROW { i = past(c, i) }
+    std.num.min(i, close)
+}
+
+/// Where the pattern before the `=>` at `arrow` starts: after a comma, or on a new line that does not go on with `|`.
+priv fn pattern_start(c: bandage.lint.Code, lo: u32, arrow: u32) -> u32 {
+    let i = arrow
+    while i > lo {
+        let before = c.t.sym(i - 1)
+        if before is bandage.lex.COMMA | bandage.lex.SEMI { return i }
+        if i < arrow && c.t.starts_line(i) && before != bandage.lex.PIPE && c.t.sym(i) != bandage.lex.PIPE { return i }
+        i = if before is bandage.lex.RBRACE | bandage.lex.RPAREN | bandage.lex.RBRACKET { c.t.partner(i - 1) } else { i - 1 }
+    }
+    lo
+}
+
+/// Whether the arm at `from..to` raises again what it was given, which it calls `name`.
+priv fn passes_on(c: bandage.lint.Code, from: u32, to: u32, name: u32) -> bool {
+    for i in from..to {
+        if c.t.sym(i) == bandage.lex.QUEST && (is_passing(c, i) || c.t.starts_line(i)) { return true }
+        if c.t.sym(i) == bandage.lex.FAIL && c.t.sym(i + 1) == name && c.t.sym(i + 2) != bandage.lex.DOT { return true }
+    }
+    false
+}
+
+/// The bits of the listed failures whose names are in the pattern at `from..to`.
+priv fn named_in(c: bandage.lint.Code, fails: Clause, from: u32, to: u32) -> u64 {
+    let bits: u64 = 0
+    for i in 0..fails.entries.len() { for k in from..to { if c.t.sym(k) == fails.entries[i].sym { bits |= bit_of(i) } } }
+    bits
+}
+
+/// The bits of the listed failures that the pattern at `from..to` takes whatever is in them: `Bad { .. }`, but not `Bad.Missing`.
+priv fn taken_whole(c: bandage.lint.Code, ns: u32, fails: Clause, from: u32, to: u32) -> u64 {
+    for i in from..to { if c.t.sym(i) == bandage.lex.IF { return 0 } }
+    let bits: u64 = 0
+    let i = from
+    while i < to {
+        let first = i
+        while c.t.sym(i + 1) == bandage.lex.DOT && c.t.is_word(i + 2) { i += 2 }
+        let last = i
+        i += 1
+        if i < to && c.t.sym(i) == bandage.lex.LBRACE {
+            for k in i + 1..c.t.partner(i) { if !(c.t.sym(k) is bandage.lex.COMMA | bandage.lex.DOTDOT) && (!c.t.is_word(k) || c.t.tokens[k.to_u64()].is_upper()) { return bits } }
+            i = c.t.after(i)
+        }
+        if i < to && c.t.sym(i) != bandage.lex.PIPE { return bits }
+        for k in 0..fails.entries.len() { if is_same_path(c, ns, fails.entries[k], first, last) { bits |= bit_of(k) } }
+        i += 1
+    }
+    bits
+}
+
+/// Whether the path `first..=last` is that of the entry, in full or as it is written in the namespace `ns`.
+priv fn is_same_path(c: bandage.lint.Code, ns: u32, e: Entry, first: u32, last: u32) -> bool {
+    let is_longer = last - first > e.last - e.first
+    let (long, long_end) = if is_longer { (first, last) } else { (e.first, e.last) }
+    let (short, short_end) = if is_longer { (e.first, e.last) } else { (first, last) }
+    let rest = (long_end - long) - (short_end - short)
+    let k: u32 = 0
+    while k <= short_end - short { if c.t.sym(long + rest + k) != c.t.sym(short + k) { return false }; k += 2 }
+    let space: [u32] = c.parsed.namespaces[ns.to_u64()].view_of()
+    rest == 0 || ((rest / 2).to_u64() == space.len() && says(c.t.tokens.view_of(), long, space))
+}
+
+/// Reads the `try` whose block opens at `open`. Without a `catch` it turns every failure into a value.
+priv fn tried(c: bandage.lint.Code, body: Body, open: u32, mut use: Use) {
+    let close = c.t.partner(open)
+    if c.t.sym(close + 1) != bandage.lex.CATCH || c.t.sym(close + 2) != bandage.lex.LBRACE { use.enter(close, 0, ALL); return }
+    use.enter(close, 0, arms(c, body.ns, close + 2, use.fails).taken)
+}
+
+/// Notes what the `catch` at `i` lets through of the call before it, as in `f() catch { .. }`, which is without a `?`.
+priv fn caught(mut w: World, c: bandage.lint.Code, body: Body, i: u32, mut use: Use) {
+    if use.fails.left == 0 || is_after_try(c, i) { return }
+    let arms = arms(c, body.ns, i + 1, use.fails)
+    if arms.takes_all { return }
+    use.enter(i, 0, arms.taken)
+    passed_on(mut w, c, body, i - 1, mut use)
+    use.leave(i)
+}
+
+/// Whether the block before `i` is that of a `try`.
+priv fn is_after_try(c: bandage.lint.Code, i: u32) -> bool {
+    if c.t.sym(i - 1) != bandage.lex.RBRACE { return false }
+    let open = c.t.partner(i - 1)
+    open > 0 && c.t.sym(open - 1) == bandage.lex.TRY
+}
+
+/// Notes the failures of the call that ends at `end`.
+priv fn passed_on(mut w: World, c: bandage.lint.Code, body: Body, end: u32, mut use: Use) {
+    let tokens = c.t.tokens.view_of()
+    let close = end
+    // The closure of `f(x) { .. }?` has its own marks.
+    if c.t.sym(close) == bandage.lex.RBRACE && c.t.partner(close) > 0 && c.t.sym(c.t.partner(close) - 1) == bandage.lex.RPAREN { close = c.t.partner(close) - 1 }
+    if c.t.sym(close) == bandage.lex.RPAREN && callee(tokens, c.t.partner(close)) is .Some(last) {
+        let open = c.t.partner(close)
+        let first = path_start(tokens, last)
+        if w.callee_of(c, body, tokens, first, last) is .Some(f) && !w.is_handed_function(c, body, tokens, open) { fails_of_call(mut w, c, body, f, mut use); return }
+    }
+    use.fails.use_all()
+}
+
+/// Notes how the function `first..=last` may fail, or what its `Result` may have in it.
+priv fn fails_of_call(mut w: World, c: bandage.lint.Code, body: Body, f: Callee, mut use: Use) {
+    let tokens = c.t.tokens.view_of()
+    if f.method != NONE { fails_of_method(w, c, body, f, mut use); return }
+    let (first, last) = (f.first, f.last)
+    if w.find(c, tokens, first, last, body.ns) is .Some(d) {
+        if w.decls[d].open == 0 { use.fails.use_all() }
+        else if w.decls[d].fails != 0 || w.decls[d].forwards { raises(w, c, d, mut use) }
+        else if failure_in(c, w.decls[d].returns) is .Some(at) { raise_result(w, c, d, at, mut use) }
+        // The `?` after an `Option` returns `.None`.
+        else if c.t.sym(w.decls[d].returns) != bandage.lex.OPTION { use.fails.use_all() }
+        return
+    }
+    let head = tokens[first.to_u64()].sym
+    if first < last && (c.t.names.is_basic(head) || (head == bandage.lex.STD && last >= first + 4)) {
+        let is_basic = head != bandage.lex.STD || c.t.names.is_basic(c.t.sym(first + 2))
+        let kind: view str = if last > first + 4 { c.t.text(last - 2) } else { "" }
+        let names: view str = if is_basic { "Overflow DivByZero Malformed" } else { std_failures(c.t.text(first + 2), kind, c.t.text(last)) }
+        if names != "?" { use.raise_names(c, names); return }
+    }
+    unknown_failure(mut w, c, body, f, .Asked, mut use)
+}
+
+/// The same for a method of a type that is known.
+priv fn fails_of_method(w: World, c: bandage.lint.Code, body: Body, f: Callee, mut use: Use) {
+    let kind: view str = if f.last > f.first + 2 { c.t.text(f.last) } else { "" }
+    let names: view str = if c.t.sym(f.first) == bandage.lex.STD && f.last >= f.first + 2 { std_failures(c.t.text(f.first + 2), kind, c.t.names.text_of(f.method)) }
+        else if w.is_std_value(c, body, f) { std_method_failures(c.t.names.text_of(f.method)) } else { "?" }
+    if names == "?" { use.fails.use_all() } else { use.raise_names(c, names) }
+}
+
+/// The second type in `Result<T, E>` at `at`.
+priv fn failure_in(c: bandage.lint.Code, at: u32) -> Option<u32> {
+    if at == 0 || c.t.sym(at) != bandage.lex.RESULT || c.t.sym(at + 1) != bandage.lex.LT { return .None }
+    let depth: u32 = 1
+    let i = at + 2
+    while i.to_u64() < c.t.tokens.len() && depth > 0 {
+        match c.t.sym(i) {
+            bandage.lex.LT => { depth += 1 }
+            bandage.lex.GT => { depth -= 1 }
+            bandage.lex.SHR => { depth -= std.num.min(depth, 2) }
+            bandage.lex.COMMA if depth == 1 => return .Some(i + 1)
+            bandage.lex.LBRACE | bandage.lex.RBRACE => return .None
+            _ => {}
+        }
+        i = past(c, i)
+    }
+    .None
+}
+
+/// Notes the failures that a function or a layer of the file lists.
+priv fn raises(w: World, c: bandage.lint.Code, index: u64, mut use: Use) {
+    let d = w.decls[index]
+    let ns = c.parsed.items[d.item.to_u64()].ns
+    for e in entries(c, d.fails) { raise_type(w, c, e.first, e.last, ns, mut use) }
+}
+
+/// How the function `std.area.name` or `std.area.kind.name` may fail, or `?` if that is not known. Some may not fail in
+/// every way that is said here.
+pub fn std_failures(area: view str, kind: view str, name: view str) -> view str {
+    match area {
+        "json" => match name {
+            "decode_secure_map" | "decode_secure_map_bytes" => "Bad IoError"
+            "get" | "at" => "NotFound"
+            "object" | "array" | "field_object" | "field_array" => "?"
+            _ => "Bad"
+        }
+        "text" => match name {
+            "find" | "find_from" | "rfind" | "strip_prefix" | "strip_suffix" | "find_fold_from" | "next_field" | "split_once" | "rsplit_once" => "NotFound"
+            "parse_u64" | "parse_i64" => "Malformed Overflow"
+            _ => "Malformed"
+        }
+        "num" => "Malformed Overflow"
+        "bytes" => if kind == "" { "Malformed Overflow" } else if name is "push_with" | "write_spare" { "?" } else { "Malformed Errno" }
+        "enc" | "utf16" => "Malformed"
+        "url" => "Malformed NotFound"
+        "meta" => "Refused"
+        "time" => if name == "local" { "IoError" } else { "Malformed Overflow" }
+        "path" => if name is "resolve" | "resolve_link" { "IoError" } else if kind == "" { "NotFound" } else { "Malformed" }
+        "bigint" => "Malformed Overflow DivByZero"
+        "compress" => "Error EncodeError Errno"
+        "rand" | "ReadMap" | "SharedReadMap" => "Errno"
+        "Uuid" | "uuid" => "Errno Malformed"
+        "Vec" | "Map" | "OrderedMap" | "Option" => std_method_failures(name)
+        "fs_ops" => "Errno IoError"
+        "test" => match kind {
+            "TempDir" => "IoError"
+            "MemFs" => "IoError Malformed"
+            _ => if name is "make_dir_link" | "try_make_file_link" | "tmp_root" { "IoError" } else if name == "assert_clang_c11" { "IoError Nonzero" } else { "?" }
+        }
+        "os" => if kind == "" && name == "env" { "NotFound" } else if name.starts_with("with_") { "?" } else { "Errno" }
+        // These give back what they are handed, or fail with it.
+        "sys" => if name is "with_lock" | "run_prepared_batch" | "detach" { "?" } else { match kind {
+            "" => if name is "write_text" | "cwd" | "set_file_mode" | "bind_udp" | "dial_udp" || name.starts_with("run_") || name.starts_with("spawn_") { "IoError" } else { "?" }
+            "Fs" => if name is "read_text" | "read_text_os" { "IoError Malformed" } else { "IoError" }
+            "Process" => if name == "run" { "IoError Nonzero" } else if name == "kill" { "Errno" } else { "IoError" }
+            "Clock" | "Stdio" | "Net" | "Poll" | "Tty" | "Signals" | "Unix" | "TlsRoots" | "IoChild" | "PipeChild" | "ReadPipeChild" | "SignalWatcher" => "IoError"
+            "Env" => "IoError Malformed"
+            "Random" => "Errno"
+            "Dns" => "DnsError"
+            "AtomicFile" => "IoError AtomicCommitError"
+            "Capture" | "EnvMap" | "EnvPatch" | "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "ColorMode" => "Malformed"
+            "ShBuilder" => "ShError"
+            _ => "?"
+        } }
+        _ => "?"
+    }
+}
+
+/// How the method `name` of a list, a text or a number may fail. Without one of these names a `?` after it is about the
+/// value it returns, or about a function it was given.
+pub fn std_method_failures(name: view str) -> view str {
+    match name {
+        "get" | "get_str" | "set" | "pop" | "pop_at" | "pop_linear" | "insert" | "insert_copy" | "remove" | "remove_copy" | "swap_remove" | "replace" | "take" | "binary_search"
+        | "find" | "find_from" | "find_fold_from" | "rfind" | "index_of" | "index_of_str" | "index_of_slice" | "next_field" | "split_once" | "rsplit_once" | "strip_prefix" | "strip_suffix" => "NotFound"
+        "to_str" | "to_str_ascii" | "to_str_range" | "into_str" | "from_utf8" | "from_utf8_slice" | "from_hex" | "push_utf8" | "push_hex_decoded" | "filter_str" | "validate_utf8"
+        | "parse_bool" | "parse_f32" | "parse_f64" | "parse_f32_bytes" | "parse_f64_bytes" => "Malformed"
+        "checked_div" | "checked_rem" => "DivByZero Overflow"
+        "checked_add" | "checked_sub" | "checked_mul" | "checked_neg" => "Overflow"
+        "read_at" | "read_from_fd" | "read_from_fd_upto" | "read_from_borrowed_fd" | "read_from_borrowed_fd_upto" | "recv_from_fd" => "Errno"
+        _ => if name.starts_with("parse_") { "Malformed Overflow" } else { "?" }
+    }
+}
+
+/// One layer in the braces of a `provide`: `L`, `L(x)`, or `S = L`, where `service` is the last word of `S` and else 0.
+@derive(Copy)
+struct Layer { service: u32, first: u32, last: u32 }
+
+/// The layers in the braces that open at `open`.
+fn layers_in(c: bandage.lint.Code, open: u32) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    let (i, close) = (open + 1, c.t.partner(open))
+    let service: u32 = 0
+    while i < close {
+        if !c.t.is_word(i) { i = past(c, i); continue }
+        let first = i
+        while c.t.sym(i + 1) == bandage.lex.DOT && c.t.is_word(i + 2) { i += 2 }
+        if c.t.sym(i + 1) == bandage.lex.ASSIGN { service = i } else { out.push(Layer { service, first, last: i }); service = 0 }
+        i = past_generics(c, i + 1, close)
+        // What a layer is given may be on several lines, but it starts right after the name.
+        if c.t.sym(i) == bandage.lex.LPAREN { i = c.t.after(i) }
+    }
+    out
+}
+
+/// The braces with the layers for the block that opens at `open`, if that is one of a `provide`.
+fn provided_by(c: bandage.lint.Code, open: u32) -> Option<u32> {
+    if open < 3 || c.t.sym(open - 1) != bandage.lex.RBRACE { return .None }
+    let list = c.t.partner(open - 1)
+    if list > 0 && c.t.sym(list - 1) == bandage.lex.PROVIDE { .Some(list) } else { .None }
+}
+
+/// Whether the layer stands in for the listed service, if that is known. `ns` is that of the code with the `provide`.
+priv fn World.gives(w: World, c: bandage.lint.Code, ns: u32, l: Layer, e: Entry) -> Option<bool> {
+    let tokens = c.t.tokens.view_of()
+    let space: [u32] = c.parsed.namespaces[ns.to_u64()].view_of()
+    let is_std = c.t.sym(e.first) == bandage.lex.STD || (space.len() > 0 && space[0] == bandage.lex.STD) || (e.first == e.last && c.t.text(e.last) == "Arena" && w.find(c, tokens, e.first, e.last, ns) is .None)
+    if l.service != 0 { return if c.t.sym(l.service) == e.sym { .Some(true) } else if is_std { .Some(false) } else { .None } }
+    if c.t.sym(l.first) == bandage.lex.STD {
+        let names = std_services(c, l)
+        if names == "?" { return .None }
+        return .Some(is_std && has_name(names, c.t.text(e.last)))
+    }
+    let .Some(d) = w.find(c, tokens, l.first, l.last, ns) else { return .None }
+    let d = w.decls[d]
+    if !(d.kind is .Layer) || d.open == 0 { return .None }
+    // Between the name and the body are the services it is for and what it needs.
+    let item = c.parsed.items[d.item.to_u64()]
+    let i = item.name_at + (c.parsed.path(item).len() * 2 - 1).to_u32()
+    while i < d.open && !(c.t.sym(i) is bandage.lex.NEEDS | bandage.lex.FAILS) {
+        if c.t.sym(i) == e.sym { return .Some(true) }
+        i = past(c, i)
+    }
+    .Some(false)
+}
+
+/// What a layer of `std` stands in for, by name, or `?` if that is not known. The services from C are there too.
+priv fn std_services(c: bandage.lint.Code, l: Layer) -> view str {
+    if l.last < l.first + 4 { "?" } else { std_layer_gives(c.t.text(l.first + 2), c.t.text(l.first + 4), c.t.text(l.last), l.last > l.first + 4) }
+}
+
+/// The same for `std.area.kind`, or if it `is_longer` for `std.area.kind.name`.
+pub fn std_layer_gives(area: view str, kind: view str, name: view str, is_longer: bool) -> view str {
+    match area {
+        "sys" => match kind {
+            "SystemFs" | "MemFs" | "SimFs" => "Fs"
+            "SystemProcess" => "Process"
+            "SystemStdio" => "Stdio"
+            "SystemEnv" => "Env"
+            "Host" => "Fs Clock Process Net Unix Dns Poll Signals Env Stdio Tty Random TlsRoots Caps"
+            _ => if is_longer { kind } else if name.ends_with("Sys") { name } else { "?" }
+        }
+        "tasks" => if name == "SimClock" { "Clock" } else if name is "PoolTasks" | "Deterministic" { "Tasks" } else { "?" }
+        "test" => if name == "RecordAsserts" { "Asserts" } else { "?" }
+        "sim" => match name { "SimNet" => "Net", "SimPoll" => "Poll", "SimRandom" => "Random", "SimSysEnv" => "Env", "SimClock" => "Clock", _ => "?" }
+        "mem" | "os" | "Log" => name
+        _ => "?"
+    }
+}
+
+/// The bits of the listed services that the layers in the braces at `list` stand in for. Of those that wrap another layer
+/// of the same service some are left out, if `is_for_layers`: the one below may come from outside.
+priv fn World.given(w: World, c: bandage.lint.Code, ns: u32, list: u32, needs: Clause, is_for_layers: bool) -> u64 {
+    if needs.left == 0 { return 0 }
+    let bits: u64 = 0
+    for l in layers_in(c, list) {
+        for i in 0..needs.entries.len() {
+            if w.gives(c, ns, l, needs.entries[i]) is .Some(true) && !(is_for_layers && w.wraps(c, ns, l, needs.entries[i])) { bits |= bit_of(i) }
+        }
+    }
+    bits
+}
+
+/// Whether the layer may itself need the service it stands in for.
+priv fn World.wraps(w: World, c: bandage.lint.Code, ns: u32, l: Layer, e: Entry) -> bool {
+    let tokens = c.t.tokens.view_of()
+    if c.t.sym(l.first) == bandage.lex.STD { return c.t.text(l.last) == "Overlay" }
+    let .Some(d) = w.find(c, tokens, l.first, l.last, ns) else { return true }
+    for n in entries(c, w.decls[d].needs) { if n.sym == e.sym { break true } } else { false }
+}
+
+/// Marks what the function has to list to be allowed to provide the layer, whether or not it calls on it: only who holds
+/// a service may provide one that reaches the machine.
+priv fn holds(w: World, c: bandage.lint.Code, ns: u32, l: Layer, mut needs: Clause) {
+    if c.t.sym(l.first) == bandage.lex.STD {
+        if reaches_machine(c.t.text(l.last)) { let _ = needs.mark_names(c, std_services(c, l)) }
+        return
+    }
+    let .Some(d) = w.find(c, c.t.tokens.view_of(), l.first, l.last, ns) else { return }
+    // To hold all that the layer needs is as good.
+    let holds_all = true
+    for n in entries(c, w.decls[d].needs) { if !needs.mark(n.sym) { holds_all = false } }
+    if holds_all { return }
+    for i in 0..needs.entries.len() { if w.gives(c, ns, l, needs.entries[i]) is .Some(true) { needs.use_at(i) } }
+}
+
+/// Whether a layer of `std` with that name works on the machine itself.
+pub fn reaches_machine(name: view str) -> bool { name is "Live" | "Snapshot" | "PoolTasks" || name.starts_with("System") }
+
+/// Notes what the layers in the braces at `open` use, and how starting them may fail, which no `?` says.
+priv fn layers(mut w: World, c: bandage.lint.Code, body: Body, open: u32, mut use: Use) {
+    let tokens = c.t.tokens.view_of()
+    use.layers = open
+    if use.needs.left > 0 { for l in layers_in(c, open) { holds(w, c, body.ns, l, mut use.needs) } }
+    // They use each other, in whatever order they are written.
+    use.enter(open, w.given(c, body.ns, open, use.needs, true), 0)
+    for l in layers_in(c, open) {
+        if w.find(c, tokens, l.first, l.last, body.ns) is .Some(d) && w.decls[d].kind is .Layer && w.decls[d].open != 0 {
+            asks(w, c, d, mut use)
+            if w.decls[d].forwards { use.fails.use_all() }
+            raises(w, c, d, mut use)
+            continue
+        }
+        if c.t.sym(l.first) == bandage.lex.STD {
+            // None of the layers of `std` can fail, and few need another service.
+            let name = c.t.text(l.last)
+            if std_services(c, l) == "?" { use.needs.use_all() }
+            else if name == "Overlay" { let _ = use.needs.mark_names(c, "Env") }
+            else if name == "Live" && c.t.text(l.last - 2) == "Signals" { let _ = use.needs.mark_names(c, "Process") }
+            continue
+        }
+        use.needs.use_all()
+        use.fails.use_all()
+    }
+    use.leave(open)
+}
+
+/// What another call of the same function shows: which services it has no use for, how it does not fail as it is asked
+/// with a `?`, or that what it returns after `fail` is no such failure.
+@derive(Copy)
+priv enum About { Service, Asked, Raised }
+
+/// A call in the function or test `item`, by where its bracket opens. `next` is another one with the same last word.
+@derive(Copy)
+priv struct Call { item: u32, open: u32, next: u32 }
+
+/// More calls than this are not looked at to answer one question.
+priv const MOST_CALLS: u32 = 16
+
+/// Whether some other call of the function `f` in `tokens` shows that this one has no use for what is at `i` in `clause`.
+/// The compiler has seen to it that each caller lists, provides or handles whatever a function needs or fails with.
+priv fn World.is_spared(mut w: World, c: bandage.lint.Code, body: Body, tokens: [bandage.lex.Token], f: Callee, about: About, clause: Clause, i: u64) -> bool {
+    if !w.has_calls { w.read_calls(c) }
+    let at = w.last_call.lookup(tokens[f.last.to_u64()].sym) ?? NONE
+    let tries: u32 = 0
+    while at != NONE && tries < MOST_CALLS {
+        let call = w.calls[at.to_u64()]
+        at = call.next
+        let .Some(last) = callee(c.t.tokens.view_of(), call.open) else { continue }
+        let first = path_start(c.t.tokens.view_of(), last)
+        if last - first != f.last - f.first || is_member(c.t.tokens.view_of(), first) || !is_same_words(c, tokens, f.first, first, last - first) { continue }
+        tries += 1
+        let .Some(caller) = w.caller(c, call.item) else { continue }
+        // A test does not say how it fails.
+        if caller.by == NONE && !(about is .Service) { continue }
+        if (caller.by == body.by && body.by != NONE) || c.parsed.namespaces[caller.ns.to_u64()].view_of() != c.parsed.namespaces[body.ns.to_u64()].view_of() { continue }
+        if !c.t.tokens[first.to_u64()].is_upper() && has_value(c, caller, c.t.sym(first)) { continue }
+        let does_without = match about {
+            .Service => w.does_without_service(c, caller, call.open, clause, i)
+            .Asked => is_asked(c, call.open) && w.does_without_failure(c, caller, call.open, clause, i)
+            .Raised => c.t.sym(first - 1) == bandage.lex.FAIL && w.does_without_failure(c, caller, call.open, clause, i)
+        }
+        if does_without { return true }
+    }
+    false
+}
+
+/// Whether a `?` comes after the call whose arguments open at `open`, and the closure it may be given.
+priv fn is_asked(c: bandage.lint.Code, open: u32) -> bool {
+    let end = c.t.after(open)
+    if c.t.sym(end) == bandage.lex.LBRACE && !c.t.starts_line(end) { end = c.t.after(end) }
+    c.t.sym(end) == bandage.lex.QUEST
+}
+
+/// Whether the tokens from `at` in `tokens` and from `other` in the file are the same up to `count` further on.
+priv fn is_same_words(c: bandage.lint.Code, tokens: [bandage.lex.Token], at: u32, other: u32, count: u32) -> bool {
+    for k in 0..count + 1 { if tokens[(at + k).to_u64()].sym != c.t.sym(other + k) { break false } } else { true }
+}
+
+/// Whether nothing that `caller` lists or provides around `at` can be the service at `i` of `needs`.
+priv fn World.does_without_service(mut w: World, c: bandage.lint.Code, caller: Body, at: u32, needs: Clause, i: u64) -> bool {
+    let e = needs.entries[i]
+    // A test lists nothing, and is given a way to assert.
+    if caller.by == NONE { if c.t.text(e.last) == "Asserts" { return false } } else {
+        for p in entries(c, w.decls[caller.by.to_u64()].needs) {
+            if p.sym == e.sym || is_std_bundle(c, c.t.tokens.view_of(), p.first, p.last) { return false }
+            if !w.is_single(c, p, caller.ns) && !lists(needs, p.sym) { return false }
+        }
+    }
+    let .Some(place) = w.place_of(c, caller, at) else { return false }
+    for list in place.layers { for l in layers_in(c, list) { if !(w.gives(c, caller.ns, l, e) is .Some(false)) { return false } } }
+    true
+}
+
+/// Whether nothing that `caller` fails with can be the failure at `i` of `fails`, and what is called at `at` would be one of its failures.
+priv fn World.does_without_failure(mut w: World, c: bandage.lint.Code, caller: Body, at: u32, fails: Clause, i: u64) -> bool {
+    let d = w.decls[caller.by.to_u64()]
+    if d.fails == 0 || d.forwards || c.t.sym(d.returns) is bandage.lex.RESULT | bandage.lex.OPTION { return false }
+    let tokens = c.t.tokens.view_of()
+    let e = fails.entries[i]
+    for p in entries(c, d.fails) {
+        // Two names that are listed together, or are each of a type of its own, are not for the same.
+        if p.sym == e.sym || !(lists(fails, p.sym) || (w.is_own_type(c, tokens, p.first, p.last, caller.ns) && w.is_own_type(c, tokens, e.first, e.last, caller.ns))) { return false }
+    }
+    w.place_of(c, caller, at) is .Some(place) && !place.is_tried
+}
+
+priv fn lists(clause: Clause, sym: u32) -> bool { for e in clause.entries { if e.sym == sym { break true } } else { false } }
+
+/// Notes the failures of a function that is not in this file.
+priv fn unknown_failure(mut w: World, c: bandage.lint.Code, body: Body, f: Callee, about: About, mut use: Use) {
+    for i in 0..use.fails.entries.len() {
+        if use.fails.is_open(i) && !w.is_spared(c, body, c.t.tokens.view_of(), f, about, use.fails, i) { use.fails.use_at(i) }
+    }
+}
+
+/// Gathers the calls of the file by the last word of what they call. Those in tests, which show less, are looked at last.
+priv fn World.read_calls(mut w: World, c: bandage.lint.Code) {
+    w.has_calls = true
+    let tokens = c.t.tokens.view_of()
+    for of_tests in [true, false] {
+        for n in 0..c.parsed.items.len() {
+            let item = c.parsed.items[n]
+            if !(item.kind is .Fn | .Test) || (item.kind is .Test) != of_tests { continue }
+            for i in item.from + 1..item.to {
+                if tokens[i.to_u64()].sym != bandage.lex.LPAREN { continue }
+                let .Some(last) = callee(tokens, i) else { continue }
+                let sym = tokens[last.to_u64()].sym
+                w.calls.push(Call { item: n.to_u32(), open: i, next: w.last_call.lookup(sym) ?? NONE })
+                w.last_call.insert(sym, (w.calls.len() - 1).to_u32())
+            }
+        }
+    }
+}
+
+/// The body of the item at `index`, if its signature says what it does.
+priv fn World.caller(w: World, c: bandage.lint.Code, index: u32) -> Option<Body> {
+    let item = c.parsed.items[index.to_u64()]
+    if c.t.sym(item.to - 1) != bandage.lex.RBRACE { return .None }
+    if item.kind is .Test {
+        let open = c.t.partner(item.to - 1)
+        return .Some(Body { ns: item.ns, from: open, open, to: item.to, by: NONE })
+    }
+    let (lo, hi): (u64, u64) = (0, w.decls.len())
+    while lo < hi { let mid = (lo + hi) / 2; if w.decls[mid].item < index { lo = mid + 1 } else { hi = mid } }
+    if lo == w.decls.len() || w.decls[lo].item != index || w.decls[lo].params == 0 || w.decls[lo].open == 0 || has_fixed_signature(c, item) { return .None }
+    .Some(Body { ns: item.ns, from: w.decls[lo].params, open: w.decls[lo].open, to: item.to, by: lo.to_u32() })
+}
+
+/// Whether the body has a value of that name.
+priv fn has_value(c: bandage.lint.Code, body: Body, sym: u32) -> bool {
+    for i in body.from..body.to {
+        if c.t.sym(i) != sym || !c.t.is_word(i) || is_member(c.t.tokens.view_of(), i) { continue }
+        if !(c.t.sym(i + 1) is bandage.lex.LPAREN | bandage.lex.DOT | bandage.lex.LT) { break true }
+    } else { false }
+}
+
+/// What is around some code: the lists of layers it is given, and whether a `try` takes its failures.
+priv struct Place { layers: Vec<u32>, is_tried: bool }
+
+/// The place of the token at `at` in a body, unless it is in a closure, of which any may be up to whoever calls that.
+priv fn World.place_of(mut w: World, c: bandage.lint.Code, body: Body, at: u32) -> Option<Place> {
+    let place = Place { layers: [], is_tried: false }
+    if at <= body.open { return .None }
+    if w.nest_of != body.open { w.nest_of = body.open; w.nest.clear() }
+    w.nest.go_to(c, body.open, at)
+    for l in w.nest.around {
+        if c.t.sym(l.open) != bandage.lex.LBRACE || l.of != 0 { continue }
+        if c.t.sym(l.open - 1) == bandage.lex.TRY { place.is_tried = true }
+        else if provided_by(c, l.open) is .Some(list) { place.layers.push(list) }
+        else if !is_plain_block(c, l.open) { return .None }
+    }
+    .Some(place)
+}
+
+/// Whether the braces at `open`, which are not the block of an `if` or a loop, hold code that runs right there, or the
+/// fields of a struct.
+priv fn is_plain_block(c: bandage.lint.Code, open: u32) -> bool {
+    let before = c.t.tokens[(open - 1).to_u64()]
+    let is_block = before.sym is bandage.lex.FAT_ARROW | bandage.lex.SEMI | bandage.lex.LBRACE | bandage.lex.RBRACE | bandage.lex.ASSIGN | bandage.lex.CATCH | bandage.lex.ELSE | bandage.lex.DEFER | bandage.lex.ERRDEFER | bandage.lex.LOOP
+        || before.is_upper() || c.t.starts_line(open)
+    if !is_block || before.sym == bandage.lex.CATCH { return is_block }
+    // `{ x => .. }`
+    let i = open + 1
+    while i < c.t.partner(open) && !(c.t.sym(i) is bandage.lex.SEMI | bandage.lex.ASSIGN | bandage.lex.LBRACE) {
+        if c.t.sym(i) == bandage.lex.FAT_ARROW { return false }
+        i = past(c, i)
+    }
+    true
+}
+
+/// Whether the braces at `open` have `std.mem.Arena` (or prelude `Arena`) and nothing else in them.
+fn World.is_only_arena(w: World, c: bandage.lint.Code, ns: u32, open: u32) -> bool {
+    let close = c.t.partner(open)
+    if close <= open + 1 { return false }
+    let end = if c.t.sym(close - 1) == bandage.lex.COMMA { close - 1 } else { close }
+    if end <= open + 1 { return false }
+    let words = (end - open) / 2
+    if end != open + words * 2 || c.t.text(end - 1) != "Arena" { return false }
+    if words == 3 { return c.t.sym(open + 1) == bandage.lex.STD && c.t.text(open + 3) == "mem" && c.t.sym(open + 2) == bandage.lex.DOT && c.t.sym(open + 4) == bandage.lex.DOT }
+    if words != 1 { return false }
+    let space: [u32] = c.parsed.namespaces[ns.to_u64()].view_of()
+    if space.len() == 2 && space[0] == bandage.lex.STD && c.t.names.text_of(space[1]) == "mem" { return true }
+    w.find(c, c.t.tokens.view_of(), open + 1, open + 1, ns) is .None
+}
+
+/// Finds the results that a body drops and the arenas in it.
+priv fn body(mut w: World, c: bandage.lint.Code, b: Body, want: Wanted, mut nest: Nest, mut out: Vec<bandage.lint.Hit>, mut links: Links) {
+    let arenas: Vec<u32> = []
+    nest.clear()
+    let i = b.open + 1
+    while i < b.to - 1 {
+        if c.t.sym(i) == bandage.lex.QUOTE && c.t.sym(i + 1) == bandage.lex.LBRACE { i = c.t.after(i + 1); continue }
+        if c.t.sym(i) == bandage.lex.LPAREN { if want.results { dropped(mut w, c, b, i, mut nest, mut out, mut links) } }
+        else if c.t.sym(i) == bandage.lex.PROVIDE && want.arenas && c.t.sym(i + 1) == bandage.lex.LBRACE && w.is_only_arena(c, b.ns, i + 1) && c.t.sym(c.t.after(i + 1)) == bandage.lex.LBRACE { arenas.push(i) }
+        i += 1
+    }
+    for at in arenas { arena(mut w, c, b, at, mut nest, mut out, mut links) }
+}
+
+/// Reports the arena provided at `at` if the block after it takes nothing from it.
+priv fn arena(mut w: World, c: bandage.lint.Code, b: Body, at: u32, mut nest: Nest, mut out: Vec<bandage.lint.Hit>, mut links: Links) {
+    let end = c.t.partner(at + 1)
+    let name = if end > at + 2 && c.t.sym(end - 1) == bandage.lex.COMMA { end - 2 } else { end - 1 }
+    let open = c.t.after(at + 1)
+    let close = c.t.partner(open)
+    let is_bare = is_bare_arena(c, b.ns, at + 2, name)
+    let use = Use { needs: Clause.of([Entry { sym: c.t.sym(name), first: at + 2, last: name, used: false }]), fails: Clause.of([]), unlisted: false, arena: true, regions: [] }
+    walk(mut w, c, b, open + 1, close, mut nest, mut use)
+    if use.needs.left == 0 {
+        links.late.defer_arena(mut w, c, b, at, open, close, is_bare, mut nest, mut out)
+        return
+    }
+    let check_shadow = is_bare || has_bare_inner_arena(c, b.ns, open + 1, close)
+    let prev = out.len()
+    emit_dead_arena(c, at, open, close, mut out)
+    if check_shadow && out.len() > prev {
+        out[out.len() - 1].deferred = true
+        links.late.add_arena(b.item, (out.len() - 1).to_u32(), true, 0, 0)
+    }
+}
+
+fn emit_dead_arena(c: bandage.lint.Code, at: u32, open: u32, close: u32, mut out: Vec<bandage.lint.Hit>) {
+    let message = "nothing in this block allocates from the arena"
+    if is_block_without(c, at, open, close) { c.fix(.DeadProvideArena, at, message, at, open, "", mut out) } else { c.flag(.DeadProvideArena, at, message, mut out) }
+}
+
+/// Whether the braces at `open` are the same block without the `provide` at `at`. As an argument they might be read as
+/// a closure and after `is .A` as a pattern, and a comment before them would be lost.
+priv fn is_block_without(c: bandage.lint.Code, at: u32, open: u32, close: u32) -> bool {
+    if close == open + 1 || c.t.line(at) != c.t.line(open) { return false }
+    let next = close + 1
+    if !(c.t.sym(next) is bandage.lex.RBRACE | bandage.lex.COMMA) && !ends_before(c, next) { return false }
+    let before = c.t.tokens[(at - 1).to_u64()]
+    if before.kind() is .Punct && before.sym is bandage.lex.LBRACE | bandage.lex.SEMI | bandage.lex.ASSIGN | bandage.lex.FAT_ARROW { return true }
+    c.t.starts_line(at) && ends_value(c, at - 1) && !before.is_upper()
+}
+
+/// Reports the call whose arguments open at `open` if it does nothing but return a value, and nothing takes that.
+priv fn dropped(mut w: World, c: bandage.lint.Code, b: Body, open: u32, mut nest: Nest, mut out: Vec<bandage.lint.Hit>, mut links: Links) {
+    let next = c.t.after(open)
+    let is_last = c.t.sym(next) == bandage.lex.RBRACE
+    if !is_last && !ends_before(c, next) { return }
+    let tokens = c.t.tokens.view_of()
+    let .Some(last) = callee(tokens, open) else { return }
+    if is_keyword(tokens, last) { return }
+    let first = path_start(tokens, last)
+    if is_member(tokens, first) || !may_start_statement(c, first) { return }
+    let defer_call = false
+    if w.find(c, tokens, first, last, b.ns) is .Some(d) {
+        if !tokens[first.to_u64()].is_upper() && w.is_local(c, b, tokens[first.to_u64()].sym) { return }
+        if !w.is_pure(c, d) {
+            if !links.late.may_defer_local(w.decls[d].item) { return }
+            defer_call = true
+        }
+    } else if !w.is_pure_in_std(c, b, first, last) {
+        if !tokens[first.to_u64()].is_upper() && (if first == last { w.is_local(c, b, tokens[first.to_u64()].sym) } else { w.has_value(c, b, tokens[first.to_u64()].sym) }) { return }
+        if w.makes_value(c, b, tokens, last, open) { return }
+        defer_call = true
+    }
+    nest.go_to(c, b.open, open)
+    let depth = nest.around.len()
+    if !starts_statement(c, first, nest, depth) || (is_last && !is_dropped(c, nest, depth)) { return }
+    if defer_call {
+        if c.t.sym(next) is bandage.lex.CATCH | bandage.lex.ELSE { return }
+        if is_non_stmt_block(c, nest, depth, is_last) || has_impure_call_arg(c, open) { return }
+        links.late.add_dropped(c, b.item, first, last)
+        return
+    }
+    c.flag(.UnusedPureResult, first, "`${c.t.text(last)}` only returns a value, and nothing uses it here", mut out)
+}
+
+/// Whether a statement starts at `i`, inside the first `depth` of the brackets.
+priv fn starts_statement(c: bandage.lint.Code, i: u32, nest: Nest, depth: u64) -> bool {
+    may_start_statement(c, i) && (depth == 0 || c.t.sym(nest.around[depth - 1].open) == bandage.lex.LBRACE || c.t.sym(i - 1) is bandage.lex.DEFER | bandage.lex.ERRDEFER)
+}
+
+/// Whether a statement could start at `i`, going by what is before it.
+priv fn may_start_statement(c: bandage.lint.Code, i: u32) -> bool {
+    c.t.sym(i - 1) is bandage.lex.LBRACE | bandage.lex.SEMI | bandage.lex.DEFER | bandage.lex.ERRDEFER || (c.t.starts_line(i) && ends_value(c, i - 1))
+}
+
+/// Whether nothing takes the last value of the block inside the first `depth` of the brackets: that of a loop, or of an
+/// `if` which is a statement.
+priv fn is_dropped(c: bandage.lint.Code, nest: Nest, depth: u64) -> bool {
+    let k = depth
+    while k > 0 {
+        k -= 1
+        let l = nest.around[k]
+        if l.of == 0 { return false }
+        match c.t.sym(l.of) {
+            bandage.lex.FOR | bandage.lex.WHILE => return true
+            bandage.lex.IF | bandage.lex.ELSE => {}
+            _ => return false
+        }
+        // The `else` of a `let` has no start.
+        if l.start == 0 || !starts_statement(c, l.start, nest, k) { return false }
+        let end = past_branches(c, l.open)
+        if c.t.sym(end) != bandage.lex.RBRACE { return ends_before(c, end) }
+    }
+    false
+}
+
+/// Past the block at `open` and every `else` after it.
+priv fn past_branches(c: bandage.lint.Code, open: u32) -> u32 {
+    let i = c.t.after(open)
+    while c.t.sym(i) == bandage.lex.ELSE || goes_on(c, i) {
+        while i.to_u64() < c.t.tokens.len() && c.t.sym(i) != bandage.lex.LBRACE { i = if bandage.lex.is_open(c.t.sym(i)) { c.t.after(i) } else { i + 1 } }
+        if i.to_u64() >= c.t.tokens.len() { return i }
+        i = c.t.after(i)
+    }
+    i
+}
+
+/// Whether the path is a function of `std`, or a method of a text, that does nothing but return a value.
+priv fn World.is_pure_in_std(mut w: World, c: bandage.lint.Code, b: Body, first: u32, last: u32) -> bool {
+    let name = c.t.text(last)
+    if last == first + 4 && c.t.sym(first) == bandage.lex.STD {
+        return match c.t.text(first + 2) {
+            "text" => is_pure_of_text(name)
+            "path" => name is "join" | "normalize" | "relative" | "is_abs" | "is_root"
+            "hash" => name is "blake3" | "xxh64" | "crc32" | "crc32c" | "fnv1a" | "wyhash"
+            "enc" => name is "hex_str" | "base64_str" | "base32_str"
+            "crypto" => name is "sha256" | "sha384" | "sha512" | "ct_eq"
+            "os" => name == "into_raw"
+            _ => false
+        }
+    }
+    if last != first + 2 || !is_pure_of_text(name) || w.callee_of(c, b, c.t.tokens.view_of(), first, last) is .None { return false }
+    let at = w.type_of(c.t.sym(first))
+    at != 0 && (c.t.kind(at) is .Str || c.t.text(at) == "str") && !c.t.tokens[(at - 1).to_u64()].is_tagged()
+}
+
+/// The functions of `std.text` that others take to change the text they are given.
+priv fn is_pure_of_text(name: view str) -> bool {
+    name is "trim" | "trim_start" | "trim_end" | "trim_view" | "replace" | "repeat" | "lower" | "upper" | "contains" | "starts_with" | "ends_with" | "count" | "join" | "cmp"
+}
+
+/// Whether the function does nothing that shows but return a value.
+priv fn World.is_pure(mut w: World, c: bandage.lint.Code, index: u64) -> bool {
+    if w.decls[index].pure is .Some(known) { return known }
+    let pure = w.decls[index].may_be_pure() && w.has_no_effect(c, index)
+    w.decls[index].pure = .Some(pure)
+    pure
+}
+
+priv fn World.has_no_effect(w: World, c: bandage.lint.Code, index: u64) -> bool {
+    let d = w.decls[index]
+    let item = c.parsed.items[d.item.to_u64()]
+    if d.params == 0 || has_fixed_signature(c, item) { return false }
+    if c.t.sym(d.returns) == bandage.lex.LPAREN && c.t.after(d.returns) == d.returns + 2 { return false }
+    if c.t.text(d.returns) == "Never" || (c.t.sym(d.returns) == bandage.lex.STD && c.t.sym(d.returns + 1) == bandage.lex.DOT && c.t.text(d.returns + 2) == "Never") { return false }
+    // A type parameter can stand for `()`.
+    for i in item.name_at..d.params { if c.t.sym(i) == c.t.sym(d.returns) { return false } }
+    // Some are called to see whether they stop the program, or print.
+    for i in d.open..item.to { if c.t.sym(i) == bandage.lex.ASSERT || (c.t.sym(i + 1) == bandage.lex.LPAREN && c.t.text(i) == "dbg") { return false } }
+    w.is_plain(c, d.params, item.ns)
+}
+
+/// More types than this are not looked into for one function.
+priv const MOST_TYPES: u64 = 64
+
+/// Whether everything of the types in the brackets at `open` is a plain value, so that a function given it can change nothing:
+/// no closure, no lock, no handle and nothing that has to be released.
+priv fn World.is_plain(w: World, c: bandage.lint.Code, open: u32, ns: u32) -> bool {
+    let tokens = c.t.tokens.view_of()
+    let seen: Vec<u64> = []
+    let work: Vec<(u32, u32)> = [(open, ns)]
+    loop {
+        let .Some((from, space)) = work.try_pop() else { return true }
+        let i = from + 1
+        while i < c.t.partner(from) {
+            if c.t.sym(i) is bandage.lex.MUT | bandage.lex.FN | bandage.lex.ARROW | bandage.lex.PIPE | bandage.lex.AT { return false }
+            let first = i
+            i = past_plain_token(c, from, i, true, [])
+            if i > first { continue }
+            while c.t.sym(i + 1) == bandage.lex.DOT && c.t.is_word(i + 2) { i += 2 }
+            let .Some(d) = w.find(c, tokens, first, i, space) else { return false }
+            i += 1
+            if seen.contains(d) { continue }
+            let item = c.parsed.items[w.decls[d].item.to_u64()]
+            // A generic type may have a default argument declared in a sibling.
+            // Let the workspace pass resolve those as well as any prelude shadows.
+            if seen.len() == MOST_TYPES || !is_plain_type(c, item) || has_generics(c, item) { return false }
+            seen.push(d)
+            if c.t.sym(item.to - 1) == bandage.lex.RBRACE { work.push((c.t.partner(item.to - 1), item.ns)) }
+        }
+    }
+}
+
+/// Whether the type itself is a struct or an enum that is neither linear nor changes behind a view.
+fn is_plain_type(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    if !(item.kind is .Struct | .Enum) { return false }
+    for a in c.parsed.attrs(item) { if a == bandage.lex.INTERIOR_MUT { return false } }
+    for k in item.from..item.name_at { if c.t.sym(k) == bandage.lex.LINEAR { break false } } else { true }
+}
+
+/// Whether the word at `i` names a variant of the enum whose braces are at `open`, and no type.
+fn is_variant(c: bandage.lint.Code, open: u32, i: u32) -> bool {
+    let before = c.t.sym(i - 1)
+    if !(i == open + 1 || before == bandage.lex.COMMA || c.t.starts_line(i)) || !(c.t.sym(open) == bandage.lex.LBRACE) { return false }
+    c.t.sym(i + 1) is bandage.lex.LBRACE | bandage.lex.LPAREN | bandage.lex.COMMA | bandage.lex.RBRACE | bandage.lex.ASSIGN || c.t.starts_line(i + 1)
+}

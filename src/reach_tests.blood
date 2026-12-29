@@ -1,0 +1,252 @@
+namespace bandage.check
+
+test "production walks do not leak into test files through shadowed locals, test impls, or test methods" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", APP)
+        ("main.blood", """
+            namespace app
+            struct Boxed {}
+            struct Other {}
+            fn Other.check(o: Other) { let _ = o }
+            fn only_from_shadowed_test() {}
+            fn only_from_test_impl() {}
+            pub fn main() {
+                let pa = 1
+                let _ = pa
+                let _ = Boxed {}
+                let o = Other {}
+                o.check()
+            }
+            """)
+        ("main_tests.blood", """
+            namespace app
+            priv fn pa() { only_from_shadowed_test() }
+            priv fn unused_test_helper() {}
+            trait Inspect { fn inspect(x: Self) }
+            impl Inspect for Boxed { fn inspect(x: Boxed) { let _ = x; only_from_test_impl(); used_by_test_impl() } }
+            priv fn used_by_test_impl() {}
+            fn Boxed.check(b: Boxed) { let _ = b }
+            fn Boxed.called_in_test(b: Boxed) { let _ = b }
+            test "runs" {
+                pa()
+                let b = Boxed {}
+                b.called_in_test()
+            }
+            """)
+    ]
+    std.test.assert_eq_str(
+        "isolated",
+        found(files, [.Dead]),
+        "unused-function:main_tests.blood:app.unused_test_helper\nunused-function:main_tests.blood:app.Boxed.check\ntest-only-definition:main.blood:app.only_from_shadowed_test\ntest-only-definition:main.blood:app.only_from_test_impl"
+    )
+}
+
+test "a direct sure production call into a file named *_test.blood still keeps its callees live" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", APP)
+        ("main.blood", "namespace app\npub fn main() { run_harness() }\npriv fn harness_dep() {}")
+        ("interp_test.blood", "namespace app\npub fn run_harness() { harness_dep() }")
+    ]
+    std.test.assert_eq_str("sure call", found(files, [.Dead]), "")
+}
+
+test "an open workspace keeps the methods of external interpolators" {
+    let no_interp: Vec<(str, str)> = [
+        ("bandage.toml", "closed_world = false")
+        ("package.blood", APP)
+        ("main.blood", """
+            namespace app
+            struct Job {}
+            fn Job.begin(j: Job) { let _ = j }
+            fn Job.lit(j: Job) { let _ = j }
+            fn Job.val(j: Job) { let _ = j }
+            fn Job.finish(j: Job) { let _ = j }
+            pub fn main() { let _ = Job {} }
+            """)
+    ]
+    std.test.assert_eq_str(
+        "without interpolator",
+        found(no_interp, [.Dead]),
+        "unused-function:main.blood:app.Job.begin\nunused-function:main.blood:app.Job.lit\nunused-function:main.blood:app.Job.val\nunused-function:main.blood:app.Job.finish"
+    )
+
+    let with_interp: Vec<(str, str)> = [
+        ("bandage.toml", "closed_world = false")
+        ("package.blood", APP)
+        ("main.blood", """
+            namespace app
+            pub struct Out { text: str }
+            @interpolator
+            pub fn begin(holes: u64, bytes: u64) -> Out { let _ = holes + bytes; Out { text: "" } }
+            pub fn Out.lit(mut o: Out, s: str) { o.text.push(s) }
+            pub fn Out.val(mut o: Out, n: u64) { o.text.push("$$n") }
+            pub fn Out.finish(move o: Out) -> str { o.text }
+            pub fn Out.begin(o: Out) { let _ = o }
+            pub struct Other {}
+            pub fn Other.finish(o: Other, code: u64) { let _ = o; let _ = code }
+            pub fn main() { let _ = Out { text: "" }; let _ = Other {} }
+            """)
+    ]
+    std.test.assert_eq_str("with interpolator", found(with_interp, [.Dead]), "unused-function:main.blood:app.Out.begin\nunused-function:main.blood:app.Other.finish")
+
+    let test_only_interp: Vec<(str, str)> = [
+        ("bandage.toml", "closed_world = false")
+        ("package.blood", APP)
+        ("main.blood", "namespace app\nstruct Job {}\nfn Job.finish(j: Job) { let _ = j }\npub fn main() { let _ = Job {} }")
+        ("interp_tests.blood", """
+            namespace app
+            pub struct TOut {}
+            @interpolator
+            pub fn begin(holes: u64, bytes: u64) -> TOut { let _ = holes + bytes; TOut {} }
+            pub fn TOut.finish(o: TOut) { let _ = o }
+            test "t" { let _ = TOut {} }
+            """)
+    ]
+    std.test.assert_eq_str("test interpolator does not make prod finish live", found(test_only_interp, [.Dead]), "test-only-definition:main.blood:app.Job.finish")
+}
+
+test "unused-export follows chains through same-package tests and preserves cross-package test users" {
+    let files = pair(APP_WITH_LIB,
+        "namespace app\npub fn main() { lib.live() }",
+        """
+        namespace lib
+        pub fn live() {}
+        pub fn tested_entry() { tested_sub(); priv_sub() }
+        pub fn tested_sub() {}
+        priv fn priv_sub() {}
+        pub struct OnlyOwnTests { pub n: u32 }
+        pub fn OnlyOwnTests.get(x: OnlyOwnTests) -> u32 { x.n }
+        pub fn cross_tested() { cross_sub(); cross_priv() }
+        pub fn cross_sub() {}
+        priv fn cross_priv() {}
+        """
+    )
+    files.push(("lib/lib_tests.blood", """
+        namespace lib
+        test "own" {
+            tested_entry()
+            let r = OnlyOwnTests { n: 1 }
+            let _ = r.get()
+        }
+        """))
+    files.push(("app/main_tests.blood", "namespace app\ntest \"cross\" { lib.cross_tested() }"))
+    let config = bandage.config.parse(CHECK_EXPORTS)?
+    let found_exports = check(files, config, [.Dead])?.findings
+    std.test.assert_eq_str(
+        "own tests",
+        std.text.join(["${f.id()} (${f.message})" for f in found_exports], "\n"),
+        "unused-export:lib/lib.blood:lib.tested_entry (public, but nothing in the workspace uses it)\nunused-export:lib/lib.blood:lib.tested_sub (public, but only other unused exports use it)\nunused-export:lib/lib.blood:lib.priv_sub (only unused exports use this function)\nunused-export:lib/lib.blood:lib.OnlyOwnTests (public, but only other unused exports use it)"
+    )
+
+    // Standalone library (unused by any other package) and public_packages remain quiet.
+    files.push(("bandage.toml", "public_packages = [\"lib\"]\n$CHECK_EXPORTS"))
+    std.test.assert_eq_str("public_packages preserved", found(files, [.Dead]), "")
+
+    let standalone: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"lib\" }")
+        ("lib.blood", "namespace lib\npub fn api() { helper() }\npriv fn helper() {}")
+        ("lib_tests.blood", "namespace lib\ntest \"t\" { api() }")
+        ("bandage.toml", CHECK_EXPORTS)
+    ]
+    std.test.assert_eq_str("standalone library preserved", found(standalone, [.Dead]), "")
+}
+
+test "a workspace root manifest entry marks the member package holding it as a program" {
+    let files: Vec<(str, str)> = [
+        ("workspace.blood", "Workspace { members: [\"cli\"] }")
+        ("package.blood", "Package { name: \"root\", entry: \"cli.start\" }")
+        ("cli/package.blood", "Package { name: \"cli\" }")
+        ("cli/cli.blood", "namespace cli\npub fn start() {}\npub fn unused_cmd() {}")
+    ]
+    std.test.assert_eq_str("entry package", found(files, [.Dead]), "unused-function:cli/cli.blood:cli.unused_cmd")
+}
+
+test "turning unused-type off still reports dead methods of a dead struct" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", APP)
+        ("main.blood", "namespace app\npub fn main() {}\nstruct Old {}\nfn Old.work(o: Old) { let _ = o }")
+        ("bandage.toml", "[rules]\nunused-type = \"off\"")
+    ]
+    std.test.assert_eq_str("method without owner rule", found(files, [.Dead]), "unused-function:main.blood:app.Old.work")
+}
+
+test "an apparent test file used by the program can supply methods as well as functions" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", APP)
+        ("main.blood", "namespace app\npub fn main() { make().run() }\nfn used() {}")
+        ("adapter_test.blood", """
+            namespace app
+            pub fn make() -> Driver { Driver {} }
+            struct Driver {}
+            fn Driver.run(d: Driver) { d.step() }
+            priv fn Driver.step(d: Driver) { let _ = d; used() }
+            """)
+    ]
+    std.test.assert_eq_str("methods of a result", found(files, [.Dead]), "")
+}
+
+test "another package's tests can reach an export through a public helper of their own" {
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn call_for_test() { lib.externally_tested() }", """
+        namespace lib
+        pub fn externally_tested() { used() }
+        priv fn used() {}
+        pub fn locally_tested() { helper() }
+        priv fn helper() {}
+        """)
+    files[1] = ("app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }")
+    files.push(("app/smoke_tests.blood", "namespace app\ntest \"cross\" { call_for_test() }"))
+    files.push(("lib/lib_tests.blood", "namespace lib\ntest \"local\" { locally_tested() }"))
+    files.push(("bandage.toml", CHECK_EXPORTS))
+    std.test.assert_eq_str("indirect", found(files, [.Dead]), "unused-export:lib/lib.blood:lib.locally_tested\nunused-export:lib/lib.blood:lib.helper")
+}
+
+test "fixture names and packages nested in tests can contain production code" {
+    let library: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"lib\" }")
+        ("bandage.toml", "public_packages = [\"lib\"]")
+        ("api_fixtures.blood", "namespace lib\npub fn make_sample() {}")
+    ]
+    std.test.assert_eq_str("normal file", found(library, [.Dead]), "")
+    let files: Vec<(str, str)> = [
+        ("workspace.blood", "Workspace { members: [\"tests/tool\"] }")
+        ("tests/tool/package.blood", "Package { name: \"tool\", batches: [Batch { name: \"src\", include: [\"tests/tool/src/*.blood\"] }] }")
+        ("tests/tool/src/tool.blood", "namespace tool\npub fn greet() {}")
+        ("tests/tool/src/more.blood", "namespace tool\npriv fn unused() {}")
+        ("bandage.toml", "public_packages = [\"tool\"]")
+    ]
+    std.test.assert_eq_str("package relative", found(files, [.Dead]), "unused-function:tests/tool/src/more.blood:tool.unused")
+}
+
+test "dead callers do not promote an entire test file into the program" {
+    let files = app("let _ = Active {}", "struct Active {}\nfn from_impl() {}\nfn setup() { make() }")
+    files.push(("helper_tests.blood", """
+        namespace app
+        fn make() {}
+        trait Check { fn run(x: Self) }
+        impl Check for Active { fn run(x: Active) { let _ = x; from_impl() } }
+        test "setup" { setup() }
+        """))
+    std.test.assert_eq_str("test-only", found(files, [.Dead]), "test-only-definition:main.blood:app.from_impl\ntest-only-definition:main.blood:app.setup")
+}
+
+test "unreachable callers do not opt a standalone library into unused-export" {
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() {}\npriv fn old() { lib.one() }", "namespace lib\npub fn one() {}\npub fn two() {}")
+    files.push(("bandage.toml", CHECK_EXPORTS))
+    std.test.assert_eq_str("standalone", found(files, [.Dead]), "unused-function:app/main.blood:app.old")
+}
+
+test "an impl provided by another package's tests can reach an export indirectly" {
+    let files = pair(APP_WITH_LIB, "namespace app\npub struct Target {}\npub fn helper() { lib.used() }", "namespace lib\npub fn used() {}")
+    files[1] = ("app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }")
+    files.push(("app/target_tests.blood", "namespace app\nimpl std.Show for Target { fn show(x: Target) -> str { helper(); \"ok\" } }"))
+    files.push(("bandage.toml", CHECK_EXPORTS))
+    std.test.assert_eq_str("indirect", found(files, [.Dead]), "")
+}
+
+test "fixture helpers get test-only findings unless the workspace is open" {
+    let files = app("", "test \"shared\" { helper() }")
+    files.push(("sample_fixtures.blood", "namespace app\nfn helper() {}"))
+    std.test.assert_eq_str("compiler convention", found(files, [.Dead]), "test-only-definition:sample_fixtures.blood:app.helper")
+    files.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("open", found(files, [.Dead]), "")
+}

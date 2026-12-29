@@ -1,0 +1,202 @@
+namespace bandage.check
+
+/// What is found of services and failures in the files of a package and what comes with it, as `main:3 f needs Clock`.
+priv fn unused(files: Vec<(str, str)>, closed_world: bool = true) -> str needs { std.tasks.Tasks } {
+    let all = [(path.clone(), if path is "main.blood" | "other.blood" && !text.starts_with("namespace") { "namespace app\n$text" } else { text.clone() }) for (path, text) in files]
+    if !all.any({ f => f.0.ends_with("package.blood") }) { all.push(("package.blood", "Package { name: \"app\" }")) }
+    let config = bandage.config.Config.new()
+    config.closed_world = closed_world
+    let report = try { checked(all, config, [.Lint, .Dead])? } catch { bandage.project.Bad { message } => return message }
+    let out: Vec<str> = []
+    for f in report.findings {
+        if !(f.rule is .UnusedNeeds | .UnusedFails) { continue }
+        let kind = if f.rule is .UnusedNeeds { "needs" } else { "fails" }
+        out.push("${std.text.strip_suffix(f.path, ".blood") ?? f.path}:${f.line} ${f.name} $kind ${f.message.split("`")[1]}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// The part of it that is in `main.blood`.
+priv fn in_main(files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } { std.text.join([line.clone() for line in unused(files).split("\n") if line.starts_with("main:")], "\n") }
+
+/// The same with one function `f` there, beside a second file.
+priv fn of_two(f: str, other: str) -> str needs { std.tasks.Tasks } { in_main([("main.blood", f.clone()), ("other.blood", other.clone())]) }
+
+priv const SERVICES: str = "service Disk { fn read(at: str) -> str; }\nservice Net { fn get(at: str) -> str; }\nstruct Bad {}\nstruct Worse {}\nenum Odd { Lost, Late { by: u64 } }\n"
+
+test "effects: what a function in another file lists is what a call uses" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}fn load() -> str needs { Disk } fails { Bad } { let s = Disk.read(\"a\"); if s == \"\" { fail Bad {} }; s }\nfn plain() -> str { \"\" }\n"
+        assert of_two("fn f() -> str needs { Disk, Net } fails { Bad, Worse } { load()? }", other) == "main:2 app.f needs Net\nmain:2 app.f fails Worse"
+        assert of_two("fn f() -> str needs { Disk } fails { Bad } { plain() }", other) == "main:2 app.f needs Disk\nmain:2 app.f fails Bad"
+        assert of_two("fn f() -> str needs { Net, app.Disk } fails { app.Bad } { app.load()? }", other) == "main:2 app.f needs Net"
+        // Without the mark the failure stays here.
+        assert of_two("fn f() -> str needs { Disk } fails { Bad } { try { load()? } catch { _ => \"\" } }", other) == "main:2 app.f fails Bad"
+        // One handed on brings along what it needs.
+        assert of_two("fn f(run: |fn() -> str| -> str) -> str needs { Disk, Net } { run(load) }", other) == "main:2 app.f needs Net"
+    }
+}
+
+test "effects: each finding is on the function header line, where a comment can allow it" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}fn plain() {}\n"
+        assert of_two("fn f()\n    needs {\n        Disk,\n        Net,\n    } fails {\n        Bad\n    } {\n    plain()\n}", other) == "main:2 app.f needs Disk\nmain:2 app.f needs Net\nmain:2 app.f fails Bad"
+        assert of_two("// bandage-ignore-next-line unused-needs -- for later\nfn f()\n    needs {\n        Disk,\n        Net,\n    } fails {\n        Bad\n    } {\n    plain()\n}", other) == "main:3 app.f fails Bad"
+        assert of_two("// bandage-ignore-next-line unused-needs -- across attr\n@inline\npub fn f()\n    needs {\n        Disk\n    } fails {\n        Bad\n    } {\n    plain()\n}", other) == "main:4 app.f fails Bad"
+    }
+}
+
+test "effects: failures go by other names, by their variants and by what a function returns" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}type Gone = Bad\nfn late() -> Odd { .Late { by: 1 } }\nfn bad(why: str) -> Bad { Bad {} }\nfn asked() -> Result<u8, Bad> { .Ok(1) }\nfn maybe() -> Option<u8> { .None }\n"
+        assert of_two("fn f(n: u8) fails { Bad, Worse } { if n > 1 { fail Gone {} } }", other) == "main:2 app.f fails Worse"
+        assert of_two("fn f(n: u8) fails { Gone, Worse } { if n > 1 { fail Bad {} } }", other) == "main:2 app.f fails Worse"
+        assert of_two("fn f(n: u8) fails { Odd, Bad } { if n > 1 { fail .Lost } }", other) == "main:2 app.f fails Bad"
+        assert of_two("fn f(n: u8) fails { Odd, Bad } { if n > 1 { fail Odd.Late { by: 3 } } }", other) == "main:2 app.f fails Bad"
+        assert of_two("fn f(n: u8) fails { Odd, Bad } { if n > 1 { fail late() } }", other) == "main:2 app.f fails Bad"
+        assert of_two("fn f(n: u8) fails { Odd, Bad } { let e = bad(\"x\"); if n > 1 { fail e } }", other) == "main:2 app.f fails Odd"
+        assert of_two("fn f() -> u8 fails { Odd, Bad } { asked()? }", other) == "main:2 app.f fails Odd"
+        assert of_two("fn f() -> u8 fails { Odd, Bad } { asked().value()? }", other) == "main:2 app.f fails Odd"
+        // The one in a `Result` that is returned as it is, or an empty `Option`, is not raised.
+        assert of_two("fn f() -> Option<u8> fails { Bad } { .Some(maybe()?) }", other) == "main:2 app.f fails Bad"
+    }
+}
+
+test "effects: a layer in another file uses what it needs, and what it gives is not used from outside" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}service Log { fn say(s: str); }\nfn save() needs { Disk } { let _ = Disk.read(\"\") }\nlayer Files for Log needs { Disk } fails { Bad } { fn say(s: str) { let _ = Disk.read(s) } }\nlayer Held for Disk { fn read(at: str) -> str { \"\" } }\nlayer Slow for Disk needs { Disk } { fn read(at: str) -> str { Disk.read(at) } }\nbundle Mock = { Held, Files }\nbundle Late = { Slow }\n"
+        assert of_two("fn f() needs { Disk, Net } fails { Bad, Worse } { provide { Files } { Log.say(\"\") } }", other) == "main:2 app.f needs Net\nmain:2 app.f fails Worse"
+        assert of_two("fn f() needs { Disk } { provide { Held } { save() } }", other) == "main:2 app.f needs Disk"
+        assert of_two("fn f() needs { Disk } { provide { Disk = Held } { save() } }", other) == "main:2 app.f needs Disk"
+        assert of_two("fn f() needs { Disk } fails { Bad } { provide { Mock } { save() } }", other) == "main:2 app.f needs Disk"
+        // One that wraps another of the same service gets that from outside.
+        assert of_two("fn f() needs { Disk } { provide { Slow } { save() } }", other) == ""
+        assert of_two("fn f() needs { Disk } { provide { Late } { save() } }", other) == ""
+        assert of_two("fn f() needs { Disk } { provide { Held } { provide { Slow } { save() } } }", other) == "main:2 app.f needs Disk"
+        assert of_two("fn f() needs { Disk } { provide { Nowhere } { () } }", other) == ""
+    }
+}
+
+test "effects: only services with operations of their own are judged" {
+    provide { std.tasks.PoolTasks } {
+        let other = "service Mark {}\nextern service C { fn go() = \"go\"; }\nservice Real { fn go(); }\ntrait Runs { fn run(s: Self); }\nstruct S {}\nservice Asked { fn go(); }\nimpl Runs for S { fn run(s: S) needs { Asked } { Asked.go() } }\nfn plain() {}\n"
+        assert of_two("fn f() needs { Mark, C, Real, Asked, Unknown, http.Client } { plain() }", other) == "main:2 app.f needs Real"
+    }
+}
+
+test "effects: a name that is there twice, or that nothing here has, may use anything" {
+    provide { std.tasks.PoolTasks } {
+        let twice = "${SERVICES}@target(linux) fn go() {}\n@target(macos) fn go() needs { Disk } fails { Bad } {}\n"
+        assert of_two("fn f() needs { Disk } fails { Bad } { go()? }", twice) == ""
+        assert of_two("fn f() needs { Disk } fails { Bad } { stop()? }", SERVICES) == ""
+        assert of_two("fn f() needs { Disk } fails { Bad } { http.get(\"\")? }", SERVICES) == ""
+    }
+}
+
+test "effects: generated signatures are visible with or without their bodies" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("main.blood", "fn f() needs { Disk, Net } fails { Bad, Worse } { go()? }")
+            ("other.blood", SERVICES)
+            ("made.blood", "// @generated\nnamespace app\nfn go() needs { Disk } fails { Bad } {}\n")
+        ]
+        assert unused(files) == "made:3 app.go needs Disk\nmain:2 app.f needs Net\nmade:3 app.go fails Bad\nmain:2 app.f fails Worse"
+        assert unused(files, false) == "main:2 app.f fails Worse"
+    }
+}
+
+priv const STORE: str = "struct Store { files: Vec<File>, first: Option<File>, by: Box<Rest> }\nstruct File { at: str, log: Quiet }\nstruct Quiet { n: u64 }\nstruct Rest {}\nconst HOME: File = File { at: \"\", log: Quiet { n: 1 } }\nfn File.sync(f: File) needs { Disk } fails { Bad } { let _ = Disk.read(f.at) }\nfn Quiet.sync(q: Quiet) {}\nfn Rest.sync(r: Rest) needs { Net } {}\nfn open() -> Store { Store { files: [], first: .None, by: Rest {} } }\nfn Store.main(s: Store) -> Option<File> { s.first.clone() }\n"
+
+/// What is found of a function with these statements about a store.
+priv fn using(body: str) -> str needs { std.tasks.Tasks } { of_two("fn f(s: Store) needs { Disk, Net } fails { Bad } {\n$body\n}", "$SERVICES$STORE") }
+
+test "effects: a method is that of the type its value has" {
+    provide { std.tasks.PoolTasks } {
+        assert using("s.files[0].sync()?") == "main:2 app.f needs Net"
+        assert using("s.files[0].log.sync()") == "main:2 app.f needs Disk\nmain:2 app.f needs Net\nmain:2 app.f fails Bad"
+        assert using("s.by.sync()") == "main:2 app.f needs Disk\nmain:2 app.f fails Bad"
+        assert using("for each in s.files { each.sync()? }") == "main:2 app.f needs Net"
+        assert using("let mine = open()\nmine.files[1].sync()?") == "main:2 app.f needs Net"
+        // One bound by a pattern has no type, nor has a field of what is made in place.
+        assert using("let quiet = File { at: \"\", log: Quiet { n: 1 } }.log\nquiet.sync()") == "main:2 app.f fails Bad"
+        assert using("s.files.push(File { at: \"\", log: Quiet { n: 1 } })") == "main:2 app.f needs Disk\nmain:2 app.f needs Net\nmain:2 app.f fails Bad"
+        assert using("HOME.sync()?") == "main:2 app.f needs Net"
+        assert using("if s.first is .Some(x) { x.sync()? }") == ""
+    }
+}
+
+test "effects: what only looks like a value or a variant is no reason to report" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}struct At { n: u64 }\nstruct P { at: u64 }\nfn P.at(p: P) -> At { At { n: p.at } }\nfn At.bad(a: At, why: str) -> Bad { Bad {} }\nstruct Order {}\nfn order() -> Order { Order {} }\nfn Order.Send(o: Order, n: u64) -> u8 needs { Net } fails { Bad } { 1 }\nfn Order.lines(o: Order) needs { Disk } {}\nfn run(job: |fn(Order)|) {}\n"
+        assert of_two("fn f(p: P) fails { Bad } { fail p.at().bad(\"x\") }", other) == ""
+        assert of_two("fn f() -> u8 needs { Net } fails { Bad } { order().Send(1)? }", other) == ""
+        assert of_two("fn f(quote: u8, b: u8) needs { Disk } fails { Bad } { while b != quote { Order.lines(order()); fail Bad {} } }", other) == ""
+        // The function is handed on by a name that is also that of a struct made here.
+        assert of_two("fn f() needs { Disk } { let _ = Order {}; run(Order.lines) }", other) == ""
+        // `store` is only a label here, and the namespace of what is called.
+        let far = "namespace app.store\nfn sync(n: u64) needs { app.Disk } { let _ = app.Disk.read(\"\") }\n"
+        assert in_main([("main.blood", "struct Opts { store: u64 }\nfn f() needs { Disk } { let _ = Opts { store: 1 }; store.sync(1) }"), ("other.blood", other), ("far.blood", far)]) == ""
+    }
+}
+
+test "effects: derives may write functions that use anything" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}@deriver(app.write, outputs: [\"fn {T}.insert\"])\ntrait Table {}\n@derive(Table)\nstruct Row { n: u64 }\nstruct Other { n: u64 }\nfn Other.insert(o: Other) {}\n"
+        assert of_two("fn f(r: Row) needs { Disk } fails { Bad } { Row.insert(r)? }", other) == ""
+        assert of_two("fn f(r: Row) needs { Disk } { r.insert() }", other) == ""
+        assert of_two("fn f(o: Other) needs { Disk } { o.insert() }", other) == "main:2 app.f needs Disk"
+        // Nothing says what one of another package writes.
+        assert of_two("fn f(r: Entry) needs { Disk } { r.insert() }", "${SERVICES}@derive(sql.Table)\nstruct Entry { n: u64 }\n") == ""
+    }
+}
+
+test "effects: std is known by its names where it is not in the project" {
+    provide { std.tasks.PoolTasks } {
+        let other = "fn all() needs { std.sys.Host } {}\nfn one() needs { std.sys.Fs } { let _ = std.sys.Fs.exists(\"\") }\nfn two() needs { sql.Db } {}\n"
+        assert of_two("fn f() needs { std.sys.Fs, std.sys.Clock } { one() }", other) == "main:2 app.f needs Clock"
+        assert of_two("fn f() needs { std.sys.Host, std.sys.Fs } { all() }", other) == ""
+        assert of_two("fn f() needs { std.sys.Clock } { std.sys.Fs.sync_everything() }", other) == "main:2 app.f needs Clock"
+        assert of_two("fn f() needs { std.sys.Process } { provide { std.sys.SystemProcess } { one() } }", other) == "main:2 app.f needs Process"
+        assert of_two("fn f() needs { std.sys.Env } { provide { std.sys.Env.Overlay(p) } { one() } }", other) == ""
+        assert of_two("fn f() needs { std.sys.Process } { provide { std.sys.Signals.Live } { one() } }", other) == ""
+    }
+}
+
+/// A package beside a `std`, so that all it uses is there.
+priv fn beside_std(files: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [
+        ("std/package.blood", "Package { name: \"std\" }")
+        ("std/vec.blood", "namespace std\npub struct std.Vec<T> { at: u64 }\npub fn std.Vec.push(v: std.Vec<u8>) {}")
+        ("workspace.blood", "Workspace { members: [\"*\"] }")
+    ]
+    for (path, text) in files { all.push((path.clone(), text.clone())) }
+    all
+}
+
+test "effects: what a derive of a generated file writes is known by its name" {
+    provide { std.tasks.PoolTasks } {
+        let files = beside_std([
+            ("app/package.blood", "Package { name: \"app\" }")
+            ("app/main.blood", "namespace app\nfn f(r: Row) needs { Disk } { r.insert() }\nfn g(r: Row) needs { Disk } { r.update() }")
+            ("app/other.blood", "namespace app\n${SERVICES}@derive(Table)\nstruct Row { n: u64 }\nstruct Other { n: u64 }\nfn Other.insert(o: Other) {}\nfn Other.update(o: Other) {}\n")
+            ("app/made.blood", "// @generated\nnamespace app\n@deriver(app.write, outputs: [\"fn {T}.insert\"])\npub trait Table {}\n")
+        ])
+        assert unused(files) == "app/main:3 app.g needs Disk"
+    }
+}
+
+test "effects: a package has only the methods of those it depends on" {
+    provide { std.tasks.PoolTasks } {
+        let files = beside_std([
+            ("far/package.blood", "Package { name: \"far\" }")
+            ("app/main.blood", "namespace app\nservice Disk { fn read(); }\nfn f(x: Option<far.A>) needs { Disk } { if x is .Some(n) { n.sync() } }")
+            ("app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"far\", path: \"../far\" }] }")
+            ("far/far.blood", "namespace far\npub struct A {}\npub fn A.sync(a: A) {}")
+            ("other/package.blood", "Package { name: \"other\", deps: [Dep { name: \"app\", path: \"../app\" }] }")
+            ("other/other.blood", "namespace other\npub struct B {}\npub fn B.sync(b: B) needs { app.Disk } { app.Disk.read() }")
+        ])
+        assert unused(files) == "app/main:3 app.f needs Disk"
+        files[3] = ("far/package.blood", "Package { name: \"far\", deps: [Dep { name: \"other\", path: \"../other\" }] }")
+        assert unused(files) == ""
+    }
+}

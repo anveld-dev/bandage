@@ -1,0 +1,175 @@
+/// Receiver types for calls that need information from other arguments or an enclosing scope.
+namespace bandage.values_tests
+
+/// Trace each call back to the origin of its receiver, as in `go < element < call list`.
+fn told(src: str) -> str {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let out: Vec<str> = []
+    for k in 0..parsed.chains.len() {
+        let chain = parsed.chains[k]
+        if chain.calls == bandage.calls.NONE || chain.value == bandage.values.UNKNOWN { continue }
+        let words = parsed.words(k)
+        let steps: Vec<str> = [names.text_of(words[words.len() - 1]).to_owned()]
+        let i = chain.value
+        while i != bandage.values.UNKNOWN {
+            let x = parsed.values.at(i)
+            let own = std.text.join([names.text_of(w).to_owned() for w in parsed.values.words_of(x)], " ")
+            steps.push("${step(x.step)}${if own == "" { "" } else { " " }}$own")
+            i = x.of
+        }
+        out.push(std.text.join(steps, " < "))
+    }
+    std.text.join(out, "; ")
+}
+
+fn step(s: bandage.values.Step) -> str {
+    match s {
+        .Typed => "type"
+        .Path => "path"
+        .PathCall | .PathCallWith => "call"
+        .Field => "field"
+        .Call => "method"
+        .Asked(place) => "asked $place"
+        .AskedOn(place) => "asked on $place"
+        .Callback(x) | .PathCallback(x) => "passed ${if x.place == bandage.values.NO_PLACE { "?" } else { "${x.place}" }}.${x.index}"
+        .Element => "element"
+        .Number | .Arithmetic | .Combined(_) => "number"
+        .FailOf | .FailBoth(_) => "failure"
+        _ => "made"
+    }
+}
+
+fn all_told(cases: [(str, str)]) needs { std.test.Asserts } {
+    for (uses, expected) in cases { std.test.assert_eq_str(uses, told("fn main() {\n$uses\n}"), expected) }
+}
+
+test "a call that leaves out its type is asked for in its place among the arguments" {
+    all_told([
+        ("f(.fill())", "fill < asked 0 f")
+        ("f(1, .fill(), 2, .of(3),)", "fill < asked 1 f; of < asked 3 f")
+        ("f(\n    .fill()\n)", "fill < asked 0 f")
+        ("f(1,\n    .fill()\n)", "fill < asked 1 f")
+        ("f(1, // why\n    .fill())", "fill < asked 1 f")
+        ("f(1\n    , .fill())", "fill < asked 1 f")
+        // What closes before it is not what it is an argument of.
+        ("f(g(1), [2, 3], .fill())", "fill < asked 2 f")
+        ("f(.of(.fill()), .px(1, .at(2)))", "of < asked 0 f; fill < asked 0 of < asked 0 f; px < asked 1 f; at < asked 1 px < asked 1 f")
+        ("f<u64>(.fill())", "fill < asked 0 f")
+        ("v().col(.fill()) { w => w.go() }", "col < call v; fill < asked on 1 col < call v; go < passed 1.0 col < call v")
+        // One with a name, or behind such a one, is in no place that is known. Others are no such calls.
+        ("f(w: .fill())", "")
+        ("f(w: 1, .fill())", "")
+        ("f(\n    1\n    w: 2, .fill())", "")
+        ("f(1 + .fill())", "")
+        ("f(1, .fill)", "")
+    ])
+}
+
+test "a closure is passed what its call has for it, wherever among the arguments it is" {
+    all_told([
+        ("f({ x => x.go() })", "go < passed 0.0 f")
+        ("f(1, { x, y => y.go() })", "go < passed 1.1 f < number")
+        ("f(1, move { mut x => x.go() })", "go < passed 1.0 f < number")
+        ("f(1, |x| x.go())", "go < passed 1.0 f < number")
+        ("f(1,\n    |x, y| y.go()\n)", "go < passed 1.1 f < number")
+        ("f(|x| { x.go() }, 1)", "go < passed 0.0 f")
+        ("f(Box { n: 1 }, { x => x.go() })", "go < passed 1.0 f < made Box")
+        ("f(on: { x => x.go() })", "go < passed ?.0 f")
+        ("f(on: |x| x.go(), 1)", "go < passed ?.0 f")
+        ("f(n: 1, { x => x.go() })", "go < passed ?.0 f")
+        // Those before one that comes last are counted even if none of them is of interest.
+        ("f(1, 2) { x => x.go() }", "go < passed 2.0 f < number")
+        ("f(1, (2), 3) { x, y => y.go() }", "go < passed 3.1 f < number")
+        ("f(n: 1) { x => x.go() }", "go < passed ?.0 f")
+        ("f() { x => x.go() }", "go < passed 0.0 f")
+        ("f { x => x.go() }", "go < passed 0.0 f")
+        // It is in a tuple, and no argument.
+        ("f((1, { x => x.go() }))", "")
+    ])
+}
+
+test "what a call gives is told with a closure or without one" {
+    all_told([
+        ("f({ x => 1 }).go()", "go < call f")
+        ("f(1, |x| -> B { 1 }).go()", "go < call f < number")
+        ("f(1) { x => g(x) }.go()", "go < call f < number")
+        ("f(1, 2).go()", "go < call f")
+        ("f(Box { n: 1 }).go()", "go < call f")
+    ])
+}
+
+test "a name stands for what it was given last, where that counts" {
+    all_told([
+        ("let x = b()\nx.go()", "go < call b")
+        ("{ let x = b() }\nx.go()", "")
+        ("x.go()\nlet x = b()", "")
+        ("let x = x.go()", "")
+        ("let x = b()\n{ let x = a()\nx.go() }\nx.go()", "go < call a; go < call b")
+        ("let x = b()\nlet x = x.go()\nx.go()", "go < call b; go < method go < call b")
+        ("for x in b() { x.go() }\nx.go()", "go < element < call b")
+        ("let x = a()\nif b() is .One { x } { x.go() }", "go < made One : x < call b")
+    ])
+    // Another function knows nothing of it, even if it has as many names of its own.
+    std.test.assert_eq_str("apart", told("fn f() { let x = b()\nx.go() }\nfn g() { let y = c()\nx.go() }"), "go < call b")
+}
+
+test "an escaped word is a name and nothing begins with it" {
+    all_told([
+        ("let r#for = b()\nr#for.go()", "go < call b")
+        ("let y = b()\na.r#is(y)\ny.go()", "go < made < call b")
+        ("let y = b()\nr#match (y) { }\ny.go()", "go < made < call b")
+        ("let y = b()\nr#fn (y)\ny.go()", "go < made < call b")
+        ("let y = b()\nr#let (y) = 1\ny.go()", "go < made < call b")
+    ])
+}
+
+test "a value is settled before what comes next is read, even if that is only a name" {
+    all_told([
+        ("let x = b() + c()\nx.go()", "go < number < number < call b")
+        ("let x = b() + c()\ny.go(x)\nx.go()", "go < made < number < number < call b")
+        ("let x = y + b()\nx.go()", "go < number < number < path y")
+        ("let x = -y\nx.go()", "go < number < path y")
+        ("let x = [b(), c()]\nx[0].go()", "go < element < made < made < call b")
+        ("let x = if y { b() } else { c() }\nx.go()", "go < made < call b")
+        ("let (x, y) = (b(), c())\ny.go()", "go < call c")
+        ("for x in y { x.go() }", "go < element < path y")
+        ("[x.go() for x in b()]", "go < element < call b")
+        ("match b() { x => x.go() }", "go < call b")
+        ("let x = try { b()? } catch { e => e.go() }", "go < made < failure < call b")
+        ("let x = b()\nlet y = x catch { e => e.go() }", "go < made < failure < call b")
+        ("\"a\".go()", "go < type str")
+        ("sql\"a\".go()", "lit < call sql begin; val < call sql begin; finish < call sql begin; go < method finish < call sql begin")
+    ])
+}
+
+test "the code in a text is read like that around it" {
+    all_told([
+        ("say(\"$${b().go()}\")", "go < call b")
+        ("say(\"$${f(1, .fill())} $${f({ x => x.go() })}\")", "fill < asked 1 f; go < passed 0.0 f")
+        ("let x = b()\nsay(\"$${g(\"$${x.go()}\")}\")", "go < call b")
+        // A closure around the text in the text gives the name to something else.
+        ("let x = b()\nsay(\"$${f({ x => g(\"$${x.go()}\") })}\")", "")
+        ("let x = b()\nsay(\"$${f({ y => g(\"$${x.go()}\") })}\", { x => x.go() })", "go < passed 1.0 say < type str; go < call b")
+    ])
+}
+
+test "a call is told the same wherever in its file it stands, and however far apart its arguments are" {
+    let uses = "f(1, .fill(), { x => x.go() })\nlet x = b() + c()\nx.go()"
+    let expected = "fill < asked 1 f; go < passed 2.0 f < number; go < number < number < call b"
+    std.test.assert_eq_str(uses, told("fn main() {\n$uses\n}"), expected)
+    for n in 1..140 {
+        let before = "k; ".repeat(n)
+        std.test.assert_eq_str("$n before", told("fn main() {\n$before\n$uses\n}"), expected)
+        std.test.assert_eq_str("$n in another", told("fn g() { h($before) }\nfn main() {\n$uses\n}"), expected)
+        std.test.assert_eq_str("$n between", told("fn main() { f(1, .fill(), [$before], { x => x.go() }) }"), "fill < asked 1 f; go < passed 3.0 f < number")
+    }
+}
+
+test "declarations are read alike among brackets that belong to none" {
+    // The `const` goes on to a bracket that opened before it.
+    let src = "(\nfn main() { f(.fill()) }\nconst A: u64 = f(1, .fill(), { x => x.go() })\n)\n???\nfn g() { f({ x => x.go() }) }"
+    std.test.assert_eq_str("stray", told(src), "fill < asked 0 f; fill < asked 1 f; go < passed 2.0 f < number; go < passed 0.0 f")
+    std.test.assert_eq_str("unclosed", told("fn main() { f(.fill()) }\nfn g( {"), "")
+}

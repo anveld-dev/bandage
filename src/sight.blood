@@ -1,0 +1,89 @@
+/// Which packages a package may hold values of, and so call the methods of.
+namespace bandage.sight
+
+/// Code of a package has values only of its own types and of those of packages it depends on, directly or by way of others.
+pub struct Sight {
+    /// By file: the row of what its code sees.
+    priv row_of: Vec<u32>
+    /// Rows of bits by package, each `width` words long. No two are the same, and the first sees everything.
+    priv rows: Vec<u64>
+    priv width: u64
+}
+
+/// The row that sees everything.
+pub const ALL: u32 = 0
+
+pub fn Sight.empty() -> Sight { Sight { row_of: [], rows: [], width: 0 } }
+
+/// How many rows there are.
+pub fn Sight.len(s: Sight) -> u64 { if s.width == 0 { 1 } else { s.rows.len() / s.width } }
+
+/// What the code of the file `f` sees.
+@inline(always)
+pub fn Sight.row(s: Sight, f: u32) -> u32 { if s.width == 0 { ALL } else { s.row_of[f.to_u64()] } }
+
+@inline(always)
+pub fn Sight.sees(s: Sight, row: u32, pkg: u32) -> bool {
+    row == ALL || (s.rows[row.to_u64() * s.width + (pkg.to_u64() >> 6)] & (1u64 << (pkg.to_u64() & 63))) != 0
+}
+
+/// `edges` has the packages that code names something of, as `(user << 32) | used`: a manifest may leave one out.
+pub fn of(p: bandage.project.Project, edges: Set<u64>) -> Sight {
+    let n = p.packages.len()
+    if n < 2 { return Sight.empty() }
+    let width = (n + 63) / 64
+    let next = direct(p, edges, width)
+    let s = Sight { row_of: Vec.with_capacity(p.files.len()), rows: Vec.filled(width, 0xFFFF_FFFF_FFFF_FFFF), width }
+    let row_of_pkg: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..n {
+        // What a manifest says that could not be read is not known.
+        row_of_pkg.push(if p.files[p.packages[k].file.to_u64()].fault is .Some(_) { ALL } else { s.add(all_from(next, width, k)) })
+    }
+    // In closed workspaces only calls inside quotes expand beyond ordinary dependencies.
+    // In an open workspace leave the whole file available to unknown expansions.
+    for f in p.files { s.row_of.push(if !p.config.closed_world && f.parsed.quotes { ALL } else { row_of_pkg[f.pkg.to_u64()] }) }
+    s
+}
+
+/// The packages `k` leads to, and itself.
+priv fn all_from(next: Vec<u64>, width: u64, k: u64) -> Vec<u64> {
+    let row = next.view_of()[k * width..(k + 1) * width].to_vec()
+    let followed: Vec<u64> = Vec.filled(width, 0)
+    let w: u64 = 0
+    while w < width {
+        let left = row[w] & ~followed[w]
+        if left == 0 { w += 1; continue }
+        let bit = left.trailing_zeros()
+        followed[w] |= 1u64 << bit
+        let from = (w * 64 + bit) * width
+        // One before this word may be new, and is next then.
+        for i in 0..width { row[i] |= next[from + i]; if i < w && (row[i] & ~followed[i]) != 0 { w = i } }
+    }
+    row
+}
+
+/// The number of the row, which is new only if no other is the same.
+priv fn Sight.add(mut s: Sight, row: Vec<u64>) -> u32 {
+    let count = s.rows.len() / s.width
+    for i in 0..count { if s.rows.view_of()[i * s.width..(i + 1) * s.width] == row.view_of() { return i.to_u32() } }
+    s.rows.append_copy(row)
+    count.to_u32()
+}
+
+/// A row for each package: itself, those it depends on, and `std`.
+priv fn direct(p: bandage.project.Project, edges: Set<u64>, width: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(p.packages.len() * width, 0)
+    let std_pkg = p.package("std")
+    for k in 0..p.packages.len() {
+        let m: view bandage.manifest.Package = p.packages[k].manifest
+        put(mut out, width, k, k.to_u32())
+        if std_pkg is .Some(i) { put(mut out, width, k, i) }
+        for d in m.deps { if p.package(d.name) is .Some(i) { put(mut out, width, k, i) } }
+        for d in m.test_deps { if p.package(d.name) is .Some(i) { put(mut out, width, k, i) } }
+    }
+    for e in edges.items_view() { put(mut out, width, e >> 32, (e & 0xFFFF_FFFF).to_u32()) }
+    out
+}
+
+@inline
+priv fn put(mut rows: Vec<u64>, width: u64, of: u64, pkg: u32) { rows[of * width + (pkg.to_u64() >> 6)] |= 1u64 << (pkg.to_u64() & 63) }

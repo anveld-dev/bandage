@@ -183,7 +183,8 @@ priv fn calls_added(p: bandage.project.Project, g: bandage.graph.Graph, idx: Pkg
         let end = start + file.parsed.items.len().to_u32()
         for node_id in start..end {
             let n = g.nodes[node_id.to_u64()]
-            let calls = for m in g.mentions_of(n) { if added.contains(m) { break true } } else { false }
+            let calls = (for k in g.groups_called_by(n) { if added.contains(g.groups.sym[k.to_u64()]) { break true } } else { false })
+                || (for name in g.other_names_of(n) { if added.contains(name) { break true } } else { false })
             if !calls { continue }
             if any_ok { return (true, true) }
             if n.kind is .Test || file.in_tests { tests = true } else { return (true, tests) }

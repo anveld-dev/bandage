@@ -1,0 +1,210 @@
+/// Focused soundness tests for `needless-clone` auto-fixes and safe read-borrow downgrades.
+namespace bandage.lint.cloning
+
+priv const SAFETY_SHARED: str = "namespace app
+const LABEL: str = \"tag\"
+const ITEMS: [str; 2] = [\"a\", \"b\"]
+@derive(Copy) struct Spot { x: u64 }
+@derive(Copy) enum Mode { On, Off }
+struct Pair { a: str, b: str, n: u64 = 0 }
+struct Box { text: str, spot: Spot, mode: Mode = .On }
+struct Box.EXTRA {}
+const Box.DEFAULT_TEXT: str = \"d\"
+fn peek(s: str) -> u64 { s.len() }
+fn peek_pair(p: Pair) -> u64 { p.n }
+fn peek_vec(v: Vec<str>) -> u64 { v.len() }
+fn get_view(s: str) -> view str { s }
+fn take(move s: str) -> u64 { s.len() }
+fn take_any<T>(move x: T) {}
+fn read_any<T>(x: T) {}
+fn make_text() -> str { \"x\" }
+fn Box.consume(move b: Box) -> u64 { b.text.len() }
+fn Box.peek_box(b: Box) -> u64 { b.text.len() }
+fn run(s0: str, v0: view str, spot: Spot, pair: Pair, opt: Option<view str>, names: Vec<str>, mut list: Vec<str>, mut map: Map<str, str>, move mine: str, n: u64) {
+"
+
+priv fn safety_hits(src: str) -> Vec<bandage.lint.Hit> {
+    let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out, mut Borrows {}) })
+    [h.clone() for h in hits if !h.deferred || h.rule != bandage.rules.Rule.RedundantSelfCopy]
+}
+
+priv fn safety_said(body: str) -> str {
+    let all: Vec<str> = []
+    for h in safety_hits("$SAFETY_SHARED$body\n}\n") {
+        let note = if h.advisory { " advice" } else if h.edit is .Some(_) { " fix" } else { "" }
+        all.push("${h.rule.code()}$note")
+    }
+    std.text.join(all, ", ")
+}
+
+priv fn safety_others(bodies: Vec<str>, want: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for body in bodies {
+        let got = safety_said(body)
+        if got != want { out.push("$body => $got") }
+    }
+    out
+}
+
+priv fn workspace_needless(files: Vec<(str, str)>) -> Vec<str> {
+    let all: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }")]
+    for (p, s) in files { all.push((p.clone(), s.clone())) }
+    let config = bandage.config.Config.new()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let project: Option<bandage.project.Project> = provide { bandage.source.Held(all.clone()) } {
+            try { .Some(bandage.project.build(bandage.source.of(all), config, [.Lint])?) } catch { bandage.project.Bad { .. } => .None }
+        }
+        let .Some(p) = move project else { return ["build-failed"] }
+        let report = bandage.check.run(p)
+        let out: Vec<str> = []
+        for f in report.findings {
+            if !(f.rule is .NeedlessClone) { continue }
+            let kind = if f.severity is .Advice { "advice" } else if f.repair != 0 { "fix" } else { "warn" }
+            out.push("${f.path}:${f.line} $kind")
+        }
+        out
+    }
+}
+
+test "interpolated strings are never auto-fixed as literals or fresh locals" {
+    assert safety_others([
+        "let a = \"hi $${n}\".clone()",
+        "let a = \"hi $$n\".clone()",
+        "let a = \"\"\"hi $$n\"\"\".clone()",
+        "let s = \"hi $$n\"; return s.clone()",
+        "let s = \"hi $${n}\"; let a = [s.clone()]",
+        "let s = \"hi $$n\"; take(s.clone())",
+    ], "") == []
+    // Escaped `$$` and raw strings have no interpolation and remain plain literals.
+    assert safety_others([
+        "let a = \"hi $$$$n\".clone()",
+        "let a = r\"hi $$n\".clone()",
+        "let a = r#\"hi $$n\"#.clone()",
+        "let s = \"hi $$$$n\"; return s.clone()",
+        "let s = r\"hi $$n\"; return s.clone()",
+    ], "needless-clone fix") == []
+    // An interpolated local passed to a genuine read-borrower downgrades to no-edit advice.
+    assert safety_others([
+        "let s = \"hi $$n\"; peek(s.clone())",
+        "let s = \"hi $${n}\"; std.sys.Fs.write(s.clone(), \"x\")?",
+    ], "needless-clone advice") == []
+}
+
+test "last-use never guesses on unknown, generic move, or move-receiver calls" {
+    assert safety_others([
+        // Unknown / cross-file call without explicit `move` must not auto-fix.
+        "let s = \"x\"; elsewhere(s.clone())",
+        "let s = \"x\"; mod_a.sink(s.clone())",
+        "let s = \"x\"; other.keep(s.clone())",
+        "let s = \"x\"; map.insert(\"k\", s.clone())",
+        "let f = { move x: str => x }; let s = \"x\"; f(s.clone())",
+        // Same-file generic move param must not auto-fix.
+        "let s = \"x\"; take_any(s.clone())",
+        "let s = \"x\"; take_any<str>(s.clone())",
+        // Receiver `.clone().method()` must check receiver convention.
+        "let b = Box { text: \"x\", spot: Spot { x: 1 } }; b.clone().consume()",
+        "let b = Box { text: \"x\", spot: Spot { x: 1 } }; b.clone().unknown_method()",
+    ], "") == []
+    // Explicit `move`, `move` parameter, proven read-borrow param, and intrinsic-backed Vec ops keep fixes.
+    assert safety_others([
+        "let s = \"x\"; elsewhere(move s.clone())",
+        "elsewhere(mine.clone())",
+        "let s = \"x\"; read_any(s.clone())",
+        "let s = \"x\"; read_any<str>(s.clone())",
+        "let s = \"x\"; peek(s.clone())",
+        "let b = Box { text: \"x\", spot: Spot { x: 1 } }; b.clone().peek_box()",
+        "let s = \"x\"; s.clone().len()",
+        "let s = \"x\"; list.push(s.clone())",
+        "let p = Pair { a: \"x\", b: \"y\", n: 1 }; Vec.filled(4, p.clone())",
+        "let p = Pair { a: \"x\", b: \"y\", n: 1 }; std.Vec.filled(4, p.clone())",
+        "let s = \"x\"; let o = Option.Some(s.clone())",
+        "let s = \"x\"; let o: Option<str> = .Some(s.clone())",
+        "let s = \"x\"; return (s.clone())",
+    ], "needless-clone fix") == []
+}
+
+test "struct-update bases, non-fresh constructor fields, and compound initializers stay safe" {
+    assert safety_others([
+        // Struct-update base at the `.clone()` site itself.
+        "let p = Pair { a: \"x\", b: \"y\", n: 1 }; let q = Pair { n: 2, ..p.clone() }",
+        "let q = Pair { n: 2, ..mine.clone() }",
+        // Struct-update initializer with non-clone base.
+        "let p = Pair { n: 2, ..pair }; return p.clone()",
+        // Non-fresh struct / enum / list fields (locals, Copy structs, calls, consts, comprehensions).
+        "let p = Pair { a: s0, b: \"y\", n: 1 }; return p.clone()",
+        "let b = Box { text: \"x\", spot: spot }; return b.clone()",
+        "let p = Pair { a: make_text(), b: \"y\", n: 1 }; return p.clone()",
+        "let p = Pair { a: LABEL, b: \"y\", n: 1 }; return p.clone()",
+        "let p = Pair { a: Box.DEFAULT_TEXT, b: \"y\", n: 1 }; return p.clone()",
+        "let a = \"x\"; let p = Pair { a, b: \"y\", n: 1 }; return p.clone()",
+        "let v: Vec<str> = [s0]; return v.clone()",
+        "let v: Vec<str> = [x for x in names]; return v.clone()",
+        "let v: Vec<str> = [\"$$n\"]; return v.clone()",
+        "let o = Option.Some(s0); return o.clone()",
+        // Indexing an uppercase const array must not look like a constructor.
+        "let h = ITEMS[0]; return h.clone()",
+        // Compound expression ending in `.clone()`, `view.clone()`, inferred view `.clone()`, and `to_owned()`.
+        "let s = opt ?? s0.clone(); return s.clone()",
+        "let s = v0.clone(); return s.clone()",
+        "let v = get_view(s0); let s = v.clone(); return s.clone()",
+        "let v = unknown_view(s0); let s = v.clone(); return s.clone()",
+        "let s = v0.to_owned(); return s.clone()",
+        // Moving across `fork` or `defer` boundaries.
+        "let s = \"x\"; scope { let t = fork { take(s.clone()) }; std.tasks.Task.join_ok(move t) }",
+        "let prev = names.clone(); defer { list = prev.clone() }",
+        "let prev = names.clone(); defer take(prev.clone())",
+    ], "") == []
+    // Non-fresh values passed to a proven read-borrower downgrade to safe no-edit advice.
+    assert safety_others([
+        "let p = Pair { n: 2, ..pair }; peek_pair(p.clone())",
+        "let p = Pair { a: make_text(), b: \"y\", n: 1 }; peek_pair(p.clone())",
+        "let v: Vec<str> = [x for x in names]; peek_vec(v.clone())",
+    ], "needless-clone advice") == []
+    // Fresh constructors (plain literals, scalar locals, unit variants, `.clone()` fields/bases, empty/fresh lists).
+    assert safety_others([
+        "let p = Pair { a: \"x\", b: \"y\", n: n }; return p.clone()",
+        "let p = Pair { a: s0.clone(), b: \"y\", n: 1 }; return p.clone()",
+        "let p = Pair { n: 2, ..pair.clone() }; return p.clone()",
+        "let b = Box { text: \"x\", spot: Spot { x: n }, mode: .Off }; return b.clone()",
+        "let b = Box { text: \"x\", spot: Spot { x: 1 }, mode: Mode.Off }; return b.clone()",
+        "let v: Vec<str> = []; return v.clone()",
+        "let v: Vec<str> = [\"a\", s0.clone()]; return v.clone()",
+        "let o: Option<str> = Option<str>.None; return o.clone()",
+        "let o: Option<str> = Option.Some(\"x\"); return o.clone()",
+        "let v = unknown_view(s0); let s: str = v.clone(); return s.clone()",
+    ], "needless-clone fix") == []
+}
+
+test "cross-file move params stay silent while cross-file read-borrows downgrade to advice" {
+    let defs = "namespace app
+pub struct Box { pub text: str }
+pub fn take_ext(move s: str) -> u64 { s.len() }
+pub fn peek_ext(s: str) -> u64 { s.len() }
+pub fn Box.consume_ext(move b: Box) -> u64 { b.text.len() }
+pub fn Box.peek_box_ext(b: Box) -> u64 { b.text.len() }
+"
+    let caller = "namespace app
+pub fn f(n: u64) -> u64 {
+    let s1 = \"plain\"
+    let a = take_ext(s1.clone())
+    let s2 = \"plain\"
+    let b = peek_ext(s2.clone())
+    let s3 = \"plain\"
+    let c = take_ext(move s3.clone())
+    let s4 = \"interp $$n\"
+    let d = peek_ext(s4.clone())
+    let b1 = Box { text: \"a\" }
+    let e = b1.clone().consume_ext()
+    let b2 = Box { text: \"b\" }
+    let g = b2.clone().peek_box_ext()
+    a + b + c + d + e + g
+}
+"
+    let got = workspace_needless([("defs.blood", defs), ("caller.blood", caller)])
+    assert got == [
+        "caller.blood:8 fix",
+        "caller.blood:6 advice",
+        "caller.blood:10 advice",
+        "caller.blood:14 advice",
+    ]
+}

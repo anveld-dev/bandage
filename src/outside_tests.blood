@@ -1,0 +1,71 @@
+namespace bandage.check
+
+/// What nothing uses beside `uses` in `main`, in a package that has `math`, or `dep`, from Blood unless `source` is another.
+fn idle_with_math(uses: str, more: str, source: str = ".Blood", dep: str = "math") -> str {
+    let files = app(uses, more)
+    files[0] = ("package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"$dep\", source: $source }] }")
+    found(files, [.Dead])
+}
+
+const PATH: str = """
+    struct Vec3 { n: u64 }
+    fn Vec3.length(p: Vec3) -> u64 { p.n }
+    fn Vec3.go(p: Vec3) -> u64 { p.n }
+    fn vec() -> Vec3 { Vec3 { n: 1 } }
+    """
+
+test "all that is made of the types of math is of those or a number" {
+    for uses in [
+        "let _ = vec().go()\nlet a: math.Vec3 = outside()\nlet b = a.sub(a.scale(2.0))\nb.length()"
+        "let _ = vec().go()\nmath.Vec3.new(1.0, 2.0, 3.0).add(outside()).length()"
+        "let _ = vec().go()\nmath.Vec3.ONE.length()"
+        "let _ = vec().go()\nlet a = math.Vec3.ZERO\nfor i in 0..3 { a = a.add(outside(i)) }\na.length()"
+        "let _ = vec().go()\nlet all: Vec<math.Vec3> = []\nall[1].cross(all[0]).length()"
+        "let _: math.Vec2 = vec().go()\nlet x = std.simd.f32x8.load_slice(outside(), 0)\nx.add(outside()).length()"
+    ] { std.test.assert_eq_str(uses, idle_with_math(uses, PATH), "unused-function:main.blood:app.Vec3.length") }
+}
+
+test "what a package that is only called math returns may be anything" {
+    let uses = "let _ = vec().go()\nlet a = math.Vec3.new(1)\na.add(outside()).length()"
+    std.test.assert_eq_str("path", idle_with_math(uses, PATH, ".Path { path: \"../math\" }"), "")
+}
+
+test "a closure can make a type of the project of what math returns" {
+    for uses in [
+        "math.Vec3.X.try_normalize().map({ _ => vec() })?.length()"
+        "math.Vec3.X.try_normalize().and_then({ _ => .Some(vec()) })?.length()"
+        "math.Vec3.X.try_normalize().map_or(vec(), { _ => vec() }).length()"
+    ] { std.test.assert_eq_str(uses, idle_with_math("let _ = vec().go()\n$uses", PATH), "") }
+}
+
+test "a method that the project adds to a type of math can return one of its own" {
+    let more = "$PATH\ntrait Turn { fn turned(a: Self) -> Vec3 }\nimpl Turn for math.Vec3 { fn turned(a: math.Vec3) -> Vec3 { vec() } }"
+    std.test.assert_eq_str("trait", idle_with_math("let _ = vec().go()\nmath.Vec3.X.turned().length()", more), "")
+}
+
+test "functions of the standard library without type parameters return nothing of the project" {
+    let more = "struct A { n: u64 }\nfn A.find(a: A, t: str) -> u64 { a.n }\nfn A.len(a: A) -> u64 { a.n }\nfn a() -> A { A { n: 1 } }"
+    for uses in [
+        "let t = std.text.from_utf8_slice(outside()) catch { _ => return }\nlet _ = t.find(\"x\")"
+        "let _ = std.text.ascii_lower_str(outside()).find(\"x\")"
+        "for line in std.text.from_utf8_lossy(outside()).lines() { let _ = line.trim().find(\":\") }"
+        "let _ = std.utf16.utf16_to_utf8_lossy(outside()).find(\"x\")"
+    ] { std.test.assert_eq_str(uses, found(app("let _ = a().n\n$uses", more), [.Dead]), "unused-function:main.blood:app.A.find\nunused-function:main.blood:app.A.len") }
+}
+
+test "brackets make a list whatever is in them" {
+    let more = "struct A { n: u64 }\nfn A.len(a: A) -> u64 { a.n }\nfn A.go(a: A) -> u64 { a.n }\nfn a() -> A { A { n: 1 } }"
+    for uses in ["let n = [x for x in outside()].len()", "let l = [outside(); 4]\nlet n = l.len()", "if a().n > 0 || [x for x in outside() if x > 1].len() > 0 { }"] {
+        std.test.assert_eq_str(uses, found(app("let _ = a().go()\n$uses", more), [.Dead]), "unused-function:main.blood:app.A.len")
+    }
+    std.test.assert_eq_str("part", found(app("let _ = a().go()\nlet n = [x for x in outside()][0].len()", more), [.Dead]), "")
+}
+
+test "a property test of Blood draws from a tape, which gives numbers, bytes and texts" {
+    let uses = "let _ = vec().go()\nverify.property(trials: 9) { mut t =>\nlet n = t.uint_span(1, 9)\nlet code = t.bytes(n)\ncode.view_of().length() == t.utf8(n).length() }"
+    let idle = "unused-function:main.blood:app.Vec3.length"
+    std.test.assert_eq_str("tape", idle_with_math(uses, PATH, ".Blood", "verify"), idle)
+    std.test.assert_eq_str("parameter", found(app("let _ = vec().go()\nf(outside())", "$PATH\nfn f(mut t: std.Tape) { t.bytes(outside()).length() }"), [.Dead]), idle)
+    std.test.assert_eq_str("another verify", idle_with_math(uses, PATH, ".Path(\"verify\")", "verify"), "")
+    std.test.assert_eq_str("drawn", idle_with_math("let _ = vec().go()\nverify.check(trials: 9) { mut t => t.draw<Vec3>().length() }", PATH, ".Blood", "verify"), "")
+}

@@ -21,6 +21,11 @@ pub fn render(r: bandage.report.Run) -> str {
     out.push_u64(errors.to_u64())
     out.push_str(",\"warnings\":")
     out.push_u64(warnings.to_u64())
+    let advice = r.count(.Advice)
+    if advice > 0 || r.command == "lint" {
+        out.push_str(",\"advice\":")
+        out.push_u64(advice.to_u64())
+    }
     out.push_str(",\"suppressed\":")
     out.push_u64(r.report.suppressed.to_u64())
     out.push_str(",\"known\":")
@@ -44,6 +49,30 @@ pub fn render(r: bandage.report.Run) -> str {
         out.push_str(",\"over_limit\":")
         out.push_str(if r.over is .Some(_) { "true" } else { "false" })
         out.push_byte('}')
+    }
+    if r.changes.len() > 0 {
+        out.push_str(",\"fixes\":[")
+        let first = true
+        for change in r.changes {
+            for part in change.patch.parts {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"path\":")
+                std.json.push_str(mut out, change.path)
+                out.push_str(",\"line\":")
+                out.push_u64(part.line.to_u64())
+                out.push_str(",\"start_byte\":")
+                out.push_u64(part.lo)
+                out.push_str(",\"end_byte\":")
+                out.push_u64(part.hi)
+                out.push_str(",\"before\":")
+                std.json.push_str(mut out, part.before)
+                out.push_str(",\"after\":")
+                std.json.push_str(mut out, part.after)
+                out.push_str(if r.applied { ",\"applied\":true}" } else { ",\"applied\":false}" })
+            }
+        }
+        out.push_byte(']')
     }
     out.push_str(",\"findings\":[")
     let rows: [bandage.rules.Info] = bandage.rules.TABLE
@@ -83,6 +112,7 @@ priv fn finding(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, rows: [banda
     }
     out.push_str(",\"action\":")
     std.json.push_str(mut out, rows[f.rule.index()].fix)
+    if f.rule.group() is .Lint { out.push_str(if f.repair > 0 { ",\"fixable\":true" } else { ",\"fixable\":false" }) }
     out.push_str(",\"weight\":")
     out.push_u64(f.weight.to_u64())
     if f.was > 0 {
@@ -107,11 +137,17 @@ priv fn finding(mut out: std.bytes.Bytes, mut buf: std.bytes.Bytes, rows: [banda
 }
 
 /// What `--format json` prints when there is no report to give.
-pub fn failure(message: str) -> str {
+pub fn failure(message: str, candidates: Vec<str> = []) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("tool", "bandage")
     w.field_str("error", message)
+    if candidates.len() > 0 {
+        w.key("candidates")
+        w.begin_array()
+        for choice in candidates { w.str(choice) }
+        w.end_array()
+    }
     w.end_object()
     w.newline()
     w.finish()

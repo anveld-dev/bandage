@@ -89,6 +89,15 @@ def complexity():
         write(d, {"bandage.toml": '[rules]\nhigh-complexity = "error"\n'})
         check("an error stays", ids(run(d, "--format", "json")), hard)
 
+def bugs():
+    code = MAIN.replace("live()", "live(\"\")", 1).replace("fn live() {}", "fn live(s: str) -> bool { s.len() > 5 && s[0..5] == \"Prim.\" }")
+    with project({"main.blood": code}) as d:
+        cut = ["utf8-slice:main.blood:app.live.s"]
+        check("a bug on its own", ids(run(d, "bugs", "--format", "json")), cut)
+        check("a bug in a full run", ids(run(d, "--format", "json")), cut)
+        check("no bug among dead code", ids(run(d, "dead-code", "--format", "json")), [])
+        check("a bug in words", run(d, "bugs", "--format", "compact").stdout, "main.blood:3: warn utf8-slice: `s[0..5]` stops the program if it cuts a character in two\n")
+
 def typos():
     with project({"bandage.toml": '[[boundary]]\nto = "app.lvie"\nonly_from = ["app"]\n[[boundary]]\nto = "std.sys.Process.exit"\nonly_from = ["app"]\n'}) as d:
         r = run(d)
@@ -130,10 +139,98 @@ def init():
         check("init", run(d, "init").returncode, 0)
         check("its config is accepted", run(d).returncode, 0)
         text = pathlib.Path(d, "bandage.toml").read_text()
+        check("closed by default", "# closed_world = true" in text, True)
+        check("per definition by default", '# unused-file = "off"' in text, True)
         check("init again", (run(d, "init").returncode, pathlib.Path(d, "bandage.toml").read_text()), (2, text))
         # Every line it comments out must itself be valid.
         write(d, {"bandage.toml": "\n".join(l[2:] if l.startswith("# ") and (" = " in l or l.startswith("# [")) else l for l in text.splitlines())})
         check("uncommented", run(d).returncode, 0)
+
+def closed_world():
+    lib = 'Package { name: "lib" }\n'
+    source = 'namespace lib\npub fn api() {}\n'
+    with project({"package.blood": lib, "main.blood": source}) as d:
+        expected = ["unused-function:main.blood:lib.api"]
+        for args in [[], ["dead-code"]]:
+            check(f"default {args}", ids(run(d, *args, "-f", "json")), expected)
+            check(f"closed {args}", ids(run(d, *args, "--closed-world", "-f", "json")), expected)
+            check(f"published API {args}", ids(run(d, *args, "--open-world", "-f", "json")), [])
+        for args in [[], ["dead-code"], ["trace"], ["audit"], ["watch"]]:
+            help_text = run(d, *args, "--help").stdout
+            check(f"modes in help {args}", "--closed-world" in help_text and "--open-world" in help_text, True)
+        check("repeated flag", ids(run(d, "dead-code", "--closed-world", "--closed-world", "-f", "json")), expected)
+        check("conflicting modes", run(d, "--open-world", "--closed-world").returncode, 2)
+        check("default trace", "dead:" in run(d, "trace", "lib.api").stdout, True)
+        check("library trace", "exported:" in run(d, "trace", "lib.api", "--open-world").stdout, True)
+        git(d, "init", "-q", "-b", "main")
+        git(d, "add", "."); git(d, "commit", "-qm", "one")
+        write(d, {"new api.blood": "namespace lib\npub fn fresh() {}\n"})
+        fresh = ["unused-function:new api.blood:lib.fresh"]
+        check("default audit", ids(run(d, "audit", "-f", "json")), fresh)
+        check("open audit", ids(run(d, "audit", "--open-world", "-f", "json")), [])
+        write(d, {"bandage.toml": 'closed_world = false\n'})
+        check("open via config", ids(run(d, "dead-code", "-f", "json")), [])
+        check("closed audit override", ids(run(d, "audit", "--closed-world", "-f", "json")), fresh)
+        check("closed trace override", "dead:" in run(d, "trace", "lib.api", "--closed-world").stdout, True)
+        write(d, {"bandage.toml": 'closed_world = true\nentry = ["lib.fresh"]\n'})
+        check("closed via config", ids(run(d, "dead-code", "-f", "json")), expected)
+        check("open override", ids(run(d, "dead-code", "--open-world", "-f", "json")), [])
+        check("entry via config", "live:" in run(d, "trace", "lib.fresh").stdout, True)
+
+def oracle():
+    script = pathlib.Path(__file__).resolve().with_name("oracle")
+    def compare(root, text, *mode):
+        report = pathlib.Path(root, "saved.txt")
+        report.write_text(text)
+        return subprocess.run([sys.executable, script, root, *mode, "--dead", report, "--missed"], text=True, capture_output=True)
+    with project({}) as d:
+        empty = compare(d, "dead: none (0 definitions, 0 lines)\n")
+        check("valid empty report", (empty.returncode, "lists 0 dead" in empty.stdout), (0, True))
+        write(d, {"two words.blood": "namespace app\nfn extra() {}\nfn spare() {}\n",
+                  "bandage.toml": '[rules]\nunused-file = "error"\n'})
+        report = ("dead (3 definitions, 3 lines):\n  app.extra  two words.blood:2 (1 line)\n"
+                  "  app.spare  another.blood:3 (1 line)\n  lib.old  .blood/pkgs/lib/lib.blood:7 (1 line)\n")
+        result = compare(d, report)
+        check("match both file and name", result.returncode, 1)
+        check("exclude dependencies", "lists 2 dead" in result.stdout, True)
+        check("misses", [line for line in result.stdout.splitlines() if line.startswith("  missed")], ["  missed  app.spare  another.blood"])
+        check("individual findings", compare(d, report.replace("another.blood", "two words.blood")).returncode, 0)
+        partial = "dead (1 definition, 1 line):\n  app.extra  two words.blood:2 (1 line)\n"
+        check("coverage allows extra findings", compare(d, partial, "--check-coverage").returncode, 0)
+        check("coverage requires the right file", compare(d, report, "--check-coverage").returncode, 1)
+        truncated = compare(d, partial.replace("1 definition", "2 definitions"), "--check-coverage")
+        check("coverage rejects truncated input", (truncated.returncode, "incomplete" in truncated.stderr), (1, True))
+        tests = "dead: none (0 definitions, 0 lines)\nonly tests use it (1 definition, 1 line):\n  app.extra  two words.blood:2 (1 line)\n"
+        wrong = compare(d, tests, "--check-coverage")
+        check("dead is not test-only", (wrong.returncode, "missed test-only  app.extra" in wrong.stdout), (1, True))
+        write(d, {"uses.blood": 'namespace app\ntest "use" { extra() }\n'})
+        check("coverage counts test-only", compare(d, tests, "--check-coverage").returncode, 0)
+        check("test-only is not dead", compare(d, partial, "--check-coverage").returncode, 1)
+        write(d, {"broken.blood": "namespace app\nfn broken() {\n"})
+        broken = compare(d, tests, "--check-coverage")
+        check("coverage requires readable files", (broken.returncode, "broken.blood:" in broken.stderr), (1, True))
+    with project({"gen.blood": "// @generated\nnamespace app\nfn old() {}\n"}) as d:
+        report = "dead (1 definition, 1 line):\n  app.old  gen.blood:3 (1 line)\n"
+        check("oracle default", "marks 1 dead" in compare(d, report).stdout, True)
+        check("oracle open", "missed  app.old" in compare(d, report, "--open-world").stdout, True)
+        write(d, {"bandage.toml": "closed_world = false\n"})
+        check("oracle override", "marks 1 dead" in compare(d, report, "--closed-world").stdout, True)
+    with project({"main.blood": "namespace app\npub fn main() -> u8 { let n: u8 = 1; n.clone() + n.clone() }\n"}) as d:
+        def lint_report(rows, *options, count=None):
+            saved = pathlib.Path(d, "lint.json")
+            saved.write_text(json.dumps({"count": len(rows) if count is None else count, "findings": rows}))
+            return subprocess.run([sys.executable, script, d, "--lint-json", saved, *options], text=True, capture_output=True)
+        copy = {"rule": "redundant_self_copy", "span": {"file": "main.blood", "line": 2}}
+        other = {"rule": "unused_local", "span": {"file": "other file.blood", "line": 2}}
+        dependency = {"rule": "unused_local", "span": {"file": ".blood/pkgs/lib/lib.blood", "line": 2}}
+        same = lint_report([copy, copy, dependency])
+        check("lint locations include repeat counts", (same.returncode, "2 of 2" in same.stdout), (0, True))
+        check("extra on same line", lint_report([copy]).returncode, 1)
+        check("extra passes coverage mode", lint_report([copy], "--check-coverage").returncode, 0)
+        missed = lint_report([copy, other], "--check-coverage", "--missed")
+        check("lint missing location", (missed.returncode, "other file.blood:2" in missed.stdout), (1, True))
+        partial = lint_report([copy], "--check-coverage", count=2)
+        check("incomplete lint report", (partial.returncode, "incomplete" in partial.stderr), (1, True))
 
 def audit():
     with project({"main.blood": MAIN + "fn legacy() {}\n", "b.blood": "namespace app.b\npub fn go() {}\n"}) as d:
@@ -156,6 +253,9 @@ def audit():
         check("caps removed", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), ["new-access:package.blood:app caps"])
         check("access outside an audit", "new-access" in run(d).stdout, False)
         write(d, {"package.blood": APP.replace(' }', ', caps: [] }'), "bandage.toml": '[rules]\nuntested-change = "warn"\n', "start.blood": MAIN + "fn legacy() {}\n" + 'test "x" {}\n'})
+        audit_ids = ids(run(d, "audit", "--base", "HEAD", "--format", "json"))
+        check("the new empty test has no assertions", [x.split(":")[0] for x in audit_ids], ["assertless-test"])
+        write(d, {"start.blood": MAIN + "fn legacy() {}\n" + 'test "x" { assert 1 + 1 == 2 }\n'})
         check("untested code that did not change", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), [])
         write(d, {"start.blood": MAIN.replace("fn live() {", "fn live() { let _ = 1 ")})
         check("untested change", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), ["untested-change:start.blood:app.live"])
@@ -192,12 +292,47 @@ def watch():
         limit.start()
         def lines(n): return [p.stdout.readline().split(" (")[0].rstrip() for _ in range(n)]
         check("watch starts", lines(4), ["no findings in 2 files", "0.0% duplicated", "", "watching; Ctrl-C stops"])
-        write(root, {"b.blood": "namespace app.b\nfn dead() {}\n"})
-        check("watch: a new file", lines(2), ["app/b.blood: 1 error, 0 warnings", "  + app/b.blood:2  error unused-function  app.b.dead"])
+        write(root, {"b.🩸": "// @generated\nnamespace app.b\nfn dead() {}\n"})
+        added = "  + app/b.🩸:3  error unused-function  app.b.dead"
+        gone = "  - app/b.🩸:3  error unused-function  app.b.dead"
+        check("watch: a new generated file", lines(2), ["app/b.🩸: 1 error, 0 warnings", added])
+        write(root, {"b.🩸": "// @generated\nnamespace app.b\n"})
+        check("watch: edited .🩸 file", lines(2), ["app/b.🩸: no findings", gone])
+        write(root, {"b.🩸": "// @generated\nnamespace app.b\nfn dead() {}\n"})
+        check("watch: restored .🩸 file", lines(2), ["app/b.🩸: 1 error, 0 warnings", added])
+        write(root, {"bandage.toml": "closed_world = false\n"})
+        check("watch: opt out", lines(2), ["app/bandage.toml: no findings", gone])
+        os.remove(root + "/bandage.toml")
+        check("watch: return to default", lines(2), ["app/bandage.toml: 1 error, 0 warnings", added])
         write(root, {"bandage.toml": "nope = 1\n"})
         check("watch: a bad config", lines(1), ["bandage: app/bandage.toml: unknown key `nope`"])
-        os.remove(root + "/b.blood"); os.remove(root + "/bandage.toml")
-        check("watch: a file gone", lines(2), ["app/b.blood: no findings", "  - app/b.blood:2  error unused-function  app.b.dead"])
+        os.remove(root + "/b.🩸"); os.remove(root + "/bandage.toml")
+        check("watch: a file gone", lines(2), ["app/b.🩸: no findings", gone])
+        def lint_change(label, summary, sign):
+            header, detail = lines(2)
+            check(label, (header, detail.startswith(f"  {sign} app/main.blood:3  warn unused-local  ")),
+                  (summary, True))
+        write(root, {"main.blood": MAIN.replace("fn live() {}", "fn live() { let unused = 3u8 }")})
+        lint_change("watch: a new unused local", "app/main.blood: 0 errors, 1 warning", "+")
+        write(root, {"blood-lint.json": '{"allow":["unused_local"]}\n'})
+        lint_change("watch: read a new lint policy", "app/blood-lint.json: no findings", "-")
+        os.remove(root + "/blood-lint.json")
+        lint_change("watch: drop the lint policy", "app/blood-lint.json: 0 errors, 1 warning", "+")
+        write(root, {"main.blood": MAIN})
+        lint_change("watch: the local is gone", "app/main.blood: no findings", "-")
+        # Only the callee changes. Both the caller's finding and its disappearance must be reported.
+        caller = 'namespace app\npub fn main() { live("hi") }\nfn live(s: str) { inspect(s.clone()) }\n'
+        read = "namespace app\nfn inspect(s: str) { assert s.len() > 0 }\n"
+        write(root, {"main.blood": caller})
+        check("watch: missing declaration does not prove a borrow", lines(1), ["app/main.blood: no findings"])
+        write(root, {"reader.blood": read})
+        header, detail = lines(2)
+        check("watch: new borrowed argument", (header, detail.startswith("  + app/main.blood:3  advice needless-clone  ")),
+              ("app/reader.blood: 0 errors, 0 warnings, 1 suggestion", True))
+        write(root, {"reader.blood": read.replace("inspect(s:", "inspect(move s:")})
+        header, detail = lines(2)
+        check("watch: changed calling convention", (header, detail.startswith("  - app/main.blood:3  advice needless-clone  ")),
+              ("app/reader.blood: no findings", True))
         shutil.rmtree(root)
         check("watch: no project left", ("".join(p.stdout.read().splitlines()[-1:]).endswith("/app is gone"), p.wait(10)), (True, 2))
         limit.cancel()
@@ -219,7 +354,7 @@ def attempt(test):
     except Exception as e: failures.append(f"{test.__name__}\n  stopped with {e!r}")
 
 # Most of the time goes to waiting for processes.
-tests = (exit_codes, version, places, workspace_module, complexity, typos, broken_pipe, baseline, odd_names, from_below, init, audit, watch, formats)
+tests = (exit_codes, version, places, workspace_module, complexity, bugs, typos, broken_pipe, baseline, odd_names, from_below, init, closed_world, oracle, audit, watch, formats)
 with concurrent.futures.ThreadPoolExecutor(4) as pool: list(pool.map(attempt, tests))
 print("\n".join(failures) or "ok")
 sys.exit(1 if failures else 0)

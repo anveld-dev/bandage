@@ -10,26 +10,26 @@ each `+` line and taking away each `-` line, have to be those of a new process. 
 import argparse, concurrent.futures, json, os, pathlib, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 BANDAGE = pathlib.Path(__file__).resolve().parent.parent / "bandage"
-NAMED = {"unused-function", "unused-type", "unused-const", "unused-service", "unused-export", "test-only-definition", "unused-variant", "unbuilt-variant", "unused-field", "high-complexity"}
-TOTALS = re.compile(r": (?:(\d+) errors?, (\d+) warnings?|no findings)(?:, (\d+) functions? over the complexity limit)? \(\d+ ms\)$")
-STEP = re.compile(r"^  ([+-]) (.*):\d+  (?:error|warn) (\S+)  (\S+)")
+NAMED = {"unused-function", "unused-type", "unused-const", "unused-service", "unused-export", "test-only-definition", "unused-variant", "unbuilt-variant", "unused-field", "unused-param", "unread-local", "high-complexity"}
+TOTALS = re.compile(r": (?:(\d+) errors?, (\d+) warnings?(?:, (\d+) suggestions?)?|no findings)(?:, (\d+) functions? over the complexity limit)? \(\d+ ms\)$")
+STEP = re.compile(r"^  ([+-]) (.*):\d+  (?:error|warn|advice) (\S+)  (\S+)")
 
-def fresh(root):
+def fresh(root, mode):
     """The totals and the findings about something with a name, or nothing where no run is possible."""
     out = []
-    for command in ([], ["complexity"]):
+    for command in (mode, ["complexity"]):
         r = subprocess.run([BANDAGE, *command, "--format", "json"], cwd=root, capture_output=True, text=True)
         if r.returncode == 2: return None
         out.append(json.loads(r.stdout))
     count, found = out[0]["summary"], out[0]["findings"] + out[1]["findings"]
-    return (count["errors"], count["warnings"], count["complex_functions"]), {(f["path"], f["rule"], f["name"]) for f in found if f["rule"] in NAMED}
+    return (count["errors"], count["warnings"], count.get("advice", 0), count["complex_functions"]), {(f["path"], f["rule"], f["name"]) for f in found if f["rule"] in NAMED}
 
 class Watch:
     """The process, and what its output adds up to."""
-    def __init__(self, root):
-        self.totals, self.found = fresh(root)
-        self.heard, self.lines = time.time(), []
-        self.process = subprocess.Popen([BANDAGE, "watch", "--top", "0"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    def __init__(self, root, mode):
+        self.totals, self.found = fresh(root, mode)
+        self.heard, self.lines = time.monotonic(), []
+        self.process = subprocess.Popen([BANDAGE, "watch", *mode, "--top", "0"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.ready = threading.Event()
         threading.Thread(target=self.listen, daemon=True).start()
         if not self.ready.wait(20): sys.exit(f"{root}: watch did not start: {' '.join(self.lines[-1:])}")
@@ -37,25 +37,34 @@ class Watch:
     def listen(self):
         for line in self.process.stdout:
             line = line.rstrip("\n")
-            self.heard = time.time()
+            self.heard = time.monotonic()
             if line.startswith("watching"): self.ready.set(); continue
             self.lines.append(line)
             if not self.ready.is_set(): continue
             if m := TOTALS.search(line): self.totals = tuple(int(n or 0) for n in m.groups())
             elif (m := STEP.match(line)) and m[3] in NAMED: (self.found.add if m[1] == "+" else self.found.discard)((m[2], m[3], m[4]))
 
-    def settle(self):
-        """Waits until nothing was said for a while. A save takes 50 ms to be looked at."""
-        begin = time.time()
-        while time.time() - max(begin, self.heard) < .35: time.sleep(.02)
+    def settle(self, expected):
+        """A burst of edits can produce several reports. Wait for a quiet, complete result."""
+        begin = time.monotonic()
+        while self.process.poll() is None:
+            now = time.monotonic()
+            if now - begin >= 5: return  # The caller still compares and reports any mismatch.
+            if now - max(begin, self.heard) >= .35 and (expected is None or expected == (self.totals, self.found)):
+                return
+            time.sleep(.02)
 
     def stop(self):
         self.process.send_signal(signal.SIGINT)
         return self.process.wait(5)
 
+def sources(root):
+    return sorted(p for p in root.rglob("*") if p.suffix in (".blood", ".🩸")
+                  and p.name not in ("package.blood", "workspace.blood") and p.is_file())
+
 def edit(rng, root, files):
     folders = [p for p in root.rglob("*") if p.is_dir()]
-    paths = [p for p in sorted(root.rglob("*.blood")) if p.name != "package.blood"]
+    paths = sources(root)
     path = rng.choice(paths) if paths else root / "again.blood"
     how, text = rng.random(), rng.choice(files).read_bytes()
     if how < .2: path.write_bytes(text)
@@ -65,7 +74,7 @@ def edit(rng, root, files):
     elif how < .58:
         # What most editors do.
         path.with_name("draft~").write_bytes(text); path.with_name("draft~").rename(path)
-    elif how < .66 and path.exists(): path.rename(path.with_name(f"moved{rng.randrange(9)}.blood"))
+    elif how < .66 and path.exists(): path.rename(path.with_name(f"moved{rng.randrange(9)}{path.suffix}"))
     elif how < .76 and folders:
         folder, to = rng.choice(folders), root / f"dir{rng.randrange(5)}"
         if to.exists() and to != folder and folder not in to.parents: shutil.rmtree(to)
@@ -75,12 +84,12 @@ def edit(rng, root, files):
         # The same names with other text, put in place all at once.
         folder, other = rng.choice(folders), root / "other~"
         shutil.copytree(folder, other)
-        for p in other.rglob("*.blood"): p.write_bytes(rng.choice(files).read_bytes())
+        for p in sources(other): p.write_bytes(rng.choice(files).read_bytes())
         trash = root / ".trash"; folder.rename(trash); other.rename(folder); shutil.rmtree(trash)
     elif how < .88:
         new = root / f"dir{rng.randrange(5)}" / "in"
         new.mkdir(parents=True, exist_ok=True); (new / f"{rng.randrange(9)}.blood").write_bytes(text)
-    elif how < .93: (root / "bandage.toml").write_text(rng.choice(["nope = 1\n", "", "[complexity]\nmax = 5\n", "[duplication]\nmin_tokens = 30\n", 'ignore = ["dir1/**"]\n']))
+    elif how < .93: (root / "bandage.toml").write_text(rng.choice(["nope = 1\n", "", "closed_world = false\n", "[complexity]\nmax = 5\n", "[duplication]\nmin_tokens = 30\n", 'ignore = ["dir1/**"]\n']))
     elif how < .96: (root / "package.blood").write_text(rng.choice(['Package { name: "app" }', 'Package { name: "app", entry: "std.main" }', "Package {"]))
     else: (root / "dir1").mkdir(exist_ok=True); (root / "dir1/package.blood").write_text('Package { name: "other" }')
 
@@ -92,14 +101,15 @@ def differs(files, seed):
     for i, path in enumerate(files[start:start + rng.choice([3, 12, 60])]):
         folder = root / rng.choice(["", "dir0", "dir1", "dir1/in"])
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{i}.blood").write_bytes(path.read_bytes())
-    watch, wrong = Watch(root), ""
+        (folder / f"{i}{path.suffix}").write_bytes(path.read_bytes())
+    mode = ([], ["--open-world"], ["--closed-world"])[seed % 3]
+    watch, wrong = Watch(root, mode), ""
     for step in range(8):
         for _ in range(rng.choice([1, 1, 2, 6])):
             edit(rng, root, files)
             if rng.random() < .3: time.sleep(rng.random() * .1)
-        watch.settle()
-        want = fresh(root)
+        want = fresh(root, mode)
+        watch.settle(want)
         if watch.process.poll() is not None: wrong = f"watch ended with {watch.process.returncode}"; break
         if want is not None and want != (watch.totals, watch.found):
             wrong = f"step {step}: {watch.totals}, a fresh run {want[0]}; only watch: {sorted(watch.found - want[1])[:3]}, only fresh: {sorted(want[1] - watch.found)[:3]}"
@@ -110,14 +120,14 @@ def differs(files, seed):
         shutil.rmtree(root)
         return []
     watch.process.kill()
-    return [f"{root}: {wrong}\n  " + "\n  ".join(watch.lines[-6:])]
+    return [f"{root} {mode}: {wrong}\n  " + "\n  ".join(watch.lines[-6:])]
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("workspace", type=pathlib.Path); ap.add_argument("--projects", type=int, default=60, metavar="N"); ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
-    files = sorted(p for p in args.workspace.rglob("*.blood") if p.is_file() and p.name not in ("package.blood", "workspace.blood") and p.stat().st_size < 40000)
-    if not files: sys.exit(f"{args.workspace}: no .blood files")
+    files = [p for p in sources(args.workspace) if p.stat().st_size < 40000]
+    if not files: sys.exit(f"{args.workspace}: no .blood or .🩸 files")
     with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 4) // 4)) as pool:
         found = [w for ws in pool.map(lambda s: differs(files, s), range(args.seed, args.seed + args.projects)) for w in ws]
     print("\n".join(found[:20] + [f"{args.projects} projects, {len(found)} with differences"]))

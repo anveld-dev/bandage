@@ -13,6 +13,26 @@ priv fn holes(src: str) -> str {
     std.text.join([names.text_of(t.sym).to_owned() for t in out.hole_tokens], " ")
 }
 
+test "a saved function restores every token and its local bracket partners" {
+    let gap = std.text.repeat("\n", 23)
+    let head = "fn read(r#in: A) {\n    let x = [get((r#in.n, 2u32)), 0]\n"
+    let source = "fn before() {}${gap}${head}    let s = sql\"text $$x\"\n    let c = 'x'$gap    return pick(x[0], s, c)\n}"
+    for keep in [Keep.All, Keep.DeadNames] {
+        let names = Names.new()
+        let file = lex_keeping(source, mut names, keep)
+        assert file.fault is .None
+        let first: u64 = 6
+        assert file.tokens[first].sym == FN
+        let original = file.tokens[first..file.tokens.len()]
+        let (tokens, pairs) = Fragment.of(original).read()
+        assert tokens.len() == original.len() && pairs.len() == original.len()
+        for i in 0..original.len() {
+            assert tokens[i] == original[i]
+            assert pairs[i].to_u64() + first == file.partner[i + first].to_u64()
+        }
+    }
+}
+
 test "every named symbol has the spelling its constant claims" {
     let names = Names.new()
     assert names.len() == SEEDS
@@ -20,17 +40,59 @@ test "every named symbol has the spelling its constant claims" {
     assert names.text_of(FAT_ARROW) == "=>" && names.text_of(AT) == "@"
     assert names.text_of(OR) == "||" && names.text_of(PIPE) == "|"
     assert names.text_of(NAMESPACE) == "namespace" && names.text_of(TEST) == "test" && names.text_of(WHILE) == "while"
-    assert names.text_of(IS) == "is" && names.text_of(CATCH) == "catch" && names.text_of(IMPL) == "impl"
+    assert names.text_of(IS) == "is" && names.text_of(CATCH) == "catch" && names.text_of(IMPL) == "impl" && names.text_of(DEFER) == "defer" && names.text_of(ERRDEFER) == "errdefer"
     assert names.text_of(BUNDLE) == "bundle" && names.text_of(PROP) == "prop" && names.text_of(PROVIDE) == "provide"
     assert names.text_of(ENSURES) == "ensures" && names.text_of(DERIVE) == "derive" && names.text_of(REPR) == "repr"
     assert names.text_of(MAIN) == "main" && names.text_of(D_SHOW) == "Show"
     assert names.text_of(INTERIOR_MUT) == "interior_mut" && names.text_of(FINISH) == "finish"
-    assert names.text_of(EQUAL) == "==" && names.text_of(UNEQUAL) == "!=" && names.text_of(BLANK) == "_"
+    assert names.text_of(EQUAL) == "==" && names.text_of(UNEQUAL) == "!=" && names.text_of(QUOTE) == "quote" && names.text_of(IS_NULL) == "is_null" && names.text_of(VEC) == "Vec" && names.text_of(EMPTY) == "\"\"" && names.text_of(BLANK) == "_"
+    assert names.text_of(FORK) == "fork" && names.text_of(SCOPE) == "scope" && names.text_of(FAIL) == "fail"
+    assert names.text_of(PUSH) == "push" && names.text_of(APPEND_MOVE) == "append_move"
     assert names.text_of(MOVE) == "move" && names.text_of(MUT) == "mut" && names.text_of(SELF_TYPE) == "Self"
 }
 
 test "a byte order mark and a `#!` line come before the code" {
     assert words("\u{feff}a b") == "a b" && words("\u{feff}#!/bin/blood x\na") == "a" && words("#!x\na") == "a" && words("\u{feff}") == ""
+}
+
+test "the number of a tuple's part has the same symbol in a lexer that keeps few names" {
+    for keep in [Keep.All, .DeadNames] {
+        let names = Names.new()
+        let out = lex_keeping("pair.0.7 + 0.1 + 0..1 + x.8", mut names, keep)
+        assert out.tokens[2].sym == FIRST && out.tokens[4].sym == LAST
+        assert names.text_of(FIRST) == "0" && names.text_of(LAST) == "7"
+        for i in [6u64, 8, 10, 14] { assert (out.tokens[i].sym == NO_ID) == (keep is .DeadNames) }
+    }
+}
+
+test "without the places of its lines a file has the same tokens" {
+    let src = "fn f(a: u8) {\n\n  g(\"a\nb $${x.go(\n1)}\") // c\n  \"\"\"\n  $$y\n  \"\"\"; 12\n}\n"
+    for more in ["", "fn g( {"] {
+        let text = "$src$more"
+        let (names, others) = (Names.new(), Names.new())
+        let full = lex_keeping(text, mut names, .All)
+        let bare = lex_keeping(text, mut others, .All, false)
+        assert full.turns.len() > 3 && bare.turns.len() == 0
+        assert full.tokens == bare.tokens && full.hole_tokens == bare.hole_tokens && full.partner == bare.partner && full.lines == bare.lines
+        assert (full.fault is .None) == (bare.fault is .None) && names.len() == others.len()
+    }
+}
+
+test "a table of names knows the types of the language among those it has met" {
+    let names = Names.new()
+    assert !names.is_basic(NO_ID)
+    let id = names.intern("usize")
+    assert names.is_basic(id)
+    // Each file may bring more of them, whatever is kept of it.
+    for (src, keep) in [("a bool b", Keep.All), ("str u8 Bool", .DeadNames), ("f32x4 \"u16\" r#char", .CodeNames), ("x { u128 } usize", .Keywords)] {
+        let _ = lex_keeping(src, mut names, keep)
+        for id in 0..names.len() { assert names.is_basic(id.to_u32()) == is_basic_type(names.text_of(id.to_u32())) }
+    }
+    assert names.is_basic(STR) && names.is_basic(names.find("char") ?? NO_ID) && !names.is_basic(names.find("Bool") ?? NO_ID)
+    let share: Map<str, ()> = Map.new()
+    share.insert("bf16", ())
+    let merged = Names.merged([move share])
+    assert merged.is_basic(merged.find("bf16") ?? NO_ID)
 }
 
 test "words, numbers and punctuation" {
@@ -42,6 +104,7 @@ test "strings are one token and their holes are lexed aside" {
     let src = r##"f("a $$x $name ${lib.go("in ${deep}")}", r#"${raw}"#, b"$no")"##
     assert words(src) == r##"f ( "a $$x $name ${lib.go("in ${deep}")}" , r#"${raw}"# , b"$no" )"##
     assert holes(src) == r##"name deep lib . go ( "in ${deep}" )"##
+    assert holes(r##"f("$name… “$other” $é")"##) == "name other"
 }
 
 test "a hole knows the outermost string that holds it" {
@@ -142,4 +205,16 @@ test "turns keep the token, line and flag on both sides of the packing limit" {
         let turns = Turns.of([Turn { at: 0, bits: 2 }, last])
         assert turns.len() == 2 && turns.get(0).bits == 2 && turns.get(1).at == last.at && turns.get(1).bits == last.bits
     }
+}
+
+test "interpolation depth is bounded across nested strings and resets across siblings" {
+    let start = "\"$${"
+    let stop = "}\""
+    let one = "${start.repeat(128)}1${stop.repeat(128)}"
+    let names = Names.new()
+    let valid = "fn f() {\nlet _ = $one\nlet _ = $one\n}"
+    assert lex(valid, mut names).fault is .None
+    let deep = "fn f() {\nlet _ = $start$one$stop\n}"
+    assert lex_keeping(deep, mut names, .DeadNames).fault is .Some(bad) && bad.line == 2
+    assert lex_shallow(deep, mut names).fault is .Some(skipped) && skipped.line == 2
 }

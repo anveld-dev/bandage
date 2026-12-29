@@ -71,21 +71,25 @@ test "dead code goes with what kept it only as long as nothing else dead needs i
 
 test "a name that could be several is not cut" {
     provide { std.tasks.PoolTasks } {
-        let text = "pub fn main() { let _ = A { n: 1 }.go() + B { n: 1 }.go() }\nstruct A { n: u32 }\nfn A.go(a: A) -> u32 { a.n }\nstruct B { n: u32 }\nfn B.go(b: B) -> u32 { b.n }\n"
+        let text = "pub fn main() { let _ = outside(A { n: 1 }).go() + B { n: 1 }.go() }\nstruct A { n: u32 }\nfn A.go(a: A) -> u32 { a.n }\nstruct B { n: u32 }\nfn B.go(b: B) -> u32 { b.n }\n"
         assert told(text, "go") == "`go` may be `app.A.go`, `app.B.go`; give more of the name"
         assert told(text, "A.go").starts_with("cut function app.A.go  main.blood:4\n  perhaps breaks 1, where something of that name is used\n    app.main  main.blood:2\n")
+        assert told(text.replace("outside(A { n: 1 })", "A { n: 1 }"), "A.go").starts_with("cut function app.A.go  main.blood:4\n  breaks 1 that use it\n    app.main  main.blood:2\n")
         assert told(text, "nope") == "nothing here is called `nope`"
     }
 }
 
 test "a cut is sure only of what is sure" {
     provide { std.tasks.PoolTasks } {
-        // A parameter or a local of that name is no use of it.
+        // A local of that name is no use of it, and a parameter never is.
         let local = "pub fn main() { let _ = a(1) + b(2) }\nfn size() -> u32 { 3 }\nfn a(size: u32) -> u32 { size + 1 }\nfn b(n: u32) -> u32 { let size = n * 2; size + 1 }\n"
-        assert told(local, "size").contains("\n  perhaps breaks 2, where something of that name is used\n") && !told(local, "size").contains("  breaks")
-        // Nor is a field.
+        assert told(local, "size").contains("  breaks nothing\n")
+        // The initializer can still use the function that the local hides after that.
+        let initial = local.replace("let size = n * 2; size + 1", "let size = size; size() + n")
+        assert told(initial, "size").contains("\n  perhaps breaks 1, where something of that name is used\n    app.b ")
+        // Nor is a field, unless it is called.
         let field = "pub fn main() { let r = Row { total: 1 }; let _ = r.total }\nstruct Row { total: u32 }\nfn Row.total(r: Row) -> u32 { r.total * 2 }\n"
-        assert told(field, "Row.total").contains("\n  perhaps breaks 1,")
+        assert told(field, "Row.total").contains("  breaks nothing\n") && told(field.replace("= r.total }", "= r.total() }"), "Row.total").contains("breaks 1 that use it")
         // A variant and a const have methods as other values do.
         for value in ["Mode.On", "FIRST", "X", "Second"] {
             let text = "pub fn main() { let _ = $value.label() }\nenum Mode { On, Off }\nconst ${if value == "Mode.On" { "FIRST" } else { value }}: Mode = .On\nfn Mode.label(m: Mode) -> u32 { if m is .On { 1 } else { 2 } }\n"
@@ -102,8 +106,12 @@ test "a cut tells of what is used from outside" {
         assert told("pub fn main() {}\n", "main") == "cut function app.main  main.blood:2\n  breaks the program that starts there\n  breaks nothing else\n  nothing else goes with it\n"
         assert told("pub fn main() {}\n@export(\"go\")\npub fn go() {}\n", "go").contains("\n  may break what is outside, which can call it by its name\n  breaks nothing else\n")
         assert told_of("name: \"app\", entry: \"app.main\"", "entry = [\"app.go*\"]", "pub fn main() {}\nfn gone() {}\n", "gone").contains("\n  may break what is outside, which can call it by its name\n")
-        // All of a library is for others but for what is `priv`.
+        // In an open workspace or published package, all but private definitions may have outside callers.
         let lib = "fn go() {}\npriv fn stay() {}\n"
-        assert told_of("name: \"app\"", "", lib, "go").contains("\n  may break what is outside: it is public in `app`\n") && told_of("name: \"app\"", "", lib, "stay").contains("  breaks nothing\n")
+        assert told_of("name: \"app\"", "", lib, "go").contains("  breaks nothing\n")
+        for rules in ["closed_world = false", "public_packages = [\"app\"]"] {
+            assert told_of("name: \"app\"", rules, lib, "go").contains("\n  may break what is outside: it is public in `app`\n")
+            assert told_of("name: \"app\"", rules, lib, "stay").contains("  breaks nothing\n")
+        }
     }
 }

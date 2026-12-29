@@ -1,0 +1,300 @@
+/// Cloning analysis inside string interpolation holes (`"${f(x.clone())}"`).
+namespace bandage.lint.cloning
+
+/// Next string token index `>= min_owner` and `< limit` whose interpolation hole contains `.clone(`,
+/// or `limit` if no such hole remains.
+fn next_clone_hole(holes: [bandage.lex.Hole], htoks: [bandage.lex.Token], mut cursor: u64, min_owner: u64, limit: u64) -> u64 {
+    while cursor < holes.len() {
+        let hole = holes[cursor]
+        let owner = hole.owner.to_u64()
+        if owner >= limit { return limit }
+        if owner >= min_owner && !hole.nested && hole_has_clone(htoks, hole.from.to_u64(), hole.to.to_u64()) {
+            return owner
+        }
+        cursor += 1
+    }
+    limit
+}
+
+fn hole_has_clone(htoks: [bandage.lex.Token], from: u64, to: u64) -> bool {
+    if to < from + 4 { return false }
+    let k = from + 1
+    while k + 1 < to {
+        if htoks[k].sym == bandage.lex.CLONE && htoks[k - 1].sym == bandage.lex.DOT && htoks[k + 1].sym == bandage.lex.LPAREN { return true }
+        k += 1
+    }
+    false
+}
+
+/// Build matching bracket indices for a hole's token slice. Returns `false` if unbalanced.
+priv fn build_hole_pairs(toks: [bandage.lex.Token], mut pairs: Vec<u32>) -> bool {
+    let n = toks.len()
+    pairs = Vec.filled(n, 0)
+    let stack: Vec<u32> = []
+    for i in 0..n {
+        let sym = toks[i].sym
+        if bandage.lex.is_open(sym) {
+            stack.push(i.to_u32())
+        } else if bandage.lex.is_close(sym) {
+            let open = stack.pop() ?? return false
+            pairs[open.to_u64()] = i.to_u32()
+            pairs[i] = open
+        }
+    }
+    stack.len() == 0
+}
+
+/// Find the innermost `(` in `ht` strictly enclosing `from..to`.
+priv fn enclosing_hole_call(ht: bandage.tokens.Tokens, from: u32, to: u32) -> Option<u32> {
+    let best = NONE
+    let n = ht.tokens.len().to_u32()
+    let i: u32 = 0
+    while i < from && i < n {
+        let sym = ht.sym(i)
+        if bandage.lex.is_open(sym) {
+            let close = ht.partner(i)
+            if close >= to {
+                if sym == bandage.lex.LPAREN { best = i }
+                i += 1
+            } else { i = close + 1 }
+        } else { i += 1 }
+    }
+    if best == NONE { .None } else { .Some(best) }
+}
+
+/// The argument of the call at `open` in `ht` that is exactly `from..to`.
+priv fn hole_argument(ht: bandage.tokens.Tokens, open: u32, from: u32, to: u32) -> Option<Argument> {
+    let close = ht.partner(open)
+    if from <= open || from >= to || to > close { return .None }
+    if to < close && ht.sym(to) != bandage.lex.COMMA && !ht.starts_line(to) { return .None }
+    if from > open + 1 && !(ht.sym(from - 1) is bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.MOVE) && !ht.starts_line(from) { return .None }
+    let i = open + 1
+    let index: u32 = 0
+    while i < close && index < MOST_USES {
+        let end = part_end(ht, i, close)
+        if from < end {
+            let label = if ht.is_word(i) && ht.sym(i + 1) == bandage.lex.COLON { ht.sym(i) } else { NONE }
+            let at = if label == NONE { i } else { i + 2 }
+            let moves = ht.sym(at) == bandage.lex.MOVE
+            if moves { at += 1 }
+            return if at == from && end == to { .Some(Argument { index, label, moves }) } else { .None }
+        }
+        index += 1
+        i = after_part(ht, end)
+    }
+    .None
+}
+
+/// Whether `ht` introduces a local binding before `limit` that could shadow `sym`.
+priv fn hole_shadows(ht: bandage.tokens.Tokens, limit: u32, sym: u32) -> bool {
+    for i in 0..limit {
+        let s = ht.sym(i)
+        if s is bandage.lex.LET | bandage.lex.FOR | bandage.lex.PIPE | bandage.lex.FAT_ARROW { return true }
+        if s == sym && i + 1 < limit && ht.sym(i + 1) == bandage.lex.COLON { return true }
+    }
+    false
+}
+
+/// Whether `ht` has any other occurrence of `sym` inside `from..to` outside `skip_from..skip_to`.
+priv fn hole_has_other_use(ht: bandage.tokens.Tokens, sym: u32, from: u32, to: u32, skip_from: u32, skip_to: u32) -> bool {
+    let i = from
+    while i < to {
+        if i >= skip_from && i < skip_to { i = skip_to; continue }
+        if ht.sym(i) == sym && ht.is_word(i) && (i == 0 || ht.sym(i - 1) != bandage.lex.DOT) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Resolve field projections in `place` inside `ht` starting from `of`.
+priv fn Scan.type_in_hole(s: Scan, of: Type, ht: bandage.tokens.Tokens, place: Place) -> Type {
+    let ty = of
+    let i = place.at + 1
+    while i < place.end {
+        if ht.sym(i) != bandage.lex.DOT { return .Unknown }
+        ty = s.field_by_sym(ty, ht.sym(i + 1), ht.kind(i + 1))
+        i += 2
+    }
+    ty
+}
+
+/// Resolve a field by symbol and token kind on a value of type `ty`.
+priv fn Scan.field_by_sym(s: Scan, ty: Type, sym: u32, kind: bandage.lex.Kind) -> Type {
+    let t = s.c.t
+    let .At(from) = ty else { return .Unknown }
+    if t.sym(from) is bandage.lex.VIEW | bandage.lex.MUT { from += 1 }
+    if kind is .Number {
+        if t.sym(from) != bandage.lex.LPAREN || sym < bandage.lex.FIRST || sym > bandage.lex.LAST { return .Unknown }
+        let left = sym - bandage.lex.FIRST
+        let i = from + 1
+        while left > 0 && i < t.partner(from) { i = next_part(t, i, t.partner(from)); left -= 1 }
+        return if i < t.partner(from) { .At(i) } else { .Unknown }
+    }
+    if !t.is_word(from) { return .Unknown }
+    let .Some(own) = s.own_type(from) else { return .Unknown }
+    let item = s.c.parsed.items[own.to_u64()]
+    if !(item.kind is .Struct) { return .Unknown }
+    for m in s.c.parsed.members_of(item) { if m.name == sym && t.sym(m.at + 1) == bandage.lex.COLON { return .At(m.at + 2) } }
+    .Unknown
+}
+
+/// Whether the path `first..name` in `ht` names `item` in namespace `ns`.
+priv fn Scan.hole_is_named(s: Scan, item: bandage.syntax.Item, ht: bandage.tokens.Tokens, first: u32, name: u32, ns: u32) -> bool {
+    let path = s.c.parsed.path(item)
+    let words = ((name - first) / 2 + 1).to_u64()
+    let space = s.c.parsed.namespaces[item.ns.to_u64()].view_of()
+    if words != path.len() && words != path.len() + space.len() { return false }
+    for k in 0..path.len() { if ht.sym(name - 2 * k.to_u32()) != path[path.len() - 1 - k] { return false } }
+    if words == path.len() { return item.ns == ns }
+    for k in 0..space.len() { if ht.sym(first + 2 * k.to_u32()) != space[k] { return false } }
+    true
+}
+
+/// Resolve a same-file callee for a call at `open` inside `ht`, owned by token `owner`.
+priv fn Scan.hole_callee(s: Scan, ht: bandage.tokens.Tokens, open: u32, owner: u32) -> Option<Callee> {
+    if ht.sym(open) != bandage.lex.LPAREN || open == 0 || !ht.is_word(open - 1) { return .None }
+    let name = open - 1
+    let name_sym = ht.sym(name)
+    if (s.fn_bloom1 & bloom_bit1(name_sym)) == 0 || (s.fn_bloom2 & bloom_bit2(name_sym)) == 0 { return .None }
+    let k = s.fns.lookup(name_sym) ?? NONE
+    if k == NONE { return .None }
+    let first = first_word(ht, name)
+    if first > 0 && ht.sym(first - 1) == bandage.lex.DOT { return .None }
+    let here = (s.item_at_fast(owner) ?? return .None).ns
+    let shift: u32 = 0
+    let of = NONE
+    if s.binder(ht.sym(first), owner) is .Some(recv_w) {
+        if first == name { return .None }
+        let .At(at) = s.type_in_hole(s.type_of_word(recv_w, 0), ht, Place { at: first, end: name - 1 }) else { return .None }
+        let t = s.c.t
+        if t.sym(at) is bandage.lex.VIEW | bandage.lex.MUT { at += 1 }
+        if !t.is_word(at) { return .None }
+        shift = 1
+        of = t.sym(t.path_end(at))
+    }
+    let found = NONE
+    while k != NONE {
+        let item = s.c.parsed.items[k.to_u64()]
+        let path = s.c.parsed.path(item)
+        let fits = if shift == 1 { path.len() > 1 && path[path.len() - 2] == of } else { s.hole_is_named(item, ht, first, name, here) }
+        if fits { if found != NONE { return .None }; found = k }
+        k = s.alike[k.to_u64()]
+    }
+    if found == NONE { return .None }
+    let item = s.c.parsed.items[found.to_u64()]
+    let params = s.c.t.path_end(item.name_at) + 1
+    if s.c.t.sym(params) == bandage.lex.LPAREN { .Some(Callee { item: found, params, shift }) } else { .None }
+}
+
+priv fn hole_shown(ht: bandage.tokens.Tokens, place: Place) -> str {
+    let out = ""
+    for i in place.at..place.end { out.push(ht.text(i)) }
+    out
+}
+
+/// Judge `.clone()` calls inside one interpolation hole `(owner, hole_idx, owner_g)`.
+fn Scan.judge_hole(s: Scan, owner: u32, hole_idx: u32, owner_g: u32, mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let c = s.c
+    let hole = c.lexed.holes[hole_idx.to_u64()]
+    if hole.nested { return }
+    let slice = c.lexed.hole_tokens.view_of()[hole.from.to_u64()..hole.to.to_u64()]
+    if slice.len() < 4 || slice.len() > 2048 { return }
+    let htoks: Vec<bandage.lex.Token> = Vec.with_capacity(slice.len())
+    for tok in slice { htoks.push(tok) }
+    let pairs: Vec<u32> = []
+    if !build_hole_pairs(htoks.view_of(), mut pairs) { return }
+    let ht = bandage.tokens.Tokens { tokens: htoks, pairs, names: c.t.names }
+    let n = htoks.len().to_u32()
+    let i: u32 = 1
+    while i + 1 < n {
+        if ht.sym(i) != bandage.lex.CLONE || ht.sym(i - 1) != bandage.lex.DOT || ht.sym(i + 1) != bandage.lex.LPAREN { i += 1; continue }
+        let dot = i - 1
+        if ht.partner(dot + 2) != dot + 3 { i += 1; continue }
+        s.judge_hole_site(ht, dot, owner, owner_g, mut cache, mut out, mut b)
+        i += 1
+    }
+}
+
+priv fn emit_hole_hit(s: Scan, ht: bandage.tokens.Tokens, place: Place, call_name: u32, owner: u32, line: u32,
+                      repeated: bool, mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>) {
+    let name_str = hole_shown(ht, place)
+    let (rule, advisory, message): (bandage.rules.Rule, bool, str) = if repeated {
+        (.CloneInLoop, false, "`$name_str` can be copied repeatedly in this loop. The function it is passed to only borrows it, so pass it as it is.")
+    } else {
+        (.NeedlessClone, true, "`${ht.text(call_name)}` only borrows `$name_str`, so it can be passed without a copy.")
+    }
+    out.push(bandage.lint.Hit { rule, line, name: cache.owner(s, owner), advisory, edit: .None, message })
+}
+
+priv fn Scan.judge_hole_site(s: Scan, ht: bandage.tokens.Tokens, dot: u32, owner: u32, owner_g: u32,
+                             mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    if s.is_in_fork(owner_g) { return }
+    let .Some(place) = place_before(ht, dot) else { return }
+    let end = dot + 4
+    let .Some(call_open) = enclosing_hole_call(ht, place.at, end) else { return }
+    if call_open == 0 || !ht.is_word(call_open - 1) { return }
+    let call_name = call_open - 1
+    if ht.tokens[call_name.to_u64()].is_upper() { return }
+    let .Some(arg) = hole_argument(ht, call_open, place.at, end) else { return }
+    if arg.moves { return }
+    if hole_shadows(ht, place.at, ht.sym(place.at)) { return }
+    let .Some(w) = s.binder(ht.sym(place.at), owner) else { return }
+    if is_view_binding(t, w) { return }
+    let ty = s.type_in_hole(s.type_of_word(w, 0), ht, place)
+    let class = s.class_of(ty)
+    if class is .Copies { return }
+    let call_close = ht.partner(call_open)
+    let first = first_word(ht, call_name)
+    if hole_has_other_use(ht, w.sym, first, call_close, place.at, end) { return }
+    let turn = s.around(owner_g, owner, .Loop)
+    let can_loop = turn != NONE && turn != DEEP && c.enabled(.CloneInLoop) && s.shares_closure(owner_g, w.group)
+    let line = ht.line(place.at)
+    // 1. Standard library borrower (e.g. `std.path.parent(x.clone())`).
+    if is_std_borrower(ht, call_open) {
+        let repeated = can_loop && s.is_same_each_turn(Site { dot: owner, group: owner_g }, Place { at: owner, end: owner + 1 }, w, turn)
+        if repeated || c.enabled(.NeedlessClone) { emit_hole_hit(s, ht, place, call_name, owner, line, repeated, mut cache, mut out) }
+        return
+    }
+    // 2. Same-file callee.
+    if s.hole_callee(ht, call_open, owner) is .Some(callee) {
+        let .Some(type_at) = s.borrows(callee, arg, false) else { return }
+        if s.class_at(type_at, 0) is .Copies { return }
+        let repeated = can_loop && s.is_same_each_turn(Site { dot: owner, group: owner_g }, Place { at: owner, end: owner + 1 }, w, turn)
+        if repeated {
+            emit_hole_hit(s, ht, place, call_name, owner, line, true, mut cache, mut out)
+            return
+        }
+        if !c.enabled(.NeedlessClone) { return }
+        if (t.sym(type_at) is bandage.lex.VIEW | bandage.lex.LBRACKET) && s.is_disturbed_read(w, s.open, s.to) { return }
+        emit_hole_hit(s, ht, place, call_name, owner, line, false, mut cache, mut out)
+        return
+    }
+    // 3. Cross-file callee checked via `Borrows`.
+    if arg.label != NONE { return }
+    let chained = first > 0 && ht.sym(first - 1) == bandage.lex.DOT
+    let method = chained || s.binder(ht.sym(first), owner) is .Some(_)
+    if method && !chained && first == call_name { return }
+    if method && !s.unique_method_on_line(owner) { return }
+    let shift: u32 = if method { 1 } else { 0 }
+    let index = arg.index + shift
+    if index >= 32 { return }
+    let repeated = can_loop && s.is_same_each_turn(Site { dot: owner, group: owner_g }, Place { at: owner, end: owner + 1 }, w, turn)
+    if !repeated && !c.enabled(.NeedlessClone) { return }
+    let name_str = hole_shown(ht, place)
+    let rule: bandage.rules.Rule = if repeated { bandage.rules.Rule.CloneInLoop } else { .NeedlessClone }
+    let message = if repeated {
+        "`$name_str` can be copied repeatedly in this loop. The function it is passed to only borrows it, so pass it as it is."
+    } else {
+        "`${ht.text(call_name)}` only borrows `$name_str`, so it can be passed without a copy."
+    }
+    let hit = bandage.lint.Hit { rule, line, name: cache.owner(s, owner), message, advisory: !repeated, edit: .None }
+    let path: Vec<u32> = []
+    let at = if method { call_name } else { first }
+    while at <= call_name { path.push(ht.sym(at)); at += 2 }
+    b.calls.push(Call {
+        item: s.item_index_fast(owner).to_u32(), line: ht.line(if method { call_name } else { first }), path, required: 1u32 << index, method
+        steady: !s.is_disturbed_read(w, s.open, s.to), hit
+    })
+}

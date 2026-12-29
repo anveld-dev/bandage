@@ -1,0 +1,240 @@
+/// Regression tests for optimized token helpers, packed references, receiver/call indexing, and fast-path parsing.
+namespace bandage.syntax_opt_tests
+
+fn words_str(names: bandage.lex.Names, syms: [u32]) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..syms.len() {
+        if i > 0 { out.push_str(".") }
+        out.push_str(names.text_of(syms[i]))
+    }
+    out.finish()
+}
+
+fn shape_with_mode(src: str, wanted: bandage.syntax.Wanted) -> str {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    let said = bandage.syntax.Said.new(wanted)
+    let parsed = bandage.syntax.parse(lexed, names, mut said)
+    parsed.pack()
+    let same = [i.to_u32() for i in 0..names.len()]
+    let out = std.text.Builder.new()
+    let words_buf: Vec<u32> = Vec.with_capacity(8)
+    for k in 0..parsed.items.len() {
+        let item = parsed.items[k]
+        out.push_str("${item.kind.noun()} ${words_str(names, parsed.path(item))}")
+        let sep = ": "
+        parsed.each_chain(k, same, mut words_buf, { chain, own =>
+            out.push_str("${sep}${if chain.leading() { "." } else { "" }}${words_str(names, own)}")
+            sep = " "
+        })
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+test "param_end handles generics, pipes, newlines, comparisons, and empty bounds" {
+    let names = bandage.lex.Names.new()
+    let src = "fn f(mut a: Vec<u32>=[], b: Map<str, Vec<u8>>, c: |x: u32, y: u32| -> u32\n    d: u64) { g(items.len() < limit, next) }"
+    let lexed = bandage.lex.lex(src, mut names)
+    let tokens = lexed.tokens.view_of()
+    let partner = lexed.partner.view_of()
+    let open: u32 = 0
+    while tokens[open.to_u64()].sym != bandage.lex.LPAREN { open += 1 }
+    let close = partner[open.to_u64()]
+    // Empty/reversed range returns close.
+    assert bandage.tokens.param_end(tokens, partner, close, close) == close
+    assert bandage.tokens.param_end(tokens, partner, close + 1, close) == close
+    // The closing token may be outside the slice of a truncated signature.
+    let short = open + 2
+    assert bandage.tokens.param_end(tokens[..short.to_u64()], partner, open + 1, close) == close
+    // Collect the four parameter slices from the signature.
+    let starts: Vec<u32> = []
+    let p = open + 1
+    while p < close {
+        starts.push(p)
+        let end = bandage.tokens.param_end(tokens, partner, p, close)
+        p = bandage.tokens.next_param(tokens, end)
+    }
+    assert starts.len() == 4
+    std.test.assert_eq_str("param 0", names.text_of(tokens[starts[0].to_u64()].sym).to_owned(), "mut")
+    std.test.assert_eq_str("param 1", names.text_of(tokens[starts[1].to_u64()].sym).to_owned(), "b")
+    std.test.assert_eq_str("param 2", names.text_of(tokens[starts[2].to_u64()].sym).to_owned(), "c")
+    std.test.assert_eq_str("param 3", names.text_of(tokens[starts[3].to_u64()].sym).to_owned(), "d")
+    // In `g(items.len() < limit, next)`, `<` after `)` does not hide the comma.
+    let call_open = close + 1
+    while tokens[call_open.to_u64()].sym != bandage.lex.LPAREN { call_open += 1 }
+    let call_close = partner[call_open.to_u64()]
+    let arg0_end = bandage.tokens.param_end(tokens, partner, call_open + 1, call_close)
+    assert arg0_end < call_close && tokens[arg0_end.to_u64()].sym == bandage.lex.COMMA
+    let arg1_start = bandage.tokens.next_param(tokens, arg0_end)
+    std.test.assert_eq_str("arg 1", names.text_of(tokens[arg1_start.to_u64()].sym).to_owned(), "next")
+}
+
+test "tokens past_plain, past_part, path_end, and arithmetic_level match semantics" {
+    let names = bandage.lex.Names.new()
+    let src = "str Vec<u64> Vec<(u8, str, Vec<bool>)> std.bytes.Bytes std.text.Builder Vec<Item> Vec<char> std.io.File a.b.c"
+    let lexed = bandage.lex.lex(src, mut names)
+    let t = bandage.tokens.Tokens.of(lexed, names)
+    // str
+    assert t.past_plain(0) == .Some(1)
+    // Vec<u64>
+    assert t.past_plain(1) == .Some(5)
+    // Vec<(u8, str, Vec<bool>)>
+    assert t.past_plain(5) == .Some(18)
+    // std.bytes.Bytes
+    assert t.past_plain(18) == .Some(23)
+    // std.text.Builder
+    assert t.past_plain(23) == .Some(28)
+    // Vec<Item> -> not plain
+    assert t.past_plain(28) is .None
+    // Vec<char> -> not plain
+    assert t.past_plain(32) is .None
+    // std.io.File -> not plain
+    assert t.past_plain(36) is .None
+    // path_end on a.b.c at the very end of the stream (returns index of last word)
+    assert t.path_end(41) == 45
+    assert t.path_end(45) == 45
+    // arithmetic_level
+    assert bandage.tokens.arithmetic_level(bandage.lex.PIPE) == 6
+    assert bandage.tokens.arithmetic_level(bandage.lex.CARET) == 7
+    assert bandage.tokens.arithmetic_level(bandage.lex.AMP) == 8
+    assert bandage.tokens.arithmetic_level(bandage.lex.SHL) == 9
+    assert bandage.tokens.arithmetic_level(bandage.lex.SHR) == 9
+    assert bandage.tokens.arithmetic_level(bandage.lex.PLUS) == 10
+    assert bandage.tokens.arithmetic_level(bandage.lex.MINUS) == 10
+    assert bandage.tokens.arithmetic_level(bandage.lex.STAR) == 11
+    assert bandage.tokens.arithmetic_level(bandage.lex.SLASH) == 11
+    assert bandage.tokens.arithmetic_level(bandage.lex.PERCENT) == 11
+    assert bandage.tokens.arithmetic_level(bandage.lex.LT) == 0
+    assert bandage.tokens.arithmetic_level(bandage.lex.STR) == 0
+    assert bandage.tokens.arithmetic_level(9999) == 0
+}
+
+test "keep_lint_calls indexes repeated calls and preserves distinct clone-argument calls" {
+    let names = bandage.lex.Names.new()
+    let src = """
+        namespace app
+        pub fn run(mut v: Vec<str>, s: str) -> u64 {
+            let a = v.len() + v.len()
+            v.push(s)
+            v.push(s)
+            v.push(s.clone())
+            v.push(s.clone())
+            let m = "$${v.len()}"
+            a + m.len()
+        }
+    """
+    let lexed = bandage.lex.lex(src, mut names)
+    let said = bandage.syntax.Said.new(.All)
+    said.keep_lint_calls = true
+    let parsed = bandage.syntax.parse(lexed, names, mut said)
+    // Expect calls in token order, excluding interpolation hole tokens.
+    assert said.calls.len() == 9
+    for k in 1..said.calls.len() { assert said.calls[k - 1].0 < said.calls[k].0 }
+    // First two v.len() calls share the same chain index.
+    assert said.calls[0].1 == said.calls[1].1
+    // First two v.push(s) calls share the same chain index.
+    assert said.calls[2].1 == said.calls[3].1
+    // Calls with `.clone()` arguments get distinct chain indices so copy lint sees each line:
+    // index 4 is first `v.push(s.clone())`, index 5 is first `s.clone()`, index 6 is second `v.push(s.clone())`.
+    assert said.calls[4].1 != said.calls[2].1
+    assert said.calls[6].1 != said.calls[4].1
+    assert said.calls[6].1 != said.calls[2].1
+    // Verify packed chains match pre-pack counts and mark_used covers every packed word.
+    let before = parsed.chains.len()
+    parsed.pack()
+    assert parsed.refs.len() == before
+    let used = Vec.filled(names.len(), false)
+    parsed.mark_used(mut used)
+    assert used[(names.find("len") ?? 0).to_u64()] && used[(names.find("push") ?? 0).to_u64()]
+}
+
+test "pack and each_chain handle empty files, wide lines, wide symbols, and roles" {
+    let names = bandage.lex.Names.new()
+    let empty_lex = bandage.lex.lex("", mut names)
+    let empty = bandage.syntax.parse(empty_lex, names, mut bandage.syntax.Said.new(.All))
+    empty.pack()
+    assert empty.refs.len() == 0
+
+    // Wide line (>= 2048 so head > 0xFFFF) plus deriving and quote roles.
+    let pad = "\n".repeat(2100)
+    let src = "@derive(Copy)\nstruct S { x: u32 }\n${pad}fn f(v: Vec<u32>) -> u64 { let q = quote { v.len() }; v.len() }\n"
+    let lexed = bandage.lex.lex(src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let expected_lines: Vec<u32> = [c.line() for c in parsed.chains]
+    let expected_quoted: Vec<bool> = [c.quoted for c in parsed.chains]
+    let expected_deriving: Vec<bool> = [c.deriving for c in parsed.chains]
+    parsed.pack()
+    assert parsed.refs.len() == expected_lines.len()
+    let same = [i.to_u32() for i in 0..names.len()]
+    let buf: Vec<u32> = []
+    let idx: u64 = 0
+    for i in 0..parsed.items.len() {
+        parsed.each_chain(i, same, mut buf, { chain, _ =>
+            assert chain.line() == expected_lines[idx]
+            assert chain.quoted == expected_quoted[idx]
+            assert chain.deriving == expected_deriving[idx]
+            idx += 1
+        })
+    }
+    assert idx == expected_lines.len()
+}
+
+test "fast paths preserve raw keywords, else/catch blocks, contextual service ops, and bench detection" {
+    // Raw keywords must remain ordinary identifiers.
+    let raw_src = "fn f(r#if: u32, r#else: u32, r#return: u32) -> u32 { r#if + r#else + r#return + r#for() }"
+    std.test.assert_eq_str("raw keywords", shape_with_mode(raw_src, .All), "function f: for\n")
+    // Service operation named with a contextual keyword (`copy`) still labels `copy`.
+    let svc_src = "service S { fn copy() { copy() } }"
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(svc_src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let found_bound = for k in 0..parsed.chains.len() {
+        let ws = parsed.words(k)
+        if ws.len() == 1 && names.text_of(ws[0]) == "copy" && parsed.chains[k].bound() { break true }
+    } else { false }
+    assert found_bound
+    // Else / catch blocks followed by method call still follow receiver.
+    let else_src = "fn f(c: bool, a: Vec<u8>, b: Vec<u8>) -> u64 { (if c { a } else { b }).len() }"
+    std.test.assert_eq_str("else block", shape_with_mode(else_src, .All), "function f: Vec .len\n")
+    // Wanted.Uses keeps references without value tracking.
+    std.test.assert_eq_str("uses mode", shape_with_mode("fn f(x: Box) { x.go(); helper() }", .Uses), "function f: Box .go helper\n")
+    // Public bench_ function with std.perf.Bencher is detected; other signatures are not.
+    let bench_src = """
+        namespace app
+        pub fn bench_real(mut b: std.perf.Bencher) -> u64 { 0 }
+        pub fn bench_wrong(b: std.perf.Bencher) -> u64 { 0 }
+        priv fn bench_priv(mut b: std.perf.Bencher) -> u64 { 0 }
+    """
+    let bnames = bandage.lex.Names.new()
+    let blex = bandage.lex.lex(bench_src, mut bnames)
+    let bparsed = bandage.syntax.parse(blex, bnames, mut bandage.syntax.Said.new(.All))
+    assert bparsed.benches.len() == 1 && bparsed.benches[0] == 0
+    std.test.assert_eq_str("full_name", bparsed.full_name(bnames, bparsed.items[0]), "app.bench_real")
+}
+
+test "incomplete and malformed inputs with brackets, holes, and generics parse without trapping" {
+    let cases = [
+        "fn f(x: Vec<u32"
+        "fn f() { let x = (1 + 2"
+        "fn f() { Foo { a"
+        "fn f() { Foo {}"
+        "fn f() { Foo { a: 1, b }"
+        "fn f() { \"$${x.y("
+        "fn f() { try { a()? } catch {"
+        "fn f() { if c { a } else {"
+        "fn f<T>() { T.go(); T.a.b() }"
+        "@"
+        "fn f() { . }"
+        "struct S { a: Vec<"
+    ]
+    for src in cases {
+        let names = bandage.lex.Names.new()
+        let lexed = bandage.lex.lex(src, mut names)
+        let said = bandage.syntax.Said.new(.All)
+        said.keep_lint_calls = true
+        let parsed = bandage.syntax.parse(lexed, names, mut said)
+        parsed.pack()
+        assert parsed.refs.len() < 1000
+    }
+}

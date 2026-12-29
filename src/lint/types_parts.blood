@@ -1,0 +1,267 @@
+/// Reads declarations into the parts that lay them out.
+namespace bandage.lint.types
+
+/// The types of one declaration, in which the names of its type parameters stand for what is given for them.
+@derive(Copy)
+priv struct Reader { t: bandage.tokens.Tokens, params: view Vec<u32> }
+
+/// Adds what the declaration `item` is made of to `out`, and answers how many type parameters it has. Whether the type is
+/// marked as one that copies is not looked at. With `stops`, a field that owns something is all there is to say.
+priv fn read_parts(c: bandage.lint.Code, item: bandage.syntax.Item, stops: bool, mut out: Vec<Part>) -> u16 {
+    let t = c.t
+    let name_to = path_end(t, item.name_at)
+    let params = type_params(t, name_to, item.to)
+    let r = Reader { t, params }
+    let start = out.len()
+    let is_read = if item.kind is .Alias { r.alias(name_to, item.to, mut out); true } else { r.body(item, name_to, stops, mut out) }
+    if !is_read { out.truncate(start); out.push(.Owned) }
+    // No use of it would have as many arguments.
+    std.num.min(params.len(), 0xFFFF).to_u16()
+}
+
+/// The names in `<T, U: Bound>`, when it opens at `at`.
+priv fn type_params(t: bandage.tokens.Tokens, at: u32, limit: u32) -> Vec<u32> {
+    if t.sym(at) != bandage.lex.LT { return [] }
+    [t.sym(from) for (from, _) in split(t, at + 1, angles(t, at, limit).0)]
+}
+
+priv fn Reader.alias(r: Reader, name_to: u32, limit: u32, mut out: Vec<Part>) {
+    let t = r.t
+    let from = name_to
+    while from < limit && t.sym(from) != bandage.lex.ASSIGN { from += 1 }
+    let to = from + 1
+    while to < limit && t.text(to) != "where" && t.sym(to) != bandage.lex.SEMI { to = t.past(to) }
+    to = std.num.min(to, limit)
+    r.type_at(from + 1, to, 0, mut out)
+    out.push(.Refined(r.width(from + 1, to, 0) ?? .Either))
+}
+
+/// A struct or an enum. False if it stopped at something owned.
+priv fn Reader.body(r: Reader, item: bandage.syntax.Item, name_to: u32, stops: bool, mut out: Vec<Part>) -> bool {
+    let t = r.t
+    let open = body_of(t, name_to, item.to)
+    if open >= item.to { out.push(.Unknown); return true }
+    let (repr, align) = written_layout(t, item)
+    if item.kind is .Enum { return r.variants(open, repr, align, stops, mut out) }
+    let count = r.fields(open, stops, mut out) ?? return false
+    out.push(.Fields { count, repr, align })
+    true
+}
+
+/// The `@repr` and the `@align` before an item, as a `Part` has them.
+priv fn written_layout(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> (Repr, u8) {
+    let repr: Repr = .Blood
+    let align: u8 = 0
+    let i = item.from
+    while t.sym(i) == bandage.lex.AT {
+        let end = past_attr(t, i)
+        if t.sym(i + 1) == bandage.lex.REPR { repr = repr_in(t, i + 3, end - 1) }
+        if t.text(i + 1) == "align" {
+            let .Some(n) = align_in(t, i, end) else { return (.Other, align) }
+            align = n.trailing_zeros().to_u8() + 1
+        }
+        i = end
+    }
+    (repr, align)
+}
+
+priv fn repr_in(t: bandage.tokens.Tokens, from: u32, to: u32) -> Repr {
+    let out: Repr = .C
+    for i in from..to {
+        if t.sym(i) == bandage.lex.COMMA { continue }
+        match t.text(i) {
+            "C" | "transparent" | "nopad" => {}
+            "union" => { out = .Union }
+            _ => {
+                let .Some(n) = scalar(t.text(i)) else { return .Other }
+                if !n.is_int() { return .Other }
+                out = .Tag(n.bytes().to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// The largest alignment there is.
+priv const MOST_ALIGN: u64 = 1u64 << 29
+
+/// The `N` of the `@align(N)` in `at..end`.
+priv fn align_in(t: bandage.tokens.Tokens, at: u32, end: u32) -> Option<u64> {
+    if end != at + 5 { return .None }
+    let .Some(n) = value_of(t.text(at + 3)) else { return .None }
+    if n > 0 && n <= MOST_ALIGN && n & (n - 1) == 0 { .Some(n) } else { .None }
+}
+
+/// The types of the fields between the braces that open at `open`, and how many there are.
+priv fn Reader.fields(r: Reader, open: u32, stops: bool, mut out: Vec<Part>) -> Option<u32> {
+    let t = r.t
+    let count: u32 = 0
+    let close = t.partner(open)
+    let i = open + 1
+    let align: Option<u64> = .None
+    while i < close {
+        if t.sym(i) == bandage.lex.AT {
+            let end = past_attr(t, i)
+            if t.text(i + 1) == "align" { align = .Some(align_in(t, i, end) ?? 0) }
+            i = end
+            continue
+        }
+        if !t.is_word(i) || t.sym(i + 1) != bandage.lex.COLON { i = t.past(i); continue }
+        let end = field_end(t, i + 2, close)
+        r.type_at(i + 2, type_end(t, i + 2, end), 0, mut out)
+        if stops && out[out.len() - 1] is .Owned { return .None }
+        if align is .Some(n) { out.push(.Raised(n.to_u32())) }
+        count += 1
+        align = .None
+        i = end
+    }
+    .Some(count)
+}
+
+/// What each variant between the braces that open at `open` holds. False if it stopped at something owned.
+priv fn Reader.variants(r: Reader, open: u32, repr: Repr, align: u8, stops: bool, mut out: Vec<Part>) -> bool {
+    let t = r.t
+    let close = t.partner(open)
+    let i = open + 1
+    while i < close {
+        if t.sym(i) == bandage.lex.AT { i = past_attr(t, i); continue }
+        if t.sym(i) is bandage.lex.PUB | bandage.lex.PRIV && t.is_word(i + 1) { i += 1; continue }
+        if !t.is_word(i) { i = t.past(i); continue }
+        i += 1
+        let count = if t.sym(i) == bandage.lex.LBRACE { r.fields(i, stops, mut out) ?? return false }
+            else if t.sym(i) == bandage.lex.LPAREN { r.types(split(t, i + 1, t.partner(i)), 0, mut out) }
+            else { 0 }
+        if stops && count > 0 && out[out.len() - 1] is .Owned { return false }
+        out.push(.Variant(count))
+        // Its value may follow, as in `A = 3`.
+        while i < close && t.sym(i) != bandage.lex.COMMA && !(t.starts_line(i) && !bandage.lex.is_open(t.sym(i))) { i = t.past(i) }
+    }
+    out.push(.Variants { repr, align })
+    true
+}
+
+priv fn Reader.types(r: Reader, places: Vec<(u32, u32)>, depth: u32, mut out: Vec<Part>) -> u32 {
+    for (from, to) in places { r.type_at(from, to, depth + 1, mut out) }
+    places.len().to_u32()
+}
+
+/// Adds the type `from..to`.
+priv fn Reader.type_at(r: Reader, from: u32, to: u32, depth: u32, mut out: Vec<Part>) {
+    if depth > DEEPEST || from >= to { out.push(.Unknown); return }
+    let t = r.t
+    let first = t.sym(from)
+    // Only a `fn(..) -> ..` can be stored. The others are closures, which cannot be copied.
+    if first == bandage.lex.FN { out.push(solid(16, 8)); return }
+    // The arrow in `view fn(..) -> ..` belongs to what is viewed.
+    let is_view = first == bandage.lex.VIEW
+    if is_view && t.sym(from + 1) == bandage.lex.FN { out.push(.View(.Thin)); return }
+    if first is bandage.lex.PIPE | bandage.lex.OR | bandage.lex.MUT || has_arrow(t, from, to) { out.push(.Owned); return }
+    if is_view {
+        if r.width(from + 1, to, depth) is .Some(w) { out.push(.View(w)); return }
+        let end = path_end(t, from + 1)
+        out.push(.ViewOf((end - from) / 2))
+        push_words(t, from + 1, end, mut out)
+        return
+    }
+    if first is bandage.lex.LPAREN | bandage.lex.LBRACKET {
+        if t.after(from) == to { r.bracketed(from, to, depth, mut out) } else { out.push(.Unknown) }
+        return
+    }
+    r.named(from, to, depth, mut out)
+}
+
+/// A tuple `(T, U)`, a type in parentheses, an array `[T; N]` or a slice `[T]`.
+priv fn Reader.bracketed(r: Reader, from: u32, to: u32, depth: u32, mut out: Vec<Part>) {
+    let t = r.t
+    if t.sym(from) == bandage.lex.LPAREN {
+        let places = split(t, from + 1, to - 1)
+        if is_grouped(t, places, to) { r.type_at(places[0].0, places[0].1, depth + 1, mut out); return }
+        out.push(.Tuple(r.types(places, depth, mut out)))
+        return
+    }
+    let semi = semi_in(t, from, to)
+    if semi == to - 1 { out.push(.View(.Wide)); return }
+    r.type_at(from + 1, semi, depth + 1, mut out)
+    out.push(if number(t, semi + 1, to - 1) is .Some(n) { Part.Array { low: (n & 0xFFFF_FFFF).to_u32(), high: (n >> 32).to_u32() } } else { .Several })
+}
+
+/// Whether the parentheses before `to` hold a single type, and are no tuple.
+priv fn is_grouped(t: bandage.tokens.Tokens, places: Vec<(u32, u32)>, to: u32) -> bool { places.len() == 1 && t.sym(to - 2) != bandage.lex.COMMA }
+
+/// The `;` between the brackets `from..to`, or the last of them.
+priv fn semi_in(t: bandage.tokens.Tokens, from: u32, to: u32) -> u32 {
+    let i = from + 1
+    while i < to - 1 && t.sym(i) != bandage.lex.SEMI { i = t.past(i) }
+    std.num.min(i, to - 1)
+}
+
+/// A type with a name, and maybe with arguments.
+priv fn Reader.named(r: Reader, from: u32, to: u32, depth: u32, mut out: Vec<Part>) {
+    let t = r.t
+    let end = path_end(t, from)
+    if end == from { out.push(.Unknown); return }
+    let places: Vec<(u32, u32)> = []
+    if end < to {
+        let (close, next) = if t.sym(end) == bandage.lex.LT { angles(t, end, to) } else { (end, end) }
+        if next != to { out.push(.Unknown); return }
+        places = split(t, end + 1, close)
+    }
+    if end == from + 1 && r.built_in(from, places, mut out) { return }
+    let args = r.types(places, depth, mut out)
+    out.push(.Named { words: (end - from + 1) / 2, args })
+    push_words(t, from, end, mut out)
+}
+
+priv fn push_words(t: bandage.tokens.Tokens, from: u32, end: u32, mut out: Vec<Part>) {
+    let i = from
+    while i < end { out.push(.Word(t.sym(i))); i += 2 }
+}
+
+/// Adds the word at `at`, if it is a type parameter or a type built into the language.
+priv fn Reader.built_in(r: Reader, at: u32, args: Vec<(u32, u32)>, mut out: Vec<Part>) -> bool {
+    let t = r.t
+    for i in 0..r.params.len() { if r.params[i] == t.sym(at) { out.push(.Param(i.to_u32())); return true } }
+    let word = t.text(at)
+    if scalar(word) is .Some(n) { out.push(n.part()); return true }
+    if word is "str" | "buf" { out.push(.Owned); return true }
+    if word != "simd" || args.len() != 2 { return false }
+    let lane: Option<Num> = if args[0].1 == args[0].0 + 1 { scalar(t.text(args[0].0)) } else { .None }
+    if lane is .Some(n) && !(n is .Bool) && number(t, args[1].0, args[1].1) is .Some(count) && count <= 0xFFFF {
+        let size = (n.bytes() * count).to_u32()
+        out.push(solid(size, if count is 2 | 4 | 8 | 16 { std.num.min(size, 16) } else { n.bytes().to_u32() }))
+    } else {
+        out.push(solid(1, 1))
+        out.push(.Several)
+    }
+    true
+}
+
+priv fn solid(size: u32, align: u32) -> Part { .Solid { size, spare: 0, align: align.trailing_zeros().to_u8(), niche_at: 0, is_foreign: false } }
+
+fn Num.part(n: Num) -> Part {
+    let bytes = n.bytes().to_u32()
+    .Solid { size: bytes, spare: if n is .Bool { 254 } else { 0 }, align: bytes.trailing_zeros().to_u8(), niche_at: 0, is_foreign: false }
+}
+
+/// Whether a view of the type `from..to` has a length beside its pointer, or nothing if that is for the type it names to say.
+priv fn Reader.width(r: Reader, from: u32, to: u32, depth: u32) -> Option<Width> {
+    let t = r.t
+    if from >= to || depth > DEEPEST { return .Some(.Either) }
+    match t.sym(from) {
+        bandage.lex.LBRACKET => return .Some(if t.after(from) != to { Width.Either } else if semi_in(t, from, to) == to - 1 { .Wide } else { .Thin })
+        bandage.lex.LPAREN => {
+            if t.after(from) != to { return .Some(.Either) }
+            let places = split(t, from + 1, to - 1)
+            return if is_grouped(t, places, to) { r.width(places[0].0, places[0].1, depth + 1) } else { .Some(.Thin) }
+        }
+        bandage.lex.STR => return .Some(if to == from + 1 { Width.Wide } else { .Either })
+        bandage.lex.VIEW | bandage.lex.FN => return .Some(.Thin)
+        _ => {}
+    }
+    let end = path_end(t, from)
+    if end == from { return .Some(.Either) }
+    if end > from + 1 { return .None }
+    for p in r.params { if p == t.sym(from) { return .Some(.Either) } }
+    let word = t.text(from)
+    if scalar(word) is .Some(_) || word is "buf" | "simd" { .Some(.Thin) } else { .None }
+}

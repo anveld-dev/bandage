@@ -5,7 +5,7 @@ namespace bandage.lex_reference
 priv struct Token { kind: str, text: str, line: u32, newline: bool, raw: bool }
 
 /// `lines` has the line of each byte, and of the end.
-priv struct Slow { lines: Vec<u32>, hole_tokens: Vec<Token>, holes: Vec<str>, comments: Vec<str> }
+priv struct Slow { lines: Vec<u32>, hole_tokens: Vec<Token>, holes: Vec<str>, comments: Vec<str>, depth: u32 = 0 }
 
 priv struct Bad { at: u64, message: str }
 
@@ -117,13 +117,17 @@ priv fn past_text(b: [u8], from: u64, close: str, holder: Option<u64>, mut s: Sl
             let next = byte(b, at + 1)
             if next == '$' { at += 2; continue }
             if next == '{' {
+                if s.depth == bandage.lex.MAX_HOLE_DEPTH { fail Bad { at, message: "string interpolation nesting exceeds maximum parser depth" } }
                 let found: Vec<Token> = []
+                s.depth += 1
                 at = read(b, at + 2, holder, mut found, mut s)?
+                s.depth -= 1
                 s.add_hole(owner, move found)
                 continue
             }
-            if is_word(next) && !is_digit(next) {
-                let end = past_word(b, at + 1)
+            if next < 128 && is_word(next) && !is_digit(next) {
+                let end = at + 1
+                while is_word(byte(b, end)) && byte(b, end) < 128 { end += 1 }
                 s.add_hole(owner, [Token { kind: "word", text: std.text.from_utf8_lossy(b[at + 1..end]), line: s.lines[at], newline: false, raw: false }])
                 at = end
                 continue
@@ -223,6 +227,17 @@ pub fn difference(src: str) -> str {
     if full.fault is .None { hollow(shallow, few, full, names) } else { "" }
 }
 
+/// The type that a number like `12u8` ends in: a letter and then only digits. In `0x1f32` the f is a digit, too.
+priv fn ending_of(number: str) -> Option<str> {
+    let bytes: [u8] = number
+    let is_hex = number.starts_with("0x") || number.starts_with("0X")
+    for i in 1..bytes.len() {
+        let is_type = bytes[i] == 'u' || bytes[i] == 'i' || (bytes[i] == 'f' && !is_hex)
+        if is_type && i + 1 < bytes.len() && bytes[i + 1..].all({ b => b >= '0' && b <= '9' }) { return .Some(number[i..].clone()) }
+    }
+    .None
+}
+
 /// Whether a lexer that keeps fewer names loses one that it has to keep, or anything else.
 priv fn loses(src: str, full: bandage.lex.Lexed, names: bandage.lex.Names, keep: bandage.lex.Keep) -> str {
     let known = bandage.lex.Names.new()
@@ -230,7 +245,10 @@ priv fn loses(src: str, full: bandage.lex.Lexed, names: bandage.lex.Names, keep:
     if few.tokens.len() != full.tokens.len() || few.hole_tokens.len() != full.hole_tokens.len() || few.partner != full.partner || few.lines != full.lines || fault_of(few) != fault_of(full) { return "with fewer names: other tokens" }
     for i in 0..full.tokens.len() {
         let (a, b) = (few.tokens[i], full.tokens[i])
-        let text = names.text_of(b.sym)
+        // Of a number such a lexer keeps the type at its end.
+        let ending: Option<str> = if !(keep is .Keywords) && b.kind() is .Number { ending_of(names.text_of(b.sym)) } else { .None }
+        if ending is .Some(_) && a.sym == bandage.lex.NO_ID { return "with fewer names: the type of `${names.text_of(b.sym)}` is gone" }
+        let text = ending ?? names.text_of(b.sym).clone()
         if kind_of(a) != kind_of(b) || a.line() != b.line() || a.newline() != b.newline() || a.raw() != b.raw() { return "with fewer names: token $i" }
         if a.sym != bandage.lex.NO_ID && known.text_of(a.sym) != text { return "with fewer names: `${known.text_of(a.sym)}` for `$text`" }
         let is_kept = b.kind() is .Punct || (b.kind() is .Word && !(keep is .Keywords && b.sym.to_u64() >= bandage.lex.SEEDS)) || (b.kind() is .Str && text.contains("\n"))

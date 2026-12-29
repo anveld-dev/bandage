@@ -1,0 +1,55 @@
+namespace bandage.check
+
+test "narrow suppressions on a parameter, capability or catch arm survive moving the report" {
+    let src = """
+namespace app
+pub fn wrap(
+    // bandage-ignore-next-line banned-knob-name -- compatibility
+    cfg: u64,
+    opts: u64,
+) -> u64 needs {
+    // bandage-ignore-next-line ambient-libc -- syscall wrapper
+    std.os.Libc
+} { cfg + opts }
+struct Boom {}
+fn load() -> u64 fails { Boom } { fail Boom {} }
+fn main() -> u64 {
+    try { load()? } catch {
+        // bandage-ignore-next-line silent-catch -- fallback
+        _ => {
+            let _ = 1u64
+            return 0u64
+        }
+    }
+}
+"""
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("pkg/ui/main.blood", src)]
+    let config = bandage.config.Config.new()
+    config.lexicon = true
+    let report = check(files, config, [.Lint, .Dead])?
+    assert report.suppressed == 3
+    let knobs = [f.line for f in report.findings if f.rule is .BannedKnobName && f.message.contains("opts")]
+    assert knobs == [2]
+    for f in report.findings { assert !(f.rule is .AmbientLibc | .SilentCatch | .StaleSuppression) }
+}
+
+test "narrow suppressions on effect entries leave siblings on the same header intact" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}fn plain() {}\n"
+        let head = """
+fn f()
+    needs {
+        // bandage-ignore-next-line unused-needs -- for later
+        Disk,
+        Net,
+    } fails {
+        // bandage-ignore-next-line unused-fails -- for later
+        Bad,
+        Worse,
+    }
+"""
+        let expect = "main:2 app.f needs Net\nmain:2 app.f fails Worse"
+        assert of_two("$head {}", other) == expect
+        assert of_two("$head { plain() }", other) == expect
+    }
+}

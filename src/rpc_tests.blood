@@ -1,0 +1,46 @@
+namespace bandage.check
+
+/// Which of `A.go` and `B.go` nothing uses beside `uses`, with the listed dependencies and optional extra files.
+fn idle_with_sdk(uses: str, more: str, deps: str, extra: [(str, str)] = []) -> str {
+    let files = app("keep()\n$uses", "$TWO$more")
+    for f in mut files { if f.0 == "package.blood" { f.1 = "Package { name: \"app\", entry: \"app.main\", deps: [$deps] }" } }
+    for pair in extra { files.push(pair.clone()) }
+    let ids = "${found(files, [.Dead])}\n"
+    "${if ids.contains(".A.go\n") { "A" } else { "" }}${if ids.contains(".B.go\n") { "B" } else { "" }}"
+}
+
+test "jsonrpc Server preserves its handler type even when the handler implements a trait" {
+    let dep = "Dep { name: \"jsonrpc\", source: .Blood }"
+    let more = """
+        trait Handler { fn dispatch(h: Self) -> u64; }
+        struct Router<T> { inner: T, reviews: Vec<B> }
+        impl<T> Handler for Router<T> { fn dispatch(h: Router<T>) -> u64 { 0 } }
+        fn make_server() -> jsonrpc.Server<Router<u64>> { outside() }
+        fn make_router() -> Router<u64> { outside() }
+        """
+    for (uses, expected) in [
+        ("make_server().handler().reviews[0].go()", "A")
+        ("make_server().into_handler().reviews[0].go()", "A")
+        ("jsonrpc.Server.new(make_router()).handler().reviews[0].go()", "A")
+    ] { std.test.assert_eq_str(uses, idle_with_sdk(uses, more, dep), expected) }
+
+    // Conservative when type arguments are missing, dep is not `.Blood`, local root shadows `jsonrpc`, or method is extended.
+    for uses in [
+        "let s: jsonrpc.Server = outside()\ns.handler().go()"
+    ] { std.test.assert_eq_str(uses, if idle_with_sdk(uses, more, dep).contains("A") { "A unused" } else { "" }, "") }
+    std.test.assert_eq_str("non-blood dep", idle_with_sdk("make_server().handler().reviews[0].go()", more, "Dep { name: \"jsonrpc\", source: .Path(\"../jsonrpc\") }"), "")
+    let local_jsonrpc = [("jsonrpc.blood", "namespace jsonrpc\npub struct Server<H> { h: H }\npub fn Server.handler<H>(s: Server<H>) -> A { outside() }")]
+    std.test.assert_eq_str("local root shadows sdk", if idle_with_sdk("make_server().handler().go()", more, dep, local_jsonrpc).contains("A") { "A unused" } else { "" }, "")
+    let ext = "$more\nfn jsonrpc.Server.handler<H>(s: jsonrpc.Server<H>) -> A { a() }"
+    std.test.assert_eq_str("extended method", if idle_with_sdk("make_server().handler().go()", ext, dep).contains("A") { "A unused" } else { "" }, "")
+}
+
+test "a parsed command has the requested type unless cli belongs to the project" {
+    for uses in [
+        "let x = cli.parse<B>(outside())?\nx.go()"
+        "cli.parse_self<B>()?.go()"
+        "cli.run<B> { opts => opts.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "A") }
+    let other = [("cli.blood", "namespace cli\npub fn parse<T>(args: u32) -> A { a() }")]
+    assert !idle_with_sdk("cli.parse<B>(outside()).go()", "", "", other).contains("A")
+}

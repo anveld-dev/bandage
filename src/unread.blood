@@ -1,0 +1,169 @@
+/// What a function is given, or fills, and never reads. It is told from the tokens of a file while they are there.
+namespace bandage.unread
+
+/// A parameter that the item does not name, or a local that it only adds to. `name` of a local has that of its function.
+pub struct Unread { pub item: u32, pub line: u32, pub name: str }
+
+pub struct Found { pub params: Vec<Unread>, pub locals: Vec<Unread> }
+
+pub fn Found.empty() -> Found { Found { params: [], locals: [] } }
+
+@derive(Copy)
+priv struct Code { t: bandage.tokens.Tokens, parsed: view bandage.syntax.Parsed, lexed: view bandage.lex.Lexed }
+
+/// Whether a statement ends before `i`.
+priv fn Code.ends_before(c: Code, i: u32) -> bool {
+    c.t.starts_line(i) || c.t.sym(i) is bandage.lex.SEMI | bandage.lex.RBRACE
+}
+
+pub fn find(lexed: bandage.lex.Lexed, parsed: bandage.syntax.Parsed, names: bandage.lex.Names, config: bandage.config.Config) -> Found {
+    let c = Code { t: bandage.tokens.Tokens.of(lexed, names), parsed, lexed }
+    let out = Found.empty()
+    let (want_params, want_locals) = (!(config.severity_of(.UnusedParam) is .Off), !(config.severity_of(.UnreadLocal) is .Off))
+    for f in parsed.funcs {
+        if want_params { params_of(c, f, mut out.params) }
+        if want_locals { locals_of(c, f, mut out.locals) }
+    }
+    out
+}
+
+/// Fewer tokens than this in a body are a stub, whose parameters say what it will need.
+priv const STUB: u32 = 6
+
+/// Only a `priv` function that is no method can have its parameters changed without a look at other files.
+priv fn params_of(c: Code, f: bandage.syntax.Func, mut out: Vec<Unread>) {
+    let item = c.parsed.items[f.item.to_u64()]
+    if !(item.kind is .Fn && item.vis is .Priv) || f.name_to != f.name_at + 1 || c.t.sym(f.name_to) != bandage.lex.LPAREN { return }
+    if c.parsed.attrs(item).len() > 0 || c.parsed.quotes || f.to - f.body < STUB + 3 { return }
+    let from = out.len()
+    let close = c.t.partner(f.name_to)
+    let i = f.name_to + 1
+    while i < close {
+        let end = bandage.tokens.param_end(c.t.tokens.view_of(), c.t.pairs.view_of(), i, close)
+        if c.t.is_word(i) && c.t.sym(i + 1) == bandage.lex.COLON && !c.is_named(f.item, c.t.sym(i)) && c.may_go(i, end) {
+            out.push(Unread { item: f.item, line: c.t.line(i), name: c.t.text(i).to_owned() })
+        }
+        i = bandage.tokens.next_param(c.t.tokens.view_of(), end)
+    }
+    if out.len() > from && (c.is_stub(f) || c.has_twin(f)) { out.truncate(from) }
+}
+
+/// Whether the item names `sym` where it stands for a value, holes and contracts included.
+priv fn Code.is_named(c: Code, index: u32, sym: u32) -> bool {
+    if c.parsed.uses_param(index, sym) { return true }
+    let item = c.parsed.items[index.to_u64()]
+    for k in item.chains_from.to_u64()..item.chains_to.to_u64() {
+        if !c.parsed.chains[k].leading() && c.parsed.words(k)[0] == sym { return true }
+    }
+    false
+}
+
+/// Whether the parameter at `from..end` has no use besides its value. A default, and a type or a name that stands for
+/// something the caller holds or proves, say that it has.
+priv fn Code.may_go(c: Code, from: u32, end: u32) -> bool {
+    if c.t.text(from).starts_with("_") || c.t.sym(from + 2) == bandage.lex.LPAREN && c.t.sym(from + 3) == bandage.lex.RPAREN { return false }
+    for i in from..end {
+        if c.t.sym(i) == bandage.lex.ASSIGN { return false }
+        if !c.t.is_word(i) { continue }
+        let word = std.text.lower(c.t.text(i))
+        if word is "witness" | "proof" | "probe" | "token" | "guard" | "keepalive" | "builder" | "site" || word.starts_with("phantom") { return false }
+    }
+    true
+}
+
+/// Whether the body does nothing yet but stop.
+priv fn Code.is_stub(c: Code, f: bandage.syntax.Func) -> bool {
+    let first = c.t.text(f.body + 1)
+    let third = c.t.text(f.body + 3)
+    first is "fail" | "todo" | "panic" || (first == "assert" && c.t.text(f.body + 2) == "false") || (first == "std" && third is "trap" | "panic" | "todo" | "unreachable")
+}
+
+/// Whether another function of the namespace takes the same, so that the parameter may be there to match.
+priv fn Code.has_twin(c: Code, f: bandage.syntax.Func) -> bool {
+    let ns = c.parsed.items[f.item.to_u64()].ns
+    let own = c.takes(f)
+    for o in c.parsed.funcs {
+        if o.item != f.item && c.parsed.items[o.item.to_u64()].ns == ns && c.takes(o) == own { return true }
+    }
+    false
+}
+
+/// What the parameters are, whatever they are called.
+priv fn Code.takes(c: Code, f: bandage.syntax.Func) -> Vec<u32> {
+    if c.t.sym(f.name_to) != bandage.lex.LPAREN { return [] }
+    [c.t.sym(i) for i in f.name_to + 1..c.t.partner(f.name_to) if c.t.sym(i + 1) != bandage.lex.COLON]
+}
+
+priv fn locals_of(c: Code, f: bandage.syntax.Func, mut out: Vec<Unread>) {
+    for i in f.body + 1..f.to - 1 {
+        if c.t.sym(i) != bandage.lex.LET || !c.t.is_word(i + 1) { continue }
+        let .Some(from) = c.past_empty(i + 2) else { continue }
+        if !c.ends_before(from) || !c.is_only_filled(c.t.sym(i + 1), from, f.to - 1) { continue }
+        let name = c.t.text(i + 1)
+        if name.starts_with("_") || c.t.text(f.name_to - 1).starts_with("bench_") { continue }
+        out.push(Unread {
+            item: f.item, line: c.t.line(i)
+            name: "${bandage.complexity.function_name(c.parsed, c.t.names, f, c.t.sym(f.name_to - 1))}.$name"
+        })
+    }
+}
+
+/// Past `: Vec<u32> = []`, `= ""`, `= Vec.with_capacity<u32>(n)` or `= std.bytes.Bytes.new()`: what makes a list or a text
+/// with nothing in it.
+priv fn Code.past_empty(c: Code, at: u32) -> Option<u32> {
+    let i = at
+    if c.t.sym(i) == bandage.lex.COLON {
+        let .Some(end) = c.t.past_plain(i + 1) else { return .None }
+        i = end
+        if c.t.sym(i) == bandage.lex.ASSIGN && c.t.sym(i + 1) == bandage.lex.LBRACKET && c.t.sym(i + 2) == bandage.lex.RBRACKET { return .Some(i + 3) }
+    }
+    if c.t.sym(i) != bandage.lex.ASSIGN { return .None }
+    i += 1
+    if c.t.sym(i) == bandage.lex.EMPTY { return .Some(i + 1) }
+    let is_known = i != at + 1
+    if c.t.sym(i) == bandage.lex.VEC { i += 1 } else {
+        let .Some(end) = c.t.past_plain(i) else { return .None }
+        i = end
+        is_known = true
+    }
+    if c.t.sym(i) != bandage.lex.DOT || !(c.t.text(i + 1) is "new" | "with_capacity") { return .None }
+    i += 2
+    if c.t.sym(i) == bandage.lex.LT {
+        let .Some(end) = c.t.past_part(i + 1) else { return .None }
+        if c.t.sym(end) != bandage.lex.GT { return .None }
+        i = end + 1
+        is_known = true
+    }
+    if is_known && c.t.sym(i) == bandage.lex.LPAREN { .Some(c.t.after(i)) } else { .None }
+}
+
+/// Whether all that `from..to` does with the local `sym` is to add to it, at least once.
+priv fn Code.is_only_filled(c: Code, sym: u32, from: u32, to: u32) -> bool {
+    let is_filled = false
+    for i in from..to {
+        if c.t.sym(i) != sym || !c.t.is_word(i) || c.t.sym(i - 1) == bandage.lex.DOT { continue }
+        if c.t.sym(i + 1) == bandage.lex.COLON && c.t.sym(i - 1) != bandage.lex.LET { continue }
+        if !c.is_added_to(i) { return false }
+        is_filled = true
+    }
+    is_filled && !c.is_in_hole(sym, from, to)
+}
+
+/// Whether the statement at `i` is `name.push(..)`.
+priv fn Code.is_added_to(c: Code, i: u32) -> bool {
+    let begins = c.t.starts_line(i) || c.t.sym(i - 1) is bandage.lex.LBRACE | bandage.lex.RBRACE | bandage.lex.SEMI | bandage.lex.FAT_ARROW
+    if !begins || c.t.sym(i + 1) != bandage.lex.DOT || !bandage.lex.is_adder(c.t.sym(i + 2)) || c.t.sym(i + 3) != bandage.lex.LPAREN { return false }
+    let end = c.t.after(i + 3)
+    c.ends_before(end) || c.t.sym(end) == bandage.lex.COMMA
+}
+
+/// Whether a string in `from..to` has the value of the local `sym` in it.
+priv fn Code.is_in_hole(c: Code, sym: u32, from: u32, to: u32) -> bool {
+    for h in c.lexed.holes {
+        if h.owner < from || h.owner >= to { continue }
+        for k in h.from.to_u64()..h.to.to_u64() {
+            if c.lexed.hole_tokens[k].sym == sym && (k == h.from.to_u64() || c.lexed.hole_tokens[k - 1].sym != bandage.lex.DOT) { return true }
+        }
+    }
+    false
+}

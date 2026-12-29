@@ -50,6 +50,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/verify
+        with:
+          profile: true
       - name: Pack
         env:
           TARGET: ${{ matrix.target }}

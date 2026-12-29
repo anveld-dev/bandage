@@ -1,0 +1,19 @@
+namespace bandage.lint
+
+/// Run a rule family against real Blood source, including opt-in naming and compiler conventions.
+pub fn sample(src: str, run: |Code, mut Vec<Hit>| -> (), path: str = "main.blood") -> Vec<Hit> {
+    let config = bandage.config.Config.new()
+    config.lexicon = true
+    config.cache_keys = true
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let out: Vec<Hit> = []
+    if lexed.fault is .None && parsed.fault is .None {
+        let in_tests = path.ends_with("_tests.blood") || path.ends_with("_test.blood") || path.ends_with("_spec.blood") ||
+            path == "tests.blood" || path.starts_with("tests/") || path.contains("/tests/")
+        let input = Input { source: src, path }
+        run(Code { t: bandage.tokens.Tokens.of(lexed, names), parsed, lexed, input, in_tests, config }, mut out)
+    }
+    out
+}

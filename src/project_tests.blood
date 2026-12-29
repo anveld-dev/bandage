@@ -1,0 +1,20 @@
+namespace bandage.project
+
+test "every file is in one batch, and the last batches are smaller" {
+    let weights: Vec<u64> = [10 for _ in 0..80]
+    weights[3] = 500
+    let runs = cut(weights, 60, 900)
+    let next: u64 = 0
+    let before: u64 = 0
+    for r in runs {
+        assert r.from == next && r.to > r.from
+        let sum: u64 = 0
+        for i in r.from..r.to { sum += weights[i] }
+        assert sum == r.weight
+        assert r.to == r.from + 1 || r.weight <= if before < 900 { 60 } else { 20 }
+        next = r.to
+        before += r.weight
+    }
+    assert next == 80
+    assert runs[0].weight == 30 && runs[1].weight == 500 && runs[runs.len() - 1].weight <= 20
+}

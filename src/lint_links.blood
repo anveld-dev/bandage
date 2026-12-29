@@ -1,0 +1,245 @@
+/// Joins file-local lint facts after the workspace has resolved names.
+namespace bandage.check
+
+/// Calls on values require a known receiver. Never infer a borrow from a method
+/// name alone or from a choice between two possible receivers on one line.
+priv fn receiver(p: bandage.project.Project, g: bandage.graph.Graph, here: bandage.graph.Node, line: u32, word: u32) -> Option<u32> {
+    let found: Option<u32> = .None
+    for link in g.uses_of(here) {
+        if link.line() != line || !link.resolved(g) { continue }
+        let n = g.nodes[link.node.to_u64()]
+        if !(n.kind is .Fn) { continue }
+        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+        let path = parsed.path(parsed.items[n.item.to_u64()])
+        if path.len() < 2 || path[path.len() - 1] != word { continue }
+        if found is .Some(previous) && previous != link.node { return .None }
+        found = .Some(link.node)
+    }
+    found
+}
+
+/// Follow the declared type of a named value, constant or call result. Only
+/// concrete declarations can establish Copy or heap ownership without inference.
+priv fn concrete_type(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: bandage.graph.Resolver,
+                      here: bandage.graph.Node, origin: bandage.lint.cloning.Origin, mut path: Vec<u32>) -> Option<bandage.graph.Node> {
+    let found = resolve.exact(g, path.view_of(), here)?
+    let source = g.nodes[found.to_u64()]
+    let target = match origin {
+        .Named => found
+        .Constant | .Result => {
+            if (origin is .Constant && !(source.kind is .Const)) || (origin is .Result && !(source.kind is .Fn)) { return .None }
+            resolve.declared_type(p, g, source, mut path)?
+        }
+    }
+    let n = g.nodes[target.to_u64()]
+    if !(n.kind is .Struct | .Enum) { return .None }
+    let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+    if bandage.syntax.has_type_params(parsed.subject(parsed.items[n.item.to_u64()])) { return .None }
+    .Some(n)
+}
+
+/// Only an explicit Copy derive is evidence for a self-copy.
+priv fn copies(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: bandage.graph.Resolver,
+               here: bandage.graph.Node, origin: bandage.lint.cloning.Origin, mut path: Vec<u32>) -> bool {
+    let .Some(n) = concrete_type(p, g, mut resolve, here, origin, mut path) else { return false }
+    let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+    for d in parsed.derives(parsed.items[n.item.to_u64()]) { if d == bandage.lex.D_COPY { break true } } else { false }
+}
+
+/// Whether the type owns heap storage according to its declaring file.
+priv fn owns_type(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: bandage.graph.Resolver,
+                  here: bandage.graph.Node, origin: bandage.lint.cloning.Origin, mut path: Vec<u32>) -> bool {
+    let .Some(n) = concrete_type(p, g, mut resolve, here, origin, mut path) else { return false }
+    let classes = p.files[n.file.to_u64()].borrows.classes.view_of()
+    n.item.to_u64() < classes.len() && classes[n.item.to_u64()] is .Owns
+}
+
+priv fn function_inputs(p: bandage.project.Project, node: bandage.graph.Node) -> Option<bandage.lint.cloning.Slots> {
+    if !(node.kind is .Fn) { return .None }
+    let slots = p.files[node.file.to_u64()].borrows.slots.view_of()
+    if node.item.to_u64() < slots.len() { .Some(slots[node.item.to_u64()]) } else { .None }
+}
+
+/// Resolve one cross-file call or method requirement of a `LoopCheck`.
+priv fn loop_req_slots(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: bandage.graph.Resolver,
+                       here: bandage.graph.Node, kinds: Map<u32, bandage.graph.ReceiverKind>,
+                       req: bandage.lint.cloning.LoopReq, path: [u32], mut method_path: Vec<u32>) -> Option<bandage.lint.cloning.Slots> {
+    if req.method {
+        let target: Option<u32> = if req.chain != 0xFFFF_FFFF {
+            match kinds.lookup(req.chain) ?? .Other {
+                .Named(type_node) => {
+                    let tn = g.nodes[type_node.to_u64()]
+                    let tf: view bandage.project.File = p.files[tn.file.to_u64()]
+                    let ti = tf.parsed.items[tn.item.to_u64()]
+                    method_path.clear()
+                    for sym in tf.parsed.namespaces[ti.ns.to_u64()] { method_path.push(sym) }
+                    for sym in tf.parsed.path(ti) { method_path.push(sym) }
+                    method_path.push(path[0])
+                    resolve.exact(g, method_path.view_of(), here)
+                }
+                _ => .None
+            }
+        } else {
+            receiver(p, g, here, req.line, path[0])
+        }
+        let to = target?
+        return function_inputs(p, g.nodes[to.to_u64()])
+    }
+    if resolve.exact(g, path, here) is .Some(target) { return function_inputs(p, g.nodes[target.to_u64()]) }
+    service_inputs(p, g, mut resolve, here, path)
+}
+
+priv fn service_inputs(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: bandage.graph.Resolver,
+                       here: bandage.graph.Node, path: [u32]) -> Option<bandage.lint.cloning.Slots> {
+    if path.len() < 2 { return .None }
+    let last = path.len() - 1
+    let .Some(service) = resolve.exact(g, path[0..last], here) else { return standard_inputs(p, path) }
+    let node = g.nodes[service.to_u64()]
+    if !(node.kind is .Service) { return .None }
+    let file: view bandage.project.File = p.files[node.file.to_u64()]
+    for op in file.borrows.operations {
+        if op.service == node.item && p.ids[file.batch.to_u64()][op.name.to_u64()] == path[last] { return .Some(op.inputs) }
+    }
+    .None
+}
+
+/// For workspaces that import the standard library without its source, these
+/// signatures borrow their inputs and return no view. Prefer a visible declaration.
+priv fn standard_inputs(p: bandage.project.Project, path: [u32]) -> Option<bandage.lint.cloning.Slots> {
+    if path.len() != 3 || path[0] != bandage.lex.STD { return .None }
+    let name = p.names.text_of(path[2])
+    // The low bit is the first parameter. Numeric parameters need no clone.
+    let reads: u32 = match p.names.text_of(path[1]) {
+        "sys" if name == "write_text" => 0b11
+        "Tape" if name is "replaying" | "replaying_strict" | "used_draws" => 0b1
+        "tape" if name is "decode_token" | "check_exact" | "delete_span" | "replace_slot" => 0b1
+        "tape" if name == "shortlex_lt" => 0b11
+        "tape" if name == "replay_token" => 0b101
+        _ => return .None
+    }
+    .Some(bandage.lint.cloning.Slots { reads })
+}
+
+/// Resolve the function first. A service operation's signature is stored on the service.
+priv fn inputs(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: bandage.graph.Resolver,
+               here: bandage.graph.Node, q: bandage.lint.cloning.Call, path: [u32]) -> Option<bandage.lint.cloning.Slots> {
+    let to = if q.method { receiver(p, g, here, q.line, path[0]) } else { resolve.exact(g, path, here) }
+    if to is .Some(target) {
+        let node = g.nodes[target.to_u64()]
+        // Plain arguments to a local function are already checked. A method
+        // called on a clone needs the graph to recover its receiver type.
+        if node.file == here.file && !(q.method && q.required == 1) { return .None }
+        return function_inputs(p, node)
+    }
+    if q.method { return .None }
+    service_inputs(p, g, mut resolve, here, path)
+}
+
+fn borrowed_arguments(p: bandage.project.Project, g: bandage.graph.Graph, mut sink: bandage.finding.Sink) {
+    let resolve = bandage.graph.Resolver.new()
+    let path: Vec<u32> = []
+    let method_path: Vec<u32> = []
+    let known: Vec<bool> = []
+    let types: Option<bandage.graph.Receivers> = .None
+    let items = Set.new<u32>()
+    let kinds = Map.new<u32, bandage.graph.ReceiverKind>()
+    for i in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[i]
+        if !file.borrows.has_calls() { continue }
+        let ids: view Vec<u32> = p.ids[file.batch.to_u64()]
+        known.clear()
+        for q in file.borrows.copies {
+            let here = g.nodes[(g.first[i] + q.item).to_u64()]
+            path.clear()
+            for sym in q.path { path.push(ids[sym.to_u64()]) }
+            let yes = copies(p, g, mut resolve, here, q.origin, mut path)
+            known.push(yes)
+            let at = if yes { q.redundant } else { q.otherwise }
+            if at.to_u64() < file.lints.len() {
+                let h: view bandage.lint.Hit = file.lints[at.to_u64()]
+                sink.lint(file.path, h, at.to_u64(), h.message)
+            }
+        }
+        for q in file.borrows.calls {
+            if q.guard != 0 && known[q.guard.to_u64() - 1] { continue }
+            if q.item.to_u64() >= file.parsed.items.len() { continue }
+            let here = g.nodes[(g.first[i] + q.item).to_u64()]
+            path.clear()
+            for sym in q.path { path.push(ids[sym.to_u64()]) }
+            let .Some(bits) = inputs(p, g, mut resolve, here, q, path.view_of()) else { continue }
+            if (bits.reads & q.required) != q.required || ((bits.views & q.required) != 0 && !q.steady) { continue }
+            sink.lint(file.path, q.hit, 0, q.hit.message)
+        }
+        if file.borrows.loops.len() == 0 { continue }
+        items.clear()
+        kinds.clear()
+        for q in file.borrows.loops {
+            if q.item.to_u64() >= file.parsed.items.len() { continue }
+            for r in q.req_from.to_u64()..q.req_to.to_u64() {
+                let req = file.borrows.loop_reqs[r]
+                if req.method && req.chain != 0xFFFF_FFFF {
+                    let _ = items.insert(q.item)
+                    kinds.insert(req.chain, .Other)
+                }
+            }
+        }
+        if items.len() > 0 {
+            let r = types.take() ?? bandage.graph.Receivers.new(p)
+            r.read(p, g, i.to_u32(), items, mut kinds)
+            types = .Some(move r)
+        }
+        for q in file.borrows.loops {
+            if q.guard != 0 && known[q.guard.to_u64() - 1] { continue }
+            if q.item.to_u64() >= file.parsed.items.len() { continue }
+            let here = g.nodes[(g.first[i] + q.item).to_u64()]
+            if !q.owns {
+                path.clear()
+                for w in q.type_from.to_u64()..q.type_to.to_u64() { path.push(ids[file.borrows.loop_words[w].to_u64()]) }
+                if !owns_type(p, g, mut resolve, here, q.type_origin, mut path) { continue }
+            }
+            let ok = for r in q.req_from.to_u64()..q.req_to.to_u64() {
+                let req = file.borrows.loop_reqs[r]
+                path.clear()
+                for w in req.word_from.to_u64()..req.word_to.to_u64() { path.push(ids[file.borrows.loop_words[w].to_u64()]) }
+                let .Some(bits) = loop_req_slots(p, g, mut resolve, here, kinds, req, path.view_of(), mut method_path) else { break false }
+                if (bits.reads & req.required) != req.required || ((bits.views & req.required) != 0 && !q.steady) { break false }
+            } else { true }
+            if ok { sink.lint(file.path, q.hit, 0, q.hit.message) }
+        }
+    }
+}
+
+/// Project-defined types can have the same method names as standard ones.
+priv fn matches_receiver(p: bandage.project.Project, g: bandage.graph.Graph, kinds: Map<u32, bandage.graph.ReceiverKind>,
+                         q: bandage.lint.Receiver) -> bool {
+    match kinds.lookup(q.chain) ?? .Other {
+        .Vector => q.expect is .Vector
+        .Map => q.expect is .Map
+        .Named(node) => {
+            let name = g.name_of(p.names, node)
+            (q.expect is .Blake3 && name == "std.hash.Blake3") || (q.expect is .Snapshot && name == "blood_core.Snapshot")
+                || (q.expect is .ChunkHasher && name == "blood.ChunkHasher")
+        }
+        .Other => false
+    }
+}
+
+fn check_receivers(p: bandage.project.Project, g: bandage.graph.Graph, mut sink: bandage.finding.Sink) {
+    let types = bandage.graph.Receivers.new(p)
+    let items = Set.new<u32>()
+    let kinds = Map.new<u32, bandage.graph.ReceiverKind>()
+    for i in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[i]
+        let q: view bandage.lint.Queries = file.receivers
+        if !q.pending() { continue }
+        items.clear()
+        kinds.clear()
+        for d in q.direct { let _ = items.insert(d.on.item); kinds.insert(d.on.chain, .Other) }
+        for (_, on) in q.hashes.tests { let _ = items.insert(on.item); kinds.insert(on.chain, .Other) }
+        types.read(p, g, i.to_u32(), items, mut kinds)
+        for d in q.direct {
+            if matches_receiver(p, g, kinds, d.on) { sink.lint(file.path, d.hit, 0, d.hit.message) }
+        }
+        q.hashes.judge({ on => matches_receiver(p, g, kinds, on) }, { h => sink.lint(file.path, h, 0, h.message) })
+    }
+}

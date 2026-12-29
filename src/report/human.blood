@@ -52,6 +52,20 @@ pub fn render(r: bandage.report.Run, top: u32, color: bool) -> str {
         section(mut p, r, rows, i, j, top)
         i = j
     }
+    for change in r.changes {
+        for part in change.patch.parts {
+            p.out.push_str(if r.applied { "fixed " } else { "would fix " })
+            p.out.push_bytes(p.prefix_plain.view_of())
+            p.out.push_str(bandage.report.plain(change.path))
+            p.out.push_byte(':')
+            p.out.push_u64(part.line.to_u64())
+            p.out.push_str("\n  - ")
+            p.out.push_str(bandage.report.plain(part.before))
+            p.out.push_str("\n  + ")
+            p.out.push_str(bandage.report.plain(part.after))
+            p.out.push_byte('\n')
+        }
+    }
     summary(mut p, r)
     let Page { out, .. } = move p
     std.json.Writer.from_bytes(move out).finish()
@@ -61,8 +75,8 @@ pub fn render(r: bandage.report.Run, top: u32, color: bool) -> str {
 priv fn section(mut p: Page, r: bandage.report.Run, rows: [bandage.rules.Info], from: u64, to: u64, top: u32) {
     let all: view Vec<bandage.finding.Finding> = r.report.findings
     let info: view bandage.rules.Info = rows[all[from].rule.index()]
-    let is_error = all[from].severity is .Error
-    p.push_paint_plain(if is_error { RED } else { YELLOW }, all[from].severity.word())
+    let color = match all[from].severity { .Error => RED, .Warn => YELLOW, .Advice | .Off => DIM }
+    p.push_paint_plain(color, all[from].severity.word())
     p.out.push_byte(' ')
     p.push_paint_plain(BOLD, info.code)
     p.out.push_str(" (")
@@ -153,7 +167,7 @@ priv fn push_what(mut p: Page, r: bandage.report.Run, f: bandage.finding.Finding
         return
     }
     bandage.report.push_plain(mut p.out, f.name)
-    if f.rule is .HighComplexity {
+    if f.rule is .HighComplexity || (f.rule is .UnusedFunction && f.weight == 0) {
         p.out.push_str("  ")
         p.buf.clear()
         f.push_text(r.prefix, mut p.buf)
@@ -163,13 +177,15 @@ priv fn push_what(mut p: Page, r: bandage.report.Run, f: bandage.finding.Finding
 
 priv fn summary(mut p: Page, r: bandage.report.Run) {
     let (errors, warnings) = r.counts()
+    let advice = r.count(.Advice)
     let new = if r.base is .Some(_) { "new " } else { "" }
-    if errors + warnings == 0 {
+    if errors + warnings + advice == 0 {
         p.push_paint(GREEN, "no ${new}findings")
     } else {
         p.push_paint(if errors > 0 { RED } else { DIM }, counted(errors, "${new}error"))
         p.out.push_str(", ")
         p.push_paint(if warnings > 0 { YELLOW } else { DIM }, counted(warnings, "${new}warning"))
+        if advice > 0 { p.out.push_str(", "); p.out.push_str(counted(advice, "${new}suggestion")) }
     }
     p.out.push_str(" in ")
     p.out.push_str(counted(r.report.files, "file"))
@@ -203,12 +219,14 @@ pub fn step(r: bandage.report.Run, changed: Vec<str>, s: bandage.live.Step, top:
     p.push_paint(BOLD, "${r.prefix}${changed[0]}")
     p.out.push_str(more)
     p.out.push_str(": ")
-    if errors + warnings == 0 {
+    let advice = r.count(.Advice)
+    if errors + warnings + advice == 0 {
         p.push_paint(GREEN, "no findings")
     } else {
         p.out.push_str(counted(errors, "error"))
         p.out.push_str(", ")
         p.out.push_str(counted(warnings, "warning"))
+        if advice > 0 { p.out.push_str(", "); p.out.push_str(counted(advice, "suggestion")) }
     }
     if complex > 0 {
         p.out.push_str(", ")
@@ -237,7 +255,7 @@ priv fn step_counts(findings: Vec<bandage.finding.Finding>) -> (u32, u32, u32) {
 priv fn marked(mut p: Page, r: bandage.report.Run, all: Vec<bandage.finding.Finding>, top: u32, sign: str) {
     let end = if top == 0 { all.len() } else { std.num.min(all.len(), top.to_u64()) }
     for f in all.view_of()[0..end] {
-        let color = if sign == "-" { GREEN } else if f.severity is .Error { RED } else { YELLOW }
+        let color = if sign == "-" { GREEN } else if f.severity is .Error { RED } else if f.severity is .Advice { DIM } else { YELLOW }
         p.out.push_str("  ")
         p.push_paint_plain(color, sign)
         p.out.push_byte(' ')

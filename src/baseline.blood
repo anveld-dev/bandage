@@ -11,7 +11,9 @@ pub struct Bad { pub message: str }
 pub struct Tally { pub hidden: u32, pub gone: u32 }
 
 /// Two findings with one id count together.
-pub fn of(findings: Vec<bandage.finding.Finding>) -> Known {
+pub fn of(findings: Vec<bandage.finding.Finding>) -> Known { of_slice(findings.view_of()) }
+
+pub fn of_slice(findings: [bandage.finding.Finding]) -> Known {
     let k = Known { weight: Map.with_capacity(findings.len()) }
     for f in findings {
         let id = f.id()
@@ -156,7 +158,7 @@ priv fn judges_comment(id: str, ran: Vec<bandage.rules.Group>) -> bool {
         if id.byte(i) == ':' { start = i + 1; break }
     }
     let name: view str = id[start..id.len()]
-    if name == "all rules" { return ran.len() >= bandage.check.EVERYTHING.len() }
+    if name == "all rules" { return ran.len() >= bandage.rules.EVERYTHING.len() }
     let .Some(rule) = bandage.rules.find(name) else { return true }
     let group = rule.group()
     group is .Meta || ran.contains(group)

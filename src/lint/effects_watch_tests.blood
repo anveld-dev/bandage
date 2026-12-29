@@ -1,0 +1,28 @@
+namespace bandage.live
+
+test "effects: an edit to one file is seen in what the functions of the others use" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\" }")
+            ("main.blood", "namespace app\npub fn f(s: Store) needs { Disk } { s.sync() }\npub fn g() -> u8 fails { Bad } { load()? }")
+            ("lib.blood", "namespace app\nservice Disk { fn read(); }\nstruct Bad {}\nstruct Worse {}\nstruct Store {}\nfn Store.sync(s: Store) {}\nfn load() -> u8 fails { Bad } { fail Bad {} }")
+        ]
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())? }
+        assert bandage.world.told(l.report()) == told_afresh(files)
+        let head = "namespace app\nservice Disk { fn read(); }\nstruct Bad {}\nstruct Worse {}\nstruct Store {}"
+        let seen: Vec<str> = []
+        for body in [
+            "fn Store.sync(s: Store) needs { Disk } { Disk.read() }\nfn load() -> u8 fails { Bad } { fail Bad {} }"
+            "fn Store.sync(s: Store) {}\nfn load() -> u8 fails { Worse } { fail Worse {} }"
+            "fn Store.sync(s: Store) needs { Disk } { Disk.read() }\nfn load() -> u8 fails { Worse } { fail Worse {} }"
+            "fn Store.sync(s: Store) {}\nfn load() -> u8 fails { Bad } { fail Bad {} }\nfn brand_new_name() {}"
+        ] {
+            put(mut files, "lib.blood", "$head\n$body")
+            l.named.insert("lib.blood")
+            let told = told_live(mut l, files)
+            assert told == told_afresh(files)
+            seen.push("${told.contains("unused-needs")} ${told.contains("unused-fails")}")
+        }
+        assert seen == ["false false", "true true", "false true", "true false"]
+    }
+}

@@ -1,0 +1,313 @@
+/// Evidence about copies whose destination is in another file. A signature belongs to
+/// the declaration, never to a caller. Joining the two after name resolution makes a
+/// parameter edit visible in unchanged callers, even in watch mode.
+namespace bandage.lint.cloning
+
+pub struct Borrows {
+    pub slots: Vec<Slots> = []
+    pub classes: Vec<Class> = []
+    pub operations: Vec<Operation> = []
+    pub calls: Vec<Call> = []
+    pub copies: Vec<CopyCheck> = []
+    pub loops: Vec<LoopCheck> = []
+    pub loop_reqs: Vec<LoopReq> = []
+    pub loop_words: Vec<u32> = []
+}
+
+/// One cross-file call or method use of a loop local that must borrow its slot.
+@derive(Copy)
+pub struct LoopReq {
+    pub line: u32
+    pub chain: u32
+    pub word_from: u32
+    pub word_to: u32
+    pub required: u32
+    pub method: bool
+}
+
+/// A candidate `clone-in-loop` finding whose type ownership and/or loop-local
+/// uses depend on declarations in other files.
+pub struct LoopCheck {
+    pub item: u32
+    /// Index plus one of a CopyCheck which takes priority over this finding.
+    pub guard: u32 = 0
+    pub owns: bool
+    pub type_origin: Origin = Origin.Named
+    pub type_from: u32 = 0
+    pub type_to: u32 = 0
+    pub req_from: u32 = 0
+    pub req_to: u32 = 0
+    pub steady: bool = true
+    pub hit: bandage.lint.Hit
+}
+
+/// A bit per positional argument. Longer signatures and labels can still be checked
+/// locally, where the tokens are available.
+@derive(Copy)
+pub struct Slots { pub reads: u32 = 0, pub views: u32 = 0 }
+
+/// The graph names the service. Its operations have their own signatures.
+@derive(Copy)
+pub struct Operation { pub service: u32, pub name: u32, pub inputs: Slots }
+
+pub struct Call {
+    pub item: u32
+    pub line: u32
+    pub path: Vec<u32>
+    pub required: u32
+    pub method: bool
+    pub steady: bool
+    /// Index plus one of a Copy check which takes priority over this advice.
+    pub guard: u32 = 0
+    pub hit: bandage.lint.Hit
+}
+
+pub fn Borrows.new() -> Borrows { Borrows {} }
+
+pub fn Borrows.has_calls(b: Borrows) -> bool { b.calls.len() > 0 || b.copies.len() > 0 || b.loops.len() > 0 }
+
+pub fn Borrows.mark_used(b: Borrows, mut used: Vec<bool>) {
+    for op in b.operations { used[op.name.to_u64()] = true }
+    for call in b.calls { for word in call.path { used[word.to_u64()] = true } }
+    for check in b.copies { for word in check.path { used[word.to_u64()] = true } }
+    for word in b.loop_words { used[word.to_u64()] = true }
+}
+
+/// The origin of a value whose type may be declared outside this file.
+@derive(Copy)
+pub enum Origin { Named, Constant, Result }
+
+/// The two alternatives are indices into the same table that drives fixes. Only
+/// one may be reported. A missing alternative is represented by `NONE`.
+pub struct CopyCheck {
+    pub item: u32
+    pub path: Vec<u32>
+    pub origin: Origin
+    pub redundant: u32
+    pub otherwise: u32
+}
+
+/// Only a read parameter can borrow an argument. A returned view might outlive
+/// the call, so skip any signature that allows it.
+@inline(always)
+priv fn fast_advance_word(t: bandage.tokens.Tokens, w: u32, close: u32) -> u32 {
+    if w >= close || !t.is_word(w) { return NONE }
+    let end = t.path_end(w)
+    if end >= close { return NONE }
+    let after = end + 1
+    if after == close { close } else if t.sym(after) == bandage.lex.COMMA { after + 1 } else { NONE }
+}
+
+priv fn Scan.input_slots(s: Scan, open: u32, limit: u32) -> Slots {
+    let t = s.c.t
+    if t.sym(open) != bandage.lex.LPAREN { return Slots {} }
+    let close = t.partner(open)
+    if close <= open + 1 || !s.ends_borrow(close + 1, limit) { return Slots {} }
+    let bits = Slots {}
+    let at = open + 1
+    let bit: u32 = 1
+    while at < close && bit != 0 {
+        let s0 = t.sym(at)
+        let s1 = t.sym(at + 1)
+        let fast_next = NONE
+        if s1 == bandage.lex.COLON && t.is_word(at) {
+            let ty = at + 2
+            let ty_sym = t.sym(ty)
+            if ty_sym == bandage.lex.VIEW {
+                bits.reads |= bit
+                bits.views |= bit
+                fast_next = fast_advance_word(t, ty + 1, close)
+            } else if ty_sym == bandage.lex.MUT {
+                fast_next = fast_advance_word(t, ty + 1, close)
+            } else if ty < close && t.is_word(ty) {
+                let end = t.path_end(ty)
+                if !s.is_copy_word(ty, end, 0) { bits.reads |= bit }
+                if end < close {
+                    let after = end + 1
+                    if after == close { fast_next = close }
+                    else if t.sym(after) == bandage.lex.COMMA { fast_next = after + 1 }
+                    else if t.sym(after) == bandage.lex.LT && after + 2 < close && t.is_word(after + 1) && t.sym(after + 2) == bandage.lex.GT {
+                        if after + 3 == close { fast_next = close }
+                        else if t.sym(after + 3) == bandage.lex.COMMA { fast_next = after + 4 }
+                    }
+                }
+            } else if !s.is_copy_type(ty, 0) {
+                bits.reads |= bit
+                if ty_sym == bandage.lex.LBRACKET { bits.views |= bit }
+            }
+        } else if (s0 is bandage.lex.MUT | bandage.lex.MOVE) && at + 3 < close && !t.starts_line(at + 1) && t.is_word(at + 1) && t.sym(at + 2) == bandage.lex.COLON {
+            fast_next = fast_advance_word(t, at + 3, close)
+        }
+        at = if fast_next != NONE { fast_next } else { next_part(t, at, close) }
+        bit = bit << 1
+    }
+    bits
+}
+
+fn Scan.signatures(mut s: Scan, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    let items = c.parsed.items.view_of()
+    b.slots = Vec.filled(items.len(), Slots {})
+    for k in 0..items.len() {
+        let item = items[k]
+        if !(item.kind is .Fn | .Service) { continue }
+        // Foreign operations cross an ABI boundary, where a plain parameter
+        // does not establish the usual Blood borrow contract.
+        if for i in item.from..item.name_at { if t.sym(i) == bandage.lex.EXTERN { break true } } else { false } { continue }
+        s.hint_item = k.to_u32()
+        s.hint_from = item.from
+        s.hint_to = item.to
+        let open = t.path_end(item.name_at) + 1
+        if item.kind is .Fn {
+            // A generic predicate cannot return a view of its input. Check
+            // the actual parameter modes, including custom collection methods.
+            if t.sym(open) == bandage.lex.LT {
+                open = skip_generics(t, open, item.to)
+                if open >= item.to || t.sym(open) != bandage.lex.LPAREN { continue }
+                let arrow = t.after(open)
+                if arrow + 1 >= item.to || t.sym(arrow) != bandage.lex.ARROW || t.text(arrow + 1) != "bool" { continue }
+            }
+            b.slots[k] = s.input_slots(open, item.to)
+            continue
+        }
+        if t.sym(open) != bandage.lex.LBRACE { continue }
+        let i = open + 1
+        let end = t.partner(open)
+        while i < end {
+            if t.sym(i) == bandage.lex.FN && t.is_word(i + 1) {
+                let inputs = s.input_slots(i + 2, end)
+                if inputs.reads != 0 { b.operations.push(Operation { service: k.to_u32(), name: t.sym(i + 1), inputs }) }
+            }
+            i = t.past(i)
+        }
+    }
+}
+
+/// Save only calls where a read-borrow signature would complete the proof.
+/// A copy in a loop may reach the call through a single-use local variable.
+fn Scan.pending(s: Scan, site: Site, place: Place, w: Word, via: Option<Word>, mut cache: JudgeCache, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    if via is .None && t.sym(site.dot + 4) == bandage.lex.DOT { s.pending_receiver(site, place, w, mut cache, mut b); return }
+    let (g, from, to) = match via {
+        .Some(use_at) => (use_at.group, use_at.at, use_at.at + 1)
+        .None => (site.group, place.at, site.dot + 4)
+    }
+    let group = s.groups[g.to_u64()]
+    let open = group.open
+    if t.sym(open) != bandage.lex.LPAREN || open == 0 || !t.is_word(open - 1) { return }
+    let name = open - 1
+    if t.tokens[name.to_u64()].is_upper() || s.callee(open) is .Some(_) { return }
+    let .Some(arg) = s.argument(open, from, to) else { return }
+    if arg.moves || arg.label != NONE { return }
+    let first = first_word(t, name)
+    let chained = first > 0 && t.sym(first - 1) == bandage.lex.DOT
+    let method = chained || s.binder(t.sym(first), first) is .Some(_)
+    let scan_from = first
+    if chained {
+        let .Some(start) = expr_start(t, first - 1, s.open) else { return }
+        if !s.unique_method_on_line(name) { return }
+        scan_from = start
+    } else if method && (first == name || !s.same_receiver(first, name)) { return }
+    let shift: u32 = if method { 1 } else { 0 }
+    let index = arg.index + shift
+    if index >= 32 || s.is_in_fork(g) { return }
+    let need_loop = via is .Some(_) || !c.enabled(.NeedlessClone) || is_view_binding(t, w)
+    let turn = s.around(site.group, place.at, .Loop)
+    let can_loop = turn != NONE && turn != DEEP && c.enabled(.CloneInLoop) && s.shares_closure(site.group, w.group)
+    if need_loop && (!can_loop || !s.is_same_each_turn(site, place, w, turn)) { return }
+    let call = ReadCall { open, shift, required: 1u32 << index }
+    if s.conflicts(w, scan_from, group.close, true, mut call, mut cache) { return }
+    let repeated = if need_loop { true } else { can_loop && s.is_same_each_turn(site, place, w, turn) }
+    let rule: bandage.rules.Rule = if repeated { bandage.rules.Rule.CloneInLoop } else { .NeedlessClone }
+    let message = if via is .Some(v) {
+        "`${s.shown(place)}` can be copied repeatedly in this loop. `${t.text(name)}` only borrows `${t.text(v.at)}`. Consider borrowing the original value instead."
+    } else if repeated {
+        "`${s.shown(place)}` can be copied repeatedly in this loop. The function it is passed to only borrows it, so pass it as it is."
+    } else {
+        "`${t.text(name)}` only borrows `${s.shown(place)}`, so it can be passed without a copy."
+    }
+    let hit = bandage.lint.Hit { rule, line: t.line(place.at), name: cache.owner(s, place.at), message, advisory: !repeated, edit: .None }
+    let path: Vec<u32> = []
+    let at = if method { name } else { first }
+    while at <= name { path.push(t.sym(at)); at += 2 }
+    b.calls.push(Call {
+        item: s.item_index_fast(open).to_u32(), line: t.line(if method { name } else { first }), path, required: call.required, method
+        steady: !s.is_disturbed_read(w, s.open, s.to), hit
+    })
+}
+
+/// Removing the copy borrows the receiver across evaluation of the arguments.
+/// Accept literals, lists and simple reads. Calls, moves and mutations can
+/// invalidate that borrow, including through an alias of the receiver.
+priv fn Scan.quiet_arguments(s: Scan, w: Word, open: u32, mut cache: JudgeCache) -> bool {
+    let t = s.c.t
+    let close = t.partner(open)
+    if close == open + 1 { return true }
+    if close <= open || close - open > 128 { return false }
+    for i in open + 1..close {
+        match t.kind(i) {
+            .Word => { if t.sym(i) is bandage.lex.MOVE | bandage.lex.MUT { return false } }
+            .Punct => { if !(t.sym(i) is bandage.lex.DOT | bandage.lex.COMMA | bandage.lex.LBRACKET | bandage.lex.RBRACKET) { return false } }
+            .Str => { if t.tokens[i.to_u64()].is_tagged() || t.text(i).contains("$$") { return false } }
+            _ => {}
+        }
+    }
+    !s.is_disturbed_move(w, open + 1, close, mut cache)
+}
+
+/// A copied receiver occupies the first slot of the resolved method.
+priv fn Scan.pending_receiver(s: Scan, site: Site, place: Place, w: Word, mut cache: JudgeCache, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    let method = site.dot + 5
+    if t.sym(method - 1) != bandage.lex.DOT || !t.is_word(method) || t.sym(method + 1) != bandage.lex.LPAREN { return }
+    if !c.enabled(.NeedlessClone) || s.is_in_fork(site.group) || is_view_binding(t, w) { return }
+    if !s.quiet_arguments(w, method + 1, mut cache) || !s.same_receiver(place.at, method) { return }
+    let hit = bandage.lint.Hit {
+        rule: .NeedlessClone, line: t.line(place.at), name: cache.owner(s, place.at), advisory: true, edit: .None
+        message: "`${t.text(method)}` only borrows `${s.shown(place)}`, so call it without a copy."
+    }
+    b.calls.push(Call {
+        item: s.item_index_fast(method).to_u32(), line: t.line(method), path: [t.sym(method)], required: 1, method: true
+        steady: !s.is_disturbed_read(w, s.open, s.to), hit
+    })
+}
+
+/// Method links carry a line and a name. When a line contains several calls
+/// with that name, a resolved one cannot vouch for an unresolved receiver.
+/// Keep calls on the same binding or type, with a bound on work for long lines.
+fn Scan.same_receiver(s: Scan, first: u32, name: u32) -> bool {
+    let t = s.c.t
+    let line = t.line(first)
+    if line != t.line(name) || name - first > 128 { return false }
+    let begin = first
+    while begin > s.open && t.line(begin - 1) == line {
+        if first - begin >= 512 { return false }
+        begin -= 1
+    }
+    let length = name - first
+    let name_sym = t.sym(name)
+    let cached_one: Option<Word> = .None
+    let i = begin
+    while i < s.to && t.line(i) == line {
+        if i - begin >= 1024 { return false }
+        if i != name && t.sym(i) == name_sym && t.sym(i + 1) == bandage.lex.LPAREN {
+            if i <= length || t.sym(i - length - 1) == bandage.lex.DOT { return false }
+            for n in 1..length { if t.sym(i - n) != t.sym(name - n) { return false } }
+            let one = match cached_one {
+                .Some(w) => w
+                .None => {
+                    let .Some(w) = s.binder(t.sym(first), first) else { return false }
+                    cached_one = .Some(w)
+                    w
+                }
+            }
+            let .Some(other) = s.binder(t.sym(i - length), i - length) else { return false }
+            if one.at != other.at && !s.same_owner(one, other) { return false }
+        }
+        i += 1
+    }
+    true
+}

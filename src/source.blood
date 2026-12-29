@@ -3,7 +3,7 @@
 namespace bandage.source
 
 /// Paths are relative to the root, use `/`, and are sorted.
-pub struct Source { pub paths: Vec<str>, pub config: Option<str> }
+pub struct Source { pub paths: Vec<str>, pub config: Option<str>, pub lint_config: Option<str> = .None }
 
 /// Whether each path is there once and in its place. Searches would else miss files without a word.
 pub fn Source.is_sorted(s: Source) -> bool { for i in 1..s.paths.len() { if s.paths[i - 1] >= s.paths[i] { break false } } else { true } }
@@ -34,6 +34,7 @@ pub shareable service Files {
 }
 
 pub const CONFIG: str = "bandage.toml"
+pub const LINT_CONFIG: str = "blood-lint.json"
 
 /// What the names of Blood files end in. A manifest always has the first.
 pub const ENDINGS: [str; 2] = [".blood", ".\u{1FA78}"]
@@ -42,6 +43,21 @@ pub const ENDINGS: [str; 2] = [".blood", ".\u{1FA78}"]
 pub fn stem(path: view str) -> Option<view str> from { path } {
     for end in ENDINGS { if path.ends_with(end) { return .Some(path[0..path.len() - end.len()]) } }
     .None
+}
+
+/// Test modules use either source ending. Lint also treats fixture modules as tests.
+pub fn is_test_path(rel: view str, include_fixtures: bool = false) -> bool {
+    if stem(rel) is .Some(name) {
+        if name.ends_with("_tests") || name.ends_with("_test") || name.ends_with("_spec")
+            || (include_fixtures && name.ends_with("_fixtures")) || name == "tests" || name.ends_with("/tests") {
+            return true
+        }
+    }
+    rel.starts_with("tests/") || rel.contains("/tests/")
+}
+
+pub fn is_fixture(path: view str) -> bool {
+    stem(path) is .Some(name) && name.ends_with("_fixtures")
 }
 
 pub const WORKSPACE: str = "workspace.blood"
@@ -54,7 +70,7 @@ pub fn is_workspace(text: str) -> bool {
 }
 
 /// Past white space and comments.
-priv fn past_blanks(text: str, from: u64) -> u64 {
+pub fn past_blanks(text: str, from: u64) -> u64 {
     let bytes: [u8] = text
     let i = from
     while i < bytes.len() {
@@ -88,7 +104,7 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Lists every Blood file under `root`. Names starting with a dot and links are skipped.
-pub fn load(root: str, config: Option<str>) -> Source needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+pub fn list_paths(root: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let paths: Vec<str> = []
     let dirs: Vec<str> = [""]
     while dirs.len() > 0 {
@@ -103,14 +119,30 @@ pub fn load(root: str, config: Option<str>) -> Source needs { std.sys.Fs, std.ta
         dirs = move next
     }
     paths.sort()
+    paths
+}
+
+pub struct MalformedConfig { pub path: str }
+
+priv fn read_config(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, MalformedConfig } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail MalformedConfig { path: path.clone() }
+        _ => ?
+    }
+}
+
+pub fn load(root: str, config: Option<str>, lint: bool = false) -> Source needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, MalformedConfig } {
+    let paths = list_paths(root)?
     let text: Option<str> = match config {
-        .Some(path) => .Some(std.sys.Fs.read_text(path)?)
+        .Some(path) => .Some(read_config(path)?)
         .None => {
             let path = std.path.join(root, CONFIG)
-            if exists(path) { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+            if exists(path) { .Some(read_config(path)?) } else { .None }
         }
     }
-    Source { paths, config: text }
+    let policy = std.path.join(root, LINT_CONFIG)
+    let lint_config: Option<str> = if lint && exists(policy) { .Some(read_config(policy)?) } else { .None }
+    Source { paths, config: text, lint_config }
 }
 
 priv struct Listed { dirs: Vec<str>, files: Vec<str>, fault: Option<std.sys.IoError> }

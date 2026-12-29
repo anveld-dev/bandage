@@ -2,7 +2,7 @@ namespace bandage.live
 
 /// What a fresh run says of these files, or why there is none.
 priv fn told_afresh(files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
-    let groups = bandage.check.EVERYTHING.to_vec()
+    let groups = bandage.rules.EVERYTHING.to_vec()
     let source = bandage.source.of(files)
     try {
         provide { bandage.source.Held(files.clone()) } {
@@ -68,7 +68,7 @@ test "a project that follows its files says what a fresh run does" {
         let files = bandage.world.draw_files(mut t)
         let ok = true
         provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
-            let opened: Option<Live> = try { provide { bandage.source.Held(files.clone()) } { .Some(Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.check.EVERYTHING.to_vec())?) } } catch {
+            let opened: Option<Live> = try { provide { bandage.source.Held(files.clone()) } { .Some(Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())?) } } catch {
                 bandage.project.Bad { .. } => .None
             }
             if move opened is .Some(l) {
@@ -93,7 +93,7 @@ fn hard(name: str, weight: u32, was: u32) -> bandage.finding.Finding {
 
 test "a step tells what a finding weighed before, and leaves alone what a baseline said of a new one" {
     let before: Vec<bandage.finding.Finding> = [hard("app.a", 20, 0), hard("app.b", 20, 0), hard("app.c", 20, 0)]
-    let (s, _) = step(before, bandage.baseline.of(before), [hard("app.a", 25, 0), hard("app.b", 20, 0), hard("app.d", 30, 18)])
+    let s = step(before, [hard("app.a", 25, 0), hard("app.b", 20, 0), hard("app.d", 30, 18)])
     assert [f.name.clone() for f in s.new] == ["app.a", "app.d"] && [f.was for f in s.new] == [20, 18]
     assert [f.name.clone() for f in s.gone] == ["app.c"]
 }
@@ -105,7 +105,7 @@ test "relinking a saved project sees new uses and roots, and a changed declarati
             ("main.blood", "namespace app\npub fn main() { helper(); take(Color.Red) }"),
             ("lib.blood", "namespace app\nenum Color { Red, Blue }\nfn helper() {}\nfn other() {}")
         ]
-        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.check.EVERYTHING.to_vec())? }
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())? }
         assert bandage.world.told(l.report()) == told_afresh(files)
         for (path, body) in [
             ("main.blood", "pub fn main() { other(); new_name(); take(Color.Blue) }"),
@@ -120,6 +120,28 @@ test "relinking a saved project sees new uses and roots, and a changed declarati
     }
 }
 
+test "an existing string can name a variant added in a smaller share" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\" }")
+            ("main.blood", "namespace app\npub fn main() { let _ = Mode.Used; let _ = \"Choice\" }")
+            ("mode.blood", "namespace app\nenum Mode { Used, Extra }")
+        ]
+        // Two shares, with room for Choice below the highest symbol id.
+        let share = bandage.lex.share_of("Choice", 2)
+        for i in 0..128 {
+            if bandage.lex.share_of("P_$i", 2) == share { continue }
+            files.push(("p$i.blood", "namespace app\nconst P_$i = 0"))
+            if files.len() == 36 { break }
+        }
+        let live = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())? }
+        assert bandage.world.told(live.report()) == told_afresh(files)
+        put(mut files, "mode.blood", "namespace app\nenum Mode { Used, Extra, Choice }")
+        live.named.insert("mode.blood")
+        assert told_live(mut live, files) == told_afresh(files)
+    }
+}
+
 test "watching duplication alone does not need the members of an enum" {
     provide { std.tasks.PoolTasks } {
         let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("color.blood", "namespace app\nenum Color { Red, Blue }")]
@@ -131,5 +153,157 @@ test "watching duplication alone does not need the members of an enum" {
             let changed = l.follow(move source, config)?
             assert changed.len() == 1 && l.report().findings.len() == 0
         }
+    }
+}
+
+fn built(name: str, of: str) -> str {
+    "fn $name(s: std.meta.Schema) -> std.meta.DerivePlan { let ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, \"app.$of\")?, args: [] })\nstd.meta.items(b, [.Fn { name: \"$$name.load\", return_type: ty }]) }"
+}
+
+test "an edit to the code of a derive reaches the files that call what it writes" {
+    provide { std.tasks.PoolTasks } {
+        let begin = "namespace app\n@deriver(write, outputs: [\"fn {T}.load\"], uses: [app.A, app.B])\npub trait Loads {}\n${built("one", "A")}\n${built("two", "B")}\nfn write(s: std.meta.Schema) -> std.meta.DerivePlan"
+        // Enough names between the two for each to be linked by itself.
+        let names = std.text.join(["x$i()" for i in 0..26_000], "\n")
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+            ("a.blood", "namespace app\npub fn main() { Row.load().go(); many() }\n@derive(app.Loads)\nstruct Row { n: u64 }\nstruct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }")
+            ("b.blood", "namespace app\nfn many() {\n$names\n}")
+            ("c.blood", "$begin { one(s) }")
+        ]
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), [.Dead])? }
+        for (body, unused) in [("one(s)", "app.B.go"), ("two(s)", "app.A.go"), ("far.other(s)", ""), ("one(s)", "app.B.go")] {
+            put(mut files, "c.blood", "$begin { $body }")
+            l.named.insert("c.blood")
+            provide { bandage.source.Held(files.clone()) } { let _ = l.follow(bandage.source.of(files), bandage.config.Config.new())? }
+            std.test.assert_eq_str(body, std.text.join([f.name.clone() for f in l.report().findings if f.name.ends_with(".go")], " "), unused)
+        }
+    }
+}
+
+test "watch updates both sides of a duplicate when only one changes" {
+    provide { std.tasks.PoolTasks } {
+        let settings = "[duplication]\nmin_tokens = 30\nmin_lines = 4\n"
+        let config = bandage.config.parse(settings)?
+        let body = "    let total = 0\n    for x in xs {\n        if x > limit { total += x * 2 } else { total -= x }\n    }\n    return total\n"
+        // Long single-line tables put the two bodies in separate parts of the search.
+        let first = "namespace app\nconst XS = [${"0, ".repeat(16_000)}]\nfn one(xs: Vec<u32>, limit: u32) -> u32 {\n$body}\n"
+        let second = "namespace app\nconst YS = [${"1, ".repeat(16_000)}]\nfn two(limit: u32, xs: Vec<u32>) -> u32 {\n    start()\n$body}\n"
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\" }"), ("bandage.toml", settings.clone())
+            ("a.blood", first.clone()), ("b.blood", move second)
+        ]
+        let live = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), config, [.Duplication])? }
+        assert live.report().duplication is .Some(d) && d.duplicated > 0
+        // A rebuild can assign the same batch numbers to different code at the same paths.
+        files[2] = ("a.blood", first.replace("x * 2", "x * 3"))
+        live.named.insert("package.blood")
+        live.named.insert("a.blood")
+        provide { bandage.source.Held(files.clone()) } {
+            let _ = live.follow(bandage.source.of(files), config)?
+            assert live.report_update().duplication is .Some(s) && s.duplicated == 0
+        }
+        let edits = [
+            ("a.blood", first.clone(), true)
+            ("a.blood", first.replace("x * 2", "x * 3"), false)
+            ("a.blood", first.clone(), true)
+            ("a.blood", first.replace("fn one", "const OFFSET = 1\nfn one"), true)
+            ("c.blood", first.clone(), true)
+            ("c.blood", "", false)
+        ]
+        for (path, text, expect) in edits {
+            live.named.insert(files[2].0.clone())
+            live.named.insert(path.clone())
+            files[2] = (path.clone(), text.clone())
+            provide { bandage.source.Held(files.clone()) } {
+                if path == "a.blood" { let _ = live.follow_same(config)? }
+                else { let _ = live.follow(bandage.source.of(files), config)? }
+                let fresh = bandage.check.run(bandage.project.build(bandage.source.of(files), config, [.Duplication])?)
+                assert fresh.duplication is .Some(s) && (s.duplicated > 0) == expect
+                assert bandage.world.told(live.report_update()) == bandage.world.told(move fresh)
+            }
+        }
+    }
+}
+
+test "watch tracks matching functions with block reports turned off" {
+    provide { std.tasks.PoolTasks } {
+        let settings = "[rules]\ncode-duplication = \"off\"\n"
+        let config = bandage.config.parse(settings)?
+        let one = "namespace app\nfn one(xs: Vec<u32>, limit: u32) -> u32 {
+            let total = 0
+            for x in xs { if x > limit { total += x * 2 } else { total -= x } }
+            return total
+        }"
+        let two = one.replace("one", "two").replace("total", "sum")
+        let other = two.replace("x * 2", "x * 3")
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\" }"), ("bandage.toml", settings.clone())
+            ("a.blood", one.clone()), ("b.blood", other.clone())
+        ]
+        let live = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), config, [.Duplication])? }
+        assert live.report().findings.len() == 0
+        for (path, body, expected) in [
+            ("b.blood", two.clone(), 1u64), ("b.blood", other.clone(), 0u64)
+            ("b.blood", two.replace("sum", "result"), 1u64), ("0.blood", two.clone(), 1u64)
+            ("0.blood", "", 0u64)
+        ] {
+            live.named.insert(files[3].0.clone())
+            live.named.insert(path.clone())
+            files[3] = (path.clone(), body.clone())
+            provide { bandage.source.Held(files.clone()) } {
+                let _ = live.follow(bandage.source.of(files), config)?
+                let fresh = bandage.check.run(bandage.project.build(bandage.source.of(files), config, [.Duplication])?)
+                assert fresh.findings.len() == expected
+                fresh.duplication = .None
+                assert bandage.world.told(live.report_update()) == bandage.world.told(move fresh)
+            }
+        }
+    }
+}
+
+test "watch compares the combined weight of repeated lints while unrelated findings move" {
+    let copies = hard("app.run", 1, 0)
+    copies.rule = .NeedlessClone
+    copies.severity = .Advice
+    let old: Vec<bandage.finding.Finding> = [hard("app.fixed", 22, 0), copies.clone()]
+    let next: Vec<bandage.finding.Finding> = [hard("app.changed", 25, 0), copies.clone(), copies.clone()]
+    next[1].line += 5
+    next[2].line += 7
+    let more = step(old, next)
+    assert [f.name.clone() for f in more.new] == ["app.changed", "app.run", "app.run"]
+    assert more.new[1].was == 1 && more.gone.len() == 1 && more.gone[0].name == "app.fixed"
+    let fewer = step(next, old)
+    assert fewer.new.len() == 1 && fewer.gone.len() == 1
+    let reordered: Vec<bandage.finding.Finding> = [old[0].clone(), copies.clone()]
+    reordered[0].line += 9
+    reordered[1].line += 8
+    let moved = step(old, reordered)
+    assert moved.new.len() == 0 && moved.gone.len() == 0
+}
+
+test "a sparse batch of saves keeps file slots in path order and falls back on insert or delete" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }"),
+            ("main.blood", "namespace app\npub fn main() { keep() }"),
+            ("aa.blood", "namespace app\nfn keep() {}"),
+            ("zz.blood", "namespace app\nfn other() {}")
+        ]
+        for i in 0..40 { files.push(("f$i.blood", "namespace app\nfn spare$i() {}")) }
+        let l = provide { bandage.source.Held(files.clone()) } {
+            Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())?
+        }
+        assert bandage.world.told(l.report()) == told_afresh(files)
+        for (path, body) in [("zz.blood", "fn other() { spare1() }"), ("aa.blood", "fn keep() { other() }")] {
+            put(mut files, path, "namespace app\n$body")
+            l.named.insert(path.clone())
+        }
+        assert told_live(mut l, files) == told_afresh(files)
+        drop_under(mut files, "aa.blood")
+        put(mut files, "middle.blood", "namespace app\nfn keep() { spare2() }")
+        l.named.insert("aa.blood")
+        l.named.insert("middle.blood")
+        assert told_live(mut l, files) == told_afresh(files)
     }
 }

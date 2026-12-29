@@ -1,0 +1,36 @@
+/// Standard-library entry points that need no reference in the source. See Blood 0.0.26's
+/// `q_implicit_roots`, `compiler/resolve/quote.blood` and `compiler/link/rt.blood`. The parser
+/// also inserts `std.iter.inclusive_bound` for `..=`.
+namespace bandage.reach
+
+const IMPLICIT: [str; 143] = [
+    // Names introduced by syntax such as literals, loops, assertions and property tests.
+    "std.Tape", "std.Gen", "std.Gen.Memory", "std.gen.open_from", "std.gen.close_into", "std.Gen.any", "std.Gen.show",
+    "std.Gen.reject", "std.Show", "std.Show.show", "std.text.push", "std.Eq", "std.Eq.eq", "std.Ord", "std.Ord.cmp",
+    "std.Ordering", "std.Hash", "std.Hash.hash", "std.Iter", "std.Iter.next", "std.Range", "std.iter.range", "std.Option",
+    "std.Result", "std.NotFound", "std.Malformed", "std.Vec", "std.Vec.new", "std.Vec.push", "std.Map", "std.Map.new",
+    "std.Map.insert", "std.Set", "std.Set.new", "std.Set.insert", "std.Copy", "std.Clone", "std.Discard", "std.mem.Arena",
+    "std.caller", "std.Site", "std.ffi.cstr_static", "std.test.Asserts", "std.test.expect_at", "std.test.fail_msg_tag",
+    "std.test.assert_msg_tag", "std.time.Duration", "std.tasks.Timeout", "std.tasks.CancelToken.wait_timeout", "std.dbg",
+    "std.dbg_site", "std.test.RecordAsserts", "std.iter.inclusive_bound",
+    // Builders used by quoted expressions.
+    "std.meta.quote_site", "std.meta.bin", "std.meta.BinOp", "std.meta.field_expr", "std.meta.trait_call", "std.meta.fn_call",
+    "std.meta.quote_record", "std.meta.block_stmts", "std.meta.match_expr", "std.meta.quote_let", "std.meta.quote_read",
+    "std.meta.unit", "std.meta.bool_lit", "std.meta.str_lit", "std.meta.uint_lit", "std.meta.u64_lit", "std.meta.enum_unit",
+    "std.meta.Expr", "std.meta.Ty", "std.meta.Def", "std.meta.CallArg", "std.meta.FieldInit", "std.meta.MatchArm",
+    "std.meta.block_tail", "std.meta.arm", "std.meta.push_pat", "std.meta.Convention", "std.meta.PatNode", "std.meta.Literal",
+    "std.meta.copy_expr", "std.meta.ExprNode", "std.meta.push_expr", "std.meta.Pat", "std.meta.PatField", "std.meta.SliceRest",
+    "std.meta.LoopInit", "std.meta.ForExpr", "std.meta.ForSource", "std.meta.ListItem", "std.meta.ListClause", "std.meta.UnOp",
+    "std.meta.OnFail", "std.meta.ProvideItem", "std.meta.TyNode", "std.meta.Scalar", "std.meta.push_ty", "std.meta.numbered",
+    // Runtime calls made by generated code, including the test runner.
+    "std.rt.monotonic_ns", "std.rt.wall_ns", "std.rt.buf_free_sized", "std.rt.arg_at", "std.rt.arena_alloc",
+    "std.rt.arena_release", "std.rt.buf_alloc_exact_buf", "std.rt.buf_alloc_zeroed_buf", "std.rt.buf_alloc_exact_buf_aligned",
+    "std.rt.buf_alloc_zeroed_buf_aligned", "std.rt.buf_copy_val_aligned", "std.rt.buf_flush", "std.rt.buf_grow_val",
+    "std.rt.buf_grow_val_aligned", "std.rt.buf_regrow_u8_val", "std.rt.buf_regrow_u8_val_aligned", "std.rt.print_f64",
+    "std.rt.print_i64", "std.rt.print_str", "std.rt.print_u64", "std.rt.str_char", "std.rt.str_copy_bytes", "std.rt.str_equal",
+    "std.rt.str_join", "std.rt.str_push_bytes", "std.rt.str_push_slow_place", "std.rt.str_free_val", "std.rt.str_clone_val",
+    "std.rt.str_slice_v2", "std.rt.str_utf8_valid", "std.rt.slab_free", "std.rt.rt_alloc", "std.rt.rt_free",
+    "std.rt.prop_tape_open", "std.rt.prop_tape_close", "std.rt.prop_slot_open", "std.rt.prop_slot_write",
+    "std.rt.prop_slot_close", "std.rt.box_alloc_cell",
+    "std.rt.task_box_open", "std.rt.task_box_handoff", "std.rt.task_box_finish", "std.rt.task_box_release",
+]

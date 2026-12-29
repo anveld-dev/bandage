@@ -1,0 +1,407 @@
+/// Unit tests for the native `bandage.lint.naming` lint family (all 13 rules).
+namespace bandage.lint.naming
+
+priv fn count_rule(hits: Vec<bandage.lint.Hit>, rule: bandage.rules.Rule) -> u64 {
+    let n: u64 = 0
+    for h in hits { if h.rule == rule { n += 1 } }
+    n
+}
+
+priv fn run_at(src: str, path: str) -> Vec<bandage.lint.Hit> {
+    bandage.lint.sample(src, { c, mut found => scan(c, mut found) }, path)
+}
+
+/// Run `scan` with default config (`lexicon = false`) and explicit path/test controls,
+/// even on malformed inputs that `sample` skips when `parsed.fault` is set.
+priv fn run_raw(src: str, path: str, lexicon: bool, in_tests: bool) -> Vec<bandage.lint.Hit> {
+    let config = bandage.config.Config.new()
+    config.lexicon = lexicon
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let out: Vec<bandage.lint.Hit> = []
+    let input = bandage.lint.Input { source: src, path }
+    let code = bandage.lint.Code { t: bandage.tokens.Tokens.of(lexed, names), parsed, lexed, input, in_tests, config }
+    scan(code, mut out)
+    out
+}
+
+test "BannedKnobName: flags Opts/Cfg types and public opts/cfg/CFG fields, params, ops, and layers" {
+    let t1 = run_at("namespace std.sys\npub struct SpawnOpts {}\nstruct BareCfg {}\npub enum LinearCfg { Fast, Slow }\npub type RunCfg = u64 where self > 0\n", "std/sys.blood")
+    assert count_rule(t1, .BannedKnobName) == 4
+    assert t1[0].line == 2 && t1[1].line == 3 && t1[2].line == 4 && t1[3].line == 5
+
+    let sf = run_at("namespace http\npub struct Reactor {\n    opts: u64\n    cfg: u64 = 1 | 2\n    ok: bool = a < b\n    CFG: u64\n    cb: |cfg: u64| -> u64\n    priv inner_opts: u64\n    priv opts: u64\n    priv cfg: u64\n}\n", "pkg/http/reactor.blood")
+    assert count_rule(sf, .BannedKnobName) == 3
+
+    let ef = run_at("namespace http\npub enum Cmd {\n    Run { opts: u64, priv cfg: u64 }\n    priv Hidden { cfg: u64 }\n    Stop { priv CFG: u64 }\n}\n", "pkg/http/cmd.blood")
+    assert count_rule(ef, .BannedKnobName) == 1
+
+    let fp = run_at("namespace tar\npub fn open(opts: u64, move cfg: u64, mut CFG: u64) {}\nfn bare_open(cfg: u64) {}\n", "pkg/tar/reader.blood")
+    assert count_rule(fp, .BannedKnobName) == 4
+
+    let svc = run_at("namespace http\npub service Client {\n    priv fn internal(cfg: u64) -> u64 { cfg }\n    fn open(options: u64) -> u64 { let cfg = options; cfg }\n    fn connect(opts: u64)\n    fn send(cfg: u64, CFG: u64);\n}\n", "pkg/http/client.blood")
+    assert count_rule(svc, .BannedKnobName) == 3
+
+    let tr = run_at("namespace codec\npub trait Codec {\n    priv fn raw(x: Self, cfg: u64) -> u64 { cfg }\n    fn open(x: Self, options: u64) -> u64 { let cfg = options; cfg }\n    fn tail(x: Self, cfg: u64) -> u64;\n}\n", "pkg/codec/codec.blood")
+    assert count_rule(tr, .BannedKnobName) == 1
+
+    let lay = run_at("namespace log\npub service S { fn get() -> u64; }\npub layer File(move opts: u64, mut cfg: u64, CFG: u64): S {\n    let inner: u64 = 0\n    fn get() -> u64 { let opts = inner; opts }\n}\npub layer Bundle = { File }\n", "pkg/log/file.blood")
+    assert count_rule(lay, .BannedKnobName) == 3
+
+    // Explicit `pub`, `@attr` on fields, `default` layer on service, and raw `r#priv` field name.
+    let extra = run_at("namespace http\npub struct Fields { r#priv: u64, pub opts: u64, @doc(\"x\") cfg: u64 }\npub service S default D { pub fn open(opts: u64); }\n", "pkg/http/extra.blood")
+    assert count_rule(extra, .BannedKnobName) == 3
+}
+
+test "BannedKnobName: skips valid names, locals, private items, blood namespace, and test files" {
+    let clean = "namespace std.sys\npub struct SpawnOptions { options: u64, config: u64 }\npub struct Myopts {}\npub struct MyCFG {}\npriv struct InnerOpts { opts: u64 }\npriv fn helper(cfg: u64) {}\npub fn open(options: u64, config: u64) -> u64 { let opts = options; let cfg = config; opts + cfg }\npub service S { fn ok(options: u64, config: u64); }\npub layer L(options: u64): S { let cfg: u64 = options; fn ok(options: u64, config: u64) {} }\npriv layer Hidden(cfg: u64): S { fn ok(options: u64, config: u64) {} }\n"
+    assert count_rule(run_at(clean, "std/sys.blood"), .BannedKnobName) == 0
+
+    let blood_ns = "namespace blood.cfg\npub struct Cfg { cfg: u64 }\npub fn build(opts: u64) {}\npub service Client { fn open(cfg: u64); }\n"
+    assert count_rule(run_at(blood_ns, "pkg/fake/build.blood"), .BannedKnobName) == 0
+    assert count_rule(run_at("namespace blood\npub struct Opts {}\n", "std/blood.blood"), .BannedKnobName) == 0
+
+    for tp in ["std/sys_tests.blood", "pkg/http/a_test.blood", "pkg/http/a_spec.blood", "pkg/http/a_fixtures.blood", "src/tests.blood", "tests/a.blood"] {
+        assert count_rule(run_at("namespace std.sys\npub struct SpawnOpts { opts: u64 }\n", tp), .BannedKnobName) == 0
+    }
+    // Without lexicon opt-in, paths outside std/ and pkg/ stay silent.
+    assert count_rule(run_raw("namespace app\npub struct RunOpts { opts: u64 }\n", "apps/bdev/main.blood", false, false), .BannedKnobName) == 0
+    assert count_rule(run_raw("namespace app\npub struct RunOpts { opts: u64 }\n", "apps/bdev/main.blood", true, false), .BannedKnobName) == 2
+}
+
+test "ErrorOtherVariant: flags public Other on failure enums and skips open kinds and private" {
+    let bad = "namespace net\npub enum Error { BadRow, Other }\npub enum DnsError { NotFound, Other { code: i32 } }\nenum IoKind { NotFound, Other(i32) }\npub enum TlsErrorKind { Expired, Other }\npub enum SimFaultKind { Trap, Other }\npub enum ErrKind { Reset, Other }\npub enum FailureKind { Reset, Other }\n"
+    assert count_rule(run_at(bad, "pkg/net/err.blood"), .ErrorOtherVariant) == 7
+
+    let clean = "namespace std.sys\npub enum FileKind { File, Dir, Symlink, Other }\npub enum TokenKind { Start, End, Other }\npub enum Kind { Regular, Other }\npub enum Error { BadRow, Truncated }\npub enum CleanError { BadRow, priv Other }\npriv enum InnerError { BadRow, Other }\n"
+    assert count_rule(run_at(clean, "std/sys/fs.blood"), .ErrorOtherVariant) == 0
+    assert count_rule(run_at("namespace blood.ir\npub enum StageError { Bad, Other }\n", "pkg/fake/err.blood"), .ErrorOtherVariant) == 0
+    assert count_rule(run_at("namespace csv\npub enum Error { Bad, Other }\n", "pkg/csv/csv_tests.blood"), .ErrorOtherVariant) == 0
+}
+
+test "MultiLetterGeneric: flags multi-letter type params in std/ under std. namespace only" {
+    let bad = "namespace std.demo\npub struct Arena<Id, T> { id: Id, val: T }\npub fn fold<T, Acc>(x: T, acc: Acc) -> Acc { acc }\nenum Either<Left, Right> { L(Left), R(Right) }\npub trait Codec<Item: Show + Eq = Vec<u8>> { fn encode(x: Item) -> u64; }\n"
+    assert count_rule(run_at(bad, "std/demo.blood"), .MultiLetterGeneric) == 5
+
+    let multiline = "namespace std\npub struct Map<\n    K: Show +\n        Eq\n    Val = Vec<Option<u8>>\n> { k: K, v: Val }\n"
+    let ml_hits = run_at(multiline, "std/map.blood")
+    assert count_rule(ml_hits, .MultiLetterGeneric) == 1 && ml_hits[0].line == 2
+
+    let clean = "namespace std.demo\npub struct Pair<T, U> { a: T, b: U }\npriv struct Inner<Item> { x: Item }\ntrait Tag { fn tag(x: Self) -> u64; }\nstruct Wrap<T> { x: T }\nimpl<Item> Tag for Wrap<Item> { fn tag(x: Wrap<Item>) -> u64 { 0 } }\n"
+    assert count_rule(run_at(clean, "std/demo.blood"), .MultiLetterGeneric) == 0
+
+    // Non-std namespace in std/, pkg/, lexicon opt-in outside std/, and tests are all skipped.
+    assert count_rule(run_at("namespace cli\npub struct Flag<Item> { x: Item }\n", "std/cli/lib.blood"), .MultiLetterGeneric) == 0
+    assert count_rule(run_at("namespace std.fake\npub struct Body<Item> { x: Item }\n", "pkg/http/body.blood"), .MultiLetterGeneric) == 0
+    assert count_rule(run_at("namespace std.demo\npub struct Wrap<Item> { x: Item }\n", "src/app.blood"), .MultiLetterGeneric) == 0
+    assert count_rule(run_at("namespace std.demo\npub struct Wrap<Item> { x: Item }\n", "std/demo_tests.blood"), .MultiLetterGeneric) == 0
+}
+
+test "EndianSuffixMissing: flags exact unsuffixed byte-buffer verbs on public fns, services, and traits" {
+    let verbs: [str; 21] = [
+        "load_u16", "load_u32", "load_u64",
+        "load_i16", "load_i32", "load_i64",
+        "store_u16", "store_u32", "store_u64",
+        "store_i16", "store_i32", "store_i64",
+        "value_u16", "value_u32", "value_u64",
+        "put_u16", "put_u32", "put_u64",
+        "read_u16", "read_u32", "read_u64",
+    ]
+    for name in verbs {
+        assert count_rule(run_at("namespace std.bytes\npub fn $name() {}\n", "std/bytes.blood"), .EndianSuffixMissing) == 1
+    }
+
+    let method = run_at("namespace std\npub fn MmapTable.read_u32() {}\n", "std/mmap_table.blood")
+    assert count_rule(method, .EndianSuffixMissing) == 1
+
+    let svc_tr = "namespace binfmt\npub service Wire {\n    priv fn load_u16()\n    fn read_u32()\n    fn put_u64();\n}\npub trait Reader {\n    fn store_i64()\n    priv fn put_u64()\n}\n"
+    assert count_rule(run_at(svc_tr, "pkg/binfmt/wire.blood"), .EndianSuffixMissing) == 3
+
+    let clean = "namespace std.bytes\npub fn load_u32_le() {}\npub fn load_u32_be() {}\npub fn load_u32_native() {}\npub fn to_u32() {}\npub fn parse_u32() {}\npub fn push_u64() {}\npub fn dns_read_u64() {}\npub fn read_i32() {}\npub fn load_u8() {}\npub fn put_u32_extra() {}\npriv fn put_u64() {}\npriv service Hidden { fn read_u32(); }\npub extern service Raw { fn read_u32() -> i32 = \"raw_read_u32\"; }\npub struct read_u32 {}\npub const load_u32: u32 = 0u32\n"
+    assert count_rule(run_at(clean, "std/bytes.blood"), .EndianSuffixMissing) == 0
+    assert count_rule(run_at("namespace blood.codec\npub fn read_u32() {}\n", "pkg/fake/codec.blood"), .EndianSuffixMissing) == 0
+    assert count_rule(run_at("namespace std.bytes\npub fn read_u32() {}\n", "std/bytes_tests.blood"), .EndianSuffixMissing) == 0
+}
+
+test "RetiredStdAlias: flags retired leaf and segment-aligned qualified fns and skips unrelated owners" {
+    let leaves = "namespace std.bytes\npub fn to_str_view() {}\npub fn find_byte_opt() {}\npub fn index_of_opt() {}\nfn lookup_view() {}\n"
+    assert count_rule(run_at(leaves, "std/bytes.blood"), .RetiredStdAlias) == 4
+
+    assert count_rule(run_at("namespace std\npub fn Vec.view_at() {}\n", "std/vec.blood"), .RetiredStdAlias) == 1
+    assert count_rule(run_at("namespace std\npub fn std.Vec.into_bytes() {}\n", "std/bytes.blood"), .RetiredStdAlias) == 1
+    assert count_rule(run_at("namespace std.json\npub fn ObjectBuilder.add() {}\n", "std/json.blood"), .RetiredStdAlias) == 1
+    assert count_rule(run_at("namespace std.text\npub fn to_bytes() {}\n", "std/text.blood"), .RetiredStdAlias) == 1
+    assert count_rule(run_at("namespace std.slice\npub fn to_owned() {}\n", "std/slice.blood"), .RetiredStdAlias) == 1
+    assert count_rule(run_at("namespace custom\npub fn Vec.view_at() {}\n", "pkg/custom/vec.blood"), .RetiredStdAlias) == 1
+
+    let clean = "namespace custom\npub fn SpanCursor.view_at() {}\npub fn MyVec.view_at() {}\npub fn OsPath.into_bytes() {}\npub fn MyObjectBuilder.add() {}\npub fn BloomBuilder.add() {}\npub fn Archive.to_bytes() {}\npub fn my_to_str_view() {}\npub fn Vec.get_view() {}\npriv fn to_str_view() {}\npriv fn Vec.view_at() {}\npub struct to_str_view {}\n"
+    assert count_rule(run_at(clean, "pkg/custom/lib.blood"), .RetiredStdAlias) == 0
+    assert count_rule(run_at("namespace not_std.text\npub fn to_bytes() {}\n", "pkg/other/text.blood"), .RetiredStdAlias) == 0
+    assert count_rule(run_at("namespace std.bytes\npub fn Bytes.to_owned() {}\n", "std/bytes.blood"), .RetiredStdAlias) == 0
+    assert count_rule(run_at("namespace blood.bytes\npub fn to_str_view() {}\n", "std/fake/bytes.blood"), .RetiredStdAlias) == 0
+}
+
+test "LexStutterError and LexStutterType: distinguish error stutters, type stutters, and exemptions" {
+    let e1 = run_at("namespace sql\npub enum SqlError { Busy }\n", "pkg/sql/err.blood")
+    assert count_rule(e1, .LexStutterError) == 1 && count_rule(e1, .LexStutterType) == 0
+
+    let e2 = run_at("namespace kv\npub enum KvFault { Io }\n", "pkg/kv/kv.blood")
+    assert count_rule(e2, .LexStutterError) == 1 && count_rule(e2, .LexStutterType) == 0
+
+    // Secondary error with namespace prefix is neither LexStutterError nor LexStutterType.
+    let secondary = run_at("namespace sql\npub enum SqlParseError { Bad }\npub enum Error { Busy }\npub enum EditError { Bad }\n", "pkg/sql/err.blood")
+    assert count_rule(secondary, .LexStutterError) == 0 && count_rule(secondary, .LexStutterType) == 0
+
+    let types = run_at("namespace noise\npub enum NoiseBasis { Perlin }\npub struct NoiseField {}\npub trait NoiseGen {}\npub service NoiseSvc {}\npub type NoiseRate = u64 where self > 0\n", "pkg/noise/n.blood")
+    assert count_rule(types, .LexStutterType) == 5
+
+    // Exact noun, non-boundary word, companion under uppercase type, private, and single-char ns skip.
+    let clean = "namespace image\npub struct Image {}\npub struct Imager {}\npriv struct ImageBuf {}\npub struct Foo {}\npub struct Foo.FooBar {}\n"
+    assert count_rule(run_at(clean, "pkg/image/i.blood"), .LexStutterType) == 0
+    assert count_rule(run_at("namespace x\npub struct XBox {}\n", "pkg/x/x.blood"), .LexStutterType) == 0
+    assert count_rule(run_at("namespace net\npub struct Network {}\n", "pkg/net/n.blood"), .LexStutterType) == 0
+}
+
+test "LexBannedSuffix: flags discouraged suffixes, gates _fail on fallibility, respects exemptions" {
+    let bad = "namespace http\npub struct Err {}\npub fn parse_fail() fails { Err } { fail Err {} }\npub fn map_fail(f: || -> u64 fails E) -> u64 fails E { f()? }\npub fn cb_fail(f: |x: u64| -> u64 fails E) -> u64 { f(1) }\npub fn arrow_fail(f: u64 -> u64 fails E) -> u64 { f(1) }\npub fn paren_fail(f: (u64) -> u64 fails E) -> u64 { f(1) }\npub fn parse_exn() {}\npub fn scan_fast() {}\npub fn open_opts() {}\npub fn open_cfg() {}\npub fn open_v2() {}\n"
+    assert count_rule(run_at(bad, "pkg/http/h.blood"), .LexBannedSuffix) == 10
+
+    let clean = "namespace http\npub struct Err {}\npub fn err_fail() -> Err { Err {} }\npub fn may_fail() -> bool { false }\npub fn empty_fail() fails {} {}\npub fn nested_fail(f: Option<|| -> u64 fails E>) -> u64 { 0 }\npub fn c_open_v2() {}\npub fn parse() {}\npriv fn helper_v2() {}\n"
+    assert count_rule(run_at(clean, "pkg/http/h.blood"), .LexBannedSuffix) == 0
+
+    // Exact upstream exemptions vs other namespaces.
+    assert count_rule(run_at("namespace pg\npub struct Error {}\npub fn encode_copy_fail() fails { Error } { fail Error {} }\n", "pkg/pg/wire.blood"), .LexBannedSuffix) == 0
+    assert count_rule(run_at("namespace other\npub struct Error {}\npub fn encode_copy_fail() fails { Error } { fail Error {} }\n", "pkg/other/wire.blood"), .LexBannedSuffix) == 1
+    assert count_rule(run_at("namespace std.rt\npub fn str_slice_v2() {}\n", "std/rt_str.blood"), .LexBannedSuffix) == 0
+    assert count_rule(run_at("namespace std\npub fn str_slice_v2() {}\n", "std/rt_str.blood"), .LexBannedSuffix) == 1
+}
+
+test "LexOfPrefix and LexMakeConstructor: flag constructors and exempt actions, effects, and unit returns" {
+    let of_hits = run_at("namespace std.bytes\npub fn of_str() {}\npub fn Bytes.of_vec() {}\npub fn from_str() {}\npub fn offset() {}\npriv fn of_raw() {}\n", "std/bytes.blood")
+    assert count_rule(of_hits, .LexOfPrefix) == 2
+
+    let make_bad = "namespace image\npub struct Err {}\npub fn make_header() -> u64 { 0 }\npub fn make() -> u64 { 0 }\npub fn make_fallible() -> u64 fails { Err } { 0 }\npub fn make_cb() -> () -> u64 { || 0 }\npub fn make_empty_needs() -> u64 needs {} { 0 }\npub fn make_view(a: str) -> view str from a { a }\n"
+    assert count_rule(run_at(make_bad, "pkg/image/p.blood"), .LexMakeConstructor) == 6
+
+    let make_ok = "namespace image\npub struct Err {}\npub service Fs { fn touch(); }\npub fn make_ready() {}\npub fn make_unit() -> () {}\npub fn make_never() -> ! { loop {} }\npub fn make_never_named() -> Never { loop {} }\npub fn make_std_never() -> std.Never { loop {} }\npub fn make_dir_all() fails { Err } {}\npub fn make_executable() needs { Fs } {}\npub fn make_temp_root() -> str needs { Fs } { \"\" }\npub fn make_view_needs(a: str) -> view str from { a } needs { Fs } { a }\npub fn new_header() -> u64 { 0 }\npriv fn make_priv() -> u64 { 0 }\n"
+    assert count_rule(run_at(make_ok, "pkg/image/p.blood"), .LexMakeConstructor) == 0
+}
+
+test "DeriveOutputConcat: flags concatenated {T} outputs and skips dotted, const, forward_derives, and private" {
+    let cases: [(str, str); 11] = [
+        ("\"struct {T}SoA\"", "{T}.SoA"),
+        ("\"enum {T}Kind\"", "{T}.Kind"),
+        ("\"layer {T}App\"", "{T}.App"),
+        ("\"fn {T}Patch.empty\"", "{T}.Patch.empty"),
+        ("\"fn {T}_foo\"", "{T}.foo"),
+        ("\"fn {T}_1\"", "{T}._1"),
+        ("\"impl Mark for {T}SoA\"", "{T}.SoA"),
+        ("\"struct nested.{T}Kind\"", "nested.{T}.Kind"),
+        ("\"struct {T}1\"", "{T}._1"),
+        ("\"fn {T}2\"", "{T}._2"),
+        ("\"struct {T}A.{T}B\"", "{T}.<Name>"),
+    ]
+    for (lit, want) in cases {
+        let src = "namespace demo\nfn gen() {}\n@deriver(gen, outputs: [$lit], forward_derives: [\"{T}SoA\"])\npub trait Coded {}\n"
+        let hits = run_at(src, "std/derived.blood")
+        assert count_rule(hits, .DeriveOutputConcat) == 1
+        assert hits[0].message.contains(want)
+    }
+
+    // Raw string outputs are also decoded cleanly.
+    let raw_hits = run_at("namespace demo\nfn gen() {}\n@deriver(gen, outputs: [r\"struct {T}SoA\"])\npub trait Coded {}\n", "pkg/demo/d.blood")
+    assert count_rule(raw_hits, .DeriveOutputConcat) == 1
+
+    let allowed = "namespace demo\nfn gen() {}\n@deriver(gen, outputs: [\"default\", \"struct {T}.SoA\", \"struct {T}.SoA.View\", \"enum {T}.Route\", \"layer {T}.App\", \"fn {T}.parse\", \"fn {T}.Client.{op}\", \"fn make_{T}\", \"impl Mark for {T}\", \"impl Mark for {T}.SoA\", \"const {T}_PROTO\", \"struct nested.{T}.Routes\", \"enum {attr:as}\"])\npub trait Coded {}\n"
+    assert count_rule(run_at(allowed, "std/derived.blood"), .DeriveOutputConcat) == 0
+
+    // Private trait, blood namespace, and test file stay silent.
+    let priv_src = "namespace demo\nfn gen() {}\n@deriver(gen, outputs: [\"struct {T}SoA\"])\npriv trait Coded {}\n"
+    assert count_rule(run_at(priv_src, "pkg/demo/d.blood"), .DeriveOutputConcat) == 0
+    let blood_src = "namespace blood.demo\nfn gen() {}\n@deriver(gen, outputs: [\"struct {T}SoA\"])\npub trait Coded {}\n"
+    assert count_rule(run_at(blood_src, "pkg/demo/d.blood"), .DeriveOutputConcat) == 0
+    assert count_rule(run_at("namespace demo\nfn gen() {}\n@deriver(gen, outputs: [\"struct {T}SoA\"])\npub trait Coded {}\n", "pkg/demo/d_tests.blood"), .DeriveOutputConcat) == 0
+}
+
+test "FeatureOther: flags Feature.Other constructions in compiler/ and skips patterns, quotes, and tests" {
+    let bad = "namespace blood.ir\npriv fn lost() -> blood.Feature { blood.Feature.Other }\nfn wrap(span: u64) -> Unsupported { Unsupported { feature: Feature.Other, site: Site.Whole } }\nfn opt_wrap() -> Option<Feature> { Some(Feature.Other) }\nfn cond(quote: bool) -> Feature { if quote { Feature.Other } else { Feature.Loop } }\nconst DEFAULT_FEAT: Feature = blood.Feature.Other\ntest \"inline\" { let _ = blood.Feature.Other }\n"
+    let hits = run_at(bad, "compiler/demo.blood")
+    assert count_rule(hits, .FeatureOther) == 6
+
+    // Match arms (including nested patterns), is-checks, comparisons, quotes, and strings are not constructions.
+    let clean = "namespace blood.ir\nfn render(f: blood.Feature, x: Wrap) -> str {\n    if f is blood.Feature.Other { return \"other\" }\n    if f == Feature.Other || Feature.Other != f { return \"cmp\" }\n    let _ = quote { blood.Feature.Other }\n    let _ = \"blood.Feature.Other\"\n    let _ = match x {\n        .Tuple(Feature.Other) => 1\n        .Named { f: Feature.Other } => 2\n        _ => 0\n    }\n    match f {\n        blood.Feature.Other => \"other\"\n        Feature.Other | Feature.Loop => \"or\"\n        _ => \"ok\"\n    }\n}\n"
+    assert count_rule(run_at(clean, "compiler/render.blood"), .FeatureOther) == 0
+
+    // Path-gated to compiler/ and skipped in test files.
+    assert count_rule(run_at("namespace blood.ir\nfn lost() -> blood.Feature { blood.Feature.Other }\n", "compiler/demo_tests.blood"), .FeatureOther) == 0
+    assert count_rule(run_at("namespace demo\nfn lost() -> blood.Feature { blood.Feature.Other }\n", "libs/demo/demo.blood"), .FeatureOther) == 0
+    assert count_rule(run_at("namespace demo\nfn lost() -> blood.Feature { blood.Feature.Other }\n", "pkg/http/sync.blood"), .FeatureOther) == 0
+}
+
+test "AmbientLibc: flags needs Libc on fns and layers in pkg/http/ and pkg/ui/ only" {
+    let src = "namespace demo\npriv fn read(p: str) -> u64 needs { std.os.Libc } { p.len() }\npub fn both() needs { std.sys.Fs, Libc } {}\npub layer Raw(x: u64): Http needs { std.os.Libc } { fn go() {} }\n"
+    assert count_rule(run_at(src, "pkg/http/sync.blood"), .AmbientLibc) == 3
+    assert count_rule(run_at(src, "pkg/ui/window.blood"), .AmbientLibc) == 3
+
+    // Implementing Libc as a layer target or mentioning Libc in body is not `needs { Libc }`.
+    let clean = "namespace demo\npub fn ok() needs { std.sys.Fs } { let _ = std.os.Libc }\npub layer ImplLibc: std.os.Libc { fn go() {} }\n"
+    assert count_rule(run_at(clean, "pkg/http/sync.blood"), .AmbientLibc) == 0
+
+    // Outside pkg/http/ and pkg/ui/, or in test files, stays silent.
+    assert count_rule(run_at(src, "compiler/store/dir.blood"), .AmbientLibc) == 0
+    assert count_rule(run_at(src, "pkg/core/sys.blood"), .AmbientLibc) == 0
+    assert count_rule(run_at(src, "pkg/http/sync_tests.blood"), .AmbientLibc) == 0
+    assert count_rule(run_at(src, "pkg/ui/window_tests.blood"), .AmbientLibc) == 0
+}
+
+priv fn check_suppressed_report(path: str, src: str) -> bandage.check.Report fails { bandage.project.Bad } {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"demo\" }"),
+        (path.clone(), src.clone()),
+    ]
+    let config = bandage.config.Config.new()
+    config.lexicon = true
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let project = provide { bandage.source.Held(files.clone()) } {
+            bandage.project.build(bandage.source.of(files), config, [.Lint])?
+        }
+        bandage.check.run(project)
+    }
+}
+
+test "BannedKnobName and AmbientLibc anchor to compiler declaration sites and preserve multiple hits and suppressions" {
+    // Multiline attributed fn: both `cfg` and `opts` anchor on the post-attribute header line.
+    let fn_src = "namespace demo\n@inline\npub fn run(\n    x: u64,\n    cfg: u64,\n    opts: u64,\n) -> u64 {\n    x + cfg + opts\n}\n"
+    let fn_hits = run_at(fn_src, "pkg/demo/run.blood")
+    assert fn_hits.len() == 2
+    assert fn_hits[0].rule is .BannedKnobName && fn_hits[0].line == 3 && fn_hits[0].message.contains("`cfg`")
+    assert fn_hits[1].rule is .BannedKnobName && fn_hits[1].line == 3 && fn_hits[1].message.contains("`opts`")
+
+    // Multiline attributed layer: parameter knob and ambient-libc both anchor on the post-attribute layer header.
+    let layer_src = "namespace demo.ui\n@doc(\"raw\")\npub layer Raw(\n    x: u64,\n    opts: u64,\n): Ui\n    needs { std.os.Libc } {\n    fn go() {}\n}\n"
+    let layer_hits = run_at(layer_src, "pkg/ui/raw.blood")
+    assert count_rule(layer_hits, .BannedKnobName) == 1 && count_rule(layer_hits, .AmbientLibc) == 1
+    for h in layer_hits {
+        if h.rule is .BannedKnobName | .AmbientLibc { assert h.line == 3 }
+    }
+
+    // Multiline attributed fn with ambient-libc anchors on the post-attribute fn header, not the `needs` line.
+    let libc_src = "namespace ui.terminal\n@inline\npub fn LocalSession.spawn(\n    program: str,\n    args: [str],\n) -> u64\n    needs { pty.PtySys, std.os.Libc } {\n    0\n}\n"
+    let libc_hits = run_at(libc_src, "pkg/ui/terminal/transport.blood")
+    assert count_rule(libc_hits, .AmbientLibc) == 1
+    assert libc_hits[0].rule is .AmbientLibc && libc_hits[0].line == 3
+
+    // Service and trait ops anchor parameter knobs to the op start (`m.span.lo`, before attrs/vis/`fn`).
+    let ops_src = "namespace demo\npub service Svc {\n    @inline\n    pub fn connect(\n        x: u64,\n        cfg: u64,\n        opts: u64,\n    ) -> u64;\n}\npub trait Codec {\n    fn encode(\n        x: Self,\n        opts: u64,\n    ) -> u64;\n}\n"
+    let ops_hits = run_at(ops_src, "pkg/demo/ops.blood")
+    assert count_rule(ops_hits, .BannedKnobName) == 3
+    assert ops_hits[0].line == 3 && ops_hits[1].line == 3 && ops_hits[2].line == 11
+
+    // Attributed types anchor to the post-attribute header; fields anchor to the field start (before attrs/vis).
+    let type_src = "namespace demo\n@derive(Copy)\npub struct RunOpts {\n    @note(\"x\")\n    pub opts: u64\n}\n@derive(Copy)\npub enum ModeCfg {\n    Go {\n        @note(\"y\")\n        pub cfg: u64\n    }\n}\n"
+    let type_hits = run_at(type_src, "pkg/demo/types.blood")
+    assert count_rule(type_hits, .BannedKnobName) == 4
+    assert type_hits[0].line == 3 && type_hits[1].line == 4 && type_hits[2].line == 8 && type_hits[3].line == 10
+
+    // `bandage-ignore-next-line` before an attributed declaration suppresses both rules cleanly.
+    let sup_src = "namespace demo.ui\n// bandage-ignore-next-line banned-knob-name, ambient-libc -- legacy wrapper\n@inline\npub fn wrap(\n    x: u64,\n    cfg: u64,\n    opts: u64,\n) -> u64\n    needs { std.os.Libc } {\n    x + cfg + opts\n}\n"
+    let sup_report = check_suppressed_report("pkg/ui/wrap.blood", sup_src)?
+    assert sup_report.suppressed == 3
+    for f in sup_report.findings {
+        assert !(f.rule is .BannedKnobName | .AmbientLibc | .StaleSuppression)
+    }
+}
+
+test "remaining naming rules and FeatureOther anchor to compiler declaration and expression sites" {
+    // DeriveOutputConcat anchors on the post-attribute trait header line, not the `@deriver` literal.
+    let derive_src = "namespace demo\nfn gen() {}\n@deriver(\n    gen,\n    outputs: [\n        \"struct {T}SoA\",\n    ],\n)\npub trait Coded {}\n"
+    let derive_hits = run_at(derive_src, "pkg/demo/d.blood")
+    assert count_rule(derive_hits, .DeriveOutputConcat) == 1 && derive_hits[0].line == 9
+
+    // MultiLetterGeneric anchors on the post-attribute item header for struct/enum/trait/fn.
+    let ml_src = "namespace std.demo\n@derive(Copy)\npub struct Map<\n    K,\n    Val\n> { k: K, v: Val }\n@derive(Copy)\npub enum Either<\n    Left,\n    Right\n> { L(Left), R(Right) }\n@doc(\"t\")\npub trait Codec<\n    Item\n> { fn encode(x: Item) -> u64; }\n@inline\npub fn fold<\n    T,\n    Acc\n>(x: T, acc: Acc) -> Acc { acc }\n"
+    let ml_hits = run_at(ml_src, "std/demo.blood")
+    assert count_rule(ml_hits, .MultiLetterGeneric) == 5
+    assert ml_hits[0].line == 3 && ml_hits[1].line == 8 && ml_hits[2].line == 8 && ml_hits[3].line == 13 && ml_hits[4].line == 17
+
+    // ErrorOtherVariant anchors at the pre-attribute variant start (`v.span.lo`).
+    let err_other_src = "namespace demo\n@derive(Copy)\npub enum NetError {\n    Bad,\n    @std.Name(\"other\")\n    Other\n}\n"
+    let err_other_hits = run_at(err_other_src, "pkg/demo/err.blood")
+    assert count_rule(err_other_hits, .ErrorOtherVariant) == 1 && err_other_hits[0].line == 5
+
+    // EndianSuffixMissing on service/trait ops anchors at `op_start` (`m.span.lo`), before attrs/vis/`fn`.
+    let op_endian_src = "namespace binfmt\npub service Wire {\n    @doc(\"put\")\n    pub fn\n        put_u64();\n    pub fn\n        read_u32();\n}\npub trait Reader {\n    fn\n        load_u32(x: Self);\n}\n"
+    let op_endian_hits = run_at(op_endian_src, "pkg/binfmt/wire.blood")
+    assert count_rule(op_endian_hits, .EndianSuffixMissing) == 3
+    assert op_endian_hits[0].line == 3 && op_endian_hits[1].line == 6 && op_endian_hits[2].line == 10
+
+    // All other DeclSitePart.Header rules anchor on the post-attribute item header (`item_head`).
+    let hdr_src = "namespace demo\n@inline\npub fn\n    read_u32() {}\n@inline\npub fn\n    to_str_view() {}\n@inline\npub fn\n    of_raw() {}\n@inline\npub fn\n    make_box() -> u64 { 0 }\n@inline\npub fn\n    open_v2() {}\n@derive(Copy)\npub enum\n    DemoError { Bad }\n@derive(Copy)\npub struct\n    DemoNode {}\n@doc(\"t\")\npub type\n    DemoId = u64 where self > 0\n@doc(\"tr\")\npub trait\n    DemoApi {}\n@doc(\"sv\")\npub service\n    DemoSvc {}\n"
+    let hdr_hits = run_at(hdr_src, "pkg/demo/hdr.blood")
+    assert hdr_hits.len() == 10
+    assert hdr_hits[0].rule is .EndianSuffixMissing && hdr_hits[0].line == 3
+    assert hdr_hits[1].rule is .RetiredStdAlias && hdr_hits[1].line == 6
+    assert hdr_hits[2].rule is .LexOfPrefix && hdr_hits[2].line == 9
+    assert hdr_hits[3].rule is .LexMakeConstructor && hdr_hits[3].line == 12
+    assert hdr_hits[4].rule is .LexBannedSuffix && hdr_hits[4].line == 15
+    assert hdr_hits[5].rule is .LexStutterError && hdr_hits[5].line == 18
+    assert hdr_hits[6].rule is .LexStutterType && hdr_hits[6].line == 21
+    assert hdr_hits[7].rule is .LexStutterType && hdr_hits[7].line == 24
+    assert hdr_hits[8].rule is .LexStutterType && hdr_hits[8].line == 27
+    assert hdr_hits[9].rule is .LexStutterType && hdr_hits[9].line == 30
+
+    // FeatureOther anchors on path root or enclosing grouping `(`, never call/constructor/tuple `(`.
+    let feat_src = "namespace blood.demo\n@derive(Copy)\npub enum Feature { Other, Loop }\npub fn f1() -> Feature {\n    Feature.\n        Other\n}\npub fn f2() -> Feature {\n    blood.\n        Feature.\n        Other\n}\npub fn f3() -> Feature {\n    (\n        Feature.Other\n    )\n}\npub fn f4() -> Feature {\n    (\n        (\n            blood.Feature.Other\n        )\n    )\n}\npub fn f5() -> Option<Feature> {\n    Option.Some(\n        Feature.Other\n    )\n}\npub fn f6() -> Option<Feature> {\n    Option.Some(\n        (\n            Feature.Other\n        )\n    )\n}\npub fn f7() -> Option<Feature> {\n    Option.Some<Feature>(\n        Feature.Other\n    )\n}\npub fn f8() -> Feature {\n    return (\n        Feature.Other\n    )\n}\npub fn f9() -> (Feature, u64) {\n    (\n        Feature.Other,\n        1u64\n    )\n}\npub fn f10() -> Feature {\n    loop (x: Feature = Feature.Loop) {\n        continue(\n            Feature.Other\n        )\n    }\n}\n"
+    let feat_hits = run_at(feat_src, "compiler/feat.blood")
+    assert count_rule(feat_hits, .FeatureOther) == 10
+    assert feat_hits[0].line == 5
+    assert feat_hits[1].line == 9
+    assert feat_hits[2].line == 14
+    assert feat_hits[3].line == 19
+    assert feat_hits[4].line == 27
+    assert feat_hits[5].line == 32
+    assert feat_hits[6].line == 39
+    assert feat_hits[7].line == 43
+    assert feat_hits[8].line == 49
+    assert feat_hits[9].line == 56
+
+    // Suppressions before attributed `@deriver` trait, attributed `Other` variant, and grouped `Feature.Other`.
+    let sup_derive = check_suppressed_report(
+        "pkg/demo/d.blood",
+        "namespace demo\nfn gen() {}\n// bandage-ignore-next-line derive-output-concat -- legacy\n@deriver(\n    gen,\n    outputs: [\"struct {T}SoA\"],\n)\npub trait Coded {}\n",
+    )?
+    assert sup_derive.suppressed == 1
+    for f in sup_derive.findings { assert !(f.rule is .DeriveOutputConcat | .StaleSuppression) }
+
+    let sup_err = check_suppressed_report(
+        "pkg/demo/err.blood",
+        "namespace demo\n@derive(Copy)\npub enum NetError {\n    Bad,\n    // bandage-ignore-next-line error-other-variant -- legacy\n    @std.Name(\"other\")\n    Other\n}\n",
+    )?
+    assert sup_err.suppressed == 1
+    for f in sup_err.findings { assert !(f.rule is .ErrorOtherVariant | .StaleSuppression) }
+
+    let sup_feat = check_suppressed_report(
+        "compiler/feat.blood",
+        "namespace blood.demo\n@derive(Copy)\npub enum Feature { Other, Loop }\npub fn lost() -> Feature {\n    // bandage-ignore-next-line feature-other -- intentional\n    (\n        Feature.Other\n    )\n}\n",
+    )?
+    assert sup_feat.suppressed == 1
+    for f in sup_feat.findings { assert !(f.rule is .FeatureOther | .StaleSuppression) }
+}
+
+test "naming rules tolerate malformed and incomplete syntax without panicking" {
+    let malformed: [str; 6] = [
+        "namespace std\npub struct Broken<Id {\n    opts: u64\n}\n",
+        "namespace std\npub fn broken(\n",
+        "namespace demo\n@deriver(gen, outputs: [\"struct \", \"impl Bad\", \"struct {T\", \"\\x\", \"struct \\\"bad\"])\npub trait Broken {}\n",
+        "namespace demo\npub enum BadError { Other { opts }\n",
+        "namespace demo\npub fn make_broken() ->\n",
+        "namespace blood.ir\nfn f() { Feature.\n",
+    ]
+    for src in malformed {
+        let _ = run_raw(src, "std/malformed.blood", true, false)
+        let _ = run_raw(src, "compiler/malformed.blood", true, false)
+        let _ = run_raw(src, "pkg/http/malformed.blood", true, false)
+    }
+    assert malformed.len() == 6
+}

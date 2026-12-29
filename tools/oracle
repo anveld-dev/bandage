@@ -1,34 +1,101 @@
 #!/usr/bin/env python3
 """Compare bandage with the compiler on a workspace that `blood check` accepts.
 
-usage: tools/oracle WORKSPACE [--dead FILE]
+usage: tools/oracle WORKSPACE [--dead FILE | --lint | --lint-json FILE] [--closed-world | --open-world] [--missed] [--check-coverage]
 
-`blood lint --dead` knows every reference exactly. A definition that bandage calls dead and the
-compiler does not is a false positive, and makes this exit 1. How many of the compiler's findings
-bandage has is printed as a measure only: bandage keeps exports, and anything whose name some code
-mentions. --dead FILE reads a saved `blood lint --dead` instead of running it, which takes minutes on
-a large workspace.
+Exit 1 if bandage reports a dead or test-only definition the compiler considers live, or a
+test-only definition as dead. Count matches separately for each verdict. --dead FILE reads a
+saved `blood lint --dead` instead of running it. The world flags override the workspace configuration.
+--missed lists compiler findings that have no corresponding Bandage finding.
+--check-coverage instead exits 1 if any compiler verdict lacks a match in its own category.
+It still prints extra findings, so that an independent review can check them.
+
+With --lint compare the two lint reports by rule, relative path and line, counting repeated
+occurrences. --lint-json FILE uses saved output from blood lint --json.
 """
 import argparse, collections, json, pathlib, re, subprocess, sys, tempfile
 
 DEAD = ["unused-function", "unused-type", "unused-const", "unused-service"]
 
 def compiler(text):
-    """Names under the headings `dead (N):` and `only tests use it (N):`."""
+    """A name can denote different private definitions in different files."""
     found = {"dead": set(), "tests": set()}
     into = None
+    expected = {}
+    seen = collections.Counter()
     for line in text.splitlines():
-        if line.startswith("dead ("): into = found["dead"]
-        elif line.startswith("only tests use it ("): into = found["tests"]
-        elif into is not None and (m := re.match(r"  (\S.*?)  \S+\.blood:\d+ \(", line)): into.add(m[1])
+        if m := re.match(r"(dead(?:: none)?|only tests use it) \((\d+) definitions?\b", line):
+            into = "dead" if m[1].startswith("dead") else "tests"
+            expected[into] = int(m[2])
+        elif into is not None and (m := re.match(r"  (\S.*?)  (.+?\.(?:blood|🩸)):\d+ \(", line)):
+            seen[into] += 1
+            if ".blood/pkgs/" not in m[2]: found[into].add((m[1], m[2]))
+    if "dead" not in expected: sys.exit("no dead-code report from the compiler; does `blood check` pass there?")
+    for section, count in expected.items():
+        if seen[section] != count:
+            sys.exit(f"incomplete compiler report for {section} (expected {count}, read {seen[section]})")
     return found
 
+def lint_locations(args, bandage):
+    if args.lint_json:
+        text = pathlib.Path(args.lint_json).read_text()
+    else:
+        run = subprocess.run(["blood", "lint", "--json"], cwd=args.workspace, capture_output=True, text=True)
+        if run.returncode not in (0, 1) or not run.stdout: sys.exit(run.stderr or "blood lint failed")
+        text = run.stdout
+    expected = collections.Counter()
+    try:
+        doc = json.loads(text)
+        if "findings" not in doc: sys.exit("no compiler lint report; does blood check pass there?")
+        if doc["count"] != len(doc["findings"]): sys.exit("incomplete compiler lint report")
+        for row in doc["findings"]:
+            rule = row["rule"].replace("_", "-")
+            if rule == "unwired-export": rule = "test-only-definition"
+            span = row["span"]
+            path = pathlib.Path(span["file"]).as_posix()
+            if ".blood/pkgs/" not in path: expected[rule, path, span["line"]] += 1
+    except (KeyError, TypeError, AttributeError, ValueError) as e:
+        sys.exit(f"invalid compiler lint report ({e})")
+    cmd = [bandage, "lint", "--json", "--fail-on", "never"]
+    if args.world: cmd.append(args.world)
+    run = subprocess.run(cmd, cwd=args.workspace, capture_output=True, text=True)
+    if run.returncode: sys.exit(run.stderr or run.stdout)
+    actual = collections.Counter()
+    for f in json.loads(run.stdout)["findings"]:
+        if f["rule"] == "parse-error": sys.exit(f"{f['path']}:{f['line']} {f['message']}")
+        actual[f["rule"], f["path"], f["line"]] += 1
+    matched = actual & expected
+    missing, extra = expected - actual, actual - expected
+    def counts(rows):
+        by_rule = collections.Counter()
+        for (rule, _, _), count in rows.items(): by_rule[rule] += count
+        return by_rule
+    common, missed, added = map(counts, (matched, missing, extra))
+    print(f"{'rule':34} {'matched':>8} {'missing':>8} {'extra':>8}")
+    for rule in sorted(common.keys() | missed.keys() | added.keys()):
+        print(f"{rule:34} {common[rule]:8} {missed[rule]:8} {added[rule]:8}")
+    print(f"matched {sum(matched.values())} of {sum(expected.values())} by rule, file and line, {sum(extra.values())} additional")
+    if args.missed:
+        for label, rows in (("missed", missing), ("extra", extra)):
+            for (rule, path, line), count in sorted(rows.items()):
+                print(f"  {label}  {rule}  {path}:{line}  ({count})")
+    return int(bool(missing if args.check_coverage else extra))
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("workspace")
-    ap.add_argument("--dead")
+    reports = ap.add_mutually_exclusive_group()
+    reports.add_argument("--dead", metavar="FILE", help="read saved blood lint --dead output")
+    reports.add_argument("--lint", action="store_true", help="compare ordinary lint findings with blood lint")
+    reports.add_argument("--lint-json", metavar="FILE", help="compare with saved blood lint --json output")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--closed-world", dest="world", action="store_const", const="--closed-world", help="check library APIs and generated definitions (default)")
+    mode.add_argument("--open-world", dest="world", action="store_const", const="--open-world", help="keep library APIs and skip generated definitions")
+    ap.add_argument("--missed", action="store_true", help="list missed definitions or differing lint locations")
+    ap.add_argument("--check-coverage", action="store_true", help="check for missing or misclassified compiler findings instead of extra reports")
     args = ap.parse_args()
     bandage = pathlib.Path(__file__).resolve().parent.parent / "bandage"
+    if args.lint or args.lint_json: return lint_locations(args, bandage)
     # A finding on a whole file has no names to look up, so its definitions are asked for one by one.
     own = pathlib.Path(args.workspace, "bandage.toml")
     config = re.sub(r"(?m)^\s*unused-file\s*=.*$", "", own.read_text() if own.exists() else "")
@@ -36,26 +103,43 @@ def main():
     with tempfile.NamedTemporaryFile("w", suffix=".toml") as file:
         file.write(config)
         file.flush()
-        run = subprocess.run([bandage, "dead-code", args.workspace, "--config", file.name, "--format", "json", "--fail-on", "never"], capture_output=True, text=True)
-    if run.returncode != 0: sys.exit(run.stderr)
+        cmd = [bandage, "dead-code", args.workspace, "--config", file.name, "--format", "json", "--fail-on", "never"]
+        if args.world: cmd.append(args.world)
+        run = subprocess.run(cmd, capture_output=True, text=True)
+    if run.returncode != 0: sys.exit(run.stderr or run.stdout)
     names = collections.defaultdict(list)
     for f in json.loads(run.stdout)["findings"]: names[f["rule"]].append(f)
+    if args.check_coverage and names["parse-error"]:
+        for f in names["parse-error"]:
+            print(f"{f['path']}:{f['line']} {f['message']}", file=sys.stderr)
+        sys.exit("cannot verify coverage with parse errors")
     if args.dead: text = pathlib.Path(args.dead).read_text(errors="replace")
     else: text = subprocess.run(["blood", "lint", "--dead"], cwd=args.workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
     truth = compiler(text)
-    if not truth["dead"] and any(names[r] for r in DEAD): sys.exit("the compiler listed nothing; does `blood check` pass there?")
+    def key(f): return (f["name"], f["path"])
     wrong = 0
     for rule in DEAD + ["test-only-definition", "unused-export"]:
         ok = truth["dead"] | (set() if rule in DEAD else truth["tests"])
-        bad = [f for f in names[rule] if f["name"] not in ok]
-        print(f"{rule:22} {len(names[rule]):5} found, {len(bad):3} the compiler calls live")
+        bad = [f for f in names[rule] if key(f) not in ok]
+        print(f"{rule:22} {len(names[rule]):5} found, {len(bad):3} the compiler considers used")
         # An export may be used by what the compiler generates; bandage only claims no code here names it.
         if rule == "unused-export": continue
         wrong += len(bad)
         for f in bad: print(f"  {f['path']}:{f['line']} {f['name']}")
     print(f"the compiler lists {len(truth['dead'])} dead and {len(truth['tests'])} test-only")
-    dead, other = ({f["name"] for r in rules for f in names[r]} & truth["dead"] for rules in (DEAD, ["test-only-definition", "unused-export"]))
-    print(f"of those dead, bandage marks {len(dead)}, flags {len(other - dead)} as exports or test-only, and misses {len(truth['dead'] - dead - other)}")
+    dead = {key(f) for r in DEAD for f in names[r]} & truth["dead"]
+    tests = {key(f) for f in names["test-only-definition"]}
+    exports = {key(f) for f in names["unused-export"]}
+    rest = truth["dead"] - dead
+    print(f"of those dead, bandage marks {len(dead)} dead, {len(rest & tests)} test-only, {len((rest - tests) & exports)} unused exports, and misses {len(rest - tests - exports)}")
+    print(f"of those test-only, bandage marks {len(truth['tests'] & tests)} test-only")
+    missed_tests = truth["tests"] - tests
+    if args.missed:
+        for name, path in sorted(rest if args.check_coverage else rest - tests - exports):
+            print(f"  missed  {name}  {path}")
+        for name, path in sorted(missed_tests):
+            print(f"  missed test-only  {name}  {path}")
+    if args.check_coverage: return 1 if rest or missed_tests else 0
     return 1 if wrong else 0
 
 sys.exit(main())

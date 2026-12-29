@@ -194,6 +194,8 @@ test "attributes, fields and tuples make another function" {
             assert !same(area.replace("W", "w").replace("H", "h"), area.replace("W", "h").replace("H", "w"))?
         }
         assert !same(text.replace("+ 1;", "+ 1; let t = (x,);"), text.replace("+ 1;", "+ 1; let t = (x);"))?
+        // The comma after the last thing handed over is layout, whatever the function is called.
+        for name in ["keep", "push"] { assert same(text.replace("+ 1;", "+ 1; let t = $name(x,);"), text.replace("+ 1;", "+ 1; let t = $name(x);"))? }
     }
 }
 

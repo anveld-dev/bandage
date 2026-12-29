@@ -1,0 +1,201 @@
+namespace bandage.check
+
+/// The types that `rule` reports in these files, as their file and name with what it says of their size.
+priv fn laid(rule: bandage.rules.Rule, files: Vec<(str, str)>, config: bandage.config.Config = bandage.config.Config.new()) -> str {
+    let report: Option<Report> = try check(files, config, [.Lint])
+    let .Some(r) = report else { return "project" }
+    let out: Vec<str> = []
+    for f in r.findings {
+        if f.rule != rule { continue }
+        let size = if f.message.contains(" bytes, ") { "=${f.message.split(" takes ")[1].split(" bytes")[0]}" } else { "" }
+        out.push("${f.path}:${f.line} ${f.name}$size")
+    }
+    std.text.join(out, "\n")
+}
+
+/// A package with these files, which are named `a.blood`, `b.blood` and so on.
+priv fn package(sources: [view str]) -> Vec<(str, str)> {
+    let files = [("package.blood", "Package { name: \"app\" }")]
+    for i in 0..sources.len() { files.push(("${["a", "b", "c", "d"][i]}.blood", sources[i].to_owned())) }
+    files
+}
+
+/// The sizes of the types `names`, which `sources` may use and declare: each is put into a struct a hundred times.
+priv fn sizes(names: str, sources: [view str]) -> str {
+    let files = package(sources)
+    let words = names.split(" ")
+    files.push(("z.blood", "namespace app\n${std.text.join(["@derive(Copy) struct Z$i { a: [${words[i]}; 100] }" for i in 0..words.len()], "\n")}"))
+    let out: Vec<str> = []
+    for line in laid(.LargeCopyStruct, files).lines() { if line.starts_with("z.") { out.push(line.split("=")[1].clone()) } }
+    std.text.join(out, " ")
+}
+
+test "a type is as large as those from other files make it" {
+    let point = "namespace app\n@derive(Copy) pub struct Point { x: f64, y: f64, z: f64 }\n@derive(Copy) enum Kind { A, B, C }"
+    let uses = "namespace app\n\n@derive(Copy) struct Line { from: Point, to: Point, by: Point }\n@derive(Copy) struct Pair { from: Point, to: Point, kind: Option<Kind> }\n@derive(Copy) struct Short { from: Point, to: Point }"
+    want("both ways", laid(.LargeCopyStruct, package([uses, point])), "a.blood:3 app.Line=72")
+    want("both ways", laid(.LargeCopyStruct, package([point, uses])), "b.blood:3 app.Line=72")
+    // The whole chain is followed, and what each file says is put together.
+    want("chain", laid(.LargeCopyStruct, package([
+        "namespace app\n@derive(Copy) struct Top { a: Middle, b: Middle }"
+        "namespace app\n@derive(Copy) struct Middle { a: Point, b: Few<Point> }"
+        "namespace app\n@derive(Copy) struct Few<T> { all: [T; 2], count: u8 }"
+        point
+    ])), "a.blood:2 app.Top=160\nb.blood:2 app.Middle=80")
+}
+
+test "a type that is large on its own is given its whole size once that is known" {
+    let big = "namespace app\n@derive(Copy) struct Big { a: Point, b: [u64; 9] }"
+    want("known", laid(.LargeCopyStruct, package([big, "namespace app\n@derive(Copy) struct Point { x: u64 }"])), "a.blood:2 app.Big=80")
+    want("unknown", laid(.LargeCopyStruct, package([big])), "a.blood:2 app.Big=at least 72")
+    want("small", laid(.LargeCopyStruct, package([big.replace("9", "8")])), "")
+}
+
+test "a type is found to copy by those from other files" {
+    let ids = "namespace app\n@derive(Copy) struct Id { a: u64 }\nstruct Name { a: str }\n@derive(Copy) struct Few<T> { a: [T; 2] }\n@derive(Copy) struct Wide { a: [u64; 8] }\ntype Small = Id where self.a < 9\ntype Text = str where self.len() > 0"
+    let uses = "namespace app
+struct A1 { a: Id }
+struct A2 { a: Option<(Id, u8)>, b: view Name }
+enum A3 { A, B { id: Few<Id> } }
+struct A4<T> { a: Few<T>, b: Wide }
+struct A5 { a: Small, b: app.Id }
+struct A6 { a: view Text, b: Ordering, c: [u64; 5] }
+struct A7 { a: Wide }
+struct B1 { a: Name }
+struct B2 { a: Few<str> }
+struct B3 { a: Few<Name> }
+struct B4 { a: Wide, b: Id }
+struct B5 { a: Text }
+struct B6 { a: Few }
+struct B7 { a: Few<Far> }
+struct B8 { a: other.Id }
+linear struct B9 { a: Id }
+struct C1 { a: Id }
+fn C1.close(move c: C1) { let _ = c.a }
+struct C2 { a: Vec<Id>, b: Id }
+struct C3<T> { a: Few<T>, b: Wide, c: Wide }"
+    // Consuming a value in a method does not by itself exempt its type from this rule.
+    let copyable = ["a.blood:${i + 2} app.A${i + 1}" for i in 0..7]
+    copyable.push("a.blood:18 app.C1")
+    want("uses", laid(.UnmarkedCopy, package([uses, ids])), std.text.join(copyable, "\n"))
+    // One that nothing marks moves, however little is in it.
+    want("unmarked", laid(.UnmarkedCopy, package(["namespace app\nstruct A { a: B }", "namespace app\nstruct B { a: u8 }"])), "b.blood:2 app.B")
+    want("unmarked", laid(.UnmarkedCopy, package(["namespace app\nstruct A { a: B }", "namespace app\nstruct B { a: C }", "namespace app\n@derive(Copy) struct C { a: u8 }"])), "b.blood:2 app.B")
+}
+
+test "a name is that of the nearest type" {
+    let uses = "namespace app.ui\n@derive(Copy) struct Row { a: Box, b: Box }\n@derive(Copy) struct Far { a: app.Box, b: app.Box }\nstruct One { a: Ordering }"
+    let boxes = "namespace app\n@derive(Copy) struct Box { a: [u8; 40] }"
+    // `std.Box` has a type argument, so this is none, and neither has to be the other.
+    want("nearest", laid(.LargeCopyStruct, package([uses, boxes, "namespace app.ui\n@derive(Copy) struct Box { a: [u8; 50] }"])), "a.blood:2 app.ui.Row=100\na.blood:3 app.ui.Far=80")
+    want("ordering", laid(.UnmarkedCopy, package([uses, "namespace app.ui\nstruct Ordering { a: str }"])), "")
+    want("ordering", laid(.UnmarkedCopy, package([uses, "namespace app.other\nstruct Ordering { a: str }"])), "a.blood:4 app.ui.One")
+}
+
+test "a type is not guessed at if several could be meant" {
+    let two = "namespace app\n@target(\"macos\") @derive(Copy) struct Handle { a: [u64; 9] }\n@target(\"linux\") @derive(Copy) struct Handle { a: u8 }"
+    let uses = "namespace app\n@derive(Copy) struct Both { a: Handle }\nstruct Loose { a: Handle }"
+    want("large", laid(.LargeCopyStruct, package([uses, two])), "b.blood:2 app.Handle=72")
+    want("unmarked", laid(.UnmarkedCopy, package([uses, two])), "")
+}
+
+test "another package shows only what is not private" {
+    let app = "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }"
+    let main = "namespace app\n@derive(Copy) struct A { a: lib.Shown, b: u8 }\n@derive(Copy) struct B { a: lib.Hidden, b: u8 }\nstruct C { a: lib.Mark }\nstruct D { a: lib.Hidden }"
+    let lib = "namespace lib\n@derive(Copy) pub struct Shown { a: [Hidden; 2] }\n@derive(Copy) priv struct Hidden { a: [u8; 32] }\n@derive(Copy) pub enum Mark { X, Y }"
+    want("large", laid(.LargeCopyStruct, pair(app, main, lib)), "app/main.blood:2 app.A=65")
+    want("unmarked", laid(.UnmarkedCopy, pair(app, main, lib)), "app/main.blood:4 app.C")
+}
+
+test "sizes are those of the compiler across files" {
+    want("sizes", sizes("Pt Mix Tag Few<Pt> Few<Tag> Opt Un Hi Ref Few<Ref> Raw Held Call", [
+        "namespace app\n@derive(Copy) struct Pt { a: u8, b: Num }\n@derive(Copy) struct Mix { a: Tag, b: Pt, c: Tag, d: Num }\n@derive(Copy) enum Opt { No, Yes(Tag), Off }\n@derive(Copy) struct Held { a: u8, b: Gap }"
+        "namespace app\ntype Num = u32 where self < 9\n@derive(Copy) enum Tag { A, B, C }\n@derive(Copy) struct Few<T> { a: T, b: Option<T>, c: (T, u16) }\n@derive(Copy) @align(16) struct Gap {}"
+        "namespace app\n@derive(Copy) @repr(C, union) struct Un { a: Raw, b: [u8; 13] }\n@derive(Copy) @align(32) struct Hi { a: Pt }\n@derive(Copy) struct Ref { a: view Txt, b: view Pt, c: view (Pt, Tag), d: view Vec<Pt> }"
+        "namespace app\ntype Txt = str where self.len() > 0\n@derive(Copy) @repr(C) struct Raw { a: u8, b: u32, c: u8 }\n@derive(Copy) struct Call { a: view fn(u8) -> u8, b: view Gap }"
+    ]), "800 1600 100 3200 600 100 1600 3200 4000 13600 1200 1600 1600")
+}
+
+test "types that lead back to each other are given up on" {
+    let a = "namespace app\n@derive(Copy) struct A { a: B, b: u8 }\nstruct Loose { a: A }\n@derive(Copy) struct Grow<T> { a: Next<(T, T)>, b: Next<[T; 2]> }\nstruct Tall { a: Grow<u8> }"
+    let b = "namespace app\n@derive(Copy) struct B { a: A }\n@derive(Copy) struct Next<T> { a: Grow<(T, T)>, b: Grow<[T; 3]> }\ntype Same = Again\ntype Again = Same\nstruct Round { a: Same }"
+    want("large", laid(.LargeCopyStruct, package([a, b])), "")
+    want("unmarked", laid(.UnmarkedCopy, package([a, b])), "")
+}
+
+test "a type from a file that is not checked is unknown" {
+    let uses = "namespace app\n@derive(Copy) struct A { a: Id, b: [u64; 8] }\nstruct B { a: Id }"
+    let files = package([uses, "// Code generated by a tool. DO NOT EDIT.\nnamespace app\n@derive(Copy) struct Id { a: u8 }"])
+    let config = bandage.config.Config.new()
+    want("included", laid(.UnmarkedCopy, files, config), "a.blood:3 app.B")
+    config.closed_world = false
+    want("open", laid(.UnmarkedCopy, files, config), "")
+    config.closed_world = true
+    config.ignore.push("b.blood")
+    want("ignored", laid(.UnmarkedCopy, files, config), "")
+}
+
+test "a rule that is off, a type listed as affine and a suppressed one are left alone across files" {
+    let files = package(["namespace app\nstruct A { a: Id }\n@derive(Copy) struct B { a: Id, b: [u8; 64] }", "namespace app\n@derive(Copy) struct Id { a: u8 }"])
+    want("on", laid(.UnmarkedCopy, files), "a.blood:2 app.A")
+    want("large", laid(.LargeCopyStruct, files), "a.blood:3 app.B=65")
+    let config = bandage.config.Config.new()
+    config.affine = ["app.A"]
+    want("affine", laid(.UnmarkedCopy, files, config), "")
+    let off = bandage.config.Config.new()
+    off.severity[bandage.rules.Rule.LargeCopyStruct.index()] = .Off
+    want("off", laid(.LargeCopyStruct, files, off), "")
+    want("other", laid(.UnmarkedCopy, files, off), "a.blood:2 app.A")
+}
+
+test "a type that changes in one file is seen in the others" {
+    let files = package(["namespace app\n@derive(Copy) struct A { a: Id, b: Id }", "namespace app\n@derive(Copy) struct Id { a: [u8; 32] }"])
+    want("before", laid(.LargeCopyStruct, files), "")
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let project = provide { bandage.source.Held(files.clone()) } { bandage.project.build(bandage.source.of(files), bandage.config.Config.new(), [.Lint])? }
+        let saved = Saved.watching(project.config)
+        assert recheck(project, mut saved).findings.len() == 0
+        files[2].1 = "namespace app\n@derive(Copy) struct Id { a: [u8; 33] }"
+        let paths: Set<str> = Set.new()
+        paths.insert("b.blood")
+        let changes = provide { bandage.source.Held(files.clone()) } { project.update(bandage.source.of(files), paths) }
+        saved.revise(changes)
+        let found = recheck(project, mut saved).findings
+        assert found.len() == 1 && found[0].path == "a.blood" && found[0].message.contains(" takes 66 bytes")
+    }
+}
+
+test "lint alone resolves types in generated files and respects open-world mode" {
+    let files = package([
+        "namespace app\n@derive(Copy) struct Row { one: Id, two: Id }"
+        "// @generated\nnamespace app\n@derive(Copy) struct Id { bytes: [u8; 40] }\nstruct Small { n: u32 }"
+    ])
+    want("lint", laid(.LargeCopyStruct, files), "a.blood:2 app.Row=80")
+    want("generated", laid(.UnmarkedCopy, files), "b.blood:4 app.Small")
+    let config = bandage.config.Config.new()
+    config.closed_world = false
+    want("skipped", laid(.UnmarkedCopy, files, config), "")
+}
+
+test "niche packing works across files and redundant-wrap suppressions stay effective" {
+    let defs = "namespace app
+@derive(Copy) enum ViewKind { Tagged { v: view u64 }, Niche }
+@derive(Copy) enum IdView { Int { value: i64 }, RawStr { raw: [u8] }, Null }"
+    let uses = "namespace app
+struct FitCell { k: ViewKind, rest: [u64; 7] }
+struct FitReq { id: Option<IdView>, method: [u8], params: [u8], has: bool }
+struct OverCell { k: ViewKind, rest: [u64; 7], extra: u8 }"
+    want("cross-file niches", laid(.UnmarkedCopy, package([uses, defs])), "a.blood:2 app.FitCell\na.blood:3 app.FitReq")
+    let wraps = "namespace app
+@cold
+@overflow(wrap)
+fn reported(x: u8) -> u8 { x }
+// bandage-ignore-next-line
+@cold
+@overflow(wrap)
+fn suppressed_above(x: u8) -> u8 { x }
+@overflow(wrap)
+// bandage-ignore-next-line
+fn suppressed_on_fn(x: u8) -> u8 { x }"
+    want("suppress", laid(.RedundantOverflowWrap, package([wraps])), "a.blood:4 app.reported")
+}

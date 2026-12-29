@@ -1,0 +1,832 @@
+namespace bandage.lint.assertions
+
+priv fn run_scan(src: str, path: str = "main.blood") -> Vec<bandage.lint.Hit> {
+    bandage.lint.sample(src, { c, mut found => scan(c, mut found) }, path)
+}
+
+priv fn count_rule(hits: Vec<bandage.lint.Hit>, rule: bandage.rules.Rule) -> u64 {
+    let n: u64 = 0
+    for h in hits { if h.rule == rule { n += 1 } }
+    n
+}
+
+priv fn rule_msgs(hits: Vec<bandage.lint.Hit>, rule: bandage.rules.Rule) -> str {
+    let out = ""
+    for h in hits {
+        if h.rule == rule {
+            if out != "" { out.push(" | ") }
+            out.push(h.message)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AssertlessTest & actual assertion paths
+// ---------------------------------------------------------------------------
+
+test "AssertlessTest flags empty, pure, quoted, and ordinary-counting tests" {
+    assert count_rule(run_scan("namespace app\ntest \"empty\" {}\n"), .AssertlessTest) == 1
+    assert count_rule(run_scan("namespace app\ntest \"math\" { let x: u64 = 1 + 2; let _ = x }\n"), .AssertlessTest) == 1
+    assert count_rule(run_scan("namespace app\npub fn main() -> u8 { 3 }\ntest \"passes\" { let _ = main() }\n"), .AssertlessTest) == 1
+    // Inline tests in prod files and test files are both scanned.
+    assert count_rule(run_scan("namespace app\ntest \"t\" { let _ = 1 }\n", "app_tests.blood"), .AssertlessTest) == 1
+    // `prop` with a `where` guard still requires a check in its body.
+    assert count_rule(run_scan("namespace app\nprop \"p\"(x: u64) where x > 0 { let _ = x + 1 }\n"), .AssertlessTest) == 1
+    assert count_rule(run_scan("namespace app\nprop \"p\"(x: u64) where x > 0 { assert x > 0 }\n"), .AssertlessTest) == 0
+    // `quote { assert true }` is a template, not an executed assertion.
+    assert count_rule(run_scan("namespace app\ntest \"q\" { let _ = quote { assert true } }\n"), .AssertlessTest) == 1
+    // Ordinary counting with locals named `fail`, `check`, `assert`, or raw identifiers must not look like assertions.
+    let counting = """
+namespace app
+test "counting fail" {
+    let fail: u64 = 0
+    let pass: u64 = 1
+    fail += 1
+    let _ = [pass, fail]
+}
+test "counting check" {
+    let check: u64 = 0
+    check += 1
+    let _ = check
+}
+test "counting assert" {
+    let assert: u64 = 0
+    let _ = assert + 1
+}
+test "raw names" {
+    let r#assert: u64 = 1
+    let r#fail: u64 = 2
+    let _ = r#assert + r#fail
+}
+"""
+    assert count_rule(run_scan(counting), .AssertlessTest) == 4
+}
+
+test "AssertlessTest accepts assert, let assert, fail, ?, check prefixes, and verify drivers" {
+    let ok = """
+namespace app
+struct Boom {}
+enum Opt { None, Some { v: u64 } }
+fn load() -> u64 fails { Boom } { 1 }
+fn check_sum(x: u64) { let _ = x }
+fn expect_ok(x: u64) { let _ = x }
+fn assert_eq(a: u64, b: u64) { let _ = a + b }
+fn verify_row(x: u64) { let _ = x }
+test "direct assert" { assert 1 + 1 == 2 }
+test "pattern assert" { let opt = Opt.Some { v: 1 }; let assert Opt.Some { .. } = opt }
+test "propagate" { let _ = load()? }
+test "explicit fail" { fail Boom {} }
+test "named checks" { check_sum(1) }
+test "expect" { expect_ok(1) }
+test "assert_eq" { assert_eq(1, 1) }
+test "verify" { verify_row(1) }
+test "verify property" { verify.property() }
+test "verify compare" { verify.compare() }
+test "verify spec" { verify.Spec.explore() }
+test "verify spec var" { let s: verify.Spec<u64> = verify.Spec.new(); s.walk() }
+prop "prop verify spec"(s: verify.Spec) { s.walk() }
+"""
+    let hits = run_scan(ok)
+    assert rule_msgs(hits, .AssertlessTest) == ""
+    assert rule_msgs(hits, .ConditionalAssert) == ""
+
+    // Reject non-asserting verify methods, wrong namespaces, and uncalled references.
+    let bad = """
+namespace demo
+struct Spec<M> { m: M }
+fn Spec.explore<M>(s: Spec<M>) { let _ = s }
+fn property() {}
+fn explore() {}
+test "try_explore" { verify.Spec.try_explore() }
+test "sweep" { verify.Spec.sweep() }
+test "demo spec" { let s: Spec<u64> = Spec { m: 1 }; s.explore() }
+test "demo property" { property() }
+test "bare explore" { explore() }
+test "uncalled ref" { let _ = verify.property }
+"""
+    assert count_rule(run_scan(bad), .AssertlessTest) == 6
+}
+
+test "AssertlessTest matches whole check words and excludes verify report builders" {
+    let empty = """
+namespace app
+test "name only" { let _ = checksum(); let _ = n.checked_add(1); expected(); assertion(); verifier() }
+test "report" { let _ = verify.check(); let _ = verify.check_compare() }
+test "tracker" { let rt = verify.ReachTracker {}; rt.expect(); let _ = rt.check_all() }
+test "annotated" { let rt: verify.ReachTracker = build(); rt.expect() }
+test "static" { verify.ReachTracker.expect(rt) }
+namespace verify
+test "local check" { let _ = check() }
+"""
+    assert count_rule(run_scan(empty), .AssertlessTest) == 6
+    let checked = """
+namespace app
+test "exact" { check() }
+test "user method" { let rt = other.ReachTracker {}; rt.expect() }
+test "check report" { let p = verify.check(); p.assert_ok() }
+test "suffixed" { verify_result() }
+"""
+    assert count_rule(run_scan(checked), .AssertlessTest) == 0
+}
+
+test "std.test.skip covers only the paths on which it runs" {
+    let src = """
+namespace app
+priv fn bail() { std.test.skip("no network") }
+priv fn either(x: bool) { if x { std.test.skip("a") } else { std.test.skip("b") } }
+priv fn sometimes(x: bool) { if x { std.test.skip("maybe") } }
+priv fn early(x: bool) { if x { return }; std.test.skip("late") }
+priv fn indirect(x: bool) { if x { bail() } }
+test "always" { std.r#test.skip("n/a") }
+test "helper" { bail() }
+test "branches" { either(true) }
+test "covered" { if flag() { std.test.skip("n/a"); return }; assert ok() }
+test "partial" { if flag() { std.test.skip("n/a") } }
+test "partial helper" { if flag() { bail() } }
+test "guard" { sometimes(false) }
+test "guard return" { early(true) }
+test "wrapper" { indirect(false) }
+test "near miss" { my.std.test.skip("n/a"); sink.skip("n/a"); let _ = std.test.skip }
+namespace std
+test "relative" { r#test.skip("n/a") }
+namespace std.r#test
+test "bare" { skip("n/a") }
+"""
+    let hits = run_scan(src)
+    assert count_rule(hits, .ConditionalAssert) == 2
+    assert count_rule(hits, .AssertlessTest) == 4
+    assert rule_msgs(hits, .AssertlessTest).contains("near miss")
+}
+
+test "AssertlessTest follows verify.spec to the drivers that check" {
+    let ok = """
+namespace app
+test "bound" { let sp = verify.spec<M, u64, Op>(M {}); sp.linearizable(calls, .{ name: "m" }) }
+test "bound_folded" { let sp = verify.spec(M {}).fold(); let space = sp.explore(.{ name: "m" }); let _ = space }
+test "chained" (seed: u64) {
+    verify.spec<M, S, A>(M {}).campaign(.{
+        name: "m",
+        seed,
+    })
+}
+test "chained_lines" {
+    verify.spec(M {})
+        .fold()
+        .explore(.{ name: "m" })
+}
+test "through_helper" { drive() }
+priv fn drive() { verify.spec(M {}).walk(3) }
+"""
+    let hits = run_scan(ok)
+    assert rule_msgs(hits, .AssertlessTest) == ""
+    assert rule_msgs(hits, .ConditionalAssert) == ""
+
+    let bad = """
+namespace app
+test "report_only" { let found = verify.spec(M {}).try_explore(opts); let _ = found }
+test "report_is_no_spec" { let found = verify.spec(M {}).try_explore(opts); found.walk() }
+test "built_only" { let sp = verify.spec(M {}).fold(); let _ = sp }
+test "other_spec" { let sp = other.spec(M {}); sp.explore() }
+test "other_chain" { spec(M {}).explore() }
+"""
+    assert count_rule(run_scan(bad), .AssertlessTest) == 5
+}
+
+// ---------------------------------------------------------------------------
+// Same-file helper summaries (direct, transitive, forward, cycles, methods, contracts)
+// ---------------------------------------------------------------------------
+
+test "AssertlessTest and ConditionalAssert follow same-file helper summaries" {
+    let ok = """
+namespace demo
+struct Boxed { v: u64 }
+enum Opt { None, Some { v: u64 } }
+priv fn direct(x: u64) { assert x > 0 }
+priv fn pat_helper(o: Opt) { let assert Opt.Some { .. } = o }
+priv fn expect_trap() {}
+priv fn via_named() { expect_trap() }
+priv fn h2() { assert true }
+priv fn h1() { h2() }
+priv fn Boxed.run_ok(b: Boxed) { assert b.v == 1 }
+priv fn in_branch(b: bool) { if b { assert true } }
+priv fn check_pos(x: u64) -> bool { x > 0 }
+priv fn via_requires(x: u64) requires check_pos(x) {}
+priv fn via_ensures(x: u64) -> u64 ensures { out => check_pos(out) } { x }
+priv fn cyc_a(n: u64) { if n > 0 { cyc_b(n - 1) } else { cyc_w() } }
+priv fn cyc_b(n: u64) { if n > 0 { cyc_a(n - 1) } else { cyc_dead() } }
+priv fn cyc_w() { assert true }
+priv fn cyc_dead() {}
+
+test "t_direct" { direct(1) }
+test "t_later_local" { direct(1); let direct: u64 = 2; let _ = direct }
+test "t_pat" { pat_helper(Opt.Some { v: 1 }) }
+test "t_named" { via_named() }
+test "t_chain" { h1() }
+test "t_forward" { later_one() }
+test "t_qual" { demo.direct(1) }
+test "t_assoc" { Boxed.run_ok(Boxed { v: 1 }) }
+test "t_method" { let b = Boxed { v: 1 }; b.run_ok() }
+test "t_branch_helper" { in_branch(true) }
+test "t_requires" { via_requires(1) }
+test "t_ensures" { let _ = via_ensures(1) }
+test "t_scc_witness" { cyc_b(1) }
+test "t_mixed_if" { let f: bool = true; if f { assert true } else { direct(1) } }
+
+priv fn later_one() { later_two() }
+priv fn later_two() { assert true }
+"""
+    let hits = run_scan(ok)
+    assert rule_msgs(hits, .AssertlessTest) == ""
+    assert rule_msgs(hits, .ConditionalAssert) == ""
+}
+
+test "AssertlessTest rejects non-asserting, cyclic, shadowed, swallowed, and wrong-type helpers" {
+    let src = """
+namespace demo
+struct Boom {}
+struct A {}
+struct B {}
+priv fn A.run(a: A) { let _ = a; assert true }
+priv fn B.run(b: B) { let _ = b }
+priv fn A.only_a(a: A) { let _ = a; assert true }
+priv fn noop() -> u64 { 1 + 2 }
+priv fn spin(n: u64) { if n > 0 { spin(n - 1) } }
+priv fn ping(n: u64) { if n > 0 { pong(n - 1) } }
+priv fn pong(n: u64) { if n > 0 { ping(n - 1) } }
+priv fn run_ok() { assert true }
+priv fn load() fails { Boom } { fail Boom {} }
+priv fn plain_pos(x: u64) -> bool { x > 0 }
+priv fn via_plain(x: u64) requires plain_pos(x) {}
+
+test "t_noop" { let _ = noop() }
+test "t_spin" { spin(3) }
+test "t_mut_rec" { ping(3) }
+test "t_shadow" { let run_ok = || (); run_ok() }
+test "t_uncalled" { let _ = run_ok }
+test "t_swallowed" { try { load() } catch { Boom {} => () } }
+test "t_plain_req" { via_plain(1) }
+test "t_wrong_receiver" { let b = B {}; b.run() }
+test "t_wrong_unique_receiver" { let b = B {}; b.only_a() }
+test "t_right_receiver" { let a = A {}; a.run() }
+test "t_right_unique_receiver" { let a = A {}; a.only_a() }
+prop "t_prop_shadow_helper"(run_ok: fn() -> ()) { run_ok() }
+"""
+    let hits = run_scan(src)
+    assert count_rule(hits, .AssertlessTest) == 10
+    assert count_rule(hits, .ConditionalAssert) == 0
+
+    // Helper only in one branch triggers ConditionalAssert, not AssertlessTest.
+    let cond = """
+namespace demo
+priv fn run_ok() { assert true }
+test "one_branch" { let b = true; if b { run_ok() } }
+"""
+    let chits = run_scan(cond)
+    assert count_rule(chits, .AssertlessTest) == 0
+    assert count_rule(chits, .ConditionalAssert) == 1
+}
+
+// ---------------------------------------------------------------------------
+// ConditionalAssert: branches, guards, let-else, defer/errdefer, short-circuit
+// ---------------------------------------------------------------------------
+
+test "ConditionalAssert checks branches, match/try guards, let-else, and defer/errdefer" {
+    let flagged = """
+namespace demo
+struct Boom {}
+enum Opt { None, Some { x: u64 } }
+fn flag() -> bool { false }
+fn load() -> u64 fails { Boom } { fail Boom {} }
+fn check_ok(x: u64) -> bool { x > 0 }
+
+test "if_only_then" { if flag() { assert true } }
+test "match_missed_arm" { let x: u64 = 1; match x { a if check_ok(a) => (), _ => () } }
+test "match_short_circuit_guard" { let x: u64 = 1; match x { a if a > 0 && check_ok(a) => (), _ => assert true } }
+test "try_missed_arm" { try { let _ = load()? } catch { Boom {} if check_ok(1) => (), _ => () } }
+test "try_unchecked_body" { try { () } catch { _ if check_ok(1) => () } }
+test "errdefer_only" { errdefer { assert false }; () }
+test "let_else_only_else" { let opt = Opt.Some { x: 1 }; let Opt.Some { x } = opt else { assert false; return }; let _ = x }
+test "let_else_bare_assert" { let opt = Opt.Some { x: 1 }; let Opt.Some { x } = opt else { assert false }; let _ = x }
+test "let_else_only_body" { let opt = Opt.None; let Opt.Some { x } = opt else { return }; assert x == 1 }
+test "coalesce_rhs_only" { let opt: Option<u64> = .None; let _ = opt ?? { assert false; 0 } }
+test "and_rhs_only" { let _ = flag() && check_ok(1) }
+test "if_then_and_check" { let _ = if flag() { true } else { false } && check_ok(1) }
+"""
+    let fhits = run_scan(flagged)
+    assert rule_msgs(fhits, .AssertlessTest) == ""
+    assert count_rule(fhits, .ConditionalAssert) == 12
+
+    let clean = """
+namespace demo
+struct Boom {}
+enum Opt { None, Some { x: u64 } }
+struct Pair { a: u64, b: u64 }
+fn flag() -> bool { false }
+fn load() -> u64 fails { Boom } { 1 }
+fn load_opt() -> Opt fails { Boom } { Opt.Some { x: 1 } }
+fn check_ok(x: u64) -> bool { x > 0 }
+
+test "if_both" { if flag() { assert true } else { assert false } }
+test "if_both_with_and" { if flag() && flag() { assert true } else { assert false } }
+test "if_both_with_or" { if flag() || flag() { assert true } else { assert false } }
+test "try_assert_before_q" { let _ = try { assert true; load()? } }
+test "try_assert_before_ret" { try { assert true; return } catch { _ => assert false } }
+test "if_then_after" { if flag() { assert true }; assert true }
+test "if_assert_return" { if flag() { assert true; return }; assert false }
+test "match_guard_all" { let x: u64 = 1; match x { a if check_ok(a) => (), _ => assert true } }
+test "match_guard_lhs" { let x: u64 = 1; match x { a if check_ok(a) && a > 0 => (), _ => assert true } }
+test "try_all_checked" { try { let _ = load()? } catch { Boom {} if check_ok(1) => (), _ => assert false } }
+test "try_pass_on" { try { let _ = load()? } catch { _ => ? } }
+test "defer_checks" { defer { assert true }; () }
+test "let_else_both" { let opt = Opt.Some { x: 1 }; let Opt.Some { x } = opt else { assert false; return }; assert x == 1 }
+test "let_else_value_checks" { let Opt.Some { x } = load_opt()? else { return }; let _ = x }
+test "let_assert_try" { let assert .Ok(_) = try load() }
+test "irrefutable_tuple" { let p = (1u64, 1u64); let (a, b) = p; assert a == b }
+test "irrefutable_struct" { let p = Pair { a: 2, b: 2 }; let Pair { a, b } = p; assert a == b }
+test "coalesce_lhs" { let _ = { assert true; Option<u64>.None } ?? 0 }
+"""
+    let chits = run_scan(clean)
+    assert count_rule(chits, .AssertlessTest) == 0
+    assert count_rule(chits, .ConditionalAssert) == 0
+}
+
+// ---------------------------------------------------------------------------
+// ConditionalAssert: early exits on purpose
+// ---------------------------------------------------------------------------
+
+test "ConditionalAssert accepts guards that skip a platform or a case before a check" {
+    let clean = """
+namespace demo
+struct Boom {}
+fn flag() -> bool { false }
+fn helper() -> u64 { 1 }
+fn load() -> u64 fails { Boom } { 1 }
+
+test "platform" { if std.os.target_os() != 0u8 { return }; assert flag() }
+test "platform_lines" {
+    if std.os.target_os() != 0u8 { return }
+    let x = helper()
+    if x == 2 {
+        if flag() { return }
+    }
+    let y = load()?
+    if y == 0 { return }
+    provide { std.os.Libc } {
+        if flag() { return }
+        for z in [x, y] { assert z == 1 }
+    }
+}
+test "guard_provide" { provide { std.os.Libc } { if flag() { return }; assert flag() } }
+test "match_return" { match helper() { 1 => return, _ => () }; assert flag() }
+test "coalesce_return" { let v = Option<u64>.Some(1) ?? return; assert v == 1 }
+test "catch_return" { let v = try { load()? } catch { Boom {} => return }; assert v == 1 }
+test "guard_in_value" { let v = { if flag() { return }; assert flag(); 1u64 }; let _ = v }
+test "guard_after_checks" { assert flag(); let .Some(x) = Option<u64>.Some(1) else { return }; assert x == 1 }
+test "for_continue" { for x in [1u64, 2u64] { if x == 1 { continue }; assert x > 0 } }
+test "for_break" { for x in [1u64, 2u64] { if x == 1 { break }; assert x > 0 } }
+test "loop_break" { let i = 0u64; loop { if i == 3 { break }; assert flag(); i += 1 } }
+test "caught_return" { try { let x = load()?; if x == 0 { return }; assert x > 0 } catch { _ => assert false } }
+test "result_block" { let r = try { load()? }; let _ = r }
+test "result_then_assert" { let _ = try { let _ = load()?; assert true } }
+test "fork" { scope { let t = fork { assert flag() }; let _ = t } }
+test "race" { race { assert flag(), () } }
+test "failing_else" { let .Err(e) = (try load()) else { std.test.fail_msg("loaded"); return }; let _ = e; assert flag() }
+test "plain_let_if" { let x = if flag() { 1u64 } else { 2u64 }; let _: u64 = if flag() { x } else { 3 }; assert x > 0 }
+"""
+    let hits = run_scan(clean)
+    assert rule_msgs(hits, .AssertlessTest) == ""
+    assert rule_msgs(hits, .ConditionalAssert) == ""
+}
+
+test "ConditionalAssert still flags checks that a skipped branch holds" {
+    // The first four mirror what a compiler test suite was really caught doing.
+    let bad = """
+namespace demo
+struct Boom {}
+fn flag() -> bool { false }
+fn helper() -> u64 { 1 }
+fn load() -> u64 fails { Boom } { 1 }
+
+test "whole_body_in_platform_if" { if std.os.target_os() < 2u8 { provide { std.os.Libc } { assert flag(); assert helper() == 1 } } }
+test "all_arms_under_one_if" {
+    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
+        match helper() { 1 => assert flag(), _ => assert false }
+    }
+}
+test "checks_after_setup" { let n = helper(); if n > 0 { assert n > 0; assert n == 1 } }
+test "let_else_return" {
+    provide { std.os.Libc } {
+        let chosen = if flag() { Option<u64>.Some(1) } else { .None }
+        let .Some(x) = chosen else { return }
+        assert x == 1
+    }
+}
+test "guard_then_if" { if flag() { return }; if helper() == 1 { assert flag() } }
+test "return_or_assert" { if flag() { return } else { assert flag() } }
+test "return_arm" { match helper() { 1 => return, _ => assert flag() } }
+test "else_if_gap" { if flag() { assert flag() } else if helper() == 1 { assert flag() } }
+test "for_inner_if" { for x in [1u64, 2u64] { if x == 1 { assert flag() } } }
+test "loop_inner_if" { let i = 0u64; loop { if i == 3 { assert flag(); break }; i += 1 } }
+test "swallowed_failure" { try { let _ = load()?; () } catch { Boom {} => () } }
+test "result_then_if" { let r = try load(); if r is .Ok(_) { assert flag() } }
+test "failing_if" { if flag() { std.test.fail_msg("flag") } }
+test "let_else_flat" { let .Some(x) = Option<u64>.Some(1) else { return }; if flag() { return }; assert x == 1 }
+test "coalesce_fail" { let v = Option<u64>.Some(1) ?? fail Boom {}; let _ = v }
+"""
+    let hits = run_scan(bad)
+    assert rule_msgs(hits, .AssertlessTest) == ""
+    assert count_rule(hits, .ConditionalAssert) == 15
+}
+
+// ---------------------------------------------------------------------------
+// ConditionalAssert: expected failure / deferred-rethrow try/catch
+// ---------------------------------------------------------------------------
+
+test "ConditionalAssert accepts deferred-rethrow try/catch and flags bypasses" {
+    let pre = """
+namespace demo
+struct Boom {}
+enum Opt<T> { Empty, Some { value: T } }
+fn work() fails { Boom } { fail Boom {} }
+fn log(e: Boom) { let _ = e }
+fn cleanup() {}
+fn flag() -> bool { false }
+fn clear(mut slot: Opt<Boom>) { slot = .Empty }
+fn run_cb(f: fn(u64) -> u64) -> u64 { f(0) }
+"""
+    let ok = """
+$pre
+test "rethrow_let" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    cleanup()
+    if failed is .Some(e) { log(e); fail e }
+}
+test "rethrow_qualified" {
+    let failed: Opt<Boom> = try { work()?; Opt.Empty } catch { e => Opt.Some(e) }
+    defer { cleanup() }
+    if failed is .Some { fail Boom {} }
+}
+test "rethrow_block_some" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => { cleanup(); .Some { value: e } } }
+    if failed is .Some(_) { assert false }
+}
+test "rethrow_assign_in_catch" {
+    let failed: Opt<Boom> = .Empty
+    try { work()? } catch { e => { failed = .Some(e); cleanup() } }
+    cleanup()
+    if failed is .Some(e) { log(e); fail e }
+}
+test "rethrow_assign_try" {
+    let failed: Opt<Boom> = .Empty
+    failed = try { work()?; .Empty } catch { e => .Some(e) }
+    if failed is .Some(e) { fail e }
+}
+"""
+    assert count_rule(run_scan(ok), .ConditionalAssert) == 0
+
+    let bad = """
+$pre
+test "unchecked_try_body" {
+    let failed: Opt<Boom> = try { if flag() { work()? }; .Empty } catch { e => .Some(e) }
+    if failed is .Some(e) { fail e }
+}
+test "swallowing_arm" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { Boom {} if flag() => .Some(Boom {}), _ => .Empty }
+    if failed is .Some(e) { fail e }
+}
+test "non_checking_rethrow" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    if failed is .Some(e) { log(e) }
+}
+test "guarded_rethrow" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    if failed is .Some(e) && flag() { fail e }
+}
+test "refutable_rethrow" {
+    let failed: Opt<u64> = try { work()?; .Empty } catch { _ => .Some(1u64) }
+    if failed is .Some(0u64) { fail Boom {} }
+}
+test "early_return_between" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    if flag() { return }
+    if failed is .Some(e) { fail e }
+}
+test "clobbered_assign" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    failed = .Empty
+    if failed is .Some(e) { fail e }
+}
+test "clobbered_mut" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    clear(mut failed)
+    if failed is .Some(e) { fail e }
+}
+test "clobbered_closure" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    let _ = run_cb({ x => x })
+    if failed is .Some(e) { fail e }
+}
+test "shadowed_failed" {
+    let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+    let failed: Opt<Boom> = .Empty
+    if failed is .Some(e) { fail e }
+}
+test "catch_arm_shadow" {
+    let failed: Opt<Boom> = .Empty
+    try { work()? } catch { e => { let failed: Opt<Boom> = .Empty; failed = .Some(e) } }
+    if failed is .Some(e) { fail e }
+}
+test "catch_arm_defer_overwrite" {
+    let failed: Opt<Boom> = .Empty
+    try { work()? } catch { e => { defer { failed = .Empty }; failed = .Some(e) } }
+    if failed is .Some(e) { fail e }
+}
+test "outer_swallow" {
+    try {
+        let failed: Opt<Boom> = try { work()?; .Empty } catch { e => .Some(e) }
+        if failed is .Some(e) { fail e }
+    } catch { _ => () }
+}
+"""
+    assert count_rule(run_scan(bad), .ConditionalAssert) == 13
+}
+
+// ---------------------------------------------------------------------------
+// ConditionalAssert: counting loops, for ranges, comprehensions, clobbering
+// ---------------------------------------------------------------------------
+
+test "ConditionalAssert trusts constant-bound counting loops and table-driven for loops" {
+    let ok = """
+namespace demo
+priv fn make_val() -> u64 { 1 }
+priv fn run_ok() { assert true }
+priv fn check_n() -> u64 { 0 }
+
+test "while_const_lt" { let i: u64 = 0; while i < 4 { assert i < 10; i += 1 } }
+test "while_const_two_vars" { let i = 0u64; let n = 3u64; while i < n { assert i < 10; i += 1 } }
+test "while_const_le" { let i = 0u64; while i <= 0 { assert i == 0; break } }
+test "while_const_gt" { let i = 3u64; while i > 0 { assert i > 0; i -= 1 } }
+test "while_const_ne" { let i = 0u64; while i != 2 { assert i < 2; i += 1 } }
+test "while_signed" { let i: i64 = -2; while i < 0 { assert i < 0; i += 1 } }
+test "while_true" { while true { assert true; break } }
+test "while_bool_and" { let a = true; let b = true; while a && b { assert true; break } }
+test "while_bool_or" { let a = false; let b = true; while a || b { assert true; break } }
+test "while_unrelated_call" { let i = 0u64; let _ = make_val(); while i < 4 { assert i < 10; i += 1 } }
+test "while_nested" { let i = 0u64; while i < 2 { let j = 0u64; while j < 2 { assert i + j < 4; j += 1 }; i += 1 } }
+test "while_in_branches" { if make_val() == 1 { assert true } else { let i = 0u64; while i < 4 { assert i < 10; i += 1 } } }
+test "while_in_catch" { try { let _ = load()?; assert true } catch { _ => { let i = 0u64; while i < 4 { assert i < 10; i += 1 } } } }
+test "while_helper" { let i: u64 = 0; while i < 4 { run_ok(); i += 1 } }
+test "loop_stateful" { loop (i = 0u64) { if i < 4 { assert i < 4; continue(i + 1) } else { break } } }
+test "for_table_lit" { for c in [1u64, 2u64] { assert c > 0 } }
+test "for_table_var" { let xs = [1u64, 2u64]; for x in xs { assert x > 0 } }
+test "for_range" { for i in 0u64..1u64 { assert i == 0 } }
+test "for_inc_range" { for i in 2u64..=2u64 { assert i == 2 } }
+test "for_signed_range" { for i in -2i64..2i64 { assert i < 5 } }
+test "for_repeat" { for x in [1u64; 2] { assert x == 1 } }
+test "for_empty_else" { for i in 0u64..0u64 { () } else { assert true } }
+test "for_inc_empty_else" { for i in 4u64..=2u64 { () } else { assert true } }
+test "for_src_checks" { for i in check_n()..0u64 { () } }
+test "comp_nonempty" { let _ = [{ assert x > 0; x } for x in [1u64, 2u64]] }
+test "comp_filter_checks" { let _ = [x for x in [1u64, 2u64] if { assert x > 0; x > 10 }] }
+test "for_break_then_assert" { let i = 0u64; while i < 2 { for x in [1u64, 2u64] { if x == 1 { break } }; assert true; i += 1 } }
+"""
+    let hits = run_scan(ok)
+    assert rule_msgs(hits, .AssertlessTest) == ""
+    assert rule_msgs(hits, .ConditionalAssert) == ""
+}
+
+test "ConditionalAssert flags zero-iteration, unknown-bound, clobbered, and early-exit loops" {
+    let bad = """
+namespace demo
+fn get_n() -> u64 { 4 }
+fn flag() -> bool { false }
+fn bump(mut x: u64) { x += 1 }
+
+test "while_never" { let i = 4u64; while i < 4 { assert true; i += 1 } }
+test "while_false" { while false { assert true } }
+test "while_unknown" { let i = 0u64; let n = get_n(); while i < n { assert true; i += 1 } }
+test "while_reassigned" { let i = 0u64; i = 10; while i < 4 { assert true; i += 1 } }
+test "while_branch_reassigned" { let i = 0u64; if flag() { i = 10 }; while i < 4 { assert true; i += 1 } }
+test "while_mut_call" { let i = 0u64; bump(mut i); while i < 4 { assert true; i += 1 } }
+test "while_dot_call" { let i = 0u64; i.bump(); while i < 4 { assert true; i += 1 } }
+test "while_closure" { let i = 0u64; let f = || { i = 10 }; f(); while i < 4 { assert true; i += 1 } }
+test "while_mutated_before_inner" { let i = 0u64; while i < 4 { i += 1; while i < 4 { assert true; i += 1 } } }
+test "while_break_first" { let i = 0u64; while i < 1 { if i == 0 { break }; assert false; break } }
+test "while_return_first" { let i = 0u64; while i < 1 { if i == 0 { return }; assert false } }
+test "loop_recur_first" { loop (i = 0u64) { if i < 2 { if i == 0 { continue(10) }; assert false; break } else { break } } }
+test "assert_cond_break" { let i = 0u64; while i < 1 { assert (if i == 0 { break } else { true }) } }
+test "for_unknown_in_while" { let i = 0u64; while i < 3 { i += 1; for x in 0u64..get_n() { assert x < 9 } } }
+test "for_empty_list" { for x in [] { assert x > 0 } }
+test "for_empty_range" { for i in 0u64..0u64 { assert i > 0 } }
+test "for_rev_range" { for i in 4u64..2u64 { assert i > 0 } }
+test "for_rev_inc_range" { for i in 4u64..=2u64 { assert i > 0 } }
+test "for_zero_repeat" { for x in [1u64; 0] { assert x > 0 } }
+test "comp_empty" { let _ = [{ assert x > 0; x } for x in []] }
+test "comp_empty_range" { let _ = [{ assert x > 0; x } for x in 0..0] }
+test "comp_filtered_body" { let _ = [{ assert x > 0; x } for x in [1u64, 2u64] if x > 10] }
+test "while_try_break" { let i = 0u64; while i < 4 { try { let x = get_n(); if x == 0 { break }; assert x > 0 } catch { _ => assert false }; i += 1 } }
+test "let_assert_rhs_break" { let i = 0u64; while i < 1 { let assert 1u64 = { if i == 0 { break }; 1u64 } } }
+"""
+    let hits = run_scan(bad)
+    assert rule_msgs(hits, .AssertlessTest) == ""
+    assert count_rule(hits, .ConditionalAssert) == 24
+}
+
+// ---------------------------------------------------------------------------
+// SleepInTest
+// ---------------------------------------------------------------------------
+
+test "SleepInTest flags real sleeps with scoped provide tracking and ignores local sleeps" {
+    // Unrelated local sleeps, method sleeps, and non-test functions stay clean.
+    let clean = """
+namespace nap
+struct Beds { count: u64 = 0 }
+fn Beds.sleep(mut b: Beds, who: u64) -> bool { b.count += who; true }
+fn sleep(_ns: u64) {}
+fn prod_helper() { std.time.sleep(std.time.millis(5)) }
+
+test "local method sleep" { let b = Beds {}; assert b.sleep(1) }
+test "local direct sleep" { sleep(5); let b = Beds {}; assert Beds.sleep(mut b, 1) }
+test "quoted sleep" { let _ = quote { std.time.sleep(1) }; assert true }
+test "fixed clock" { provide { std.sys.Clock.Fixed } { std.time.sleep(1); std.sys.Clock.sleep(1) }; assert true }
+test "clock test" { provide { std.sys.Clock.Test } { std.time.sleep(1) }; assert true }
+test "clock assign test" { provide { std.sys.Clock = std.sys.Clock.Test } { std.time.sleep(1) }; assert true }
+test "named fixed clock" { provide { FixedClock(5) } { std.time.sleep(1) }; assert true }
+test "sim clock" { provide { std.sim.SimClockStore(), std.sim.SimClock } { std.time.sleep(1); std.sys.Clock.sleep(1) }; assert true }
+test "det tasks" { provide { std.tasks.Tasks.Deterministic } { std.tasks.sleep(1)? }; assert true }
+test "hdr det tasks" provide { std.tasks.Tasks.Deterministic } { std.tasks.sleep(1)?; assert true }
+test "both fake" { provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } { std.time.sleep(1); std.tasks.sleep(1)? }; assert true }
+test "nested unrelated keeps det" { provide { std.tasks.Tasks.Deterministic } { provide { std.sys.Clock.Live } { std.tasks.sleep(1)? } }; assert true }
+"""
+    let chits = run_scan(clean, "nap_tests.blood")
+    assert count_rule(chits, .SleepInTest) == 0
+
+    // Real sleeps without matching fake layer, rejected fake layers, sibling/nested overrides, raw OS sleeps.
+    let bad = """
+namespace app
+layer Mixed = { std.sys.Clock.Fixed, std.tasks.PoolTasks }
+layer MyTasks: std.tasks.Tasks { fn fork(_n: u64) {} }
+layer MyClock: std.sys.Clock { fn sleep(_d: u64) {} }
+layer app.Tasks.Deterministic: std.tasks.Tasks { fn fork(_n: u64) {} }
+layer app.SimClock: std.sys.Clock { fn sleep(_d: u64) {} }
+
+test "bare time" { std.time.sleep(1); assert true }
+test "host time" { provide { std.sys.Host } { std.time.sleep(2) }; assert true }
+test "det does not exempt clock" { provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live } { std.time.sleep(3) }; assert true }
+test "clock does not exempt tasks" { provide { std.sys.Clock.Fixed } { std.tasks.sleep(1)? }; assert true }
+test "mixed bundle tasks" { provide { app.Mixed } { std.sys.Clock.sleep(1); std.tasks.sleep(2)? }; assert true }
+test "nested pool override" { provide { std.tasks.Tasks.Deterministic } { std.tasks.sleep(1)?; provide { std.tasks.PoolTasks } { std.tasks.sleep(2)? }; std.tasks.sleep(3)? }; assert true }
+test "nested custom tasks override" { provide { std.tasks.Tasks.Deterministic } { provide { app.MyTasks } { std.tasks.sleep(1)? } }; assert true }
+test "nested custom clock override" { provide { std.sim.SimClock } { provide { app.MyClock } { std.time.sleep(1) } }; assert true }
+test "provider arg outer scope" { provide { OtherLayer({ std.tasks.sleep(1)?; 0 }), std.tasks.Tasks.Deterministic } { std.tasks.sleep(2)? }; assert true }
+test "fake app det" { provide { app.Tasks.Deterministic } { std.tasks.sleep(1)? }; assert true }
+test "fake app sim" { provide { app.SimClock } { std.time.sleep(1) }; assert true }
+test "fake clock names" { provide { FakeClock.Test } { std.time.sleep(1) }; assert true }
+test "otherlayer fixedclock" { provide { OtherLayer.FixedClock(1) } { std.time.sleep(1) }; assert true }
+test "raw os fn" { provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } { std.os.sleep(1) }; assert true }
+test "raw os svc" { provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } { std.os.Posix.sleep(1) }; assert true }
+test "assign pool override" { provide { std.tasks.Tasks.Deterministic } { provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.sleep(1)? } }; assert true }
+test "same provide pool override" { provide { std.tasks.Tasks.Deterministic, std.tasks.PoolTasks } { std.tasks.sleep(1)? }; assert true }
+test "before and after provide" { std.time.sleep(1); provide { std.sys.Clock.Fixed } { std.time.sleep(2) }; std.time.sleep(3); assert true }
+test "hole sleep" { let _ = "$${std.time.sleep(1)}"; assert true }
+prop "prop guard sleep"(x: u64) where { std.time.sleep(1); x > 0 } { assert x > 0 }
+"""
+    let bhits = run_scan(bad, "app_tests.blood")
+    assert count_rule(bhits, .SleepInTest) == 21
+}
+
+test "SleepInTest resolves relative std namespaces and bundle aliases" {
+    let std_sim = """
+namespace std.sim
+layer SimClock: std.sys.Clock { fn sleep(_d: u64) {} }
+layer SimHost = { SimClock }
+test "sim bundle" { provide { SimHost } { std.time.sleep(1) }; assert true }
+"""
+    assert count_rule(run_scan(std_sim), .SleepInTest) == 0
+
+    let std_time = """
+namespace std.time
+pub fn sleep(_d: u64) {}
+test "rel time" { sleep(1); assert true }
+"""
+    assert count_rule(run_scan(std_time), .SleepInTest) == 1
+
+    let std_tasks = """
+namespace std.tasks
+pub fn sleep(_d: u64) {}
+test "rel tasks" { sleep(1); assert true }
+test "rel tasks det" { provide { Tasks.Deterministic } { sleep(1) }; assert true }
+"""
+    assert count_rule(run_scan(std_tasks), .SleepInTest) == 1
+}
+
+// ---------------------------------------------------------------------------
+// BlockingSleepInTask
+// ---------------------------------------------------------------------------
+
+test "BlockingSleepInTask flags std.time.sleep in production and test tasks" {
+    let bad = """
+namespace app
+trait Run { fn run(w: Self, d: u64) }
+struct W {}
+service S { fn go(d: u64) { fork { std.time.sleep(d) } } }
+layer L: S { let _s = scope { std.time.sleep(1); 0 }; defer { scope { std.time.sleep(1) } }; fn go(d: u64) { race { std.time.sleep(d), () } } }
+const BAD_CONST: () = scope { std.time.sleep(1) }
+impl Run for W { fn run(_w: W, d: u64) { scope { std.time.sleep(d) } } }
+
+pub fn in_scope(d: u64) { scope { std.time.sleep(d) } }
+pub fn in_scope_limit(d: u64) { scope(max_concurrency = 2) { std.time.sleep(d) } }
+pub fn in_race_ok(d: u64) { race_ok { std.time.sleep(d) } }
+pub fn in_all_two(d: u64) { all { std.time.sleep(d), std.time.sleep(d) } }
+pub fn in_nested_once(d: u64) { scope { fork { race { std.time.sleep(d), () } } } }
+pub fn in_closure_in_scope(d: u64) { scope { let _f = || std.time.sleep(d) } }
+pub fn in_timeout_body(d: u64) { with_timeout(d) { std.time.sleep(d) } }
+pub fn in_nested_timeout_dur(d: u64) { scope { with_timeout({ std.time.sleep(d); d }) { () } } }
+pub fn in_hole(d: u64) { scope { let _ = "$${std.time.sleep(d)}" } }
+test "in_test" { scope { std.time.sleep(1) }; assert true }
+prop "in_prop_guard"(d: u64) where scope { std.time.sleep(d); true } { assert d == d }
+"""
+    // 18 distinct offending call sites across prod fn, impl, service, layer state/defer/op, const, hole, test, and prop guard.
+    assert count_rule(run_scan(bad), .BlockingSleepInTask) == 18
+}
+
+test "BlockingSleepInTask handles std namespaces and avoids false positives" {
+    let clean = """
+namespace app
+fn sleep(_d: u64) {}
+fn with_timeout(_d: u64) -> bool { true }
+pub fn outside(d: u64) { std.time.sleep(d); scope { () } }
+pub fn timeout_outer_dur(d: u64) { with_timeout({ std.time.sleep(d); d }) { () } }
+pub fn cooperative(d: u64) { scope { std.tasks.sleep(d)? } }
+pub fn clock_svc(d: u64) { scope { std.sys.Clock.sleep(d) } }
+pub fn local_sleep(d: u64) { scope { sleep(d); app.sleep(d); d.sleep() } }
+pub fn now_only() { scope { let _ = std.time.now() } }
+pub fn quoted(d: u64) { let _ = quote { scope { std.time.sleep(d) } } }
+pub fn cond_vars(scope: bool, all: bool, d: u64) {
+    if scope { std.time.sleep(d) }
+    if all { std.time.sleep(d) }
+    if with_timeout(d) { std.time.sleep(d) }
+}
+"""
+    assert count_rule(run_scan(clean), .BlockingSleepInTask) == 0
+
+    let in_std = "namespace std\nfn f(d: u64) { scope { time.sleep(d) } }\n"
+    assert count_rule(run_scan(in_std), .BlockingSleepInTask) == 1
+
+    let in_time = "namespace std.time\npub fn sleep(_d: u64) {}\nfn f(d: u64) { scope { sleep(d) } }\n"
+    assert count_rule(run_scan(in_time), .BlockingSleepInTask) == 1
+
+    let shadowed_time = """
+namespace std.time
+pub fn sleep(_d: u64) {}
+struct S {}
+trait T { fn a(s: Self, sleep: fn(u64) -> ()); fn b(s: Self, d: u64) }
+impl T for S {
+    fn a(_s: S, sleep: fn(u64) -> ()) { scope { sleep(1) } }
+    fn b(_s: S, d: u64) { scope { sleep(d) } }
+}
+fn f(sleep: fn(u64) -> ()) { scope { sleep(1) } }
+prop "p"(sleep: fn(u64) -> ()) { scope { sleep(1) }; assert true }
+"""
+    // Only `S.b` calls the unshadowed `std.time.sleep`; `S.a`, `f`, and `prop "p"` shadow `sleep`.
+    assert count_rule(run_scan(shadowed_time), .BlockingSleepInTask) == 1
+}
+
+// ---------------------------------------------------------------------------
+// Malformed / deeply nested resilience
+// ---------------------------------------------------------------------------
+
+test "assertions scan handles malformed and deeply nested inputs without panicking" {
+    let malformed = """
+namespace app
+test "incomplete_controls" {
+    if
+    match
+    for
+    while
+    try
+    let
+    assert
+    fail
+}
+"""
+    let _ = run_scan(malformed)
+
+    // Deeply nested parentheses and blocks beyond MAX_DEPTH stay bounded and never panic.
+    let open = ""
+    let close = ""
+    for _ in 0..80 {
+        open.push("{ ")
+        close.push(" }")
+    }
+    let deep = "namespace app\ntest \"deep\" { ${open}assert true${close} }\n"
+    let dhits = run_scan(deep)
+    assert count_rule(dhits, .AssertlessTest) == 0
+    assert count_rule(dhits, .ConditionalAssert) == 0
+
+    // Pathological unclosed `if` chains stay depth-bounded and never overflow.
+    let ifs = ""
+    for _ in 0..80 { ifs.push("if ") }
+    let _ = run_scan("namespace app\ntest \"ifs\" { ${ifs} }\n")
+}

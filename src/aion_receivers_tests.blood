@@ -1,0 +1,82 @@
+/// Names that stand for a local wherever they are bound, and more ways to come by a value that a method is called on.
+/// `TWO` and `idle` are those of the receiver tests.
+namespace bandage.check
+
+/// Whether nothing uses a function called `word`, which gives a number, beside `uses`.
+fn word_is_idle(uses: str, more: str) -> bool {
+    let rest = """
+        fn word() -> u64 { 1 }
+        fn take(n: u64) {}
+        fn maybe() -> Option<u64> { .None }
+        fn list() -> Vec<u64> { [] }
+        $more
+        """
+    "${found(app(uses, rest), [.Dead])}\n".contains(".word\n")
+}
+
+test "a function is not used where a local has its name" {
+    for uses in [
+        "for word in list() { take(word) }"
+        "for (word, n) in pairs() { take(word) }"
+        "let _ = [take(word) for word in list()]"
+        "if maybe() is .Some(word) { take(word) }"
+        "if maybe() is .Some(word) && word > 1 { take(word) }"
+        "let known = maybe() is .Some(word) && word > 1"
+        "list().each { word => take(word) }"
+        "list().each { mut word => take(word) }"
+        "list().each { word, n => take(word) }"
+        "list().each(|word| take(word))"
+        "match maybe() { .Some(word) => take(word), _ => {} }"
+        "match 1 { word => take(word) }"
+    ] { std.test.assert_eq_str(uses, if word_is_idle(uses, "") { "idle" } else { "used" }, "idle") }
+}
+
+test "a function is used where no local has its name yet or any more" {
+    for uses in [
+        "for word in list() { take(word) }\nkeep(word)"
+        "for word in keep(word) { take(word) }"
+        "for n in list() { keep(word) }"
+        "if maybe() is .Some(word) { take(word) }\nkeep(word)"
+        "if maybe() is .Some(word) { take(word) } else { keep(word) }"
+        "if keep(word) is .Some(word) { take(word) }"
+        "list().each { word => take(word) }\nkeep(word)"
+        "list().each { n => keep(word) }"
+        "for word in list() { take(word) }\ntake(word())"
+        "let known = maybe() is .None\nkeep(1, word)"
+        "if maybe() is .None { keep(1, word) }"
+        "match maybe() { .Some(word) => take(word), _ => keep(word) }"
+    ] { std.test.assert_eq_str(uses, if word_is_idle(uses, "") { "idle" } else { "used" }, "used") }
+}
+
+test "a loop variable does not hide the namespace that it is taken from" {
+    let ids = found([
+        ("main.blood", "namespace app\npub fn main() -> u8 { for image in image.all() { let _ = image + 1 }\n0 }")
+        ("image.blood", "namespace image\npub fn all() -> Vec<u64> { [] }\npub fn none() -> Vec<u64> { [] }")
+    ], [.Dead])
+    assert !"$ids".contains("image.all")
+}
+
+test "a call on a value that a pattern or a handler gives means the method of its type" {
+    for uses in [
+        "let x = hard() catch { _ => return }\nx.go()"
+        "let x = hard() catch { Bad { .. } => b() }\nx.go()"
+        "let x = hard() catch {\n    Bad { .. } => b()\n}.clone()\nx.go()"
+        "let (n, x) = (1, b())\nx.go()"
+        "let (x, y) = (pair().b, 1)\nx.go()"
+        "for (n, x) in pairs() { x.go() }"
+        "for Pair { b, .. } in all_pairs() { b.go() }"
+        "let Pair { b: x, .. } = outside()\nx.go()"
+        "let app.Pair { b, .. } = outside()\nb.go()"
+        "if (hard() catch { _ => return }) is B { n } { }\nb().go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, "\nfn pairs() -> Vec<(u64, B)> { [] }\nfn all_pairs() -> Vec<Pair> { [] }"), "A") }
+}
+
+test "a pattern or a handler takes nothing from a value beside it" {
+    for uses in [
+        "let (x, y) = (b(), a())\ny.go()"
+        "let x = b()\nlet (n, x) = (1, a())\nx.go()"
+        "let x = b()\nlet x = other() catch { _ => return }\nx.go()"
+        "let x = b()\nfor (n, x) in pairs() { x.go() }"
+        "let b = b()\nlet app.Pair { a: b, .. } = outside()\nb.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, "\nfn pairs() -> Vec<(u64, A)> { [] }\nfn other() -> A fails { Bad } { a() }"), "B") }
+}

@@ -18,6 +18,9 @@ pub struct Run {
     pub base: Option<str>
     /// The duplication limit, when it was crossed.
     pub over: Option<f64>
+    /// A fix report describes the findings left after these edits, including in a preview.
+    pub changes: Vec<bandage.repairs.Change> = []
+    pub applied: bool = false
 }
 
 pub fn Run.count(r: Run, severity: bandage.rules.Severity) -> u32 {
@@ -132,7 +135,11 @@ priv fn github(r: Run) -> str {
     let prefix = std.bytes.Bytes.with_capacity(r.prefix.len())
     if r.prefix.len() > 0 { push_gh(mut prefix, r.prefix, true) }
     for f in r.report.findings {
-        out.push_str(if f.severity is .Error { "::error file=" } else { "::warning file=" })
+        out.push_str(match f.severity {
+            .Error => "::error file="
+            .Advice => "::notice file="
+            .Warn | .Off => "::warning file="
+        })
         if prefix.len() > 0 { out.push_bytes(prefix.view_of()) }
         push_gh(mut out, f.path, true)
         out.push_str(",line=")
@@ -182,7 +189,7 @@ priv fn gh_escape(b: u8, is_prop: bool) -> str {
 /// Whether a rule's findings are about one definition, field or variant.
 pub fn has_name(rule: bandage.rules.Rule) -> bool {
     match rule {
-        .UnusedFunction | .UnusedType | .UnusedConst | .UnusedService | .UnusedExport | .TestOnlyDefinition | .UnusedVariant | .UnbuiltVariant | .UnusedField
+        .UnusedFunction | .UnusedType | .UnusedConst | .UnusedService | .UnusedExport | .TestOnlyDefinition | .UnusedVariant | .UnbuiltVariant | .UnusedField | .UnusedParam | .UnreadLocal
         | .HighComplexity | .UntestedChange => true
         _ => false
     }

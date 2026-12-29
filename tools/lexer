@@ -3,7 +3,7 @@
 
 usage: tools/lexer WORKSPACE [--random N] [--seed S]
 
-Builds a small program from src/ and src/lex_reference_fixtures.blood, and runs it on each .blood file
+Builds a small program from src/ and src/lex_reference_fixtures.blood, and runs it on each .blood or .🩸 file
 and on N sources made of damaged pieces of them (20000 unless told otherwise). Exits 1 on any difference.
 """
 import argparse, pathlib, random, shutil, subprocess, sys, tempfile
@@ -12,9 +12,9 @@ HOME = pathlib.Path(__file__).resolve().parent.parent
 ODD = [b'"', b'"""', b"'", b"{", b"}", b"(", b")", b"${", b"$x", b"$$", b"\\", b"r#", b'r#"', b'b"', b"//", b"\n", b"\r\n", b"\t", b" " * 63, b"0x", b"1.", b".5", b"e+1", b"@#", b"`", b"#", b"\0", b"\xff", "é".encode()]
 MAIN = """namespace bandage
 
-fn compare() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+fn compare() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let root = std.sys.Env.var_non_empty("LEXER_ROOT") ?? "."
-    let paths = bandage.source.load(root, .None)?.paths
+    let paths = bandage.source.list_paths(root)?
     let found = std.tasks.par_map_dynamic(paths.view_of(), 20, { path =>
         let bytes = std.sys.Fs.read(std.path.join(root, path)) ?? []
         bandage.lex_reference.difference(std.text.from_utf8_lossy(bytes.view_of()))
@@ -27,13 +27,16 @@ fn compare() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Ta
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        try { if compare()? == 0 { 0 } else { 1 } } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not read $path"); 2 }, std.Malformed { .. } => 2 }
+        try { if compare()? == 0 { 0 } else { 1 } } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not read $path"); 2 } }
     }
 }
 """
 
 def build(home):
-    shutil.copytree(HOME / "src", home / "src", ignore=lambda _, names: [n for n in names if n.endswith(("_tests.blood", "_fixtures.blood"))])
+    # This program has its own main. CLI modules depend on the real entry point.
+    (home / "src").mkdir()
+    for name in ("lex.blood", "source.blood"):
+        shutil.copy(HOME / "src" / name, home / "src" / name)
     shutil.copy(HOME / "src/lex_reference_fixtures.blood", home / "src/lex_reference.blood")
     for name in ("package.blood", "package.lock"): shutil.copy(HOME / name, home / name)
     (home / "main.blood").write_text(MAIN)
@@ -55,8 +58,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("workspace", type=pathlib.Path); ap.add_argument("--random", type=int, default=20000, metavar="N"); ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
-    texts = [p.read_bytes() for p in sorted(args.workspace.rglob("*.blood")) if p.is_file()]
-    if not texts: sys.exit(f"{args.workspace}: no .blood files")
+    texts = [p.read_bytes() for p in sorted(args.workspace.rglob("*")) if p.suffix in (".blood", ".🩸") and p.is_file()]
+    if not texts: sys.exit(f"{args.workspace}: no .blood or .🩸 files")
     rng = random.Random(args.seed)
     with tempfile.TemporaryDirectory(prefix="bandage-lexer-") as d:
         home, pieces = pathlib.Path(d, "program"), pathlib.Path(d, "pieces")
@@ -65,7 +68,7 @@ def main():
         for i in range(args.random):
             folder = pieces / f"{i % 100:02}"
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / f"{i}.blood").write_bytes(damaged(rng, texts))
+            (folder / (f"{i}.blood" if i % 2 else f"{i}.🩸")).write_bytes(damaged(rng, texts))
         codes = [run(home, args.workspace.resolve())] + ([run(home, pieces)] if args.random else [])
     sys.exit(max(codes))
 

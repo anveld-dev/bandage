@@ -1,0 +1,197 @@
+/// Values that come out of the standard library, which a project is read without, and out of traits and services.
+/// `TWO` and `idle` are those of the receiver tests.
+namespace bandage.check
+
+const HOLDERS: str = """
+
+    fn many() -> std.Map<u64, B> { outside() }
+    fn locked() -> std.sync.Mutex<Vec<B>> { outside() }
+    fn told() -> std.json.Value { outside() }
+    fn failing() -> u64 fails { B } { 1 }
+    fn failing_twice() -> u64 fails { Bad, A } { 1 }
+    fn silent() fails { B } {}
+    const ONE: B = B { n: 1 }
+    @derive(Default)
+    struct Made { b: B }
+    service Shop { fn pick(n: u64) -> B; fn sell() -> Vec<B> fails { Bad }; }
+    trait Holds<T> { fn held(s: Self) -> T; fn best(s: Self) -> B; }
+    fn B.next(b: B) -> B { b }
+    """
+
+test "what the standard library gives back is of the type that went in" {
+    for uses in [
+        "locked().with() { mut held => held[0].go() }"
+        "let l = locked()\nl.with({ mut held => held[0].go() })"
+        "list().view_of()[0].go()"
+        "list().view_linear()[0].go()"
+        "list().drain_with() { move x => x.go() }"
+        "let l = list()\nlet x = l.pop()?\nx.go()"
+        "let l = list()\nlet .Some(x) = l.try_remove(0) else { return }\nx.go()"
+        "if list().get_view(1) is .Some(x) { x.go() }"
+        "if many().lookup(1) is .Some(x) { x.go() }"
+        "many().values()[0].go()"
+        "maybe().unwrap_or(b()).go()"
+        "let p = pair()\nstd.mem.take(mut p.b).go()"
+        "let p = pair()\nlet x = std.mem.replace(mut p.b, b())\nx.go()"
+        "let p = pair()\nsame(p.b).go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, HOLDERS), "A") }
+}
+
+test "nothing of the project comes out of the standard library that did not go in" {
+    for uses in [
+        "std.sys.Interest.of(.Readable).go(1)"
+        "told().get_view(\"x\").go()"
+        "if told().get_view(\"x\") is .Some(x) { x.go() }"
+        "std.sys.Fs.open(\"x\", .Read) catch { e => e.kind.go() }"
+        "for x in [\"a\", \"b\"] { if std.sys.Env.var(x) is .Some(y) { y.go() } }"
+        "let args = std.os.args()\nargs.go()"
+        "let _ = std.os.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, HOLDERS), "AB") }
+}
+
+test "a type argument of the standard library that is told later keeps all methods" {
+    for uses in [
+        // What is put in later says what is in it.
+        "let l = std.Vec.new()\nl.push(a())\nl[0].go()"
+        "let x = std.json.decode(\"1\")?\nkeep_a(x)\nx.go()"
+        // The arguments bring in a type.
+        "std.pick(a()).go()"
+        "std.pick({ => a() }).go()"
+        "told().as_type<A>().go()"
+        "told().fold(a()).go()"
+        "std.run({ => fail a() }) catch { e => e.go() }"
+        "let mystery = locked().mystery()\nmystery.go()"
+    ] { std.test.assert_eq_str(uses, if idle(uses, HOLDERS).contains("A") { "A is said to be unused" } else { "" }, "") }
+    // A method that the project adds to a type from elsewhere gives what it says.
+    let more = "$HOLDERS\nfn std.json.Value.first(v: std.json.Value) -> A { a() }"
+    assert !idle("told().first().go()", more).contains("A")
+}
+
+test "a handler, a list and an operation tell the type of what they give" {
+    for uses in [
+        "let _ = failing() catch { e => e.go() }"
+        "silent() catch { e => e.go() }"
+        "let _ = [x.go() for x in list()]"
+        "let _ = [x.go() for x in pair().many if x.n > 1]"
+        "for x in [b(), b()] { x.go() }"
+        "app.ONE.go()"
+        "app.ONE.next().next().go()"
+        "Made.default().b.go()"
+        "Shop.pick(1).go()"
+        "for x in Shop.sell()? { x.go() }"
+        "Holds.best(1).go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, HOLDERS), "A") }
+}
+
+test "a handler, a list and an operation that leave the type open keep all methods" {
+    for uses in [
+        "let e = b()\nlet _ = failing_twice() catch { e => e.go() }"
+        "let x = b()\nlet _ = [x.go() for x in outside()]"
+        "let x = b()\nfor x in [a(), a()] { x.go() }"
+        "let x = b()\nlet _ = [[x.go() for x in y] for y in [[a()]]]"
+        "Holds.held(1).go()"
+        "Shop.gone().go()"
+    ] { std.test.assert_eq_str(uses, if idle(uses, HOLDERS).contains("A") { "A is said to be unused" } else { "" }, "") }
+}
+
+test "a parameter of an operation hides a function of its name" {
+    for more in [
+        "trait Say { fn say(s: Self, word: u64); }\nimpl Say for u64 { fn say(s: Self, word: u64) { take(word) } }"
+        "service Say { fn say(word: u64); }\nlayer Loud: Say { fn say(word: u64) { take(word) } }"
+    ] { std.test.assert_eq_str(more, if word_is_idle("", more) { "idle" } else { "used" }, "idle") }
+}
+
+test "the ids and values of a standard arena need not have the same methods" {
+    let more = "\nfn table() -> std.arena.Arena<A, B> { outside() }"
+    for uses in [
+        "table().at(id()).go()"
+        "let rows = table()\nrows.at_view(id()).go()"
+        "if table().get(id()) is .Some(b) { b.go() }"
+        "for b in table().values_view() { b.go() }"
+        "let rows = table()\nrows.update(id()) { mut b => b.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "A") }
+    for uses in ["table().next_id().go()", "for a in table().ids() { a.go() }"] {
+        std.test.assert_eq_str(uses, idle(uses, more), "B")
+    }
+}
+
+test "a JSON decoder may give back a type of the project, unlike text read from a cursor" {
+    for uses in [
+        "let b = std.json.decode<B>(text())?\nb.go()"
+        "let bs = std.json.decode_bytes<Vec<B>>(source())?\nbs[0].go()"
+        "let bs = std.slice.to_vec(list())\nbs[0].go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "A") }
+    for uses in [
+        "let c = std.json.Cursor.new(bytes())\nif c.next_elem()? is .Some(elem) { elem.field(key())?.as_str()?.go() }"
+        "let v = std.json.Value.parse(source())?\nif v.as_str_view() is .Some(s) { s.go() }"
+        "let text = std.sys.Fs.read_text(file())?\nfor row in text.lines() { row.go() }"
+        "let s = std.text.show(b())\ns.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "AB") }
+    std.test.assert_eq_str("inferred", idle("let b = std.json.decode(text())?\nb.go()", ""), "")
+}
+
+test "buffers in a JSON object hold the keys and nested values separately" {
+    let more = "\nfn body() -> std.json.Value { outside() }"
+    let uses = "if body() is .Object { keys, values } { keys.get(0).go()\nif values.get(0) is .Str { value } { value.go() } }"
+    std.test.assert_eq_str("fields", idle(uses, more), "AB")
+    std.test.assert_eq_str("buffer constructor", idle("let xs = std.buf.filled<B>(2, b())\nxs.get(0).go()", ""), "A")
+    std.test.assert_eq_str("vector storage", idle("let xs = list()\nxs.items.pop().go()", ""), "A")
+    std.test.assert_eq_str("buffer", idle("let xs: buf<B> = outside()\nxs.get(0).go()", ""), "A")
+}
+
+test "a standard derive explains an enum method but a foreign derive with the same last name need not" {
+    for (derive, expected) in [("std.Name", true), ("std.Enum", true), ("other.Name", false), ("Copy", false)] {
+        let more = "@derive($derive) enum Paint { Blue, Red }\nfn paint() -> Paint { Paint.Blue }\nstruct Match {}\nfn Match.name(m: Match) -> str { outside() }"
+        let found = found_of("Match.name", app("let _ = Match {}\npaint().name()", more))
+        assert found.is_empty() != expected
+    }
+}
+
+test "a static call into an absent package has no receiver here" {
+    std.test.assert_eq_str("static", idle("widget.Color.go()", ""), "AB")
+    std.test.assert_eq_str("returned", idle("widget.Color.open().go()", ""), "")
+}
+
+test "the type in a static container call comes from its first argument" {
+    for body in [
+        "let v: Vec<B> = outside()\nlet x = std.Vec.pop(mut v) ?? b()\nx.go()"
+        "let sh: std.sync.Shared<B> = outside()\nstd.sync.Shared.with(sh, { item => item.go() })"
+        "let sh: Shared<Mutex<B>> = outside()\nShared.with_mutex(sh) { mut item => item.go() }"
+        "let x = std.hot.box_take<B>(1)\nx.go()"
+    ] { std.test.assert_eq_str(body, idle(body, ""), "A") }
+    std.test.assert_eq_str("opaque", idle("Shared.with(unknown(), { v => v.go() })", ""), "")
+}
+
+test "the sides of a text that was split are texts" {
+    for uses in [
+        "let sides = \"a=b\".split_once(\"=\")?\nsides.before.go()\nsides.after.replace(\"b\", \"\").go()"
+        "let sides = std.text.rsplit_once(name(), \"=\") ?? return\nsides.after.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, "fn name() -> str { outside() }"), "AB") }
+    std.test.assert_eq_str("a method of the project", idle("let sides = \"a\".split_once(\"=\")?\nsides.before.go()", "fn std.str.split_once(s: str, by: str) -> Pair { pair() }"), "")
+}
+
+test "a type of the standard library that is not known here still holds what goes in" {
+    for uses in [
+        "let x = std.Box.new(b())\nx.view().go()"
+        "let x = Box.new(b())\nx.take().go()"
+        "let one = b()\nlet x = std.Redacted.new(one)\nx.expose().go()"
+        "let x = std.Reverse.new(b())\nx.into_inner().go()"
+        "let x = std.sync.CachePadded.new(b())\nx.value.go()"
+        "let x = std.sync.CachePadded { value: b() }\nx.value.go()"
+        "let x = [std.Box.new(b())]\nx[0].view().go()"
+        "let m = std.SlotMap.new()\nlet _ = m.insert(b())\nfor x in m.values_view() { x.go() }"
+        "let m = std.SlotMap.with_capacity(4)\nlet _ = m.insert(b())\nm.retain { x => x.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "") }
+    for uses in ["let x = std.rand.Rng.new(5)\nx.go()", "let x = std.rand.Rng.new(5)\nx.next().go()", "let x = std.Box.new(5)\nx.view().go()"] {
+        std.test.assert_eq_str(uses, idle(uses, ""), "AB")
+    }
+}
+
+test "a comparison says which type was left open" {
+    for op in ["==", "!=", "<="] {
+        for with in ["b()", "B { n: 1 }", "(B { n: 1 })"] {
+            let uses = "let x = std.json.decode(\"{}\")?\nif x $op $with { x.go() }"
+            std.test.assert_eq_str(uses, idle(uses, ""), "")
+        }
+    }
+}

@@ -1,0 +1,1459 @@
+/// What declared types tell: arguments that are easy to swap, values that should or should not copy, and arithmetic that
+/// traps where it was meant to wrap. Checks requiring another file's types or function
+/// attributes are left in `Layouts` until the workspace graph has resolved names.
+namespace bandage.lint.types
+
+pub fn collect(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>, mut layouts: Layouts) {
+    let k = Known.new()
+    signatures(c, mut out)
+    declarations(c, mut k, mut out, mut layouts)
+    arithmetic(c, mut k, mut out, mut layouts)
+}
+
+/// A cache line. A larger value takes several moves each time it is passed on.
+priv const MOST_BYTES: u64 = 64
+
+/// How deep types and expressions are followed.
+pub const DEEPEST: u32 = 24
+
+/// How many types one declaration may lead to, since each use of a generic type is laid out anew.
+pub const FUEL: u32 = 2000
+
+/// Stands for a name that the file declares twice.
+priv const TWICE: u32 = 0xFFFF_FFFF
+
+/// What the file declares, by the last word of its name, and what was found out about it.
+priv struct Known {
+    is_read: bool
+    types: Map<u32, u32>
+    consts: Map<u32, u32>
+    /// Functions with a body, by the type before the dot or a blank, and their name.
+    funcs: Map<u64, u32>
+    /// Functions declared `= @intrinsic(..)`, by the type before the dot or a blank, and their name.
+    intrinsics: Map<u64, u32>
+    /// What the types of the file are made of, by their items.
+    parts: Vec<Part>
+    plans: Map<u32, Plan>
+    shapes: Map<u32, Shape>
+    traps: Map<u32, bool>
+    fuel: u32
+}
+
+priv fn Known.new() -> Known {
+    Known { is_read: false, types: Map.new(), consts: Map.new(), funcs: Map.new(), intrinsics: Map.new(), parts: [], plans: Map.new(), shapes: Map.new(), traps: Map.new(), fuel: 0 }
+}
+
+/// Few files need this, so it waits for the first that does.
+priv fn Known.read(mut k: Known, c: bandage.lint.Code) {
+    if k.is_read { return }
+    k.is_read = true
+    for i in 0..c.parsed.items.len() {
+        let item = c.parsed.items[i]
+        let path = c.parsed.path(item)
+        if path.len() == 0 { continue }
+        let last = path[path.len() - 1]
+        if item.kind.is_type() { note(mut k.types, last, i.to_u32()) }
+        else if item.kind is .Const { note(mut k.consts, last, i.to_u32()) }
+        else if item.kind is .Fn && is_intrinsic_decl(c.t, item) {
+            let is_method = path.len() > 1 && c.t.names.is_upper(path[path.len() - 2])
+            let key = func_key(if is_method { path[path.len() - 2] } else { bandage.lex.BLANK }, last)
+            k.intrinsics.insert(key, if k.intrinsics.contains(key) { TWICE } else { i.to_u32() })
+        }
+    }
+    for i in 0..c.parsed.funcs.len() {
+        let item = c.parsed.items[c.parsed.funcs[i].item.to_u64()]
+        if !(item.kind is .Fn) { continue }
+        let path = c.parsed.path(item)
+        let is_method = path.len() > 1 && c.t.names.is_upper(path[path.len() - 2])
+        let key = func_key(if is_method { path[path.len() - 2] } else { bandage.lex.BLANK }, path[path.len() - 1])
+        k.funcs.insert(key, if k.funcs.contains(key) { TWICE } else { i.to_u32() })
+    }
+}
+
+/// Whether the function item is declared `= @intrinsic(..)`.
+priv fn is_intrinsic_decl(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
+    if has_body(t, item) { return false }
+    let i = path_end(t, item.name_at)
+    while i < item.to {
+        if t.sym(i) == bandage.lex.ASSIGN && i + 2 < item.to && t.sym(i + 1) == bandage.lex.AT && t.text(i + 2) == "intrinsic" { return true }
+        i = t.past(i)
+    }
+    false
+}
+
+priv fn note(mut found: Map<u32, u32>, sym: u32, i: u32) { found.insert(sym, if found.contains(sym) { TWICE } else { i }) }
+
+priv fn func_key(owner: u32, name: u32) -> u64 { (owner.to_u64() << 32) | name.to_u64() }
+
+/// The item that the name `from..to`, written in the namespace `ns`, stands for. `TWICE` if that cannot be told.
+priv fn find(c: bandage.lint.Code, found: Map<u32, u32>, ns: u32, from: u32, to: u32) -> Option<u32> {
+    if !found.contains(c.t.sym(to - 1)) { return .None }
+    find_path(c, found, ns, path_of(c.t, from, to))
+}
+
+priv fn find_path(c: bandage.lint.Code, found: Map<u32, u32>, ns: u32, path: [u32]) -> Option<u32> {
+    if path.len() == 0 { return .None }
+    let .Some(i) = found.lookup(path[path.len() - 1]) else { return .None }
+    if i == TWICE || is_named(c, c.parsed.items[i.to_u64()], ns, path) { .Some(i) } else { .None }
+}
+
+/// The words of the dotted name `from..to`.
+priv fn path_of(t: bandage.tokens.Tokens, from: u32, to: u32) -> Vec<u32> { [t.sym(from + 2 * i) for i in 0..(to - from + 1) / 2] }
+
+/// Whether the name `path` is the item's own or has its namespace in front.
+priv fn is_named(c: bandage.lint.Code, item: bandage.syntax.Item, ns: u32, path: [u32]) -> bool {
+    let own = c.parsed.path(item)
+    if path.len() < own.len() || path[path.len() - own.len()..] != own { return false }
+    if path.len() == own.len() { return is_same_space(c, item.ns, ns) || (own.len() > 1 && !c.t.names.is_upper(own[0])) }
+    path[0..path.len() - own.len()] == c.parsed.namespaces[item.ns.to_u64()].view_of()
+}
+
+priv fn is_same_space(c: bandage.lint.Code, a: u32, b: u32) -> bool {
+    a == b || c.parsed.namespaces[a.to_u64()] == c.parsed.namespaces[b.to_u64()]
+}
+
+/// Past the dotted name at `at`.
+priv fn path_end(t: bandage.tokens.Tokens, at: u32) -> u32 {
+    let i = at
+    while t.is_word(i) {
+        i += 1
+        if t.sym(i) != bandage.lex.DOT || !t.is_word(i + 1) { break }
+        i += 1
+    }
+    i
+}
+
+/// Past the attribute at `at`.
+priv fn past_attr(t: bandage.tokens.Tokens, at: u32) -> u32 {
+    let end = path_end(t, at + 1)
+    if t.sym(end) == bandage.lex.LPAREN && !t.starts_line(end) { t.after(end) } else { end }
+}
+
+/// The bracket that closes the `<` at `at`, and what comes after. `>>` may close this one and the one around it, whose types
+/// then end at `limit`, the same token.
+priv fn angles(t: bandage.tokens.Tokens, at: u32, limit: u32) -> (u32, u32) {
+    let depth: u32 = 0
+    let i = at
+    while i < limit {
+        match t.sym(i) {
+            bandage.lex.LT => { depth += 1 }
+            bandage.lex.GT | bandage.lex.GE => { if depth == 1 { return (i, i + 1) }; depth -= 1 }
+            bandage.lex.SHR => { if depth == 1 { return (i, i) }; if depth == 2 { return (i, i + 1) }; depth -= 2 }
+            _ => {}
+        }
+        i = t.past(i)
+    }
+    (limit, limit)
+}
+
+/// The parts of `from..to` between commas, as those of a tuple or of `<..>`.
+priv fn split(t: bandage.tokens.Tokens, from: u32, to: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let start = from
+    let i = from
+    while i < to {
+        if t.sym(i) == bandage.lex.COMMA { out.push((start, i)); start = i + 1 }
+        i = past_type(t, i, to)
+    }
+    if start < to { out.push((start, to)) }
+    out
+}
+
+/// Past a token of a type, or past all that is between it and its bracket.
+priv fn past_type(t: bandage.tokens.Tokens, i: u32, limit: u32) -> u32 {
+    if t.sym(i) == bandage.lex.LT { std.num.max(angles(t, i, limit).1, i + 1) } else { t.past(i) }
+}
+
+/// A parameter, how it is passed (`mut`, `move` or a blank) and its type without `view`.
+@derive(Copy)
+priv struct Param { name: u32, by: u32, from: u32, to: u32 }
+
+/// The parameters of the function whose name ends before `name_to`.
+priv fn params_of(c: bandage.lint.Code, name_to: u32, limit: u32) -> Vec<Param> {
+    let t = c.t
+    let out: Vec<Param> = []
+    let open = if t.sym(name_to) == bandage.lex.LT { angles(t, name_to, limit).1 } else { name_to }
+    if t.sym(open) != bandage.lex.LPAREN { return out }
+    let close = t.partner(open)
+    let i = open + 1
+    while i < close {
+        let end = bandage.tokens.param_end(c.lexed.tokens, c.lexed.partner, i, close)
+        while i < end && t.sym(i) == bandage.lex.AT { i = past_attr(t, i) }
+        let by = bandage.lex.BLANK
+        while i < end && t.is_word(i) && t.is_word(i + 1) { by = t.sym(i); i += 1 }
+        if i < end && t.is_word(i) && t.sym(i + 1) == bandage.lex.COLON {
+            let from = i + 2
+            while from < end && t.sym(from) is bandage.lex.VIEW | bandage.lex.MUT { if t.sym(from) == bandage.lex.MUT { by = bandage.lex.MUT }; from += 1 }
+            out.push(Param { name: t.sym(i), by, from, to: type_end(t, from, end) })
+        }
+        i = bandage.tokens.next_param(c.lexed.tokens, end)
+    }
+    out
+}
+
+/// Where the type at `from` ends if its default follows.
+priv fn type_end(t: bandage.tokens.Tokens, from: u32, limit: u32) -> u32 {
+    let i = from
+    while i < limit {
+        if t.sym(i) == bandage.lex.ASSIGN { return i }
+        if t.sym(i) == bandage.lex.GE { return i + 1 }
+        i = t.past(i)
+    }
+    limit
+}
+
+// Declarations.
+
+/// Reports flags and texts that a caller can swap unnoticed.
+priv fn signatures(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
+    let bools: Option<u32> = if c.enabled(.BoolParamFlag) { c.t.names.find("bool") } else { .None }
+    let texts = !c.in_tests && c.enabled(.SwappableStrParams)
+    if bools is .None && !texts { return }
+    for item in c.parsed.items { if item.kind is .Fn { signature(c, item, bools, texts, mut out) } }
+}
+
+priv fn signature(c: bandage.lint.Code, item: bandage.syntax.Item, bools: Option<u32>, texts: bool, mut out: Vec<bandage.lint.Hit>) {
+    let t = c.t
+    let name_to = path_end(t, item.name_at)
+    // One that is passed as `mut` cannot be swapped with one that is not.
+    let (flags, places): (u32, u32) = (0, 0)
+    let (run, longest): (u32, u32) = (0, 0)
+    for p in params_of(c, name_to, item.to) {
+        let sym = if p.to == p.from + 1 { t.sym(p.from) } else { bandage.lex.BLANK }
+        if bools is .Some(b) && sym == b { if p.by == bandage.lex.MUT { places += 1 } else { flags += 1 } }
+        run = if sym == bandage.lex.STR && p.by != bandage.lex.MUT { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    let most = std.num.max(flags, places)
+    if most >= 2 && !(item.vis is .Priv) {
+        c.flag(.BoolParamFlag, name_to - 1, "$most `bool` parameters can be swapped by mistake and still compile. Use an enum, or a struct that names each flag.", mut out)
+    }
+    if texts && longest >= 4 && has_body(t, item) {
+        c.flag(.SwappableStrParams, name_to - 1, "$longest `str` parameters in a row can be swapped by mistake and still compile. Group them in a struct or give them types of their own.", mut out)
+    }
+}
+
+/// Whether the function does not end with its signature, as in `fn f() fails { E }`, or with `= @intrinsic(..)`.
+priv fn has_body(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
+    let last = item.to - 1
+    t.sym(last) == bandage.lex.RBRACE && !(t.sym(t.partner(last) - 1) is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM)
+}
+
+/// Judges each type that can be judged by its file. The others are left in `layouts`, with all that types elsewhere may ask.
+priv fn declarations(c: bandage.lint.Code, mut k: Known, mut out: Vec<bandage.lint.Hit>, mut layouts: Layouts) {
+    let (unmarked, large) = (c.enabled(.UnmarkedCopy), c.enabled(.LargeCopyStruct))
+    if !unmarked && !large { return }
+    for i in 0..c.parsed.items.len() {
+        let item = c.parsed.items[i]
+        if !(item.kind is .Struct | .Enum | .Alias) { continue }
+        let copies = item.kind is .Alias || is_copy(c, item)
+        if !copies && (!unmarked || stays(c, item)) { continue }
+        k.read(c)
+        k.fuel = FUEL
+        let plan = k.plan(c, i.to_u32(), !copies)
+        plan.ask = if !copies { .Mark } else if large && item.kind is .Struct && plan.params == 0 { .Size } else { .Nothing }
+        let s = if plan.params == 0 { k.declared(c, plan, [], 0) } else if copies { unknown() } else { k.declared(c, plan, Vec.filled(plan.params.to_u64(), any_copy()), 0) }
+        if !s.is_open {
+            let at = path_end(c.t, item.name_at) - 1
+            if plan.ask.answer(s, c.t.text(at), plan.params > 0) is .Some((rule, message)) { c.flag(rule, at, message, mut out) }
+            plan.ask = .Nothing
+        }
+        if copies || (s.is_open && !(s.copies is .No)) { layouts.keep(plan, s, k.parts) }
+    }
+    layouts.fit()
+}
+
+/// What a type parameter stands for when judging a generic declaration's base size: `()`.
+pub fn any_copy() -> Shape { plain(0, 1) }
+
+/// Whether a type that is not marked is meant to move, or has no values.
+priv fn stays(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    let t = c.t
+    let name_to = path_end(t, item.name_at)
+    // A consuming method alone does not preclude Copy. Honor explicit ownership declarations.
+    if has_word(t, item, bandage.lex.LINEAR) || has_word(t, item, bandage.lex.SHAREABLE) { return true }
+    for sym in c.parsed.attrs(item) { if sym == bandage.lex.INTERIOR_MUT || t.names.text_of(sym) == "thread_pinned" { return true } }
+    if item.kind is .Enum && body_of(t, name_to, item.to) + 2 >= item.to { return true }
+    if c.config.affine.len() == 0 { return false }
+    c.config.affine.contains(c.parsed.full_name(t.names, item))
+}
+
+/// `@derive(Copy)`, or the older `copy struct`.
+priv fn is_copy(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    for sym in c.parsed.derives(item) { if sym == bandage.lex.D_COPY { return true } }
+    has_word(c.t, item, bandage.lex.COPY)
+}
+
+/// Whether one of the words right before `struct` or `enum` is this.
+priv fn has_word(t: bandage.tokens.Tokens, item: bandage.syntax.Item, sym: u32) -> bool {
+    let i = item.from
+    while t.sym(i) == bandage.lex.AT { i = past_attr(t, i) }
+    while i < item.name_at { if t.sym(i) == sym { return true }; i += 1 }
+    false
+}
+
+/// The parts of the item at `i`. With `stops` they end at the first that owns something.
+priv fn Known.plan(mut k: Known, c: bandage.lint.Code, i: u32, stops: bool) -> Plan {
+    if k.plans.lookup(i) is .Some(plan) { return plan }
+    let from = k.parts.len().to_u32()
+    let params = read_parts(c, c.parsed.items[i.to_u64()], stops, mut k.parts)
+    let plan = Plan { item: i, from, to: k.parts.len().to_u32(), params, ask: .Nothing }
+    k.plans.insert(i, plan)
+    plan
+}
+
+/// How a declaration is laid out for a use of it with these type arguments.
+priv fn Known.declared(mut k: Known, c: bandage.lint.Code, plan: Plan, move args: Vec<Shape>, depth: u32) -> Shape {
+    if plan.params.to_u64() != args.len() || depth > DEEPEST || k.fuel == 0 { return unknown() }
+    k.fuel -= 1
+    let is_generic = args.len() > 0
+    if !is_generic {
+        if k.shapes.lookup(plan.item) is .Some(s) { return s }
+        // Until it is done, a type that leads back to itself is unknown.
+        k.shapes.insert(plan.item, unknown())
+    }
+    let ns = c.parsed.items[plan.item.to_u64()].ns
+    let run = Run.new(plan, move args)
+    while run.next(k.parts) is .Some(need) { run.push(k.named(c, ns, need, depth)) }
+    let s = run.shape()
+    if !is_generic { k.shapes.insert(plan.item, s) }
+    s
+}
+
+/// The type that a declaration in the namespace `ns` names.
+priv fn Known.named(mut k: Known, c: bandage.lint.Code, ns: u32, need: Need, depth: u32) -> Shape {
+    let path: Vec<u32> = []
+    need.name(k.parts, mut path)
+    let i = find_path(c, k.types, ns, path) ?? { return outside(c.t.names, path, need) }
+    // Which of two is meant depends on more than this file.
+    if i == TWICE { return need.open() }
+    let item = c.parsed.items[i.to_u64()]
+    let is_alias = item.kind is .Alias
+    if !is_alias && !(item.kind is .Struct | .Enum) { return unknown() }
+    if need.is_viewed { return if is_alias { k.plan(c, i, false).width(k.parts).shape() } else { Width.Thin.shape() } }
+    if !is_alias && !is_copy(c, item) { return owned() }
+    let args = need.args.clone()
+    let s = k.declared(c, k.plan(c, i, false), move args, depth + 1)
+    if is_alias { s } else { s.marked(need.args) }
+}
+
+/// Where the braces of a struct or an enum open, or `limit`.
+priv fn body_of(t: bandage.tokens.Tokens, at: u32, limit: u32) -> u32 {
+    let i = at
+    while i < limit && t.sym(i) != bandage.lex.LBRACE { i = t.past(i) }
+    i
+}
+
+/// Whether the type is that of a function, and not only holds one, as `Option<A -> B>` does.
+priv fn has_arrow(t: bandage.tokens.Tokens, from: u32, to: u32) -> bool {
+    let i = from
+    while i < to { if t.sym(i) == bandage.lex.ARROW { return true }; i = past_type(t, i, to) }
+    false
+}
+
+/// Where the field whose type is at `from` ends: at a comma, or before the next one.
+priv fn field_end(t: bandage.tokens.Tokens, from: u32, close: u32) -> u32 {
+    let i = from
+    let depth: u32 = 0
+    while i < close {
+        let sym = t.sym(i)
+        if i > from && t.starts_line(i) && (sym == bandage.lex.AT || starts_field(t, i)) { return i }
+        if sym == bandage.lex.LT { depth += 1 }
+        else if sym is bandage.lex.GT | bandage.lex.GE { depth -= std.num.min(depth, 1) }
+        else if sym == bandage.lex.SHR { depth -= std.num.min(depth, 2) }
+        else if sym is bandage.lex.COMMA | bandage.lex.SEMI && depth == 0 { return i }
+        i = t.past(i)
+    }
+    close
+}
+
+/// Whether words and a colon are at `at`, as in `priv size: u64`.
+priv fn starts_field(t: bandage.tokens.Tokens, at: u32) -> bool {
+    let i = at
+    while t.sym(i) is bandage.lex.PUB | bandage.lex.PRIV { i += 1 }
+    t.is_word(i) && t.sym(i + 1) == bandage.lex.COLON
+}
+
+// Numbers.
+
+/// The type of a number. `Real` is a literal such as `1.5`, and `Other` everything that is no number.
+@derive(Copy, Eq)
+enum Num { U8, U16, U32, U64, I8, I16, I32, I64, F16, F32, F64, Bool, Real, Other }
+
+priv fn scalar(text: view str) -> Option<Num> {
+    match text {
+        "u8" => .Some(.U8)
+        "u16" => .Some(.U16)
+        "u32" => .Some(.U32)
+        "u64" => .Some(.U64)
+        "i8" => .Some(.I8)
+        "i16" => .Some(.I16)
+        "i32" => .Some(.I32)
+        "i64" => .Some(.I64)
+        "f16" => .Some(.F16)
+        "f32" => .Some(.F32)
+        "f64" => .Some(.F64)
+        "bool" => .Some(.Bool)
+        _ => .None
+    }
+}
+
+fn Num.bytes(n: Num) -> u64 {
+    match n {
+        .U8 | .I8 | .Bool => 1
+        .U16 | .I16 | .F16 => 2
+        .U32 | .I32 | .F32 => 4
+        _ => 8
+    }
+}
+
+priv fn Num.is_signed(n: Num) -> bool { n is .I8 | .I16 | .I32 | .I64 }
+
+fn Num.is_int(n: Num) -> bool { n is .U8 | .U16 | .U32 | .U64 || n.is_signed() }
+
+priv fn Num.is_float(n: Num) -> bool { n is .F16 | .F32 | .F64 | .Real }
+
+/// The value of a whole number as it is written, as in `0x9E37_79B9u32`.
+priv fn value_of(text: view str) -> Option<u64> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n == 0 || bytes[0] < '0' || bytes[0] > '9' { return .None }
+    let base: u64 = if n < 2 || bytes[0] != '0' { 10 } else { match bytes[1] { 'x' | 'X' => 16, 'b' | 'B' => 2, 'o' | 'O' => 8, _ => 10 } }
+    let i: u64 = if base == 10 { 0 } else { 2 }
+    let (value, any): (u64, bool) = (0, false)
+    while i < n {
+        let b = bytes[i]
+        if b is 'u' | 'i' { break }
+        if b == '_' { i += 1; continue }
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 255 }
+        if digit.to_u64() >= base || value > (0xFFFF_FFFF_FFFF_FFFF - digit.to_u64()) / base { return .None }
+        value = value * base + digit.to_u64()
+        any = true
+        i += 1
+    }
+    if any { .Some(value) } else { .None }
+}
+
+/// The count of an array, which is always written out.
+priv fn number(t: bandage.tokens.Tokens, from: u32, to: u32) -> Option<u64> { if to == from + 1 { value_of(t.text(from)) } else { .None } }
+
+/// The number that `from..to` is, and its type if that is written: a literal, or a constant of the file that is one.
+priv fn constant(c: bandage.lint.Code, k: Known, ns: u32, from: u32, to: u32) -> Option<(u64, Option<Num>)> {
+    let t = c.t
+    if from >= to { return .None }
+    if to == from + 1 && t.kind(from) is .Number { return literal(t, from) }
+    if path_end(t, from) != to { return .None }
+    let .Some(i) = find(c, k.consts, ns, from, to) else { return .None }
+    if i == TWICE { return .None }
+    let item = c.parsed.items[i.to_u64()]
+    // `const PRIME: u32 = 0x0100_0193`.
+    let colon = path_end(t, item.name_at)
+    let last = if t.sym(item.to - 1) == bandage.lex.SEMI { item.to - 2 } else { item.to - 1 }
+    if t.sym(colon) != bandage.lex.COLON || last != colon + 3 || !(t.kind(last) is .Number) { return .None }
+    let .Some((value, _)) = literal(t, last) else { return .None }
+    .Some((value, scalar(t.text(colon + 1))))
+}
+
+priv fn literal(t: bandage.tokens.Tokens, at: u32) -> Option<(u64, Option<Num>)> {
+    let .Some(value) = value_of(t.text(at)) else { return .None }
+    .Some((value, suffix(t, at)))
+}
+
+priv fn suffix(t: bandage.tokens.Tokens, at: u32) -> Option<Num> {
+    let .Some(sym) = t.names.type_of_number(t.sym(at)) else { return .None }
+    scalar(t.names.text_of(sym))
+}
+
+// Expressions.
+
+/// Whether the word at `i` names something, and is none of those that an expression can follow.
+priv fn is_name(t: bandage.tokens.Tokens, i: u32) -> bool {
+    t.is_word(i) && !(t.sym(i) is bandage.lex.RETURN | bandage.lex.IF | bandage.lex.ELSE | bandage.lex.MATCH | bandage.lex.WHILE | bandage.lex.FOR
+        | bandage.lex.IN | bandage.lex.IS | bandage.lex.LET | bandage.lex.LOOP | bandage.lex.MOVE | bandage.lex.MUT | bandage.lex.ASSERT | bandage.lex.FAIL
+        | bandage.lex.BREAK | bandage.lex.CONTINUE | bandage.lex.TRY | bandage.lex.CATCH | bandage.lex.DEFER | bandage.lex.ERRDEFER)
+}
+
+/// Whether a value may end at `i`, so that a `-` after it takes something from it.
+priv fn ends_value(t: bandage.tokens.Tokens, i: u32) -> bool {
+    match t.kind(i) {
+        .Word => is_name(t, i)
+        .Punct => t.sym(i) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE | bandage.lex.QUEST
+        _ => true
+    }
+}
+
+/// Where the operand that ends right before `end` begins: `a.b(c)[d]` for the last bracket.
+priv fn operand_start(t: bandage.tokens.Tokens, end: u32) -> u32 {
+    let i = end - 1
+    loop {
+        if t.sym(i) == bandage.lex.QUEST { i -= 1; continue }
+        if t.sym(i) is bandage.lex.RPAREN | bandage.lex.RBRACKET {
+            i = t.partner(i)
+            if t.starts_line(i) || !(is_name(t, i - 1) || t.sym(i - 1) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.QUEST) { return i }
+            i -= 1
+            continue
+        }
+        if t.sym(i - 1) != bandage.lex.DOT { return i }
+        // `.Some` has nothing before its dot.
+        if !ends_value(t, i - 2) { return i - 1 }
+        i -= 2
+    }
+}
+
+/// Past the operand at `from`, with the signs before it.
+priv fn operand_end(t: bandage.tokens.Tokens, from: u32, limit: u32) -> u32 {
+    let i = from
+    while i < limit && t.sym(i) is bandage.lex.MINUS | bandage.lex.TILDE | bandage.lex.BANG | bandage.lex.MOVE | bandage.lex.MUT { i += 1 }
+    if t.sym(i) is bandage.lex.LPAREN | bandage.lex.LBRACKET { i = t.after(i) }
+    else if is_name(t, i) || t.kind(i) is .Number | .Char | .Str { i += 1 }
+    else { return from }
+    while i < limit {
+        if t.sym(i) == bandage.lex.DOT { i += 2 }
+        else if t.sym(i) is bandage.lex.LPAREN | bandage.lex.LBRACKET && !t.starts_line(i) { i = t.after(i) }
+        else if t.sym(i) == bandage.lex.QUEST { i += 1 }
+        else { break }
+    }
+    std.num.min(i, limit)
+}
+
+/// The names a function binds, with their types where those are numbers. `Other` also for a name with several types.
+priv struct Scope { ns: u32, params: Vec<Param>, nums: Map<u32, Num> }
+
+priv fn Scope.of(c: bandage.lint.Code, k: Known, f: bandage.syntax.Func) -> Scope {
+    let t = c.t
+    let s = Scope { ns: c.parsed.items[f.item.to_u64()].ns, params: params_of(c, f.name_to, f.body), nums: Map.new() }
+    for p in s.params { s.nums.insert(p.name, typed(t, p.from, p.to)) }
+    let end = f.to - 1
+    for i in f.body + 1..end {
+        match t.sym(i) {
+            bandage.lex.LET => {
+                let at = if t.sym(i + 1) == bandage.lex.MUT { i + 2 } else { i + 1 }
+                if !t.is_word(at) || !(t.sym(at + 1) is bandage.lex.COLON | bandage.lex.ASSIGN) { s.bind_all(t, at, end, bandage.lex.ASSIGN); continue }
+                let is_typed = t.sym(at + 1) == bandage.lex.COLON
+                s.bind(t.sym(at), if is_typed { typed(t, at + 2, type_end(t, at + 2, std.num.min(end, at + 4))) }
+                    else { type_of(c, k, s, at + 2, statement_end(t, at + 2, end), 0) ?? .Other })
+            }
+            bandage.lex.FOR => { s.bind_all(t, i + 1, end, bandage.lex.IN) }
+            bandage.lex.IS => {
+                let open = path_end(t, if t.sym(i + 1) == bandage.lex.DOT { i + 2 } else { i + 1 })
+                if t.sym(open) is bandage.lex.LPAREN | bandage.lex.LBRACE { s.bind_all(t, open + 1, t.partner(open), bandage.lex.BLANK) }
+            }
+            bandage.lex.LOOP => { if t.sym(i + 1) == bandage.lex.LPAREN { s.bind_all(t, i + 2, t.partner(i + 1), bandage.lex.BLANK) } }
+            // The words before it, up to the last arm, may be a pattern's or a closure's.
+            bandage.lex.FAT_ARROW => {
+                let at = i - 1
+                while at > f.body && i - at < 40 && !(t.sym(at) is bandage.lex.FAT_ARROW | bandage.lex.LBRACE) && !t.starts_line(at) { at -= 1 }
+                s.bind_all(t, at, i, bandage.lex.BLANK)
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+priv fn Scope.bind(mut s: Scope, sym: u32, n: Num) {
+    if s.nums.lookup(sym) is .Some(old) && old != n { s.nums.insert(sym, .Other) } else { s.nums.insert(sym, n) }
+}
+
+/// Every word from `at` on, up to `stop`, may be bound to anything.
+priv fn Scope.bind_all(mut s: Scope, t: bandage.tokens.Tokens, at: u32, end: u32, stop: u32) {
+    let i = at
+    while i < end && t.sym(i) != stop {
+        if t.is_word(i) && !t.names.is_upper(t.sym(i)) { s.bind(t.sym(i), .Other) }
+        i += 1
+    }
+}
+
+/// The type `from..to`, if it is that of a number and nothing else.
+priv fn typed(t: bandage.tokens.Tokens, from: u32, to: u32) -> Num { if to == from + 1 { scalar(t.text(from)) ?? .Other } else { .Other } }
+
+/// Where the statement at `from` ends. A line that begins with an operator or a dot goes on with the one before.
+priv fn statement_end(t: bandage.tokens.Tokens, from: u32, limit: u32) -> u32 {
+    let i = from
+    while i < limit && i - from < 400 {
+        if t.sym(i) is bandage.lex.SEMI | bandage.lex.RBRACE { return i }
+        if i > from && t.starts_line(i) && (!(t.kind(i) is .Punct) || t.sym(i) is bandage.lex.LPAREN | bandage.lex.LBRACE | bandage.lex.LBRACKET | bandage.lex.AT) { return i }
+        i = t.past(i)
+    }
+    i
+}
+
+/// The type of an expression of numbers. All operands but the count of a shift have the same, so one that is known will do.
+priv fn type_of(c: bandage.lint.Code, k: Known, s: Scope, from: u32, to: u32, depth: u32) -> Option<Num> {
+    let t = c.t
+    if depth > DEEPEST { return .None }
+    let found: Option<Num> = .None
+    let i = from
+    while i < to {
+        let end = operand_end(t, i, to)
+        if end == i { return .None }
+        if found is .None { found = operand_type(c, k, s, i, end, depth) }
+        if end == to { return found }
+        match t.sym(end) {
+            bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT | bandage.lex.AMP | bandage.lex.CARET | bandage.lex.PIPE => {}
+            bandage.lex.SHL | bandage.lex.SHR => { if found is .None { return .None } }
+            _ => return .None
+        }
+        i = end + 1
+    }
+    .None
+}
+
+/// The type of the operand `from..to`.
+priv fn operand_type(c: bandage.lint.Code, k: Known, s: Scope, from: u32, to: u32, depth: u32) -> Option<Num> {
+    let t = c.t
+    let i = from
+    while i < to && t.sym(i) is bandage.lex.MINUS | bandage.lex.TILDE { i += 1 }
+    if i >= to || depth > DEEPEST { return .None }
+    if to == i + 1 {
+        if t.kind(i) is .Number { return if t.text(i).contains(".") && suffix(t, i) is .None { .Some(.Real) } else { suffix(t, i) } }
+        if t.is_word(i) && s.nums.lookup(t.sym(i)) is .Some(n) { return if n is .Other { .None } else { .Some(n) } }
+        let .Some((_, n)) = constant(c, k, s.ns, i, to) else { return .None }
+        return n
+    }
+    let last = to - 1
+    if t.sym(last) == bandage.lex.RPAREN {
+        let open = t.partner(last)
+        if open == i { return type_of(c, k, s, i + 1, last, depth + 1) }
+        if open < i + 2 || t.sym(open - 2) != bandage.lex.DOT { return .None }
+        let name = t.text(open - 1)
+        if cast_to(name) is .Some(n) { return .Some(n) }
+        return if keeps_type(name) { operand_type(c, k, s, i, open - 2, depth + 1) } else { .None }
+    }
+    let .Some(n) = field_type(c, k, s, i, to) else { return .None }
+    .Some(n)
+}
+
+/// The type of `p.x`, where `p` is a parameter and its struct is in this file.
+priv fn field_type(c: bandage.lint.Code, k: Known, s: Scope, from: u32, to: u32) -> Option<Num> {
+    let t = c.t
+    if to != from + 3 || !t.is_word(from) || t.sym(from + 1) != bandage.lex.DOT { return .None }
+    let .Some(p) = s.param(t.sym(from)) else { return .None }
+    if p.to != path_end(t, p.from) || p.to == p.from { return .None }
+    let .Some(i) = find(c, k.types, s.ns, p.from, p.to) else { return .None }
+    if i == TWICE || !(c.parsed.items[i.to_u64()].kind is .Struct) { return .None }
+    let item = c.parsed.items[i.to_u64()]
+    let open = body_of(t, item.name_at, item.to)
+    if open >= item.to { return .None }
+    let at = open + 1
+    let close = t.partner(open)
+    while at < close {
+        if t.sym(at) == bandage.lex.AT { at = past_attr(t, at); continue }
+        if t.is_word(at) && t.sym(at + 1) == bandage.lex.COLON {
+            let end = field_end(t, at + 2, close)
+            if t.sym(at) == t.sym(from + 2) {
+                let n = typed(t, at + 2, type_end(t, at + 2, end))
+                return if n is .Other { .None } else { .Some(n) }
+            }
+            at = end
+            continue
+        }
+        at = t.past(at)
+    }
+    .None
+}
+
+/// The parameter called `sym`, if nothing in the function takes its name.
+priv fn Scope.param(s: Scope, sym: u32) -> Option<Param> {
+    for p in s.params { if p.name == sym { return .Some(p) } }
+    .None
+}
+
+priv fn cast_to(method: view str) -> Option<Num> {
+    match method {
+        "to_u8" => .Some(.U8)
+        "to_u16" => .Some(.U16)
+        "to_u32" => .Some(.U32)
+        "to_u64" => .Some(.U64)
+        "to_i8" => .Some(.I8)
+        "to_i16" => .Some(.I16)
+        "to_i32" => .Some(.I32)
+        "to_i64" => .Some(.I64)
+        "to_f16" => .Some(.F16)
+        "to_f32" => .Some(.F32)
+        "to_f64" => .Some(.F64)
+        _ => .None
+    }
+}
+
+/// Methods built into numbers that answer one of the same type.
+priv fn keeps_type(method: view str) -> bool {
+    method is "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "rotate_left" | "rotate_right" | "swap_bytes" | "popcount" | "leading_zeros" | "trailing_zeros"
+}
+
+// Overflow.
+
+@derive(Copy)
+priv enum Mode { Checked, Wrap, Trap }
+
+/// What the attributes of a function say.
+@derive(Copy)
+priv struct Marks { mode: Mode, is_inline: bool }
+
+/// Reads the attributes backwards from the `fn` at `at`, since those of a method belong to no item.
+priv fn marks(t: bandage.tokens.Tokens, at: u32) -> Marks {
+    let m = Marks { mode: .Checked, is_inline: false }
+    let i = at
+    while i > 0 && t.sym(i - 1) is bandage.lex.PUB | bandage.lex.PRIV | bandage.lex.EXTERN { i -= 1 }
+    while i > 1 {
+        let last = i - 1
+        let (open, name) = if t.sym(last) == bandage.lex.RPAREN { (t.partner(last), t.partner(last)) } else { (i, i) }
+        while name > 2 && t.is_word(name - 1) && t.sym(name - 2) == bandage.lex.DOT { name -= 2 }
+        if name < 2 || !t.is_word(name - 1) || t.sym(name - 2) != bandage.lex.AT { break }
+        name -= 1
+        let choice: view str = if open < last { t.text(open + 1) } else { "" }
+        match t.text(name) {
+            "overflow" => { m.mode = if choice == "wrap" { .Wrap } else { .Trap } }
+            "inline" => { m.is_inline = choice != "never" }
+            _ => {}
+        }
+        i = name - 1
+    }
+    m
+}
+
+priv fn arithmetic(c: bandage.lint.Code, mut k: Known, mut out: Vec<bandage.lint.Hit>, mut layouts: Layouts) {
+    let hashes = c.enabled(.UncheckedHashMul)
+    let calls = !c.in_tests && c.enabled(.CheckedArithInWrapHelper)
+    let marked = !c.in_tests && c.enabled(.RedundantOverflowWrap)
+    if !hashes && !calls && !marked { return }
+    if marked { layouts.plain_calls = Vec.filled(c.parsed.items.len(), false) }
+    for f in c.parsed.funcs {
+        let m = marks(c.t, f.from)
+        if marked && !m.is_inline && c.parsed.items[f.item.to_u64()].kind is .Fn && c.t.sym(f.name_to) == bandage.lex.LPAREN {
+            // Closure and generic helpers can be specialized into the caller.
+            // Check the original parameters here, before signature packing.
+            let close = c.t.partner(f.name_to)
+            layouts.plain_calls[f.item.to_u64()] = close > f.name_to && close < f.body && for i in f.name_to + 1..close {
+                if c.t.sym(i) is bandage.lex.PIPE | bandage.lex.OR | bandage.lex.ARROW | bandage.lex.FN { break false }
+            } else { true }
+        }
+        if m.mode is .Checked && hashes { hash_multiplies(c, mut k, f, mut out) }
+        if !(m.mode is .Wrap) { continue }
+        let item = c.parsed.items[f.item.to_u64()]
+        if calls && item.kind is .Fn { helper_calls(c, mut k, f, mut out) }
+        if marked && !m.is_inline { redundant_wrap(c, mut k, item, f, mut out, mut layouts) }
+    }
+}
+
+/// Past a `quote { .. }` at `i`, whose code runs elsewhere, or `i`.
+priv fn past_quote(t: bandage.tokens.Tokens, i: u32) -> u32 {
+    if t.sym(i) == bandage.lex.QUOTE && t.sym(i + 1) == bandage.lex.LBRACE { t.after(i + 1) } else { i }
+}
+
+/// Reports `h * 0x9E37_79B9` where bits are mixed, since such a product is meant to lose its upper bits.
+priv fn hash_multiplies(c: bandage.lint.Code, mut k: Known, f: bandage.syntax.Func, mut out: Vec<bandage.lint.Hit>) {
+    let t = c.t
+    let (mixes, multiplies) = (false, false)
+    for i in f.body + 1..f.to - 1 {
+        match t.sym(i) {
+            bandage.lex.CARET => { mixes = true }
+            bandage.lex.SHR => { mixes = mixes || !closes_types(t, i, f.body) }
+            bandage.lex.STAR => { multiplies = true }
+            _ => {}
+        }
+    }
+    if !mixes || !multiplies { return }
+    k.read(c)
+    let scope: Option<Scope> = .None
+    let i = f.body + 1
+    while i < f.to - 1 {
+        let next = past_quote(t, i)
+        if next > i { i = next; continue }
+        if t.sym(i) == bandage.lex.STAR {
+            if scope is .None { scope = .Some(Scope.of(c, k, f)) }
+            if scope is .Some(s) && mixing_type(c, k, s, i, f.to - 1) is .Some(n) {
+                c.flag(.UncheckedHashMul, i, "This checked `$n` product with a hash constant stops the program once it overflows. Use `wrapping_mul`, or mark the function `@overflow(wrap)`.", mut out)
+            }
+        }
+        i += 1
+    }
+}
+
+/// Whether the `>>` at `at` ends the types in `Map<u8, Vec<u8>>`.
+priv fn closes_types(t: bandage.tokens.Tokens, at: u32, start: u32) -> bool {
+    let depth: u32 = 2
+    let i = at
+    while i > start + 1 && at - i < 64 {
+        i -= 1
+        match t.sym(i) {
+            bandage.lex.LT => { depth -= 1; if depth == 0 { return true } }
+            bandage.lex.GT => { depth += 1 }
+            bandage.lex.RPAREN | bandage.lex.RBRACKET => {
+                let p = t.partner(i)
+                if p >= i { return false }
+                i = p
+            }
+            bandage.lex.DOT | bandage.lex.COMMA => {}
+            _ => { if !t.is_word(i) { return false } }
+        }
+    }
+    false
+}
+
+/// The type of the product at `i` if one side of it, and only one, is a constant that hashes are mixed with.
+priv fn mixing_type(c: bandage.lint.Code, k: Known, s: Scope, i: u32, limit: u32) -> Option<str> {
+    let t = c.t
+    let is_update = t.sym(i + 1) == bandage.lex.ASSIGN
+    let from = if is_update { i + 2 } else { i + 1 }
+    let to = operand_end(t, from, limit)
+    // `h *= K + 1` multiplies by the sum.
+    if is_update && to < limit && !t.starts_line(to) && !(t.sym(to) is bandage.lex.SEMI | bandage.lex.RBRACE | bandage.lex.RPAREN | bandage.lex.COMMA) { return .None }
+    let start = operand_start(t, i)
+    let (left, right) = (s.constant(c, k, start, i), s.constant(c, k, from, to))
+    let ((value, own), (a, b)) = if right is .Some(r) {
+        // `2 * x * K`: what is left of the last `*` is all of `2 * x`.
+        let first = start
+        for _ in 0..16 {
+            if left is .None || !(t.sym(first - 1) is bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT) { break }
+            first = operand_start(t, first - 1)
+            left = s.constant(c, k, first, operand_end(t, first, i))
+        }
+        if left is .Some(_) { return .None }
+        (r, (first, i))
+    } else if left is .Some(l) {
+        if t.sym(start - 1) is bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT || is_sign(t, start - 1) { return .None }
+        (l, (from, to))
+    } else { return .None }
+    // Without a type the size of the constant may still tell, as there is none above 64 bits.
+    let known = if own is .Some(_) { own } else { type_of(c, k, s, a, b, 0) }
+    let n = known ?? if value > 0xFFFF_FFFF { .U64 } else { return .None }
+    if !is_mixer(value, n) { return .None }
+    .Some(match n { .U32 => "u32", .I32 => "i32", .I64 => "i64", _ => "u64" })
+}
+
+/// The number that `from..to` is, unless its name is a local's.
+priv fn Scope.constant(s: Scope, c: bandage.lint.Code, k: Known, from: u32, to: u32) -> Option<(u64, Option<Num>)> {
+    if to == from + 1 && c.t.is_word(from) && s.nums.contains(c.t.sym(from)) { return .None }
+    constant(c, k, s.ns, from, to)
+}
+
+/// Whether the `-`, `~` or `!` at `i` belongs to what follows.
+priv fn is_sign(t: bandage.tokens.Tokens, i: u32) -> bool {
+    t.sym(i) is bandage.lex.TILDE | bandage.lex.BANG || (t.sym(i) == bandage.lex.MINUS && !ends_value(t, i - 1))
+}
+
+/// Whether this is a constant to mix bits with: large, odd, and with bits set all over it. Sizes and powers of ten are not.
+priv fn is_mixer(value: u64, n: Num) -> bool {
+    let (least, most): (u64, u64) = match n {
+        .U32 => (0x0100_0000, 0xFFFF_FFFF)
+        .I32 => (0x0100_0000, 0x7FFF_FFFF)
+        .U64 => (0x0100_0000_0000, 0xFFFF_FFFF_FFFF_FFFF)
+        .I64 => (0x0100_0000_0000, 0x7FFF_FFFF_FFFF_FFFF)
+        _ => return false
+    }
+    value >= least && value <= most && value & 1 == 1 && value.popcount() >= 6
+}
+
+/// Reports calls of inline helpers that still trap, though this function asks for arithmetic that wraps.
+priv fn helper_calls(c: bandage.lint.Code, mut k: Known, f: bandage.syntax.Func, mut out: Vec<bandage.lint.Hit>) {
+    let t = c.t
+    k.read(c)
+    let scope: Option<Scope> = .None
+    let i = f.body + 1
+    while i < f.to - 1 {
+        let next = past_quote(t, i)
+        if next > i { i = next; continue }
+        if call_name_end(t, i, f.body) is .Some(name_end) && !t.names.is_upper(t.sym(name_end - 1)) {
+            if scope is .None { scope = .Some(Scope.of(c, k, f)) }
+            if scope is .Some(s) && called(c, k, s, name_end) is .Some(g) && traps(c, mut k, g) {
+                c.flag(.CheckedArithInWrapHelper, name_end - 1, "`${t.text(name_end - 1)}` still traps on overflow: `@overflow(wrap)` does not reach into an inline helper. Mark the helper `@overflow(wrap)`, or `@overflow(trap)` if that is intended.", mut out)
+            }
+        }
+        i += 1
+    }
+}
+
+/// The token right after the called name for the `(` at `open`, skipping any `<T, ..>` type arguments.
+priv fn call_name_end(t: bandage.tokens.Tokens, open: u32, start: u32) -> Option<u32> {
+    if t.sym(open) != bandage.lex.LPAREN || t.starts_line(open) { return .None }
+    if is_name(t, open - 1) { return .Some(open) }
+    if !(t.sym(open - 1) is bandage.lex.GT | bandage.lex.SHR) { return .None }
+    let depth: u32 = if t.sym(open - 1) == bandage.lex.SHR { 2 } else { 1 }
+    let i = open - 1
+    while i > start + 1 && open - i < 64 {
+        i -= 1
+        match t.sym(i) {
+            bandage.lex.LT => {
+                depth -= 1
+                if depth == 0 { return if is_name(t, i - 1) { .Some(i) } else { .None } }
+            }
+            bandage.lex.GT => { depth += 1 }
+            bandage.lex.SHR => { depth += 2 }
+            bandage.lex.RPAREN | bandage.lex.RBRACKET => {
+                let p = t.partner(i)
+                if p >= i { return .None }
+                i = p
+            }
+            bandage.lex.DOT | bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.ARROW | bandage.lex.QUEST => {}
+            _ => { if !t.is_word(i) { return .None } }
+        }
+    }
+    .None
+}
+
+/// If `<` at `lt` starts type arguments immediately followed by `(`, returns the index of `(`.
+priv fn call_angles_end(t: bandage.tokens.Tokens, lt: u32, limit: u32) -> Option<u32> {
+    if !is_name(t, lt - 1) { return .None }
+    let (_, next) = angles(t, lt, limit)
+    if next <= lt + 1 || next >= limit || t.sym(next) != bandage.lex.LPAREN || t.starts_line(next) { return .None }
+    let i = lt + 1
+    while i < next - 1 {
+        match t.sym(i) {
+            bandage.lex.LT | bandage.lex.GT | bandage.lex.SHR | bandage.lex.DOT | bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.ARROW | bandage.lex.QUEST => { i += 1 }
+            bandage.lex.LPAREN | bandage.lex.LBRACKET => { i = t.after(i) }
+            _ => { if t.is_word(i) || t.kind(i) is .Number { i += 1 } else { return .None } }
+        }
+    }
+    .Some(next)
+}
+
+priv fn call_start(t: bandage.tokens.Tokens, name_end: u32) -> u32 {
+    let from = name_end - 1
+    while t.sym(from - 1) == bandage.lex.DOT && t.is_word(from - 2) { from -= 2 }
+    from
+}
+
+/// The function of this file whose name ends at `name_end`, by its place in `Parsed.funcs`.
+priv fn called(c: bandage.lint.Code, k: Known, s: Scope, name_end: u32) -> Option<u32> {
+    let t = c.t
+    let name = t.sym(name_end - 1)
+    let from = call_start(t, name_end)
+    if t.sym(from - 1) == bandage.lex.DOT { return .None }
+    let is_local = s.nums.contains(t.sym(from))
+    if is_local {
+        // `p.sum()`, where `p` is a parameter whose type has the function.
+        if from + 3 != name_end { return .None }
+        let .Some(p) = s.param(t.sym(from)) else { return .None }
+        if p.to != p.from + 1 { return .None }
+        let .Some(i) = k.funcs.lookup(func_key(t.sym(p.from), name)) else { return .None }
+        if i == TWICE { return .None }
+        let item = c.parsed.items[c.parsed.funcs[i.to_u64()].item.to_u64()]
+        return if c.parsed.path(item).len() == 2 && is_same_space(c, item.ns, s.ns) { .Some(i) } else { .None }
+    }
+    let owner = if name_end >= from + 3 && t.names.is_upper(t.sym(name_end - 3)) { t.sym(name_end - 3) } else { bandage.lex.BLANK }
+    let .Some(i) = k.funcs.lookup(func_key(owner, name)) else { return .None }
+    if i == TWICE || !is_named(c, c.parsed.items[c.parsed.funcs[i.to_u64()].item.to_u64()], s.ns, path_of(t, from, name_end)) { .None } else { .Some(i) }
+}
+
+priv fn is_local_intrinsic(c: bandage.lint.Code, k: Known, s: Scope, from: u32, name_end: u32) -> bool {
+    let t = c.t
+    if t.sym(from - 1) == bandage.lex.DOT { return false }
+    let name = t.sym(name_end - 1)
+    let owner = if name_end >= from + 3 && t.names.is_upper(t.sym(name_end - 3)) { t.sym(name_end - 3) } else { bandage.lex.BLANK }
+    let .Some(i) = k.intrinsics.lookup(func_key(owner, name)) else { return false }
+    i != TWICE && is_named(c, c.parsed.items[i.to_u64()], s.ns, path_of(t, from, name_end))
+}
+
+priv fn in_std_rt(c: bandage.lint.Code, ns: u32) -> bool {
+    let space = c.parsed.namespaces[ns.to_u64()]
+    space.len() == 2 && space[0] == bandage.lex.STD && c.t.names.text_of(space[1]) == "rt"
+}
+
+priv fn is_std_rt_intrinsic(name: view str) -> bool {
+    name is "rt_load_u8" | "rt_load_u64" | "rt_store_u8" | "rt_store_u64"
+        | "rt_memcpy" | "rt_memmove" | "rt_memcmp" | "rt_alloc_host" | "rt_free_host"
+        | "rt_atomic_load_u64" | "rt_atomic_store_u64" | "rt_atomic_add_i64"
+        | "rt_state_get" | "rt_state_set" | "rt_trap" | "rt_str_parts" | "rt_str_from_parts"
+        | "rt_slice_ptr" | "rt_root_addr" | "rt_tls_addr" | "rt_job_parts_fn"
+        | "cleanup_node_addr" | "thread_spawn_parts_addr" | "thread_join_parts_addr"
+}
+
+priv fn is_bytes_bounds_intrinsic(name: view str) -> bool {
+    name is "load_u32_le" | "load_u64_le" | "store_u16_le" | "store_u32_le" | "store_u64_le"
+        | "store_u16_le_slice" | "store_u32_le_slice" | "store_u64_le_slice"
+}
+
+priv fn is_buf_method(name: view str) -> bool {
+    name is "new" | "filled" | "len" | "get" | "set" | "swap" | "push" | "try_push" | "pop" | "truncate"
+        | "copy_from_slice" | "copy_from_str" | "copy_within" | "slice" | "slice_u8" | "slice_mut" | "slice_u8_mut"
+}
+
+priv fn is_buf_bounds_method(name: view str) -> bool {
+    name is "get" | "set" | "swap" | "copy_from_slice" | "copy_from_str" | "copy_within" | "slice" | "slice_u8" | "slice_mut" | "slice_u8_mut"
+}
+
+priv fn is_std_intrinsic(c: bandage.lint.Code, s: Scope, from: u32, name_end: u32, allow_simd_and_minmax: bool) -> bool {
+    let t = c.t
+    if t.sym(from - 1) == bandage.lex.DOT { return false }
+    if from + 1 == name_end { return in_std_rt(c, s.ns) && is_std_rt_intrinsic(t.text(from)) }
+    if t.sym(from) != bandage.lex.STD { return false }
+    let words = (name_end - from + 1) / 2
+    if words == 2 { return t.text(from + 2) == "dbg_site" }
+    if words == 4 { return allow_simd_and_minmax && t.text(from + 2) == "simd" }
+    if words != 3 { return false }
+    let (space, name) = (t.text(from + 2), t.text(from + 4))
+    match space {
+        "sync" => name == "fence"
+        "rt" => name is "atomic_addr" | "atomic_load_at" | "atomic_store_at" | "atomic_swap_at" | "atomic_cas_at"
+            | "atomic_fetch_add_at" | "atomic_fetch_sub_at" | "atomic_fetch_and_at" | "atomic_fetch_or_at"
+            | "park_u32_raw" | "wake_one_u32_raw" | "wake_all_u32_raw" | "cell_alloc" | "cell_free"
+            | "cell_load_at" | "cell_store_at" | "cell_alloc_aligned" | "slice_pin_addr" | "rt_slice_mut_at"
+            || is_std_rt_intrinsic(name)
+        "bytes" => is_bytes_bounds_intrinsic(name)
+        "buf" => is_buf_method(name)
+        "mem" => name is "size_of" | "align_of" | "volatile_zero" | "volatile_zero_slice"
+        "os" => name is "linux" | "target" | "target_os"
+        "perf" => name is "heap_allocs" | "heap_bytes" | "buffer_copies" | "steps" | "now_ns"
+        "text" => name is "byte" | "len" | "concat" | "from_scalar" | "push"
+        "slice" => name is "new" | "len"
+        "f32" | "f64" => name is "floor" | "ceil" | "trunc" | "abs" | "sqrt" | "fma" | "black_box"
+        "num" => allow_simd_and_minmax && (name is "min" | "max")
+        _ => scalar(space) is .Some(_) && (name is "mul_hi" | "trailing_zeros" | "leading_zeros" | "popcount" | "swap_bytes"
+            | "rotate_left" | "rotate_right" | "black_box" || (allow_simd_and_minmax && name.starts_with("wrapping_")))
+    }
+}
+
+priv fn vec_type_open(t: bandage.tokens.Tokens, from: u32, to: u32) -> Option<u32> {
+    let end = path_end(t, from)
+    let is_vec = (end == from + 1 && t.text(from) == "Vec")
+        || (end == from + 3 && t.sym(from) == bandage.lex.STD && t.text(from + 2) == "Vec")
+    if is_vec && end < to && t.sym(end) == bandage.lex.LT { .Some(end) } else { .None }
+}
+
+priv fn vec_elem_is_scalar(t: bandage.tokens.Tokens, from: u32, to: u32) -> bool {
+    let .Some(lt) = vec_type_open(t, from, to) else { return false }
+    let (close, next) = angles(t, lt, to)
+    next == to && close == lt + 2 && scalar(t.text(lt + 1)) is .Some(_)
+}
+
+/// Compiler-materialized container and atomic methods lowered directly to intrinsics.
+priv fn is_container_intrinsic(t: bandage.tokens.Tokens, s: Scope, from: u32, name_end: u32) -> bool {
+    if name_end != from + 3 || t.sym(from + 1) != bandage.lex.DOT || t.sym(from - 1) == bandage.lex.DOT { return false }
+    let .Some(p) = s.param(t.sym(from)) else { return false }
+    let method = t.text(name_end - 1)
+    if p.to == p.from + 1 && t.sym(p.from) == bandage.lex.STR { return method is "len" | "byte" | "push" }
+    if t.sym(p.from) == bandage.lex.LBRACKET && semi_in(t, p.from, p.to) == p.to - 1 { return method == "len" }
+    if t.text(p.from) == "buf" { return is_buf_method(method) }
+    if vec_type_open(t, p.from, p.to) is .Some(_) {
+        return method is "len" | "view_of" || (method is "push" | "swap" | "slice_mut" && p.by == bandage.lex.MUT && vec_elem_is_scalar(t, p.from, p.to))
+    }
+    let end = path_end(t, p.from)
+    if (end == p.from + 1 && t.text(p.from) == "Atomic") || (end == p.from + 5 && t.sym(p.from) == bandage.lex.STD && t.text(p.from + 2) == "sync" && t.text(p.from + 4) == "Atomic") {
+        return method is "load" | "store" | "swap" | "compare_exchange" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "into_inner"
+    }
+    false
+}
+
+/// Whether this intrinsic checks an index against container length, establishing a `< CAP_LIMIT` bound.
+priv fn is_bounds_checking_call(c: bandage.lint.Code, s: Scope, from: u32, name_end: u32) -> bool {
+    let t = c.t
+    if t.sym(from - 1) == bandage.lex.DOT { return false }
+    let words = (name_end - from + 1) / 2
+    if t.sym(from) == bandage.lex.STD && words == 3 {
+        let (space, name) = (t.text(from + 2), t.text(from + 4))
+        return (space == "bytes" && is_bytes_bounds_intrinsic(name))
+            || (space == "buf" && is_buf_bounds_method(name))
+            || (space == "text" && name == "byte")
+    }
+    if name_end != from + 3 || t.sym(from + 1) != bandage.lex.DOT { return false }
+    let .Some(p) = s.param(t.sym(from)) else { return false }
+    let method = t.text(name_end - 1)
+    if t.text(p.from) == "buf" { return is_buf_bounds_method(method) }
+    if p.to == p.from + 1 && t.sym(p.from) == bandage.lex.STR { return method == "byte" }
+    vec_type_open(t, p.from, p.to) is .Some(_) && (method is "swap" | "slice_mut")
+}
+
+/// Whether the call ending at `name_end` lowers to an intrinsic/builtin rather than an `Op.Call`.
+priv fn is_helper_intrinsic_call(c: bandage.lint.Code, k: Known, s: Scope, name_end: u32) -> bool {
+    let t = c.t
+    if called(c, k, s, name_end) is .Some(_) { return false }
+    let from = call_start(t, name_end)
+    if is_local_intrinsic(c, k, s, from, name_end) { return true }
+    if is_std_intrinsic(c, s, from, name_end, true) { return true }
+    if is_container_intrinsic(t, s, from, name_end) { return true }
+    if t.sym(name_end - 2) == bandage.lex.DOT {
+        let name = t.text(name_end - 1)
+        if cast_to(name) is .Some(_) || keeps_type(name) || name is "abs" | "to_bits" | "mul_hi" | "black_box" { return true }
+    }
+    false
+}
+
+/// Blood's standalone BIR check fails (`CalleeFacts`) whenever an inline helper contains any `Op.Call`.
+priv fn has_non_intrinsic_call(c: bandage.lint.Code, k: Known, s: Scope, f: bandage.syntax.Func) -> bool {
+    let t = c.t
+    let i = f.body + 1
+    while i < f.to - 1 {
+        let next = past_quote(t, i)
+        if next > i { i = next; continue }
+        if call_name_end(t, i, f.body) is .Some(name_end) {
+            if !t.names.is_upper(t.sym(name_end - 1)) && !is_helper_intrinsic_call(c, k, s, name_end) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Look for arithmetic on an unrestricted input of an inline helper. A guard
+/// can put a bound on one input without proving anything about the others.
+priv fn traps(c: bandage.lint.Code, mut k: Known, i: u32) -> bool {
+    if k.traps.lookup(i) is .Some(known) { return known }
+    let f = c.parsed.funcs[i.to_u64()]
+    let m = marks(c.t, f.from)
+    let found = m.is_inline && m.mode is .Checked && has_bare_arithmetic(c, k, f)
+    k.traps.insert(i, found)
+    found
+}
+
+/// A difference `a - b` that was compared against a bound in an early-exit guard without being bound to a local.
+@derive(Copy)
+priv struct TestedDiff { a_from: u32, a_to: u32, b_from: u32, b_to: u32 }
+
+priv fn has_bare_arithmetic(c: bandage.lint.Code, k: Known, f: bandage.syntax.Func) -> bool {
+    let t = c.t
+    if t.sym(f.name_to) == bandage.lex.LT { return false }
+    for i in f.name_to..f.body { if t.sym(i) == bandage.lex.REQUIRES { return false } }
+    let s = Scope { ns: c.parsed.items[f.item.to_u64()].ns, params: params_of(c, f.name_to, f.body), nums: Map.new() }
+    for p in s.params { s.nums.insert(p.name, typed(t, p.from, p.to)) }
+    if has_non_intrinsic_call(c, k, s, f) { return false }
+    let guarded_fields: Vec<(u32, u32)> = []
+    let diffs: Vec<TestedDiff> = []
+    let counter = bandage.lex.NO_ID
+    let end = f.to - 1
+    let i = f.body + 1
+    while i < end {
+        match t.sym(i) {
+            bandage.lex.IF => {
+                let open = cond_brace(t, i + 1, end)
+                let close = if open < end { t.partner(open) } else { end }
+                if open < end && close < end && open + 1 < close
+                    && t.sym(open + 1) is bandage.lex.RETURN | bandage.lex.FAIL
+                    && t.sym(close + 1) != bandage.lex.ELSE
+                {
+                    let (trapped, bounded) = check_early_guard(c, k, mut s, mut guarded_fields, mut diffs, f.body, i + 1, open, counter)
+                    if trapped { return true }
+                    if bounded { return false }
+                    i = close + 1
+                    continue
+                }
+            }
+            bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR | bandage.lex.SHL | bandage.lex.SHR => {
+                if is_bare(c, k, s, guarded_fields.view_of(), diffs.view_of(), i, end, counter) { return true }
+            }
+            bandage.lex.LBRACE => {
+                if t.names.is_upper(t.sym(i - 1)) && t.is_word(i + 1) && t.sym(i + 2) == bandage.lex.COLON { i += 1; continue }
+                if simple_guard(t, i, mut s) { i += 1; continue }
+                let .Some(index) = fixed_counter(t, i) else { return false }
+                if counter != bandage.lex.NO_ID || s.nums.contains(index) { return false }
+                // The counter can increase the offset but is bounded itself.
+                s.nums.insert(index, .Other)
+                counter = index
+                end = t.partner(i)
+            }
+            bandage.lex.BREAK | bandage.lex.CONTINUE => return false
+            bandage.lex.AND | bandage.lex.OR | bandage.lex.IS | bandage.lex.ASSERT | bandage.lex.QUEST | bandage.lex.COALESCE | bandage.lex.FAT_ARROW => return false
+            // `xs[i]` shows that `i` is less than some length.
+            bandage.lex.RBRACKET => return false
+            bandage.lex.RPAREN => {
+                let open = t.partner(i)
+                if call_name_end(t, open, f.body) is .Some(name_end) && is_bounds_checking_call(c, s, call_start(t, name_end), name_end) {
+                    return false
+                }
+            }
+            // The name may now have another value after this statement's RHS evaluates.
+            bandage.lex.LET => { if !t.is_word(i + 1) || s.nums.contains(t.sym(i + 1)) { return false } }
+            bandage.lex.ASSIGN => {
+                if t.sym(operand_start(t, i) - 1) != bandage.lex.LET && !(t.sym(i - 1) is bandage.lex.COLON) && is_rebound(t, s, i) {
+                    end = std.num.min(end, statement_end(t, i + 1, end))
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cond_brace(t: bandage.tokens.Tokens, from: u32, limit: u32) -> u32 {
+    let i = from
+    while i < limit {
+        if t.sym(i) == bandage.lex.LBRACE && !t.names.is_upper(t.sym(i - 1)) { return i }
+        i = t.past(i)
+    }
+    limit
+}
+
+/// Inspects the condition of `if cond { return/fail .. }`. Returns `(trapped, bounded)`:
+/// `trapped` if bare arithmetic occurs before any short-circuit operator; `bounded` if a bounds check occurs.
+/// Marks all directly tested params/fields as guarded and records compared `a - b` differences.
+priv fn check_early_guard(
+    c: bandage.lint.Code, k: Known, mut s: Scope, mut guarded_fields: Vec<(u32, u32)>,
+    mut diffs: Vec<TestedDiff>, body: u32, from: u32, open: u32, counter: u32,
+) -> (bool, bool) {
+    let t = c.t
+    let short_circuit = false
+    for j in from..open {
+        match t.sym(j) {
+            bandage.lex.AND | bandage.lex.OR | bandage.lex.IS | bandage.lex.ASSERT | bandage.lex.QUEST | bandage.lex.COALESCE | bandage.lex.FAT_ARROW => {
+                short_circuit = true
+            }
+            bandage.lex.RBRACKET => return (false, true)
+            bandage.lex.RPAREN => {
+                let op = t.partner(j)
+                if call_name_end(t, op, body) is .Some(name_end) && is_bounds_checking_call(c, s, call_start(t, name_end), name_end) {
+                    return (false, true)
+                }
+            }
+            bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR | bandage.lex.SHL | bandage.lex.SHR => {
+                if !short_circuit && is_bare(c, k, s, guarded_fields.view_of(), diffs.view_of(), j, open, counter) {
+                    return (true, false)
+                }
+            }
+            _ => {}
+        }
+    }
+    for j in from..open {
+        if t.sym(j) == bandage.lex.MINUS && !is_sign(t, j) {
+            let a_from = operand_start(t, j)
+            let b_to = operand_end(t, j + 1, open)
+            if raw_bare(c, k, s, a_from, j) is .Some(_) && raw_bare(c, k, s, j + 1, b_to) is .Some(_) && !is_same(t, a_from, j, j + 1, b_to) {
+                let before_a = if a_from > from && t.sym(a_from - 1) == bandage.lex.LPAREN { a_from - 2 } else { a_from - 1 }
+                let after_b = if b_to < open && t.sym(b_to) == bandage.lex.RPAREN { b_to + 1 } else { b_to }
+                if (after_b < open && t.sym(after_b) is bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE)
+                    || (before_a >= from && t.sym(before_a) is bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE)
+                {
+                    diffs.push(TestedDiff { a_from, a_to: j, b_from: j + 1, b_to })
+                }
+            }
+        }
+        if t.is_word(j) {
+            if j + 2 < open && t.sym(j + 1) == bandage.lex.DOT && t.is_word(j + 2) && s.param(t.sym(j)) is .Some(_) {
+                let (p_sym, f_sym) = (t.sym(j), t.sym(j + 2))
+                if !has_guarded_field(guarded_fields.view_of(), p_sym, f_sym) { guarded_fields.push((p_sym, f_sym)) }
+            } else if t.sym(j - 1) != bandage.lex.DOT && s.nums.lookup(t.sym(j)) is .Some(n) && n.is_int() {
+                s.nums.insert(t.sym(j), .Other)
+            }
+        }
+    }
+    (false, false)
+}
+
+priv fn has_guarded_field(guarded: [(u32, u32)], p: u32, f: u32) -> bool {
+    for (gp, gf) in guarded { if gp == p && gf == f { return true } }
+    false
+}
+
+/// Pass a condition on a single parameter. Exclude a tested integer from
+/// subsequent arithmetic, including on the other side of an early return.
+priv fn simple_guard(t: bandage.tokens.Tokens, open: u32, mut s: Scope) -> bool {
+    if open >= 2 && t.sym(open - 2) == bandage.lex.IF && s.param(t.sym(open - 1)) is .Some(p) {
+        return p.to == p.from + 1 && t.text(p.from) == "bool"
+    }
+    if open < 4 || t.sym(open - 4) != bandage.lex.IF || !(t.kind(open - 1) is .Number) { return false }
+    if !(t.sym(open - 2) is bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE | bandage.lex.EQUAL | bandage.lex.UNEQUAL) { return false }
+    let name = t.sym(open - 3)
+    if !(s.nums.lookup(name) is .Some(n) && n.is_int()) { return false }
+    s.nums.insert(name, .Other)
+    true
+}
+
+/// The index in a zero-based literal range with at least two iterations.
+priv fn fixed_counter(t: bandage.tokens.Tokens, open: u32) -> Option<u32> {
+    if open < 6 || t.sym(open - 6) != bandage.lex.FOR || !t.is_word(open - 5) || t.sym(open - 4) != bandage.lex.IN || t.sym(open - 2) != bandage.lex.DOTDOT { return .None }
+    if !(t.kind(open - 3) is .Number && t.kind(open - 1) is .Number) { return .None }
+    if literal(t, open - 3) is .Some((0, _)) && literal(t, open - 1) is .Some((n, _)) && n > 1 { return .Some(t.sym(open - 5)) }
+    .None
+}
+
+/// Whether the `=` at `i` gives a parameter, or a part of one, another value.
+priv fn is_rebound(t: bandage.tokens.Tokens, s: Scope, i: u32) -> bool {
+    let at = i - 1
+    while at > 1 && t.kind(at) is .Punct && !bandage.lex.is_close(t.sym(at)) { at -= 1 }
+    s.nums.contains(t.sym(operand_start(t, at + 1)))
+}
+
+/// Whether the operator at `i` works on parameters as they came, and some of their values are too much for it.
+priv fn is_bare(
+    c: bandage.lint.Code, k: Known, s: Scope, guarded_fields: [(u32, u32)],
+    diffs: [TestedDiff], i: u32, limit: u32, counter: u32,
+) -> bool {
+    let t = c.t
+    let op = t.sym(i)
+    let is_update = t.sym(i + 1) == bandage.lex.ASSIGN
+    let from = if is_update { i + 2 } else { i + 1 }
+    let to = operand_end(t, from, limit)
+    let right = bare(c, k, s, guarded_fields, from, to)
+    if op == bandage.lex.MINUS && is_sign(t, i) { return right is .Some(n) && n.is_signed() }
+    let after = t.sym(to)
+    if after is bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT { return false }
+    if op is bandage.lex.SHL | bandage.lex.SHR { return right is .Some(_) && !(after is bandage.lex.PLUS | bandage.lex.MINUS) }
+    if is_update && !t.starts_line(to) && !(after is bandage.lex.SEMI | bandage.lex.RBRACE) { return false }
+    // A recomputed `a - b + k` (`k >= 1`) after a guard on `a - b` produces a fresh SSA value in BIR
+    // whose upper bound is not inherited from the guard, so `+ k` stays checked.
+    if op == bandage.lex.PLUS && !is_update && diffs.len() > 0 && value_at(c, k, s, from, to) is .Some(v) && v >= 1
+        && is_recomputed_diff(t, diffs, i)
+    {
+        return true
+    }
+    let start = operand_start(t, i)
+    let before = t.sym(start - 1)
+    if before is bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT || is_sign(t, start - 1) { return false }
+    if op != bandage.lex.STAR && before is bandage.lex.PLUS | bandage.lex.MINUS { return false }
+    let left = bare(c, k, s, guarded_fields, start, i)
+    if left is .Some(_) && right is .Some(_) { return op != bandage.lex.MINUS || !is_same(t, start, i, from, to) }
+    if op == bandage.lex.PLUS && counter != bandage.lex.NO_ID {
+        if left is .Some(_) && to == from + 1 && t.sym(from) == counter { return true }
+        if right is .Some(_) && i == start + 1 && t.sym(start) == counter { return true }
+    }
+    // Adding nothing, taking something once, and taking anything from the largest number always fit.
+    let least: u64 = if op == bandage.lex.STAR { 2 } else { 1 }
+    if left is .Some(_) { return value_at(c, k, s, from, to) is .Some(v) && v >= least }
+    let (.Some(n), .Some(v)) = (right, value_at(c, k, s, start, i)) else { return false }
+    if op == bandage.lex.MINUS { n.is_signed() || v < 0xFFFF_FFFF_FFFF_FFFFu64 >> (64 - 8 * n.bytes()) } else { v >= least }
+}
+
+/// Whether the expression immediately left of `+` at `plus` is a recomputed `a - b` or `(a - b)` from `diffs`.
+priv fn is_recomputed_diff(t: bandage.tokens.Tokens, diffs: [TestedDiff], plus: u32) -> bool {
+    let start = operand_start(t, plus)
+    let (a_from, a_to, b_from, b_to): (u32, u32, u32, u32) = if t.sym(plus - 1) == bandage.lex.RPAREN && t.partner(plus - 1) == start {
+        let minus = operand_end(t, start + 1, plus - 1)
+        if t.sym(minus) != bandage.lex.MINUS || operand_end(t, minus + 1, plus - 1) != plus - 1 { return false }
+        (start + 1, minus, minus + 1, plus - 1)
+    } else if t.sym(start - 1) == bandage.lex.MINUS && !is_sign(t, start - 1) {
+        let a_start = operand_start(t, start - 1)
+        if t.sym(a_start - 1) is bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT | bandage.lex.PLUS | bandage.lex.MINUS { return false }
+        (a_start, start - 1, start, plus)
+    } else {
+        return false
+    }
+    for d in diffs {
+        if is_same(t, a_from, a_to, d.a_from, d.a_to) && is_same(t, b_from, b_to, d.b_from, d.b_to) { return true }
+    }
+    false
+}
+
+/// The type of `from..to`, if it is an unguarded integer parameter or field of one.
+priv fn bare(c: bandage.lint.Code, k: Known, s: Scope, guarded_fields: [(u32, u32)], from: u32, to: u32) -> Option<Num> {
+    let t = c.t
+    let n = if to == from + 1 && t.is_word(from) {
+        s.nums.lookup(t.sym(from))
+    } else {
+        if to == from + 3 && t.is_word(from) && t.sym(from + 1) == bandage.lex.DOT && has_guarded_field(guarded_fields, t.sym(from), t.sym(from + 2)) {
+            return .None
+        }
+        field_type(c, k, s, from, to)
+    }
+    if n is .Some(x) && x.is_int() { n } else { .None }
+}
+
+/// The type of `from..to`, if it is an integer parameter or field of one, even after it was guarded.
+priv fn raw_bare(c: bandage.lint.Code, k: Known, s: Scope, from: u32, to: u32) -> Option<Num> {
+    let t = c.t
+    let n: Option<Num> = if to == from + 1 && t.is_word(from) {
+        if s.param(t.sym(from)) is .Some(p) { .Some(typed(t, p.from, p.to)) } else { .None }
+    } else {
+        field_type(c, k, s, from, to)
+    }
+    if n is .Some(x) && x.is_int() { n } else { .None }
+}
+
+priv fn is_same(t: bandage.tokens.Tokens, a: u32, a_end: u32, b: u32, b_end: u32) -> bool {
+    if a_end - a != b_end - b { return false }
+    for i in 0..a_end - a { if t.sym(a + i) != t.sym(b + i) { return false } }
+    true
+}
+
+/// The number that `from..to` always is. That of a character is not worth telling, only that it is one.
+priv fn value_at(c: bandage.lint.Code, k: Known, s: Scope, from: u32, to: u32) -> Option<u64> {
+    if to == from + 1 && c.t.kind(from) is .Char { return if c.t.text(from) == "'\\0'" { .Some(0) } else { .Some(2) } }
+    let .Some((value, _)) = s.constant(c, k, from, to) else { return .None }
+    .Some(value)
+}
+
+priv fn redundant_wrap(c: bandage.lint.Code, mut k: Known, item: bandage.syntax.Item, f: bandage.syntax.Func, mut out: Vec<bandage.lint.Hit>, mut layouts: Layouts) {
+    let t = c.t
+    // The compiler puts a function that ends in a closure into its caller, as it does an inline one.
+    let is_generic = t.sym(f.name_to) == bandage.lex.LT || t.sym(if item.kind is .Impl { item.name_at + 1 } else { path_end(t, item.name_at) }) == bandage.lex.LT
+    if !(item.kind is .Fn | .Impl | .Layer) || is_generic || takes_closure(c, f) { return }
+    for i in f.name_to..f.body { if t.sym(i) is bandage.lex.REQUIRES | bandage.lex.ENSURES | bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR { return } }
+    k.read(c)
+    let calls: Vec<Vec<u32>> = []
+    if can_wrap(c, k, f, mut calls) { return }
+    // Report on the `fn` declaration line to match Blood's `Site.Whole` / `Site.Decl` span.
+    let .Some(hit) = c.hit(.RedundantOverflowWrap, f.from, "Nothing in `${t.text(f.name_to - 1)}` can wrap. `@overflow(wrap)` changes only integer `+`, `-` and `*` and the count of a shift, so remove it.") else { return }
+    if calls.len() == 0 { out.push(move hit) }
+    else { layouts.wrappers.push(WrapCheck { caller: f.item, calls, hit }) }
+}
+
+priv fn takes_closure(c: bandage.lint.Code, f: bandage.syntax.Func) -> bool {
+    for p in params_of(c, f.name_to, f.body) {
+        if c.t.sym(p.from) is bandage.lex.PIPE | bandage.lex.OR || has_arrow(c.t, p.from, p.to) { return true }
+    }
+    false
+}
+
+/// Whether the body has arithmetic that `@overflow(wrap)` changes, or anything that could turn out to have some.
+priv fn can_wrap(c: bandage.lint.Code, k: Known, f: bandage.syntax.Func, mut calls: Vec<Vec<u32>>) -> bool {
+    let t = c.t
+    let end = f.to - 1
+    let i = f.body + 1
+    while i < end {
+        if t.sym(i) == bandage.lex.LT && call_angles_end(t, i, end) is .Some(open) { i = open; continue }
+        if hides_code(t, i) { return true }
+        i += 1
+    }
+    let scope = Scope.of(c, k, f)
+    i = f.body + 1
+    while i < end {
+        if t.sym(i) == bandage.lex.LT && call_angles_end(t, i, end) is .Some(open) { i = open; continue }
+        if !(t.kind(i) is .Punct) { i += 1; continue }
+        let may_wrap = match t.sym(i) {
+            bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR => !(operands(c, k, scope, i, end) is .Some(n) && n.is_float())
+            // Those of any other type are compared by a function somewhere.
+            bandage.lex.LT | bandage.lex.GT | bandage.lex.LE | bandage.lex.GE | bandage.lex.EQUAL | bandage.lex.UNEQUAL =>
+                operands(c, k, scope, i, end) is .None && !(t.kind(i + 1) is .Number | .Char)
+            bandage.lex.LPAREN => (ends_value(t, i - 1) || t.sym(i - 1) is bandage.lex.GT | bandage.lex.SHR) && !is_plain_call(c, k, scope, i, f.body, mut calls)
+            _ => false
+        }
+        if may_wrap { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether the token at `i` is a shift, or runs code that is not in sight: loops over a range count, and an index is
+/// computed.
+priv fn hides_code(t: bandage.tokens.Tokens, i: u32) -> bool {
+    // `"${a + 1}"`, or an interpolator's.
+    if t.kind(i) is .Str { return t.tokens[i.to_u64()].is_tagged() || t.text(i).contains("$$") }
+    match t.sym(i) {
+        bandage.lex.FOR | bandage.lex.LBRACKET | bandage.lex.DOTDOT | bandage.lex.SHL | bandage.lex.SHR | bandage.lex.AT
+        | bandage.lex.PROVIDE | bandage.lex.QUOTE | bandage.lex.FORK | bandage.lex.SCOPE | bandage.lex.NO_ID => true
+        // `|x| ..` and `{ x => .. }`.
+        bandage.lex.PIPE | bandage.lex.OR => !ends_value(t, i - 1) || t.starts_line(i)
+        bandage.lex.LBRACE => t.sym(i - 1) is bandage.lex.LPAREN | bandage.lex.COMMA | bandage.lex.ASSIGN
+        _ => false
+    }
+}
+
+/// The type of what the operator at `i` works on, if it is that of a number.
+priv fn operands(c: bandage.lint.Code, k: Known, s: Scope, i: u32, end: u32) -> Option<Num> {
+    let t = c.t
+    let from = if t.sym(i + 1) == bandage.lex.ASSIGN { i + 2 } else { i + 1 }
+    let right = operand_type(c, k, s, from, operand_end(t, from, end), 0)
+    if right is .Some(_) || !ends_value(t, i - 1) || t.sym(i - 1) == bandage.lex.RBRACE { return right }
+    operand_type(c, k, s, operand_start(t, i), i, 0)
+}
+
+/// Whether the call at `open` goes to a method built into numbers, a compiler-lowered intrinsic,
+/// a function of this file that stays a call, or a variant, as in `.Some(x)`.
+priv fn is_plain_call(c: bandage.lint.Code, k: Known, s: Scope, open: u32, start: u32, mut calls: Vec<Vec<u32>>) -> bool {
+    let t = c.t
+    let .Some(name_end) = call_name_end(t, open, start) else { return false }
+    if t.names.is_upper(t.sym(name_end - 1)) { return true }
+    if called(c, k, s, name_end) is .Some(g) {
+        let f = c.parsed.funcs[g.to_u64()]
+        return !marks(t, f.from).is_inline && !takes_closure(c, f)
+    }
+    let from = call_start(t, name_end)
+    if is_local_intrinsic(c, k, s, from, name_end) { return true }
+    if is_std_intrinsic(c, s, from, name_end, false) { return true }
+    if is_container_intrinsic(t, s, from, name_end) { return true }
+    if open == name_end && t.sym(from - 1) != bandage.lex.DOT && !s.nums.contains(t.sym(from)) {
+        calls.push(path_of(t, from, name_end))
+        return true
+    }
+    let name = t.text(name_end - 1)
+    if !(cast_to(name) is .Some(_) || (keeps_type(name) && !name.starts_with("wrapping_"))) || t.sym(name_end - 2) != bandage.lex.DOT { return false }
+    operand_type(c, k, s, operand_start(t, name_end - 2), name_end - 2, 0) is .Some(_)
+}

@@ -1,0 +1,94 @@
+namespace bandage.check
+
+test "type parameters shadow workspace types of the same name across item kinds" {
+    let more = """
+        struct Msg { n: u64 }
+        struct Boxed<Msg> { v: Msg }
+        enum Choice<Msg> { One(Msg) }
+        type Wrapped<Msg> = Boxed<Msg>
+        trait Sink<Msg> { fn send(s: Self, m: Msg); }
+        fn take_any<Msg>(m: Msg) {}
+        """
+    let files = app("let _ = Boxed<u64> { v: 1 }\nlet _ = Choice<u64>.One(1)\ntake_any<u64>(1)", more)
+    std.test.assert_eq_str("shadowed", found_of("Msg", files), "unused-type:main.blood:app.Msg")
+    let live = app("let _ = Msg { n: 1 }\nlet _ = Boxed<u64> { v: 1 }", more)
+    std.test.assert_eq_str("direct use stays live", found_of("Msg", live), "")
+}
+
+test "local trait impls do not widen absent fetched packages while external traits and derives do" {
+    let more = """
+
+        trait LocalHears { fn hear(m: Self) -> u64; }
+        struct Msg { n: u64 }
+        impl LocalHears for Msg { fn hear(m: Msg) -> u64 { m.n } }
+        struct ExtWork { n: u64 }
+        impl pg.Job for ExtWork { fn run(w: ExtWork) -> A { a() } }
+        @derive(pg.Custom)
+        struct DerivedWork { n: u64 }
+        fn render(mut v: pg.View<Msg>) {
+            v.col("root", pg.Box { w: .Fill }, |mut v| {
+                v.go()
+            })
+        }
+        """
+    std.test.assert_eq_str("local trait impl stays narrow", idle_beside("render(outside())", more), "AB")
+    for uses in [
+        "pg.start<ExtWork>(\"x\").go()"
+        "pg.start<DerivedWork>(\"x\").go()"
+    ] { std.test.assert_eq_str(uses, if idle_beside(uses, more).contains("A") { "A is said to be unused" } else { "" }, "") }
+    // Missing non-fetched workspace dependency stays conservative.
+    std.test.assert_eq_str("non-fetched dep", idle_beside("pg.connect(\"x\").go()", "", "Dep { name: \"pg\" }"), "")
+}
+
+test "large newline-separated struct destructuring with mut and rest binds every field" {
+    let more = """
+
+        struct Big {
+            f0: u64, f1: u64, f2: u64, f3: u64, f4: u64, f5: u64, f6: u64, f7: u64
+            f8: u64, f9: u64, f10: u64, f11: u64, f12: u64, f13: u64, f14: u64, f15: u64
+            f16: u64, f17: u64, f18: u64, f19: u64, f20: u64, f21: u64, f22: u64, f23: u64
+            f24: u64, f25: u64, f26: u64, f27: u64, f28: u64, f29: u64, f30: u64
+            target: B
+        }
+        fn make_big() -> Big { outside() }
+        """
+    let uses = """
+        let Big {
+            f0
+            f1
+            f2
+            f3
+            f4
+            f5
+            f6
+            f7
+            f8
+            f9
+            f10
+            f11
+            f12
+            f13
+            f14
+            f15
+            f16
+            f17
+            f18
+            f19
+            f20
+            f21
+            f22
+            f23
+            f24
+            f25
+            f26
+            f27
+            f28
+            f29
+            f30
+            mut target
+            ..
+        } = make_big()
+        target.go()
+        """
+    std.test.assert_eq_str("large destructuring", idle(uses, more), "A")
+}

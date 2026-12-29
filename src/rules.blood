@@ -3,22 +3,32 @@
 namespace bandage.rules
 
 @derive(Copy, Eq, Ord)
-pub enum Severity { Off, Warn, Error }
+pub enum Severity { Off, Advice, Warn, Error }
 
 pub fn Severity.word(s: Severity) -> str {
     match s {
         .Off => "off"
+        .Advice => "advice"
         .Warn => "warn"
         .Error => "error"
     }
 }
 
 pub fn Severity.parse(s: str) -> Option<Severity> {
-    if s == "off" { .Some(.Off) } else if s == "warn" { .Some(.Warn) } else if s == "error" { .Some(.Error) } else { .None }
+    match s {
+        "off" => .Some(.Off)
+        "advice" => .Some(.Advice)
+        "warn" => .Some(.Warn)
+        "error" => .Some(.Error)
+        _ => .None
+    }
 }
 
 @derive(Copy, Eq)
-pub enum Group { Dead, Architecture, Duplication, Complexity, Access, Tests, Meta }
+pub enum Group { Dead, Architecture, Duplication, Complexity, Bugs, Access, Tests, Meta, Lint }
+
+/// Those of a run on everything.
+pub const EVERYTHING: [Group; 6] = [.Dead, .Architecture, .Duplication, .Complexity, .Bugs, .Lint]
 
 pub fn Group.title(g: Group) -> str {
     match g {
@@ -26,22 +36,38 @@ pub fn Group.title(g: Group) -> str {
         .Architecture => "architecture"
         .Duplication => "duplication"
         .Complexity => "complexity"
+        .Bugs => "bugs"
         .Access => "access"
         .Tests => "tests"
         .Meta => "bandage"
+        .Lint => "lint"
     }
 }
 
 /// In the order of `TABLE`, which is also the order reports use.
 @derive(Copy, Eq, Ord)
 pub enum Rule {
-    UnusedFile, UnusedFunction, UnusedType, UnusedConst, UnusedService, UnusedExport, TestOnlyDefinition, UnusedVariant, UnbuiltVariant, UnusedField,
+    UnusedFile, UnusedFunction, UnusedType, UnusedConst, UnusedService, UnusedExport, TestOnlyDefinition, UnusedVariant, UnbuiltVariant, UnusedField, UnusedParam, UnreadLocal,
     UnusedDependency, UnlistedDependency, TestOnlyDependency,
     PackageCycle, NamespaceCycle, BoundaryViolation, InternalUse,
     CodeDuplication, DuplicateFunction,
     HighComplexity,
+    Utf8Slice, FfiNullCheck,
     NewAccess, UntestedChange,
     ParseError, StaleSuppression, MissingReason,
+    SilentCatch, EmptyCatchSwallow, SilentTryDiscard, UnusedLocal, UnusedClosureParam,
+    ShadowedParam, UnusedPureResult, UnusedNeeds, UnusedFails, DeadProvideArena,
+    AssertlessTest, ConditionalAssert, SleepInTest, DuplicateMatchArm, BareInterpAccess,
+    UnsafeTextPushByte, BlockingSleepInTask, DivergingBinaryOperand, IrrefutableLetAssert, UncheckedHashMul,
+    TodoLeftInProd, CloneInLoop, NeedlessClone, RedundantSelfCopy, CloneThenClear,
+    NeedlessGetCloned, LoopTransientBuffer, DiscardedAllocatingCall, LargeCopyStruct, RemoveFrontInLoop,
+    EagerFrontCompact, ReversePopDrain, WhilePushGrow, MapDoubleProbe, CheckedArithInWrapHelper,
+    RedundantOverflowWrap, BoolParamFlag, SwappableStrParams, UnmarkedCopy, RedundantIsBeforeMatch,
+    ManualForElse, WildcardEnumMatch, FeatureOther, AmbientLibc, BannedKnobName,
+    ErrorOtherVariant, MultiLetterGeneric, EndianSuffixMissing, RetiredStdAlias, LexStutterError,
+    LexStutterType, LexBannedSuffix, LexOfPrefix, LexMakeConstructor, DeriveOutputConcat,
+    CacheKeySortInHash, CacheKeyDomainLiteral, CacheKeyDuplicateDomain, CacheKeyRawBlake3, CacheKeyPushStrInHash,
+    CacheKeyZeroHashInHash, CacheKeyTruncatedDigest, CacheKeySilentSomePack,
 }
 
 pub struct Info {
@@ -58,30 +84,30 @@ pub struct Info {
     pub problems: str
 }
 
-pub const COUNT: u64 = 25
+pub const COUNT: u64 = 92
 
-pub const TABLE: [Info; 25] = [
+pub const TABLE: [Info; 92] = [
     Info {
-        rule: .UnusedFile, code: "unused-file", group: .Dead, default: .Error
+        rule: .UnusedFile, code: "unused-file", group: .Dead, default: .Off
         finds: "A file where no definition is reachable."
         why: "The program, its public API and its exports never touch the file, so nothing would change without it."
-        fix: "Delete the file, or add an `entry` pattern to bandage.toml if something outside the workspace uses it."
+        fix: "Check for external callers. Delete the file or keep their entry points with `entry` in bandage.toml."
         example: "// main.blood never uses it\nnamespace app.old\npub fn run() { step() }\nfn step() {}"
-        problems: "Something outside the workspace, such as a script or a generator, reads the file by its path."
+        problems: "A script or generator may read the file by path. Set this rule to `warn` or `error` to group findings by file. It defaults to `error` with `--open-world`."
     },
     Info {
         rule: .UnusedFunction, code: "unused-function", group: .Dead, default: .Error
         finds: "A function or method nothing reaches."
         why: "Unreachable code still has to be read, compiled and kept working."
-        fix: "Delete it."
+        fix: "Check external callers before deleting it. Keep callbacks with `entry` in bandage.toml."
         example: "pub fn main() { live() }\nfn live() {}\nfn old() {}     // nothing calls it"
-        problems: "Code outside the workspace calls it and nothing here says so. Add an `entry` pattern to bandage.toml."
+        problems: "Native code may call a private `@c_fn` or `@export`. In closed-world mode those get a warning by default."
     },
     Info {
         rule: .UnusedType, code: "unused-type", group: .Dead, default: .Error
         finds: "A struct, enum, trait or type alias nothing reaches."
-        why: "No live code can hold a value of the type, so its methods and impls are dead as well."
-        fix: "Delete the type with its methods and impls."
+        why: "No live code uses a value of the type. A static function under the same name can still be used."
+        fix: "Check static functions with `trace`, then remove the unused type and any unused methods."
         example: "struct Old { x: u32 }     // no live code names it\nfn Old.go(o: Old) { let _ = o.x }"
         problems: "Code generated outside the workspace names it. Add an `entry` pattern to bandage.toml."
     },
@@ -103,11 +129,11 @@ pub const TABLE: [Info; 25] = [
     },
     Info {
         rule: .UnusedExport, code: "unused-export", group: .Dead, default: .Off
-        finds: "An item of a library's API that nothing in the workspace uses."
-        why: "The library has users here and none of them needs it. Someone outside the workspace may."
+        finds: "An item of a library's API that nothing in the workspace uses, or only other items like it. Also private code that only such items use."
+        why: "No other package needs it, even in tests. The library's own tests do not count as clients."
         fix: "Delete it if the library is internal, or list the package in `public_packages`."
-        example: "// in the library `lib`; `app` uses only lib.parse\nnamespace lib\npub fn parse() {}\npub fn parse_old() {}"
-        problems: "The library has users outside the workspace, or only code the compiler generates uses the item."
+        example: "// in the library `lib`; `app` uses only lib.parse\nnamespace lib\npub fn parse() {}\npub fn parse_old() { old_step() }\npub fn old_step() {}     // only parse_old uses it"
+        problems: "External or generated code may use it. By default the ordinary dead-code rules cover unused exports. Use `closed_world = false` to review exports with this rule."
     },
     Info {
         rule: .TestOnlyDefinition, code: "test-only-definition", group: .Dead, default: .Warn
@@ -135,11 +161,27 @@ pub const TABLE: [Info; 25] = [
     },
     Info {
         rule: .UnusedField, code: "unused-field", group: .Dead, default: .Warn
-        finds: "A field of a live struct that is never read."
-        why: "Code goes on filling the field and nothing looks at it."
+        finds: "A field of a live struct that is never read, or a list or text in one that code only adds to."
+        why: "Code goes on filling the field and nothing looks at it. A list may also grow for as long as the program runs."
         fix: "Delete the field. Keep the code that fills it if it does something else too, such as reading the next value from a file."
         example: "struct Row { id: u32, note: str }     // `note` is set, never read"
         problems: "The field is kept for what it holds, such as a lock or a handle. A name that starts with `_` says so."
+    },
+    Info {
+        rule: .UnusedParam, code: "unused-param", group: .Dead, default: .Warn
+        finds: "A parameter of a `priv` function that its body never names."
+        why: "Every caller works out a value for nothing, and a reader takes it to matter. Sometimes the body was meant to use it."
+        fix: "Use it if that was forgotten. Else remove it here and from every call."
+        example: "priv fn total(prices: Vec<u32>, rate: u32) -> u32 { sum(prices) }     // `rate` changes nothing"
+        problems: "The parameter is there to match other functions. A name that starts with `_` says so."
+    },
+    Info {
+        rule: .UnreadLocal, code: "unread-local", group: .Dead, default: .Warn
+        finds: "A local list or text that code adds to and never reads."
+        why: "The work to fill it is wasted, or its result was meant to go somewhere and does not."
+        fix: "Use what it holds, or delete it with the lines that fill it."
+        example: "let names: Vec<str> = []\nfor r in rows { names.push(r.name.clone()) }     // the last that is heard of `names`"
+        problems: "Filling it is the point, as in a benchmark. A name that starts with `_` says so."
     },
     Info {
         rule: .UnusedDependency, code: "unused-dependency", group: .Dead, default: .Error
@@ -222,6 +264,22 @@ pub const TABLE: [Info; 25] = [
         problems: "The number says how nested the control flow is, not how hard the problem is. A long parser can be clear."
     },
     Info {
+        rule: .Utf8Slice, code: "utf8-slice", group: .Bugs, default: .Warn
+        finds: "Text cut at a byte that may be inside a character."
+        why: "`é` is two bytes and an emoji four. A cut inside one stops the program, so one unusual name or file is enough."
+        fix: "Compare with `starts_with`, `ends_with` or the bytes of the text. To shorten it, cut at `std.text.floor_char_boundary(text, most)`."
+        example: "if name.len() > 20 { name[0..20] } else { name }     // stops if byte 20 is inside a character"
+        problems: "The text can only be ASCII, and nothing in the function shows it. Say so in the comment."
+    },
+    Info {
+        rule: .FfiNullCheck, code: "ffi-null-check", group: .Bugs, default: .Warn
+        finds: "A C function whose result is checked with `is_null`, but is declared as never NULL."
+        why: "A `Ptr` or `MutPtr` from C is checked when the call returns. A NULL stops the program there, before the code gets to handle it."
+        fix: "Declare the result as an `Option` of the pointer, and handle `.None` in place of `is_null`."
+        example: "extern service C { fn getenv(name: std.ffi.CStr) -> std.ffi.Ptr<u8> = \"getenv\" }\nlet home = C.getenv(c\"HOME\")\nif home.is_null() { return .None }     // never gets here"
+        problems: "The C function never returns NULL. Then the check can go."
+    },
+    Info {
         rule: .NewAccess, code: "new-access", group: .Access, default: .Warn
         finds: "A capability or C access that no manifest gave the package before. Only `audit` looks for it."
         why: "It is one word in a manifest, and decides what the code may do to the machine it runs on."
@@ -261,6 +319,510 @@ pub const TABLE: [Info; 25] = [
         example: "// bandage-ignore-next-line unused-function\nfn on_load() {}"
         problems: "None: the comment has no ` -- `."
     },
+    Info {
+        rule: .SilentCatch, code: "silent-catch", group: .Lint, default: .Warn
+        finds: "A catch-all returns a fallback without acknowledging, reporting or propagating the failure."
+        why: "The caller cannot distinguish a missing value from a failed read."
+        fix: "Catch the expected failure by name. Log, return or rethrow unexpected failures."
+        example: "try { load()? } catch { _ => 0 }"
+        problems: "An optional cache may deliberately treat every failure as a miss."
+    },
+    Info {
+        rule: .EmptyCatchSwallow, code: "empty-catch-swallow", group: .Lint, default: .Warn
+        finds: "A catch arm consumes a failure and does nothing."
+        why: "A failed update can appear to have succeeded."
+        fix: "Handle the error or let it reach the caller. Document best-effort cleanup."
+        example: "try { save()? } catch { SaveError { .. } => {} }"
+        problems: "Cleanup may race with another task that has already removed the resource."
+    },
+    Info {
+        rule: .SilentTryDiscard, code: "silent-try-discard", group: .Lint, default: .Advice
+        finds: "A try expression is discarded without examining the result."
+        why: "A discarded result leaves no way to notice when the operation failed."
+        fix: "Use the result or match on the failure and make the fallback explicit."
+        example: "let _ = try { save()? }"
+        problems: "Best-effort cleanup outside a recognized defer block may also match."
+    },
+    Info {
+        rule: .UnusedLocal, code: "unused-local", group: .Lint, default: .Warn
+        finds: "A local binding is never read."
+        why: "An unread value can point to a missing step or the use of a different variable by accident."
+        fix: "Use the intended binding or remove it. Keep any necessary effects with an explicit discard."
+        example: "let count: u8 = 17\nreturn 0"
+        problems: "Generated code and indirect references can hide a use."
+    },
+    Info {
+        rule: .UnusedClosureParam, code: "unused-closure-param", group: .Lint, default: .Warn
+        finds: "A closure ignores a named parameter."
+        why: "Ignoring an argument can make a callback return the same answer for every input."
+        fix: "Use the input, or use an underscore to show that it is intentionally ignored."
+        example: "apply({ value => 7 })"
+        problems: "Some callback interfaces require parameters the implementation does not need."
+    },
+    Info {
+        rule: .ShadowedParam, code: "shadowed-param", group: .Lint, default: .Advice
+        finds: "A local binding hides a parameter with the same name."
+        why: "Later reads can silently refer to a different value than the caller passed."
+        fix: "Name the new value for what changed, such as trimmed or next_index."
+        example: "fn step(n: u8) -> u8 { let n = n + 1; n }"
+        problems: "Rebinding after validation or normalization is sometimes intentional."
+    },
+    Info {
+        rule: .UnusedPureResult, code: "unused-pure-result", group: .Lint, default: .Advice
+        finds: "A call appears to have no effect and its result goes unused."
+        why: "The computation may do no useful work. A missing assignment can leave the old value in place."
+        fix: "Return, store or check the result. Use an explicit discard for an intentional call."
+        example: "fn next(n: u8) -> u8 { n + 1 }\nfn run() { next(4); () }"
+        problems: "A visible signature alone cannot establish purity in the presence of indirect effects."
+    },
+    Info {
+        rule: .UnusedNeeds, code: "unused-needs", group: .Lint, default: .Advice
+        finds: "A declared service requirement is unused by the checked body."
+        why: "An unnecessary service requirement spreads to callers and complicates tests."
+        fix: "Remove the unused service and check the signature and its callers with blood check."
+        example: "fn next(n: u8) -> u8 needs { std.sys.Clock } { n + 1 }"
+        problems: "Trait requirements and indirect calls can impose services absent from the visible body."
+    },
+    Info {
+        rule: .UnusedFails, code: "unused-fails", group: .Lint, default: .Advice
+        finds: "A listed failure has no apparent source in the body."
+        why: "Callers may need to handle a failure the implementation no longer produces."
+        fix: "Remove the redundant failure if the public contract permits it, then run blood check."
+        example: "fn lookup() -> u8 fails { Missing } { 3 }"
+        problems: "A shared interface or an unresolved callee may still require this failure."
+    },
+    Info {
+        rule: .DeadProvideArena, code: "dead-provide-arena", group: .Lint, default: .Advice
+        finds: "An arena provider has no observable use in its body."
+        why: "An unused arena adds a scope and obscures the lifetime of allocations."
+        fix: "Remove the provider when no allocation depends on it. Preview eligible edits with lint --fix --dry-run."
+        example: "provide { std.mem.Arena } { 7 }"
+        problems: "Calls and generated operations may rely on an implicit arena."
+    },
+    Info {
+        rule: .AssertlessTest, code: "assertless-test", group: .Lint, default: .Warn
+        finds: "No check is found in a test, accounting for recognized helpers."
+        why: "The test can pass even when the returned value is wrong."
+        fix: "Assert the expected outcome or check it through a test helper."
+        example: "test \"lookup\" { let _ = lookup(4) }"
+        problems: "A helper defined elsewhere may assert or fail internally."
+    },
+    Info {
+        rule: .ConditionalAssert, code: "conditional-assert", group: .Lint, default: .Warn
+        finds: "At least one path through the test can finish without a check."
+        why: "A missing value or an empty input can let the test succeed without exercising its assertion."
+        fix: "Assert the precondition first or make the unexpected branch fail."
+        example: "test \"first\" { if xs.len() > 0 { assert xs[0] == 7 } }"
+        problems: "The scanner cannot prove every condition or recognize every assertion helper."
+    },
+    Info {
+        rule: .SleepInTest, code: "sleep-in-test", group: .Lint, default: .Warn
+        finds: "A real sleep makes the test slow or timing-dependent."
+        why: "Waiting for elapsed time leaves races on busy machines and slows every successful run."
+        fix: "Wait for a completion signal or use a simulated clock."
+        example: "test \"ready\" { std.time.sleep(std.time.millis(20)); assert ready() }"
+        problems: "An integration test of a real timer may require a bounded wait."
+    },
+    Info {
+        rule: .DuplicateMatchArm, code: "duplicate-match-arm", group: .Lint, default: .Warn
+        finds: "A match repeats the same pattern."
+        why: "The later alternative adds no coverage and may stand in for a missing case."
+        fix: "Remove the duplicate or replace it with the intended pattern."
+        example: "match n { 1 | 1 => true, _ => false }"
+        problems: "Overlapping ranges and guarded arms need a separate exhaustiveness check."
+    },
+    Info {
+        rule: .BareInterpAccess, code: "bare-interp-access", group: .Lint, default: .Warn
+        finds: "A field or index after a bare string interpolation looks like an access but becomes literal text."
+        why: "The result includes literal punctuation where the reader expects an element or field."
+        fix: "Enclose the entire expression in braces, for example \"$${xs[0]}\"."
+        example: "\"$$xs[0]\""
+        problems: "The brackets may be intentional text after a value."
+    },
+    Info {
+        rule: .UnsafeTextPushByte, code: "unsafe-text-push-byte", group: .Lint, default: .Warn
+        finds: "A byte appended to text is not known to be ASCII."
+        why: "A non-ASCII byte can leave a string with invalid UTF-8."
+        fix: "Append a character or validated text. Keep arbitrary bytes in a byte buffer."
+        example: "std.text.push_byte(mut text, b)"
+        problems: "A caller may have validated the byte beyond the part of the program examined here."
+    },
+    Info {
+        rule: .BlockingSleepInTask, code: "blocking-sleep-in-task", group: .Lint, default: .Warn
+        finds: "A blocking sleep runs inside a task construct where it can tie up a worker."
+        why: "A sleeping worker cannot make progress on other ready tasks."
+        fix: "Wait on a task-aware signal or move the blocking wait out of the task."
+        example: "scope { std.time.sleep(std.time.millis(10)) }"
+        problems: "A dedicated blocking worker may have no other work to do."
+    },
+    Info {
+        rule: .DivergingBinaryOperand, code: "diverging-binary-operand", group: .Lint, default: .Warn
+        finds: "One operand exits before the binary operation can finish."
+        why: "An early return can skip the calculation entirely when the fallback binds more tightly than expected."
+        fix: "Parenthesize the fallback before applying the arithmetic, or move the exit into its own branch."
+        example: "n ?? (return 2) * rate"
+        problems: "Check the intended operator grouping before moving an exit."
+    },
+    Info {
+        rule: .IrrefutableLetAssert, code: "irrefutable-let-assert", group: .Lint, default: .Warn
+        finds: "An asserted binding always matches, so the assertion buys nothing."
+        why: "The assertion suggests that a failure is possible and can conceal a missing validation."
+        fix: "Use a plain let or check a pattern that can actually fail."
+        example: "let assert n = 4u8"
+        problems: "A generated binding may use the same form for different patterns."
+    },
+    Info {
+        rule: .UncheckedHashMul, code: "unchecked-hash-mul", group: .Lint, default: .Warn
+        finds: "Checked integer multiplication in a bit mixer may trap when wrapping was intended."
+        why: "Checked multiplication can trap for ordinary large inputs to a bit mixer."
+        fix: "Check the intended arithmetic. Opt into wrapping locally only if overflow is part of the design."
+        example: "fn mix(x: u32) -> u32 { (x ^ (x >> 5u32)) * 374761393u32 }"
+        problems: "A prior bound on the input can make the multiply safe."
+    },
+    Info {
+        rule: .TodoLeftInProd, code: "todo-left-in-prod", group: .Lint, default: .Warn
+        finds: "A production declaration still carries @todo."
+        why: "An unfinished stub can reach a release without the expected behavior."
+        fix: "Implement the declaration or keep the experiment out of production sources."
+        example: "@todo(\"b1234\") fn pending(x: u64) -> u64 { x }"
+        problems: "The compiler may reject the declaration before its own lint pass runs."
+    },
+    Info {
+        rule: .CloneInLoop, code: "clone-in-loop", group: .Lint, default: .Warn
+        finds: "A loop repeatedly clones a value."
+        why: "A small cost for one copy grows with both input size and iteration count."
+        fix: "Borrow the value during the loop, or move an invariant copy before the loop."
+        example: "for _ in 0..n { use_text(text.clone()) }"
+        problems: "Each iteration may need ownership or a snapshot before a mutation."
+    },
+    Info {
+        rule: .NeedlessClone, code: "needless-clone", group: .Lint, default: .Warn
+        finds: "A clone appears unnecessary at a borrow or final use."
+        why: "The clone may allocate and copy data the original no longer needs."
+        fix: "Use the original value directly. Preview eligible removals with lint --fix --dry-run."
+        example: "let s = \"example\"\nconsume(move s.clone())"
+        problems: "A later use, custom clone operation or an escaping borrow may still require an owned value."
+    },
+    Info {
+        rule: .RedundantSelfCopy, code: "redundant-self-copy", group: .Lint, default: .Warn
+        finds: "A type that already copies implicitly has an explicit copy or clone."
+        why: "An explicit clone obscures which expressions actually allocate or transfer ownership."
+        fix: "Use the value directly. Check the preview with lint --fix --dry-run."
+        example: "let n: u8 = 4\nn.clone()"
+        problems: "A custom method with the same name may perform more work."
+    },
+    Info {
+        rule: .CloneThenClear, code: "clone-then-clear", group: .Lint, default: .Advice
+        finds: "A buffer is cloned immediately before its source is cleared."
+        why: "Cloning duplicates the contents just before the original discards them."
+        fix: "Move the old buffer out with std.mem.replace and leave a new empty buffer behind."
+        example: "let result = v.clone()\nv.clear()"
+        problems: "Keeping the old buffer capacity for immediate reuse may be faster."
+    },
+    Info {
+        rule: .NeedlessGetCloned, code: "needless-get-cloned", group: .Lint, default: .Advice
+        finds: "A lookup clones a payload that is only viewed, so a borrowed lookup can suffice."
+        why: "A read-only lookup can allocate and copy a large value."
+        fix: "Use get_view if the borrow ends before the container changes. Check the preview with lint --fix --dry-run."
+        example: "match v.get_cloned(0) { .Some(s) => s.len(), .None => 0 }"
+        problems: "A value returned from the function or kept over mutations may need a copy."
+    },
+    Info {
+        rule: .LoopTransientBuffer, code: "loop-transient-buffer", group: .Lint, default: .Advice
+        finds: "A fresh allocation stays in one loop iteration and could be reused on the next."
+        why: "Allocating and dropping a scratch buffer on every iteration can dominate the work."
+        fix: "Allocate once before the loop and clear or reset the buffer each time."
+        example: "for _ in 0..n { let tmp = std.bytes.Bytes.zeroed(1024); use(tmp) }"
+        problems: "Reusing a large peak allocation can retain more memory than the next iterations need."
+    },
+    Info {
+        rule: .DiscardedAllocatingCall, code: "discarded-allocating-call", group: .Lint, default: .Advice
+        finds: "A newly allocated result, including formatted text, is immediately discarded."
+        why: "The program pays to build a temporary value and immediately drops it."
+        fix: "Use the result or remove the allocation, retaining any required effects in the arguments."
+        example: "let _ = \"value = $$x\""
+        problems: "A benchmark or test may deliberately force an allocation."
+    },
+    Info {
+        rule: .LargeCopyStruct, code: "large-copy-struct", group: .Lint, default: .Advice
+        finds: "A Copy struct appears larger than 64 bytes."
+        why: "Large implicit copies can add hidden memory traffic at every call or assignment."
+        fix: "Pass a view where possible or make the copy explicit by removing Copy."
+        example: "@derive(Copy) struct Wide { words: [u64; 16] }"
+        problems: "The size estimate assumes a 64-bit target and known field layouts."
+    },
+    Info {
+        rule: .RemoveFrontInLoop, code: "remove-front-in-loop", group: .Lint, default: .Advice
+        finds: "Repeatedly removing element zero shifts the remaining elements."
+        why: "Each removal moves the remaining elements. Draining the whole list can take quadratic time."
+        fix: "Iterate in order or maintain a head index. Use a queue when both ends are active."
+        example: "while xs.len() > 0 { let _ = xs.remove(0) }"
+        problems: "Shifting a tiny, fixed-size buffer can be cheap."
+    },
+    Info {
+        rule: .EagerFrontCompact, code: "eager-front-compact", group: .Lint, default: .Advice
+        finds: "Each partial drain shifts the rest of the buffer, risking quadratic total work."
+        why: "Repeatedly shifting the unread tail can copy the same bytes many times."
+        fix: "Advance a read offset and compact only when enough space can be reclaimed."
+        example: "buf.copy_within(0, used, count)\nbuf.truncate(count)"
+        problems: "A caller may already apply a compaction threshold outside the helper."
+    },
+    Info {
+        rule: .ReversePopDrain, code: "reverse-pop-drain", group: .Lint, default: .Advice
+        finds: "A reverse and repeated pops are used to consume values in order."
+        why: "Reversing the whole vector adds a pass before the actual work begins."
+        fix: "Iterate over the owned vector in its original order when possible."
+        example: "items.reverse()\nwhile items.len() > 0 { consume(items.pop()?) }"
+        problems: "A loop that pushes more work during the drain can require stack semantics."
+    },
+    Info {
+        rule: .WhilePushGrow, code: "while-push-grow", group: .Lint, default: .Advice
+        finds: "A length-controlled loop grows a vector one element at a time without a preceding reservation."
+        why: "Repeated vector growth can copy elements and allocate more capacity than required."
+        fix: "Reserve the known shortfall before pushing or construct the vector at its final size."
+        example: "while xs.len() < limit { xs.push(0) }"
+        problems: "A caller may have reserved capacity. Avoid an unbounded reservation from untrusted input."
+    },
+    Info {
+        rule: .MapDoubleProbe, code: "map-double-probe", group: .Lint, default: .Advice
+        finds: "A membership check and a lookup probe the same key twice."
+        why: "Two probes repeat hashing and key comparisons for every hit."
+        fix: "Match on the lookup once, then handle the missing case in the other branch."
+        example: "if m.contains(k) { m.get(k) ?? 0 } else { 0 }"
+        problems: "A mutation between the probes or a custom container can change the answer."
+    },
+    Info {
+        rule: .CheckedArithInWrapHelper, code: "checked-arith-in-wrap-helper", group: .Lint, default: .Advice
+        finds: "An inline helper can still trap on checked arithmetic inside a caller that requested wrapping."
+        why: "Inlining preserves the helper’s arithmetic rules. Overflow may still trap."
+        fix: "Review the helper’s arithmetic explicitly and test its boundary values."
+        example: "@inline fn next(x: u8) -> u8 { x + 1 }\n@overflow(wrap) fn advance(x: u8) -> u8 { next(x) }"
+        problems: "Checked arithmetic can be intentional inside a wrapping caller."
+    },
+    Info {
+        rule: .RedundantOverflowWrap, code: "redundant-overflow-wrap", group: .Lint, default: .Advice
+        finds: "A wrap annotation has no matching operation or relevant inline call."
+        why: "A broad annotation can silently change the behavior of arithmetic added later."
+        fix: "Remove the annotation if the function does not rely on wrapping."
+        example: "@overflow(wrap) fn identity(x: u32) -> u32 { x }"
+        problems: "Generated expressions and calls through aliases may depend on the intended overflow mode."
+    },
+    Info {
+        rule: .BoolParamFlag, code: "bool-param-flag", group: .Lint, default: .Advice
+        finds: "A public function has two or more booleans that callers could transpose."
+        why: "A call such as open(true, false) is easy to reverse without a type error."
+        fix: "Name the options at the call site or replace the flags with distinct types."
+        example: "pub fn open(read: bool, append: bool) {}"
+        problems: "A fixed external interface may dictate these parameters."
+    },
+    Info {
+        rule: .SwappableStrParams, code: "swappable-str-params", group: .Lint, default: .Advice
+        finds: "Four or more consecutive string inputs make argument order hard to check."
+        why: "Transposed inputs type-check and can silently put data in the wrong place."
+        fix: "Group the strings in a struct with named fields or give different roles distinct types."
+        example: "pub fn send(from: str, to: str, title: str, body: str) {}"
+        problems: "Bindings to a fixed external API may have to preserve the original order."
+    },
+    Info {
+        rule: .UnmarkedCopy, code: "unmarked-copy", group: .Lint, default: .Advice
+        finds: "A type appears eligible for implicit copying. Deliberately move-only types can be exempted."
+        why: "Small value types can require unnecessary ownership transfers and explicit clones."
+        fix: "Derive Copy when duplication is appropriate. List intentional move-only types in affine."
+        example: "struct Row { id: u8 }"
+        problems: "A handle can be represented by a small number while still requiring unique ownership."
+    },
+    Info {
+        rule: .RedundantIsBeforeMatch, code: "redundant-is-before-match", group: .Lint, default: .Advice
+        finds: "A pattern check is followed by matching the same value."
+        why: "Checking the same value twice makes it harder to see which cases are handled."
+        fix: "Use one match or bind the payload in the initial condition."
+        example: "if v is .Some { match v { .Some(x) => use(x), .None => {} } }"
+        problems: "Keep the checks separate if an intervening operation can change the value."
+    },
+    Info {
+        rule: .ManualForElse, code: "manual-for-else", group: .Lint, default: .Advice
+        finds: "A boolean and a loop break implement a search with a fallback."
+        why: "A mutable flag spreads the result of the search over several statements."
+        fix: "Return the search result directly with for … else and break true."
+        example: "let found = false\nfor x in xs { if wanted(x) { found = true; break } }\nfound"
+        problems: "A loop with additional state or effects may be clearer in its original form."
+    },
+    Info {
+        rule: .WildcardEnumMatch, code: "wildcard-enum-match", group: .Lint, default: .Warn
+        finds: "A wildcard covers variants of a closed compiler protocol."
+        why: "A new compiler protocol variant can take an accidental default branch without drawing attention."
+        fix: "List the closed variants explicitly so a future addition forces a decision."
+        example: "match head { ImplHead.Bool | ImplHead.Str => 1, _ => 2 }"
+        problems: "Only selected protocols in compiler sources are checked. A forward-compatible handler may need a default."
+    },
+    Info {
+        rule: .FeatureOther, code: "feature-other", group: .Lint, default: .Warn
+        finds: "A compiler stage uses a generic Feature.Other diagnostic."
+        why: "A generic category hides which feature caused the diagnostic."
+        fix: "Select a precise feature or introduce a named variant with a diagnostic."
+        example: "Unsupported { feature: Feature.Other, ..base }"
+        problems: "Scoped to compiler sources. A different enum named Feature can have the same spelling."
+    },
+    Info {
+        rule: .AmbientLibc, code: "ambient-libc", group: .Lint, default: .Warn
+        finds: "An HTTP or UI component requests direct libc access."
+        why: "Direct platform access makes it difficult to substitute an implementation in tests or restrict permissions."
+        fix: "Ask for the narrow service the component needs and provide the implementation at the boundary."
+        example: "fn read() needs { std.os.Libc } { .. }"
+        problems: "Scoped to pkg/http and pkg/ui. A platform adapter may need a documented exception."
+    },
+    Info {
+        rule: .BannedKnobName, code: "banned-knob-name", group: .Lint, default: .Advice
+        finds: "Public options or configuration names use discouraged abbreviations."
+        why: "Abbreviating the same concept several ways makes the API harder to search."
+        fix: "Spell out Options and Config, including options and config in parameter names."
+        example: "pub struct ClientOpts { cfg: Config }"
+        problems: "The naming policy is project-specific. Renaming a public symbol affects its callers."
+    },
+    Info {
+        rule: .ErrorOtherVariant, code: "error-other-variant", group: .Lint, default: .Advice
+        finds: "A public failure enum contains a catch-all Other variant."
+        why: "Consumers cannot tell which failures are safe to retry or display."
+        fix: "Give each failure a stable name, or keep external details in a named variant."
+        example: "pub enum ParseError { Empty, Other }"
+        problems: "An open-ended classification can need a fallback for unknown platform failures."
+    },
+    Info {
+        rule: .MultiLetterGeneric, code: "multi-letter-generic", group: .Lint, default: .Advice
+        finds: "A public standard library type parameter uses a multi-letter name."
+        why: "Consistent parameter names make short generic signatures easier to scan together."
+        fix: "Use a single-letter type parameter following the surrounding standard library convention."
+        example: "namespace std.demo\npub struct Row<Value> { item: Value }"
+        problems: "Applies only to public generics in standard library sources."
+    },
+    Info {
+        rule: .EndianSuffixMissing, code: "endian-suffix-missing", group: .Lint, default: .Advice
+        finds: "A public binary operation lacks a byte-order suffix."
+        why: "A caller cannot tell how multibyte values are interpreted from the method name."
+        fix: "Include the byte order in the API name, such as read_u32_le or read_u32_be."
+        example: "pub fn read_u32(bytes: [u8]) -> u32 { .. }"
+        problems: "The rule checks known binary verbs. A domain protocol can already fix the order."
+    },
+    Info {
+        rule: .RetiredStdAlias, code: "retired-std-alias", group: .Lint, default: .Advice
+        finds: "A public API keeps a retired standard-library alias."
+        why: "A second spelling splits documentation, search results and user expectations."
+        fix: "Use the current standard spelling and migrate any users of the alias."
+        example: "pub fn to_str_view(bytes: [u8]) -> view str { .. }"
+        problems: "A compatibility layer may preserve a retired name for a transition period."
+    },
+    Info {
+        rule: .LexStutterError, code: "lex-stutter-error", group: .Lint, default: .Warn
+        finds: "An error name repeats its namespace."
+        why: "The qualified spelling repeats the same word and obscures the error category."
+        fix: "Drop the namespace prefix from the error type when the shorter name is unambiguous."
+        example: "namespace sql\npub enum SqlError { Busy }"
+        problems: "Consider import collisions and downstream users before renaming."
+    },
+    Info {
+        rule: .LexStutterType, code: "lex-stutter-type", group: .Lint, default: .Advice
+        finds: "A public type name repeats its namespace."
+        why: "Readers already see the namespace in the qualified type name."
+        fix: "Remove the repeated prefix or choose a more precise role for the type."
+        example: "namespace noise\npub struct NoiseField {}"
+        problems: "The repeated prefix can be meaningful when the type is commonly imported alone."
+    },
+    Info {
+        rule: .LexBannedSuffix, code: "lex-banned-suffix", group: .Lint, default: .Advice
+        finds: "A public function ends with a discouraged suffix."
+        why: "The suffix repeats a convention already expressed in the function signature or its return type."
+        fix: "Use the verb that describes the operation and let the signature describe failure."
+        example: "pub fn parse_fail() fails { Invalid } { .. }"
+        problems: "Public names shared with a foreign interface may have to stay unchanged."
+    },
+    Info {
+        rule: .LexOfPrefix, code: "lex-of-prefix", group: .Lint, default: .Advice
+        finds: "A typed constructor uses the discouraged of_ prefix."
+        why: "Different names for equivalent conversions make the available constructors harder to discover."
+        fix: "Use the project’s from_ convention for a named conversion."
+        example: "pub fn Row.of_text(s: str) -> Row { .. }"
+        problems: "The convention is meant for constructors. A domain-specific use of of_ may read better."
+    },
+    Info {
+        rule: .LexMakeConstructor, code: "lex-make-constructor", group: .Lint, default: .Advice
+        finds: "A constructor uses make where new is preferred."
+        why: "Constructors are easier to find when their names follow a consistent convention."
+        fix: "Use new for the primary constructor or a descriptive conversion name."
+        example: "pub fn make_header() -> Header { .. }"
+        problems: "A function that does work beyond construction may warrant an action verb."
+    },
+    Info {
+        rule: .DeriveOutputConcat, code: "derive-output-concat", group: .Lint, default: .Warn
+        finds: "Generated API names concatenate a type placeholder and a suffix."
+        why: "Concatenation creates a new top-level name and can collide with declarations in the surrounding namespace."
+        fix: "Put the output under the generated type with a dot, for example {T}.SoA."
+        example: "@deriver(gen, outputs: [\"struct {T}SoA\"])\npub trait Coded {}"
+        problems: "Changing the generated name also changes downstream references."
+    },
+    Info {
+        rule: .CacheKeySortInHash, code: "cache-key-sort-in-hash", group: .Lint, default: .Advice
+        finds: "Sorting inside a hash computation may lose meaningful input order."
+        why: "Reordering a sequence before encoding it can make order-sensitive inputs look identical."
+        fix: "Preserve the original order or document why the inputs form an unordered set."
+        example: "items.sort()\nblood.digest(D, encode(items))"
+        problems: "Compiler and pkg/core production files with cache_keys enabled. Sorting can be appropriate for unordered inputs."
+    },
+    Info {
+        rule: .CacheKeyDomainLiteral, code: "cache-key-domain-literal", group: .Lint, default: .Advice
+        finds: "A cache-domain identifier is declared outside its designated location or violates the naming policy."
+        why: "Scattered domain names make it hard to review which computations share a key space."
+        fix: "Declare a versioned domain in the central registry and reference it by name."
+        example: "blood.digest(\"blood.parser.v1\", data)"
+        problems: "Compiler and pkg/core production files with cache_keys enabled. A literal used in an example may resemble a domain."
+    },
+    Info {
+        rule: .CacheKeyDuplicateDomain, code: "cache-key-duplicate-domain", group: .Lint, default: .Advice
+        finds: "A cache-domain identifier is reused."
+        why: "Two unrelated computations can accidentally use the same label for different data."
+        fix: "Keep one declaration per domain. Use a distinct versioned label for a different format."
+        example: "const A: str = \"blood.entry.v1\"\nconst B: str = \"blood.entry.v1\""
+        problems: "Compiler and pkg/core production files with cache_keys enabled. The check counts declarations across all scanned files, including inactive platform implementations."
+    },
+    Info {
+        rule: .CacheKeyRawBlake3, code: "cache-key-raw-blake3", group: .Lint, default: .Advice
+        finds: "A component calls the digest primitive directly outside its designated owners."
+        why: "A direct call bypasses the common policy for recording a computation’s identity."
+        fix: "Route cache identities through the project’s domain-aware digest API."
+        example: "std.hash.blake3(data)"
+        problems: "Compiler and pkg/core production files with cache_keys enabled. A low-level adapter or a checksum unrelated to the cache may be intentional."
+    },
+    Info {
+        rule: .CacheKeyPushStrInHash, code: "cache-key-push-str-in-hash", group: .Lint, default: .Advice
+        finds: "Text is appended without recording its boundaries in the cache-key input."
+        why: "Adjacent strings without boundaries can encode different pairs of inputs in the same way."
+        fix: "Use the project’s length-delimited text encoder for each field."
+        example: "buf.push_str(name)\nbuf.push_str(value)"
+        problems: "Compiler and pkg/core production files with cache_keys enabled. The caller may have already recorded the length."
+    },
+    Info {
+        rule: .CacheKeyZeroHashInHash, code: "cache-key-zero-hash-in-hash", group: .Lint, default: .Advice
+        finds: "A zero digest is used as a sentinel in a cache-key computation."
+        why: "A special digest value conflates a missing input with an ordinary value."
+        fix: "Encode the presence of the input separately and store its digest only when present."
+        example: "let missing = blood.zero_hash()"
+        problems: "Compiler and pkg/core production files with cache_keys enabled. A versioned format may reserve an explicit sentinel."
+    },
+    Info {
+        rule: .CacheKeyTruncatedDigest, code: "cache-key-truncated-digest", group: .Lint, default: .Advice
+        finds: "A cache key uses a shortened digest."
+        why: "A prefix does not provide the full identity needed to select a cached result."
+        fix: "Use the complete digest for lookups. Shorten it only for display."
+        example: "let key = hex[0..8]"
+        problems: "Compiler and pkg/core production files with cache_keys enabled. Diagnostic output can intentionally display a prefix."
+    },
+    Info {
+        rule: .CacheKeySilentSomePack, code: "cache-key-silent-some-pack", group: .Lint, default: .Advice
+        finds: "The encoding of an optional value omits the absent case."
+        why: "An absent value can become indistinguishable from the start of the next field."
+        fix: "Write a presence tag before encoding the optional payload."
+        example: "if opt is .Some(value) { pack(mut buf, value) }"
+        problems: "Compiler and pkg/core production files with cache_keys enabled. An enclosing record may already use a presence bitmap."
+    },
 ]
 
 pub fn Rule.index(r: Rule) -> u64 {
@@ -275,21 +837,88 @@ pub fn Rule.index(r: Rule) -> u64 {
         .UnusedVariant => 7
         .UnbuiltVariant => 8
         .UnusedField => 9
-        .UnusedDependency => 10
-        .UnlistedDependency => 11
-        .TestOnlyDependency => 12
-        .PackageCycle => 13
-        .NamespaceCycle => 14
-        .BoundaryViolation => 15
-        .InternalUse => 16
-        .CodeDuplication => 17
-        .DuplicateFunction => 18
-        .HighComplexity => 19
-        .NewAccess => 20
-        .UntestedChange => 21
-        .ParseError => 22
-        .StaleSuppression => 23
-        .MissingReason => 24
+        .UnusedParam => 10
+        .UnreadLocal => 11
+        .UnusedDependency => 12
+        .UnlistedDependency => 13
+        .TestOnlyDependency => 14
+        .PackageCycle => 15
+        .NamespaceCycle => 16
+        .BoundaryViolation => 17
+        .InternalUse => 18
+        .CodeDuplication => 19
+        .DuplicateFunction => 20
+        .HighComplexity => 21
+        .Utf8Slice => 22
+        .FfiNullCheck => 23
+        .NewAccess => 24
+        .UntestedChange => 25
+        .ParseError => 26
+        .StaleSuppression => 27
+        .MissingReason => 28
+        .SilentCatch => 29
+        .EmptyCatchSwallow => 30
+        .SilentTryDiscard => 31
+        .UnusedLocal => 32
+        .UnusedClosureParam => 33
+        .ShadowedParam => 34
+        .UnusedPureResult => 35
+        .UnusedNeeds => 36
+        .UnusedFails => 37
+        .DeadProvideArena => 38
+        .AssertlessTest => 39
+        .ConditionalAssert => 40
+        .SleepInTest => 41
+        .DuplicateMatchArm => 42
+        .BareInterpAccess => 43
+        .UnsafeTextPushByte => 44
+        .BlockingSleepInTask => 45
+        .DivergingBinaryOperand => 46
+        .IrrefutableLetAssert => 47
+        .UncheckedHashMul => 48
+        .TodoLeftInProd => 49
+        .CloneInLoop => 50
+        .NeedlessClone => 51
+        .RedundantSelfCopy => 52
+        .CloneThenClear => 53
+        .NeedlessGetCloned => 54
+        .LoopTransientBuffer => 55
+        .DiscardedAllocatingCall => 56
+        .LargeCopyStruct => 57
+        .RemoveFrontInLoop => 58
+        .EagerFrontCompact => 59
+        .ReversePopDrain => 60
+        .WhilePushGrow => 61
+        .MapDoubleProbe => 62
+        .CheckedArithInWrapHelper => 63
+        .RedundantOverflowWrap => 64
+        .BoolParamFlag => 65
+        .SwappableStrParams => 66
+        .UnmarkedCopy => 67
+        .RedundantIsBeforeMatch => 68
+        .ManualForElse => 69
+        .WildcardEnumMatch => 70
+        .FeatureOther => 71
+        .AmbientLibc => 72
+        .BannedKnobName => 73
+        .ErrorOtherVariant => 74
+        .MultiLetterGeneric => 75
+        .EndianSuffixMissing => 76
+        .RetiredStdAlias => 77
+        .LexStutterError => 78
+        .LexStutterType => 79
+        .LexBannedSuffix => 80
+        .LexOfPrefix => 81
+        .LexMakeConstructor => 82
+        .DeriveOutputConcat => 83
+        .CacheKeySortInHash => 84
+        .CacheKeyDomainLiteral => 85
+        .CacheKeyDuplicateDomain => 86
+        .CacheKeyRawBlake3 => 87
+        .CacheKeyPushStrInHash => 88
+        .CacheKeyZeroHashInHash => 89
+        .CacheKeyTruncatedDigest => 90
+        .CacheKeySilentSomePack => 91
     }
 }
 
@@ -310,62 +939,18 @@ pub fn Rule.info(r: Rule) -> Info {
 }
 
 pub fn Rule.code(r: Rule) -> str {
-    match r {
-        .UnusedFile => "unused-file"
-        .UnusedFunction => "unused-function"
-        .UnusedType => "unused-type"
-        .UnusedConst => "unused-const"
-        .UnusedService => "unused-service"
-        .UnusedExport => "unused-export"
-        .TestOnlyDefinition => "test-only-definition"
-        .UnusedVariant => "unused-variant"
-        .UnbuiltVariant => "unbuilt-variant"
-        .UnusedField => "unused-field"
-        .UnusedDependency => "unused-dependency"
-        .UnlistedDependency => "unlisted-dependency"
-        .TestOnlyDependency => "test-only-dependency"
-        .PackageCycle => "package-cycle"
-        .NamespaceCycle => "namespace-cycle"
-        .BoundaryViolation => "boundary-violation"
-        .InternalUse => "internal-use"
-        .CodeDuplication => "code-duplication"
-        .DuplicateFunction => "duplicate-function"
-        .HighComplexity => "high-complexity"
-        .NewAccess => "new-access"
-        .UntestedChange => "untested-change"
-        .ParseError => "parse-error"
-        .StaleSuppression => "stale-suppression"
-        .MissingReason => "missing-suppression-reason"
-    }
+    let rows: [Info] = TABLE
+    rows[r.index()].code.clone()
 }
 
+/// Accept Blood lint codes in settings, suppressions and explain. Reports use Bandage spellings.
 pub fn find(code: str) -> Option<Rule> {
-    match code {
-        "unused-file" => .Some(.UnusedFile)
-        "unused-function" => .Some(.UnusedFunction)
-        "unused-type" => .Some(.UnusedType)
-        "unused-const" => .Some(.UnusedConst)
-        "unused-service" => .Some(.UnusedService)
-        "unused-export" => .Some(.UnusedExport)
-        "test-only-definition" => .Some(.TestOnlyDefinition)
-        "unused-variant" => .Some(.UnusedVariant)
-        "unbuilt-variant" => .Some(.UnbuiltVariant)
-        "unused-field" => .Some(.UnusedField)
-        "unused-dependency" => .Some(.UnusedDependency)
-        "unlisted-dependency" => .Some(.UnlistedDependency)
-        "test-only-dependency" => .Some(.TestOnlyDependency)
-        "package-cycle" => .Some(.PackageCycle)
-        "namespace-cycle" => .Some(.NamespaceCycle)
-        "boundary-violation" => .Some(.BoundaryViolation)
-        "internal-use" => .Some(.InternalUse)
-        "code-duplication" => .Some(.CodeDuplication)
-        "duplicate-function" => .Some(.DuplicateFunction)
-        "high-complexity" => .Some(.HighComplexity)
-        "new-access" => .Some(.NewAccess)
-        "untested-change" => .Some(.UntestedChange)
-        "parse-error" => .Some(.ParseError)
-        "stale-suppression" => .Some(.StaleSuppression)
-        "missing-suppression-reason" => .Some(.MissingReason)
-        _ => .None
-    }
+    if code is "unwired_export" | "unwired-export" { return .Some(.TestOnlyDefinition) }
+    if code.contains("_") { return lookup(code.replace("_", "-")) }
+    lookup(code)
+}
+
+priv fn lookup(code: str) -> Option<Rule> {
+    let rows: [Info] = TABLE
+    for info in rows { if info.code == code { break .Some(info.rule) } } else { .None }
 }

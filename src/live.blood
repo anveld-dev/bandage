@@ -7,7 +7,7 @@ pub struct Live {
     /// The paths something happened to since then: a file, or a directory, which stands for all in it. The empty path is
     /// the root.
     pub named: Set<str>
-    priv saved: Option<bandage.graph.Graph>
+    priv saved: bandage.check.Saved
     priv project: bandage.project.Project
     priv groups: Vec<bandage.rules.Group>
     /// Files read since the whole project was.
@@ -18,7 +18,7 @@ pub struct Live {
 
 pub fn Live.open(source: bandage.source.Source, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Live
     needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
-    Live { saved: .None, source: source.clone(), named: Set.new(), project: bandage.project.build(source, config, groups)?, groups: groups.clone(), again: 0, is_lost: false }
+    Live { saved: bandage.check.Saved.watching(config), source: source.clone(), named: Set.new(), project: bandage.project.build(source, config, groups)?, groups: groups.clone(), again: 0, is_lost: false }
 }
 
 pub fn Live.report(mut l: Live) -> bandage.check.Report needs { std.tasks.Tasks } { bandage.check.recheck(l.project, mut l.saved) }
@@ -36,14 +36,14 @@ pub fn Live.follow_same(mut l: Live, config: bandage.config.Config) -> Vec<str>
     let is_new_layout = for path in changed { if bandage.project.is_any_manifest(path) { break true } } else { false }
     if l.is_lost || is_new_layout || l.again > std.num.max(l.source.paths.len(), KEEP) {
         l.is_lost = true
-        l.saved = .None
+        l.saved = bandage.check.Saved.watching(config)
         l.project = bandage.project.Project.empty()
         l.project = bandage.project.build(l.source, config, l.groups)?
         l.again = 0
         l.is_lost = false
     } else {
         let paths = std.mem.replace(mut l.named, Set.new())
-        bandage.graph.revise(mut l.saved, l.project.update(l.source, paths))
+        l.saved.revise(l.project.update(l.source, paths))
     }
     l.named.clear()
     changed
@@ -54,14 +54,15 @@ pub fn Live.follow_same(mut l: Live, config: bandage.config.Config) -> Vec<str>
 pub fn Live.follow(mut l: Live, move source: bandage.source.Source, config: bandage.config.Config) -> Vec<str>
     needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
     let changed = changes(l.source, source, l.named)
-    let is_new_config = source.config != l.source.config
+    let policy_changed = source.lint_config != l.source.lint_config
+    let is_new_config = source.config != l.source.config || policy_changed
     if changed.len() == 0 && !is_new_config && !l.is_lost { l.named.clear(); return [] }
     l.again += changed.len()
     let is_new_layout = for path in changed { if bandage.project.is_any_manifest(path) { break true } } else { false }
     if l.is_lost || is_new_config || is_new_layout || l.again > std.num.max(l.source.paths.len(), KEEP) {
         // The old one goes first, since a large project twice in memory is a lot.
         l.is_lost = true
-        l.saved = .None
+        l.saved = bandage.check.Saved.watching(config)
         l.project = bandage.project.Project.empty()
         l.project = bandage.project.build(source, config, l.groups)?
         l.again = 0
@@ -69,11 +70,11 @@ pub fn Live.follow(mut l: Live, move source: bandage.source.Source, config: band
     } else {
         let paths: Set<str> = Set.new()
         for path in changed { paths.insert(path.clone()) }
-        bandage.graph.revise(mut l.saved, l.project.update(source, paths))
+        l.saved.revise(l.project.update(source, paths))
     }
     l.source = move source
     l.named.clear()
-    if is_new_config { changed.push(bandage.source.CONFIG.clone()) }
+    if is_new_config { changed.push(if policy_changed { bandage.source.LINT_CONFIG.clone() } else { bandage.source.CONFIG.clone() }) }
     changed
 }
 
@@ -107,11 +108,28 @@ priv fn is_named(path: str, named: Set<str>) -> bool {
 /// How the findings of one moment differ from those of the moment before.
 pub struct Step { pub new: Vec<bandage.finding.Finding>, pub gone: Vec<bandage.finding.Finding> }
 
-/// A finding that grew is a new one too. Reuses `before` and returns `after` for the next save.
-pub fn step(was: Vec<bandage.finding.Finding>, before: bandage.baseline.Known, now: Vec<bandage.finding.Finding>) -> (Step, bandage.baseline.Known) {
-    let after = bandage.baseline.of(now)
+/// Reports are sorted by rule. An edit usually leaves the same findings for
+/// most rules. Only build a table of combined weights where that list changed.
+pub fn step(was: Vec<bandage.finding.Finding>, now: Vec<bandage.finding.Finding>) -> Step {
+    let change = Step { new: [], gone: [] }
+    let (i, j): (u64, u64) = (0, 0)
+    for info in bandage.rules.TABLE {
+        let (a, b) = (i, j)
+        while i < was.len() && was[i].rule == info.rule { i += 1 }
+        while j < now.len() && now[j].rule == info.rule { j += 1 }
+        if i == a && j == b { continue }
+        change.compare(was.view_of()[a..i], now.view_of()[b..j])
+    }
+    change
+}
+
+priv fn Step.compare(mut change: Step, was: [bandage.finding.Finding], now: [bandage.finding.Finding]) {
+    if was.len() == now.len() && for k in 0..was.len() {
+        if was[k].weight != now[k].weight || was[k].path != now[k].path || was[k].name != now[k].name { break false }
+    } else { true } { return }
+    let before = bandage.baseline.of_slice(was)
+    let after = bandage.baseline.of_slice(now)
     let buf = std.bytes.Bytes.with_capacity(128)
-    let new: Vec<bandage.finding.Finding> = []
     for f in now {
         buf.clear()
         f.push_id(mut buf)
@@ -119,13 +137,11 @@ pub fn step(was: Vec<bandage.finding.Finding>, before: bandage.baseline.Known, n
         if is_hidden { continue }
         let one = f.clone()
         if prev > 0 { one.was = prev }
-        new.push(move one)
+        change.new.push(move one)
     }
-    let gone: Vec<bandage.finding.Finding> = []
     for f in was {
         buf.clear()
         f.push_id(mut buf)
-        if !after.has_bytes(buf.view_of()) { gone.push(f.clone()) }
+        if !after.has_bytes(buf.view_of()) { change.gone.push(f.clone()) }
     }
-    (Step { new, gone }, after)
 }

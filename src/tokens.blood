@@ -1,0 +1,276 @@
+/// Reads the tokens of a file by their place, with what they are called.
+namespace bandage.tokens
+
+@derive(Copy)
+pub struct Tokens { pub tokens: view Vec<bandage.lex.Token>, pub pairs: view Vec<u32>, pub names: view bandage.lex.Names }
+
+@inline(always)
+pub fn Tokens.of(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Tokens from { lexed, names } {
+    Tokens { tokens: lexed.tokens, pairs: lexed.partner, names }
+}
+
+/// The symbol at `i`, or that of a blank past the end.
+@inline(always)
+pub fn Tokens.sym(t: Tokens, i: u32) -> u32 {
+    let idx = i.to_u64()
+    if idx < t.tokens.len() { t.tokens[idx].sym } else { bandage.lex.BLANK }
+}
+
+@inline(always)
+pub fn Tokens.kind(t: Tokens, i: u32) -> bandage.lex.Kind {
+    let idx = i.to_u64()
+    if idx < t.tokens.len() { t.tokens[idx].kind() } else { .Punct }
+}
+
+@inline(always)
+pub fn Tokens.is_word(t: Tokens, i: u32) -> bool { t.kind(i) is .Word }
+
+/// The last word of the dotted path at `at`.
+@inline
+pub fn Tokens.path_end(t: Tokens, at: u32) -> u32 {
+    let ts = t.tokens.view_of()
+    let len = ts.len()
+    let i = at.to_u64()
+    while i + 2 < len && ts[i + 1].sym == bandage.lex.DOT && ts[i + 2].kind() is .Word { i += 2 }
+    i.to_u32()
+}
+
+/// Empty past the end, and where the name was not kept.
+@inline(always)
+pub fn Tokens.text(t: Tokens, i: u32) -> view str { t.names.text_of(t.sym(i)) }
+
+@inline(always)
+pub fn Tokens.line(t: Tokens, i: u32) -> u32 { t.tokens[i.to_u64()].line() }
+
+@inline(always)
+pub fn Tokens.starts_line(t: Tokens, i: u32) -> bool {
+    let idx = i.to_u64()
+    idx >= t.tokens.len() || t.tokens[idx].newline()
+}
+
+/// The other bracket of a pair.
+@inline(always)
+pub fn Tokens.partner(t: Tokens, i: u32) -> u32 { t.pairs[i.to_u64()] }
+
+/// Past the group that opens at `i`.
+@inline(always)
+pub fn Tokens.after(t: Tokens, i: u32) -> u32 { t.pairs[i.to_u64()] + 1 }
+
+/// Advance by one token, or over the balanced group that opens here.
+@inline(always)
+pub fn Tokens.past(t: Tokens, i: u32) -> u32 { if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 } }
+
+/// Where the parameter after the one that ends before `end` begins.
+@inline(always)
+pub fn next_param(tokens: [bandage.lex.Token], end: u32) -> u32 {
+    let idx = end.to_u64()
+    if idx < tokens.len() && tokens[idx].sym == bandage.lex.COMMA { end + 1 } else { end }
+}
+
+/// Whether words and a colon are at `at`, as in `mut x: u64`.
+@inline(always)
+priv fn begins_param(tokens: [bandage.lex.Token], at: u64, close: u64) -> bool {
+    if !(tokens[at].kind() is .Word) { return false }
+    let i = at + 1
+    while i < close && tokens[i].kind() is .Word { i += 1 }
+    i < close && tokens[i].sym == bandage.lex.COLON
+}
+
+/// The comma after the parameter at `from`, or the first token of the next one if only a new line is between them, or `close`.
+@inline(always)
+pub fn param_end(tokens: [bandage.lex.Token], partner: [u32], from: u32, close: u32) -> u32 {
+    let start = from.to_u64()
+    let end = close.to_u64()
+    if start >= end { return close }
+    if end <= tokens.len() {
+        let s0 = tokens[start].sym
+        if s0 == bandage.lex.COMMA { return from }
+        if s0 > bandage.lex.PIPE && s0 != bandage.lex.GE {
+            if start + 1 == end { return close }
+            if tokens[start + 1].sym == bandage.lex.COMMA { return from + 1 }
+        }
+    }
+    param_end_scan(tokens, partner, from, close)
+}
+
+priv fn param_end_scan(tokens: [bandage.lex.Token], partner: [u32], from: u32, close: u32) -> u32 {
+    let start = from.to_u64()
+    let end = close.to_u64()
+    let limit = std.num.min(end, tokens.len())
+    let ts = tokens[..limit]
+    let i = start
+    let depth: u32 = 0
+    while i < ts.len() {
+        let t = ts[i]
+        if i > start && t.newline() && begins_param(ts, i, ts.len()) { return i.to_u32() }
+        let sym = t.sym
+        if sym > bandage.lex.PIPE {
+            // `x: Vec<T>=[]` ends its type at the first half of `>=`.
+            if sym == bandage.lex.GE && depth > 0 { depth -= 1 }
+        } else if sym == bandage.lex.COMMA {
+            if depth == 0 { return i.to_u32() }
+        } else if sym <= bandage.lex.SHR {
+            if bandage.lex.is_open(sym) {
+                i = partner[i].to_u64() + 1
+                continue
+            }
+            if sym >= bandage.lex.LT {
+                // In a condition such as `items.len() < limit` the next comma still
+                // ends this argument. A call cannot introduce type parameters.
+                if sym == bandage.lex.LT {
+                    if i == start || ts[i - 1].sym != bandage.lex.RPAREN { depth += 1 }
+                } else if sym == bandage.lex.GT {
+                    if depth > 0 { depth -= 1 }
+                } else {
+                    depth = if depth > 2 { depth - 2 } else { 0 }
+                }
+            }
+        } else if sym == bandage.lex.PIPE {
+            if opens_bars(ts, i, start) { i = past_bars(ts, partner, i, ts.len()); continue }
+        }
+        i += 1
+    }
+    close
+}
+
+/// Whether the bar at `i` is the first of two, and not between two values or patterns.
+@inline(always)
+priv fn opens_bars(tokens: [bandage.lex.Token], i: u64, from: u64) -> bool {
+    i == from || tokens[i - 1].sym is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.LT | bandage.lex.ASSIGN | bandage.lex.MOVE | bandage.lex.FAT_ARROW
+}
+
+/// The index after the other bar, or after this one if there is no other.
+priv fn past_bars(tokens: [bandage.lex.Token], partner: [u32], at: u64, close: u64) -> u64 {
+    let i = at + 1
+    while i < close {
+        let sym = tokens[i].sym
+        if sym == bandage.lex.PIPE { return i + 1 }
+        i = if bandage.lex.is_open(sym) { partner[i].to_u64() + 1 } else { i + 1 }
+    }
+    at + 1
+}
+
+/// Past the type at `at`, if it is a list or a text that can be dropped without anyone noticing: one of numbers, texts and
+/// the like, and not of locks or handles.
+pub fn Tokens.past_plain(t: Tokens, at: u32) -> Option<u32> {
+    let sym = t.sym(at)
+    if sym == bandage.lex.STR { return .Some(at + 1) }
+    if sym == bandage.lex.VEC {
+        if t.sym(at + 1) != bandage.lex.LT { return .None }
+        let .Some(end) = t.past_part(at + 2) else { return .None }
+        return if t.sym(end) == bandage.lex.GT { .Some(end + 1) } else { .None }
+    }
+    if sym == bandage.lex.STD {
+        if t.sym(at + 1) != bandage.lex.DOT || t.sym(at + 3) != bandage.lex.DOT { return .None }
+        let is_text = match t.text(at + 2) {
+            "bytes" => t.text(at + 4) == "Bytes"
+            "text" => t.text(at + 4) == "Builder"
+            _ => false
+        }
+        return if is_text { .Some(at + 5) } else { .None }
+    }
+    .None
+}
+
+/// Past the type at `at` of what such a list holds. A list in a list ends in `>>`, which is one token, so it is not known.
+pub fn Tokens.past_part(t: Tokens, at: u32) -> Option<u32> {
+    let sym = t.sym(at)
+    if sym == bandage.lex.LPAREN {
+        let i = at + 1
+        loop {
+            let .Some(end) = t.past_part(i) else { return .None }
+            let s = t.sym(end)
+            if s == bandage.lex.RPAREN { return .Some(end + 1) }
+            if s != bandage.lex.COMMA { return .None }
+            i = end + 1
+        }
+    }
+    if sym == bandage.lex.STR { return .Some(at + 1) }
+    if sym == bandage.lex.VEC || sym == bandage.lex.STD { return t.past_plain(at) }
+    if !t.names.is_basic(sym) { return .None }
+    match t.names.text_of(sym) {
+        "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "f32" | "f64" | "bool" => .Some(at + 1)
+        _ => .None
+    }
+}
+
+/// Precedence of numeric operators from bitwise OR to multiplication. Zero for other tokens.
+@inline(always)
+pub fn arithmetic_level(sym: u32) -> u32 {
+    if sym > bandage.lex.SHL { return 0 }
+    match sym {
+        bandage.lex.PIPE => 6
+        bandage.lex.CARET => 7
+        bandage.lex.AMP => 8
+        bandage.lex.SHL | bandage.lex.SHR => 9
+        bandage.lex.PLUS | bandage.lex.MINUS => 10
+        bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT => 11
+        _ => 0
+    }
+}
+
+/// Raw identifiers are never keywords, even when spelled like one.
+@inline(always)
+pub fn Tokens.key(t: Tokens, i: u32) -> u32 {
+    let idx = i.to_u64()
+    if idx >= t.tokens.len() { return bandage.lex.NO_ID }
+    let tok = t.tokens[idx]
+    if tok.raw() { bandage.lex.NO_ID } else { tok.sym }
+}
+
+@inline(always)
+pub fn Tokens.is_upper(t: Tokens, i: u32) -> bool {
+    let idx = i.to_u64()
+    idx < t.tokens.len() && t.tokens[idx].is_upper()
+}
+
+priv fn strip_int_suffix(text: view str) -> u64 {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    if end > 5 && (text.ends_with("usize") || text.ends_with("isize")) {
+        end -= 5
+    } else {
+        let d = end
+        while d > 0 && bytes[d - 1] >= '0' && bytes[d - 1] <= '9' { d -= 1 }
+        if d > 0 && d < end && (bytes[d - 1] == 'u' || bytes[d - 1] == 'i') { end = d - 1 }
+    }
+    while end > 0 && bytes[end - 1] == '_' { end -= 1 }
+    end
+}
+
+/// A nonnegative integer literal, allowing digit separators, radix and type suffix.
+pub fn unsigned_literal(text: view str) -> Option<u64> {
+    let bytes: [u8] = text
+    let end = strip_int_suffix(text)
+    if end == 0 { return .None }
+    let (base, i): (u64, u64) = if end >= 2 && bytes[0] == '0' {
+        match bytes[1] {
+            'x' | 'X' => (16, 2)
+            'b' | 'B' => (2, 2)
+            'o' | 'O' => (8, 2)
+            _ => (10, 0)
+        }
+    } else {
+        (10, 0)
+    }
+    let acc: u64 = 0
+    let saw_digit = false
+    while i < end {
+        let b = bytes[i]
+        i += 1
+        if b == '_' { continue }
+        let .Some(digit) = lit_digit(b, base) else { return .None }
+        if acc > (std.u64.MAX - digit) / base { return .None }
+        acc = acc * base + digit
+        saw_digit = true
+    }
+    if saw_digit { .Some(acc) } else { .None }
+}
+
+priv fn lit_digit(b: u8, base: u64) -> Option<u64> {
+    let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+        else if base == 16 && b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
+        else if base == 16 && b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
+        else { return .None }
+    if d < base { .Some(d) } else { .None }
+}

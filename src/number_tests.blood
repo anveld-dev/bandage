@@ -1,0 +1,198 @@
+/// Which methods of numbers, vectors, texts, slices and buffers a call can mean when the standard library is part of the
+/// workspace. Each case names the owners whose `show` stays, and what is not known has to keep all of them.
+namespace bandage.check
+
+const OWNERS: [str; 11] = ["u8", "u32", "u64", "i8", "f32", "f64", "text", "slice", "buf", "Vec", "simd.u32x4"]
+const NUMBERS: str = "u8 u32 u64 i8 f32 f64 simd.u32x4"
+const ALL: str = "u8 u32 u64 i8 f32 f64 text slice buf Vec simd.u32x4"
+
+fn with_std(code: str, more: str) -> Vec<(str, str)> {
+    let files = app("let n: u32 = 3\nlet f: f32 = 0.5\nlet v: simd<u32, 4> = outside()\nlet _: Vec<u8> = outside()\n$code", more)
+    files.push(("std.blood", """
+        namespace std
+        pub struct Vec<T> { n: u64 }
+        pub fn Vec.show<T>(x: Vec<T>) {}
+        pub fn std.u8.show(x: u8) {}
+        pub fn std.u32.show(x: u32) {}
+        pub fn std.u64.show(x: u64) {}
+        pub fn std.i8.show(x: i8) {}
+        pub fn std.f32.show(x: f32) {}
+        pub fn std.f64.show(x: f64) {}
+        pub fn std.text.show(x: str) {}
+        pub fn std.slice.show<T>(x: [T]) {}
+        pub fn std.slice.len<T>(x: [T]) -> u64 { 0 }
+        pub fn std.buf.show<T>(x: buf<T>) {}
+        pub fn std.simd.u32x4.show(x: simd<u32, 4>) {}
+        pub fn std.simd.u32x4.sum(x: simd<u32, 4>) -> u32 { 0 }
+        pub fn std.u8.wide(x: u8) -> u64 { 0 }
+        pub fn std.u32.wide(x: u32) -> u64 { 0 }
+        pub fn std.u8.flip(x: u8) -> u8 { x }
+        pub fn std.u32.flip(x: u32) -> u32 { x }
+        pub fn std.u32.turn(x: u32) -> u32 { x }
+        pub fn std.simd.u32x4.turn(x: simd<u32, 4>) -> simd<u32, 4> { x }
+        """))
+    files
+}
+
+/// The owners whose `show` is in use, both with the lexer that keeps few names and with the one that keeps all.
+fn shown(code: str, more: str = "") -> str {
+    let files = with_std(code, more)
+    let lean = found(files, [.Dead])
+    let full = found(files, [.Dead, .Duplication])
+    let used: Vec<str> = []
+    for owner in OWNERS {
+        let line = if owner == "Vec" { "std.Vec.show" } else { "std.$owner.show" }
+        assert lean.contains(line) == full.contains(line)
+        if !lean.contains(line) { used.push(owner.clone()) }
+    }
+    std.text.join(used, " ")
+}
+
+/// Each case is code and the owners it has to leave. Names all that differ at once.
+fn check_all(cases: [(str, str)], more: str = "") needs { std.test.Asserts } {
+    let wrong: Vec<str> = []
+    for (code, used) in cases {
+        let got = shown(code, more)
+        if got != used { wrong.push("$code => $got, not $used") }
+    }
+    std.test.assert_eq_str("cases", std.text.join(wrong, "\n"), "")
+}
+
+test "a literal is of the type in its suffix" {
+    check_all([
+        ("7u8.show()", "u8")
+        ("let x = 7u64\nx.show()", "u64")
+        ("let x = 1_000i8\nx.show()", "i8")
+        ("let x = 0xFFu8\nx.show()", "u8")
+        ("let x = 0b11u32\nx.show()", "u32")
+        ("let x = 1.5f32\nx.show()", "f32")
+        ("let x = 2f64\nx.show()", "f64")
+        ("let x = -7i8\nx.show()", "i8")
+        // The f is a digit here.
+        ("let x = 0x1f32\nx.show()", NUMBERS)
+        ("let x = 7\nx.show()", NUMBERS)
+    ])
+}
+
+test "operands tell the type of arithmetic, whichever of them is known" {
+    check_all([
+        ("(1 + n).show()", "u32")
+        ("(2 * (n + 1)).show()", "u32")
+        ("let x = 2.0 * f\nx.show()", "f32")
+        ("let x = (n - 1) / 2\nx.show()", "u32")
+        ("let x = ~n & 7\nx.show()", "u32")
+        ("let x = -f\nx.show()", "f32")
+        // The count of a shift is of any type.
+        ("let x = 1u64 << n\nx.show()", "u64")
+        ("let x = 1 << n\nx.show()", NUMBERS)
+        ("let mask = (1 << n) - 1\nlet x = n & mask\nx.show()", "u32")
+        ("let mask = (1 << n) - 1\nlet x = mask & n\nx.show()", "u32")
+        ("let x = n & ((n << 1) | (if ok() { 1 } else { 0 }))\nx.show()", "u32")
+        ("let x = v & ((1 << n) - 1)\nx.show()", "simd.u32x4")
+        // One of them may be a vector.
+        ("let x = v * n\nx.show()", "simd.u32x4")
+        ("let x = n * v\nx.show()", "simd.u32x4")
+        ("let x = n * other()\nx.show()", "u32 simd.u32x4")
+        ("let x = other() + 1\nx.show()", NUMBERS)
+        ("let x = v.sum() + 1\nx.show()", "u32")
+        // No operator makes these.
+        ("let x = n < 3\nx.show()", ALL)
+        ("let x = other()\nx.show()", ALL)
+    ])
+}
+
+test "a range counts in the type of its ends" {
+    check_all([
+        ("for i in 0..5 { i.show() }", "u64")
+        ("for i in 0..=5 { i.show() }", "u64")
+        ("for i in 0..n { i.show() }", "u32")
+        ("for i in 1..=n { i.show() }", "u32")
+        ("for i in 1..=20u8 { i.show() }", "u8")
+        ("for i in 0..(n + 1) { i.show() }", "u32")
+        ("for i in n - 1..9 { i.show() }", "u32")
+        ("for i in 0..LIMIT { i.show() }", "i8")
+        ("let part = [1u8, 2]\nfor i in 0..part.len() { i.show() }", "u64")
+        ("let _ = [i.show() for i in 0..n]", "u32")
+        ("let _ = [i.show() for i in 1..=n if i > 1]", "u32")
+        ("for i in 0..other() { i.show() }", ALL)
+    ], "const LIMIT: i8 = 9")
+}
+
+test "a refined type has the methods of its base after its own" {
+    let types = """
+        type Fps = u32 where self > 0
+        type Slow = Fps where self < 24
+        type Shown = u8 where self > 0
+        fn Shown.show(s: Shown) {}
+        type Name = str where self.len > 0
+        type Loop = Round where true
+        type Round = Loop where true
+        type Many<T> = Vec<T> where true
+        fn fps() -> Fps { 24 }
+        fn slow() -> Slow { 12 }
+        type Second = Shown where self < 9
+        fn own() -> Shown { 1 }
+        fn second() -> Second { 1 }
+        fn name() -> Name { "" }
+        fn circle() -> Loop { circle() }
+        fn many() -> Many<u8> { outside() }
+        """
+    check_all([
+        ("fps().show()", "u32")
+        ("slow().show()", "u32")
+        ("slow().wide().show()", "u64")
+        ("let x = fps() + 1\nx.show()", "u32")
+        ("name().show()", "text")
+        ("own().show()", "")
+        // Not that of the type in between.
+        ("second().show()", "u8")
+        // A struct keeps its methods to itself.
+        ("many().show()", ALL)
+        ("circle().show()", ALL)
+    ], types)
+}
+
+test "texts, slices, buffers and lists have methods of their own" {
+    let more = "fn text() -> str { outside() }\nfn part() -> [u8] { outside() }\nfn raw() -> buf<u8> { outside() }\nfn list() -> Vec<u8> { outside() }"
+    check_all([
+        ("text().show()", "text")
+        ("let x = if ok()\n && ready()\n { \"a\" } else { text() }\nx.show()", "text")
+        ("part().show()", "slice Vec")
+        ("raw().show()", "buf")
+        ("raw()[0].show()", "u8")
+        ("part()[0].show()", "u8")
+        ("text().len.show()", "u64")
+        ("part().len.show()", "u64")
+    ], more)
+}
+
+test "if a number may be of several types, a method they all have still tells what it returns" {
+    check_all([
+        // Both return a u64.
+        ("let x = 7\nx.wide().show()", "u64")
+        // Each returns what it is called on.
+        ("let x = n * other()\nx.turn().show()", "u32 simd.u32x4")
+        // A vector has no such method.
+        ("let x = n * other()\nx.flip().show()", "u32")
+    ])
+}
+
+test "an assignment of a bare number keeps the type of the binding" {
+    check_all([
+        ("let x = n.wide()\nif x == 0 { x = 1 }\nx.show()", "u64")
+        ("let base = n.wide()\nif base == 0 { base = 1 }\nlet bound = base * 8\nif bound == 0 { bound = 1 }\nbound.show()", "u64")
+        ("let x = 2\nif x == 0 { x = 1 }\nx.show()", NUMBERS)
+    ])
+}
+
+test "a literal method in an arithmetic expression keeps its result separate from a range body" {
+    let more = """
+        struct Word { v: u32 }
+        fn Word.val(w: Word) -> u32 { w.v }
+        const LIM: i8 = 9
+        """
+    check_all([
+        ("let x = (Word { v: 1 }.val() >> 1) + 0\nx.show()", "u32")
+        ("for i in 0..LIM { i.show() }", "i8")
+    ], more)
+}

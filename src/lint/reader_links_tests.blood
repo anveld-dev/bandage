@@ -1,0 +1,39 @@
+namespace bandage.check
+
+test "clone predicates: resolve the receiver and parameter mode before reporting a borrowed argument" {
+    let use = """
+namespace app
+fn check_bag(b: Bag, key: str) -> u64 {
+    let _ = b.contains(key.clone())
+    let _ = b.starts_with(key.clone())
+    let _ = b.ends_with(key.clone())
+    key.len()
+}
+"""
+    let other = """
+namespace app
+struct Bag {}
+fn Bag.contains<T: Eq + Clone>(b: Bag, key: T) -> bool { false }
+fn Bag.starts_with(b: Bag, move key: str) -> bool { false }
+fn Bag.ends_with<T>(b: Bag, move key: T) -> bool { false }
+"""
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", use), ("lib.blood", other)]
+    let report = check(files, bandage.config.Config.new(), [.Lint])?
+    assert [f.line for f in report.findings if f.rule is .NeedlessClone] == [3]
+}
+
+test "clone predicates: a method name alone does not prove the argument is borrowed" {
+    let use = """
+namespace app
+fn read(b: missing.Bag, key: str, text: str) -> u64 {
+    let _ = b.contains(key.clone())
+    let _ = b.starts_with(key.clone())
+    let _ = b.ends_with(key.clone())
+    let _ = text.starts_with(key.clone())
+    key.len()
+}
+"""
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", use)]
+    let report = check(files, bandage.config.Config.new(), [.Lint])?
+    assert [f.line for f in report.findings if f.rule is .NeedlessClone] == [6]
+}

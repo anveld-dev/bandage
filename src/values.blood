@@ -1,0 +1,3176 @@
+/// Where the values come from that code calls methods on. All that is noted here is what a type can be told from once every
+/// file is read, which `bandage.graph` does. What is not followed is `UNKNOWN`, and a call on that may mean any method.
+namespace bandage.values
+
+/// How a value comes about. `of` is the one it is made from.
+@derive(Copy, Eq)
+pub enum Step {
+    Unknown
+    /// The words are its type, punctuation and all, with an `@` for each type parameter.
+    Typed
+    /// A path without its dots, and what stands there, calling it returns, or a literal of it makes.
+    /// A call can end with the written type arguments, starting at `<`.
+    Path, PathCall, Built
+    /// `Box<u64>.make(..)`: `of` has the type.
+    TypeCall
+    /// The words are the fields that lead to it from `of`. In a call the last is a method.
+    Field, Call
+    /// The result of calling a function held in a local, such as a callback parameter.
+    Invoked
+    /// A call by its path that is given a closure. `of` has its arguments.
+    PathCallWith
+    /// `fork { .. }`, whose code gives `of`.
+    Forked
+    /// Numeric operators keep the scalar or vector type of their left operand.
+    /// A numeric literal or a loop counter. Its width and signedness may come from context.
+    Number
+    /// Operators work on numbers and vectors of them only. `Arithmetic` is what they make of `of` alone, or of nothing that is
+    /// known, and `Combined` what they make of `of` and the value with this number, if that is known.
+    Arithmetic, Combined(u32)
+    /// What the function with this path takes in this place, counted from 0.
+    Taken(u32)
+    /// What a call asks for in this place: one of the function with this path or, if there is an `of`, of what that type has by
+    /// this name. For `AskedOn` it is the method called on `of`, which takes that itself in place 0.
+    Asked(u32), AskedOn(u32)
+    /// Comparing a vector against another or a scalar makes a mask vector of the same width; `!` keeps a mask vector.
+    Compare(u32), Not
+    /// The `u64` that numbers without a type stand for in `0..10`.
+    Count
+    /// `try f()` wraps the success type of a fallible call.
+    Caught
+    /// `try { ... }` wraps the value of its block, after handling any `?` inside.
+    Attempted
+    /// `.Some(x)`, whose enum is not told, only that `of` is what a pattern finds in there.
+    Wrapped
+    /// `f() catch { .. }` leaves the success type of `f`, and what it fails with is matched in the braces.
+    /// For `Failure`, the words are excluded failure types from earlier arms, each ended by `;`.
+    Handled, Failure
+    /// The declared failure set of a fallible call or `Result`, and the union of two such sets.
+    FailOf, FailBoth(u32)
+    /// A function's result in its postcondition.
+    Returned
+    /// What this method, or the function with this path, passes to a closure it is given.
+    Callback(Slot), PathCallback(Slot)
+    /// The part of a pattern at this position. The words are the variant (a blank for a struct)
+    /// followed by a colon and field name if the part is named.
+    Opened(u32)
+    /// `of`, or the value with this number where nothing is known of that.
+    Hinted(u32)
+    /// `of?`, one of those in a list, and a part of a list.
+    Tried, Coalesced, Element, Part
+    /// The zero-based part of a destructured tuple.
+    TuplePart(u32)
+    /// `of`, a name that was used in a way that can have settled a type argument its call left open. If the type of the
+    /// value itself was needed before that, only what it holds can have been settled.
+    Told, Reused
+    /// `of`, or the value with this number from another branch of the same expression.
+    Either(u32)
+    /// The tuple `of`, if there is one, with one more part, which is the value with this number.
+    Joined(u32)
+    /// A list of values like `of`, and a comprehension `[expr for ...]` which always makes a `Vec`.
+    Listed, Comprehension
+}
+
+/// One of what a closure takes that a call is given.
+@derive(Copy, Eq)
+pub struct Slot {
+    /// The place of the closure among the arguments, or `NO_PLACE` if one up to there has a name or may be several.
+    pub place: u32
+    /// Which it is of the `count` that the closure takes.
+    pub index: u8, pub count: u8
+    /// Nothing is given after the closure, so it can also be for the last parameter: those before may have defaults.
+    pub is_last: bool
+}
+
+pub const NO_PLACE: u32 = 0xFFFF_FFFF
+
+/// Whether it is all that the last argument takes.
+pub fn Slot.is_sole(x: Slot) -> bool { x.is_last && x.count == 1 }
+
+/// The same for a method, whose receiver is a parameter before the arguments.
+pub fn Slot.after_receiver(x: Slot) -> Slot { if x.place == NO_PLACE { x } else { Slot { place: x.place + 1, ..x } } }
+
+/// Whether the code that a call or a `fork` is given can fail. It is not told of a function that is only named.
+@derive(Copy, Eq)
+pub enum Runs { Unknown, Safe, Failing }
+
+@derive(Copy)
+pub struct Value {
+    pub step: Step, pub of: u32, priv from: u32, priv to: u32
+    /// The first argument of a call, where that is a value followed here. For a call that is given a closure: what the
+    /// closure gives.
+    pub arg: u32 = UNKNOWN
+    pub code: Runs = .Unknown
+    /// What has the first argument is a tuple of that and those after it.
+    pub is_many: bool = false
+    /// For a call: nothing in its arguments can bring in a type of the project.
+    pub is_plain: bool = false
+    /// The same if what is in `arg` and `of` cannot. A tagged string has both, and leaves no type argument open.
+    pub is_followed: bool = false
+    /// One of those is a name whose value may have a type argument left open.
+    pub takes_open: bool = false
+    /// The same: it is given code to run, which may fail in ways of its own.
+    pub runs_code: bool = false
+    /// It comes from a call that may have left a type argument open, and whether a use of it can have settled that.
+    priv is_open: bool = false
+    priv is_told: bool = false
+    /// The type of the value itself was needed before such a use.
+    priv is_needed: bool = false
+    /// Its written type has no type of the project in it.
+    priv is_outside: bool = false
+}
+
+/// The other value it is made from, besides `of`.
+@inline
+pub fn Value.other(x: Value) -> u32 { match x.step { .Either(i) | .Hinted(i) | .Joined(i) | .Combined(i) | .Compare(i) | .FailBoth(i) => i, _ => x.arg } }
+
+pub const UNKNOWN: u32 = 0
+
+/// Those of a file, by number.
+pub struct Values { priv all: Vec<Value>, pub words: Vec<u32> }
+
+pub fn Values.new() -> Values { Values { all: [], words: [] } }
+
+pub fn Values.len(v: Values) -> u64 { v.all.len() }
+
+pub fn Values.at(v: Values, i: u32) -> Value { v.all[i.to_u64()] }
+
+pub fn Values.words_of(v: Values, x: Value) -> [u32] from { v } { v.words.view_of()[x.from.to_u64()..x.to.to_u64()] }
+
+/// Parsing follows every binding in case a method is called on it later. Keep only the
+/// values that lead to such a call. A value always follows the one it comes from.
+pub fn Values.keep_receivers(mut v: Values, mut receivers: Vec<u32>) {
+    if v.all.len() == 0 { return }
+    let index: Vec<u32> = Vec.filled(v.all.len(), UNKNOWN)
+    let count: u64 = 0
+    let words: u64 = 0
+    let args: Vec<u32> = []
+    let next: u64 = 0
+    while next < receivers.len() || args.len() > 0 {
+        let i = if args.try_pop() is .Some(arg) { arg } else { next += 1; receivers[next - 1] }
+        while i != UNKNOWN && index[i.to_u64()] == UNKNOWN {
+            index[i.to_u64()] = 1
+            let x = v.all[i.to_u64()]
+            count += 1
+            words += (x.to - x.from).to_u64()
+            if x.other() != UNKNOWN { args.push(x.other()) }
+            i = x.of
+        }
+    }
+    let kept = Values { all: Vec.with_capacity(if count == 0 { 0 } else { count + 1 }), words: Vec.with_capacity(words) }
+    for i in 1..v.all.len() {
+        if index[i] == UNKNOWN { continue }
+        let x = v.all[i]
+        let from = kept.words.len()
+        for sym in v.words_of(x) { kept.words.push(sym) }
+        let step: Step = match x.step { .Either(k) => .Either(index[k.to_u64()]), .Hinted(k) => .Hinted(index[k.to_u64()]), .Joined(k) => .Joined(index[k.to_u64()]), .Combined(k) => .Combined(index[k.to_u64()]), .Compare(k) => .Compare(index[k.to_u64()]), .FailBoth(k) => .FailBoth(index[k.to_u64()]), other => other }
+        index[i] = kept.add(step, index[x.of.to_u64()], from)
+        let last = kept.all.len() - 1
+        kept.all[last] = Value { arg: index[x.arg.to_u64()], code: x.code, is_many: x.is_many, is_plain: x.is_plain, runs_code: x.runs_code, is_followed: x.is_followed, takes_open: x.takes_open, is_outside: x.is_outside, ..kept.all[last] }
+    }
+    for i in mut receivers { i = index[i.to_u64()] }
+    v.all = move kept.all
+    v.words = move kept.words
+}
+
+/// Adds the one whose words are all from `from` on.
+priv fn Values.add(mut v: Values, step: Step, of: u32, from: u64) -> u32 {
+    if v.all.len() == 0 { v.all.push(Value { step: .Unknown, of: UNKNOWN, from: 0, to: 0 }) }
+    // Telling the type of a caught error does not settle the success value of the call.
+    let is_open = of != UNKNOWN && v.all[of.to_u64()].is_open && !(step is .FailOf | .Failure | .FailBoth(_))
+    v.all.push(Value { step, of, from: from.to_u32(), to: v.words.len().to_u32(), is_open })
+    (v.all.len() - 1).to_u32()
+}
+
+/// Another one like `i` that comes about by `step`.
+priv fn Values.again(mut v: Values, i: u32, step: Step) -> u32 {
+    v.all.push(Value { step, ..v.all[i.to_u64()] })
+    (v.all.len() - 1).to_u32()
+}
+
+/// The implicit call to `tag.begin` shared by all the operations of one tagged string.
+pub fn Values.builder(mut v: Values, path: [u32]) -> u32 {
+    let from = v.words.len()
+    for word in path { v.words.push(word) }
+    let made = v.add(.PathCall, UNKNOWN, from)
+    v.all[made.to_u64()].is_plain = true
+    made
+}
+
+/// Whether `i`, or what it is made from, was used in a way that can have settled an open type argument.
+priv fn Values.was_told(v: Values, i: u32) -> bool {
+    let k = i
+    while k != UNKNOWN && v.all[k.to_u64()].is_open && !(v.all[k.to_u64()].step is .Told | .Reused) {
+        if v.all[k.to_u64()].is_told { return true }
+        k = v.all[k.to_u64()].of
+    }
+    false
+}
+
+/// Such a use of `i` counts for all it is made from.
+priv fn Values.tell(mut v: Values, i: u32) {
+    let k = i
+    while k != UNKNOWN && v.all[k.to_u64()].is_open && !v.all[k.to_u64()].is_told { v.all[k.to_u64()].is_told = true; k = v.all[k.to_u64()].of }
+}
+
+/// One that is made from another without a name. Nothing is known of what comes of an unknown one.
+priv fn Values.after(mut v: Values, step: Step, of: u32) -> u32 {
+    if of == UNKNOWN { return UNKNOWN }
+    let made = v.add(step, of, v.words.len())
+    v.all[made.to_u64()].is_outside = v.is_outside(of) && match step { .Either(i) | .FailBoth(i) => v.is_outside(i), .Failure | .FailOf => false, _ => true }
+    made
+}
+
+/// A list of values like `of`, which may be unknown.
+priv fn Values.listed(mut v: Values, of: u32, is_comp: bool = false) -> u32 {
+    let made = v.add(if is_comp { .Comprehension } else { .Listed }, of, v.words.len())
+    v.all[made.to_u64()].is_outside = v.is_outside(of)
+    made
+}
+
+/// What operators make of `of` and `by`, either of which may be unknown. That holds no type of the project.
+priv fn Values.arithmetic(mut v: Values, step: Step, of: u32) -> u32 {
+    // A literal expression like (1 << shift) - 1 takes its type from the other operand.
+    if step is .Arithmetic && v.is_open_number(of) { return of }
+    if step is .Combined(rhs) && of != UNKNOWN && rhs != UNKNOWN {
+        if v.is_open_number(rhs) { return v.arithmetic(.Arithmetic, of) }
+        if v.is_open_number(of) { return v.arithmetic(.Arithmetic, rhs) }
+    }
+    let made = v.add(step, of, v.words.len())
+    v.all[made.to_u64()].is_outside = true
+    made
+}
+
+/// Whether nothing told yet which type the number has.
+priv fn Values.is_open_number(v: Values, i: u32) -> bool { i != UNKNOWN && v.all[i.to_u64()].step == .Arithmetic && v.all[i.to_u64()].of == UNKNOWN }
+
+/// A number that says that its type is `sym`.
+priv fn Values.number(mut v: Values, sym: u32) -> u32 {
+    let from = v.words.len()
+    v.words.push(sym)
+    let made = v.add(.Typed, UNKNOWN, from)
+    v.all[made.to_u64()].is_outside = true
+    made
+}
+
+/// What the name `sym` stands for that no local has.
+pub fn Values.path(mut v: Values, sym: u32) -> u32 {
+    let from = v.words.len()
+    v.words.push(sym)
+    v.add(.Path, UNKNOWN, from)
+}
+
+/// A name that stands for a value from the token `from` up to `to`. `at` is where it is written.
+@derive(Copy)
+priv struct Bind { sym: u32, at: u32, from: u32, to: u32, value: u32, before: u32, is_let: bool }
+
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// What a value is for. The number is that of a name in `Scope.binds`, or of the first token of a pattern. A part has the
+/// number of its place in `Scope.joins` and which one it is.
+@derive(Copy)
+priv enum Goal { Nothing, Let(u32), Catch(u32), Open(u32), OpenCaught(u32), Each(u32), Match, MatchCaught, Part(u32, u32), TryPart(u32, u32) }
+
+/// An expression around others that tell its type: brackets, the branches of an `if`, a `match` and the like, a call that is
+/// given a closure, or a task.
+@derive(Copy, Eq)
+priv enum Shape { Parens, Tuple, List, Comprehension, Branches, Attempt, Some, Call, Fork, Operands, Compare, Not, Range }
+
+/// One of those that is open, and what its own value is for. `made` is the value so far, from the first `count` parts. That of
+/// `Operands` and `Range` close before `close`, not with it, and `count` is how many of them have not told their type.
+@derive(Copy)
+priv struct Join { shape: Shape, close: u32, goal: Goal, made: u32, count: u32 }
+
+/// A `Shape.Call` or `Shape.Fork` that is open: what the call goes on from, and the token after its name. The numbers are those
+/// of `Scope` from before its code. `told` is what the closure says itself that it gives.
+@derive(Copy)
+priv struct Run { start: Open, next: u32, returns: u32, failures: u32, told: u32 = UNKNOWN }
+
+/// All branches have one type, as have all parts of a list, so a few of them are enough.
+priv const MOST_ALIKE: u32 = 4
+
+/// Those of a tuple past these are not known. A number for one more has more digits or no symbol.
+priv const MOST_PARTS: u32 = 8
+
+/// A value that goes on, or begins, at the token `at`. `is_type` says that it is a type by itself.
+@derive(Copy)
+priv struct Open { at: u32, value: u32, goal: Goal, is_type: bool }
+
+/// A type parameter. `from..to` in `Scope.bounds` has the trait it is asked to have, if that is a single one.
+@derive(Copy)
+priv struct Param { sym: u32, from: u32, to: u32 }
+
+/// The names of values in the item at hand. One is shared by all files read with the same names.
+pub struct Scope {
+    priv binds: Vec<Bind>
+    /// By symbol: the last of `binds` with that name, if it is one of this item.
+    priv last: Vec<u32>
+    /// The type parameters.
+    priv params: Vec<Param>
+    priv bounds: Vec<u32>
+    priv item_params: u64
+    /// Where the type is written that an impl is for, if that has arguments. `Self` leaves them out.
+    priv subject: (u32, u32)
+    /// Stack for the first pass over an item, reused by the next.
+    priv groups: Vec<u32>
+    priv opens: Vec<Open>
+    /// The innermost last.
+    priv joins: Vec<Join>
+    /// One for each of `joins` that has code of its own to run.
+    priv runs: Vec<Run>
+    /// How many tokens so far leave the code they are in, with a value or because something failed.
+    priv returns: u32, priv failures: u32
+    /// The braces of each `match`, and what is matched.
+    priv matches: Vec<(u32, u32, u32)>
+    /// The braces of each `catch`, and the failure set it handles.
+    priv catches: Vec<(u32, u32, u32)>
+    /// The active `try { ... } catch { ... }` whose body propagates failures only through `?`.
+    priv try_close: u32
+    priv try_catch_open: u32
+    priv try_catch_close: u32
+    priv try_qs: Vec<u32>
+    priv try_matched: u32
+    priv try_failed: u32
+    /// Each arrow with the brace around it and where its pattern begins, in order, and the next of them.
+    priv arms: Vec<(u32, u32, u32, u32)>
+    priv next_arm: u64
+    /// Whether a `let` gave a name to a number that does not say its type.
+    priv has_open_number: bool
+    /// Where the code of a `quote` ends that was met last. In the files of others its names may mean anything.
+    priv quoted_from: u32, priv quoted_to: u32
+    priv splice_from: u32, priv splice_to: u32
+    /// Each argument to come that leaves out its type, as in `v.col(.fill())`, with what is asked for there. The next is last.
+    priv asked: Vec<(u32, u32)>
+    /// One bit per token, set at parentheses that might contain a closure or a call with its type left out.
+    priv marks: Vec<u64>
+    priv marks_from: u32
+}
+
+pub fn Scope.new() -> Scope { Scope { binds: [], last: [], params: [], item_params: 0, bounds: [], subject: (0, 0), groups: [], opens: [], joins: [], runs: [], returns: 0, failures: 0, matches: [], catches: [], try_close: 0, try_catch_open: 0, try_catch_close: 0, try_qs: [], try_matched: 0, try_failed: UNKNOWN, arms: [], next_arm: 0, has_open_number: false, quoted_from: 0, quoted_to: 0, splice_from: 0, splice_to: 0, asked: [], marks: [], marks_from: 0 } }
+
+/// The tokens of a file or of an expression inside a string.
+@derive(Copy)
+pub struct Code { pub tokens: view [bandage.lex.Token], pub partner: view [u32], pub names: view bandage.lex.Names, pub to: u32 }
+
+@inline(always)
+priv fn Code.sym(c: Code, i: u32) -> u32 { if i < c.to { c.tokens[i.to_u64()].sym } else { NONE } }
+
+/// The symbol of a word that means something to the language, or of punctuation.
+@inline(always)
+pub fn Code.key(c: Code, i: u32) -> u32 { if i < c.to && !c.tokens[i.to_u64()].raw() { c.tokens[i.to_u64()].sym } else { NONE } }
+
+@inline(always)
+priv fn Code.is_word(c: Code, i: u32) -> bool { i < c.to && c.tokens[i.to_u64()].kind() is .Word }
+
+@inline(always)
+priv fn Code.is_upper(c: Code, i: u32) -> bool { i < c.to && c.tokens[i.to_u64()].is_upper() }
+
+@inline(always)
+priv fn Code.newline(c: Code, i: u32) -> bool { i >= c.to || c.tokens[i.to_u64()].newline() }
+
+/// The index after the token at `i`, or after the group that opens there.
+@inline(always)
+priv fn Code.past(c: Code, i: u32) -> u32 { if bandage.lex.is_open(c.sym(i)) { c.partner[i.to_u64()] + 1 } else { i + 1 } }
+
+/// Whether the word at `i` may be the name of a value.
+priv fn Code.is_name(c: Code, i: u32) -> bool {
+    if !c.is_word(i) || c.is_upper(i) { return false }
+    let k = c.key(i)
+    k == NONE || k < bandage.lex.NAMESPACE || k >= bandage.lex.DERIVE || k is bandage.lex.TEST | bandage.lex.PUB || (k >= bandage.lex.IS && k < bandage.lex.MOVE)
+}
+
+/// Whether what starts the line at `i` goes on from the line before. A variant does not.
+priv fn Code.goes_on(c: Code, i: u32) -> bool {
+    match c.key(i) {
+        bandage.lex.DOT => !c.is_upper(i + 1)
+        bandage.lex.AND | bandage.lex.OR | bandage.lex.COALESCE | bandage.lex.PIPE | bandage.lex.QUEST | bandage.lex.DOTDOT | bandage.lex.ELSE | bandage.lex.CATCH | bandage.lex.IS
+            | bandage.lex.LT | bandage.lex.GT | bandage.lex.SHR | bandage.lex.ASSIGN => true
+        k => (k >= bandage.lex.EQUAL && k <= bandage.lex.SHL) || (i > 0 && c.wants_more(i - 1))
+    }
+}
+
+/// Whether the token at `i` cannot be the end of a statement.
+priv fn Code.wants_more(c: Code, i: u32) -> bool {
+    let k = c.key(i)
+    k is bandage.lex.ASSIGN | bandage.lex.AND | bandage.lex.OR | bandage.lex.COALESCE | bandage.lex.PIPE | bandage.lex.DOTDOT | bandage.lex.DOT | bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.LT
+        | bandage.lex.BANG | bandage.lex.IS | bandage.lex.ELSE | bandage.lex.FAT_ARROW | bandage.lex.MOVE | bandage.lex.MUT | bandage.lex.IF | bandage.lex.MATCH || (k >= bandage.lex.EQUAL && k <= bandage.lex.SHL)
+}
+
+/// Whether a statement ends before `i`.
+priv fn Code.ends_before(c: Code, i: u32) -> bool {
+    i >= c.to || c.key(i) is bandage.lex.SEMI | bandage.lex.RBRACE || (c.newline(i) && !c.goes_on(i))
+}
+
+/// Where the statement ends that has the token `at` in it, but not in a group.
+priv fn Code.statement_end(c: Code, at: u32, limit: u32) -> u32 {
+    let i = c.past(at)
+    while i < limit && !c.ends_before(i) { i = c.past(i) }
+    std.num.min(i, limit)
+}
+
+/// The first `want` from `from` on that is in no group of its own, up to `to`.
+priv fn Code.find(c: Code, want: u32, from: u32, to: u32) -> Option<u32> {
+    let i = from
+    while i < to {
+        if c.key(i) == want { return .Some(i) }
+        i = c.past(i)
+    }
+    .None
+}
+
+priv fn Code.param_end(c: Code, from: u32, close: u32) -> u32 {
+    bandage.tokens.param_end(c.tokens, c.partner, from, close)
+}
+
+/// Where the parameter after the one that ends before `end` begins.
+priv fn Code.next_param(c: Code, end: u32) -> u32 { bandage.tokens.next_param(c.tokens, end) }
+
+priv fn Scope.reset(mut s: Scope, names: u64) {
+    s.asked.clear()
+    s.binds.clear()
+    s.params.clear()
+    s.bounds.clear()
+    s.item_params = 0
+    s.subject = (0, 0)
+    s.opens.clear()
+    s.joins.clear()
+    s.runs.clear()
+    s.matches.clear()
+    s.catches.clear()
+    s.try_close = 0
+    s.try_qs.clear()
+    s.arms.clear()
+    s.next_arm = 0
+    s.has_open_number = false
+    s.quoted_to = 0
+    s.splice_to = 0
+    if s.last.len() < names { s.last.reserve(names - s.last.len()); while s.last.len() < names { s.last.push(NONE) } }
+}
+
+/// Notes what the item `from..c.to`, whose name ends before `name_to`, gives a name to.
+pub fn Scope.enter(mut s: Scope, c: Code, from: u32, name_to: u32, names: u64, mut v: Values) {
+    s.reset(names)
+    if name_to > 0 && c.key(name_to - 1) == bandage.lex.IMPL { s.subject = c.subject(name_to) }
+    s.add_params(c, name_to, c.to, mut v)
+    s.item_params = s.params.len()
+    s.scan(c, from, name_to, mut v)
+}
+
+/// The type with arguments that the impl is for whose `impl` ends before `at`.
+priv fn Code.subject(c: Code, at: u32) -> (u32, u32) {
+    let i = at
+    while i < c.to && !(c.key(i) is bandage.lex.FOR | bandage.lex.LBRACE) { i += 1 }
+    let from = i + 1
+    if c.key(i) != bandage.lex.FOR || !c.is_word(from) { return (0, 0) }
+    i = from + 1
+    while c.key(i) == bandage.lex.DOT && c.is_word(i + 1) { i += 2 }
+    let end = if c.key(i) == bandage.lex.LT { bandage.calls.after_types(c.tokens, i.to_u64()).to_u32() } else { i }
+    if end > i { (from, end) } else { (0, 0) }
+}
+
+/// A hole has its own tokens. Import just the locals it names, as seen at the opening
+/// quote, before collecting its own bindings. Nothing it binds should escape the hole.
+/// Those in `rebound` may mean something else in the holes around it.
+pub fn Scope.enter_hole(mut s: Scope, c: Code, outer: Scope, owner: u32, rebound: [u32], mut v: Values) {
+    s.reset(outer.last.len())
+    s.params.append_copy(outer.params)
+    s.bounds.append_copy(outer.bounds)
+    s.item_params = outer.item_params
+    for i in 0..c.to {
+        if !c.is_name(i) { continue }
+        let sym = c.sym(i)
+        if for x in rebound { if x == sym { break true } } else { false } {
+            if s.find(sym, 0) is .None { s.bind(sym, NONE, 0, c.to, UNKNOWN, outer.is_local(sym, owner)) }
+        } else if outer.find(sym, owner) is .Some(b) && s.find(sym, 0) is .None {
+            let bound = outer.binds[b]
+            s.bind(sym, NONE, 0, c.to, bound.value, bound.is_let)
+        }
+    }
+    s.scan(c, 0, 0, mut v)
+}
+
+priv fn Scope.scan(mut s: Scope, c: Code, from: u32, name_to: u32, mut v: Values) {
+    let groups = std.mem.take(mut s.groups)
+    groups.clear()
+    // Keep the item's own parameters (such as a layer's) in scope across all inner operations.
+    let operation: u64 = s.binds.len()
+    s.marks.clear()
+    s.marks_from = from
+    for _ in 0..((c.to - from).to_u64() + 63) / 64 { s.marks.push(0) }
+    let top_close = c.to
+    for i in from..c.to {
+        let sym = c.tokens[i.to_u64()].sym
+        if sym.to_u64() >= bandage.lex.SEEDS || c.tokens[i.to_u64()].raw() { continue }
+        while i >= top_close {
+            let _ = groups.try_pop()
+            top_close = if groups.len() > 0 { c.partner[groups[groups.len() - 1].to_u64()] } else { c.to }
+        }
+        match sym {
+            bandage.lex.LPAREN | bandage.lex.LBRACKET => { groups.push(i); top_close = c.partner[i.to_u64()] }
+            bandage.lex.LBRACE => { s.mark(groups); groups.push(i); top_close = c.partner[i.to_u64()] }
+            bandage.lex.DOT => { if i > from && (c.sym(i - 1) is bandage.lex.LPAREN | bandage.lex.COMMA || c.newline(i)) { s.mark(groups) } }
+            bandage.lex.FAT_ARROW => { s.hide_arm(c, groups, i) }
+            bandage.lex.PIPE => { s.mark(groups); s.add_piped(c, i, top_close, mut v) }
+            bandage.lex.IS => { s.hide_matched(c, groups, i) }
+            bandage.lex.FOR => { s.hide_iterator(c, groups, i) }
+            bandage.lex.LET => { s.add_let(c, i, top_close, mut v) }
+            bandage.lex.LOOP => { if c.key(i + 1) == bandage.lex.LPAREN { s.add_loop(c, i + 1, last_of(c, groups), mut v) } }
+            bandage.lex.FN => {
+                if i < name_to || !c.is_word(i + 1) { continue }
+                // Parameters belong to one operation. A layer's outer lets and parameters are shared by all of them.
+                for k in operation..s.binds.len() {
+                    if !s.binds[k].is_let { s.binds[k].to = std.num.min(s.binds[k].to, i) }
+                }
+                operation = s.binds.len()
+                let at = i + 2
+                while c.key(at) == bandage.lex.DOT { at += 2 }
+                s.add_params(c, at, last_of(c, groups), mut v)
+            }
+            _ => {}
+        }
+    }
+    s.groups = move groups
+}
+
+@inline
+priv fn Scope.mark(mut s: Scope, groups: Vec<u32>) {
+    if groups.len() == 0 { return }
+    let at = groups[groups.len() - 1] - s.marks_from
+    s.marks[(at >> 6).to_u64()] |= 1u64 << (at & 63)
+}
+
+/// Whether an argument in the parenthesis at `open` may be a closure, or a call that leaves out its type.
+@inline
+priv fn Scope.is_marked(s: Scope, open: u32) -> bool {
+    let at = open - s.marks_from
+    (s.marks[(at >> 6).to_u64()] >> (at & 63)) & 1 != 0
+}
+
+/// A comprehension binds even in its first expression, but only inside the brackets.
+priv fn Scope.hide_iterator(mut s: Scope, c: Code, groups: Vec<u32>, i: u32) {
+    let .Some(end) = c.find(bandage.lex.IN, i + 1, std.num.min(c.to, i + FAR)) else { return }
+    let start = first_of(c, groups, i)
+    if start < i {
+        // In `[x.id for x in x.all()]` the last `x` is another.
+        let to = c.partner[start.to_u64()]
+        s.hide(c, i + 1, end, start, to, !c.names_again(i + 1, end, to))
+        return
+    }
+    // What is gone through is told before the names are given.
+    if c.block_after(end + 1, last_of(c, groups)) is .Some(body) { s.hide(c, i + 1, end, body, c.partner[body.to_u64()], true) }
+    else { s.hide(c, i + 1, end, start, last_of(c, groups)) }
+}
+
+/// Whether a name in `lo..hi` is also written between there and `to`, up to the next clause.
+priv fn Code.names_again(c: Code, lo: u32, hi: u32, to: u32) -> bool {
+    let i = hi
+    while i < to && !(i > hi && c.key(i) is bandage.lex.FOR | bandage.lex.IF) {
+        if c.is_name(i) { for k in lo..hi { if c.sym(k) == c.sym(i) { return true } } }
+        i += 1
+    }
+    false
+}
+
+/// The braces of the statement whose head goes on at `from`. Those of a closure or a literal in it are no such.
+priv fn Code.block_after(c: Code, from: u32, to: u32) -> Option<u32> {
+    let i = from
+    while i < to {
+        let k = c.key(i)
+        if k == bandage.lex.LBRACE && !c.has_arrow(i) { return .Some(i) }
+        if k is bandage.lex.SEMI | bandage.lex.RBRACE | bandage.lex.FAT_ARROW { return .None }
+        i = c.past(i)
+    }
+    .None
+}
+
+/// More tokens than stand between `for` and `in`.
+priv const FAR: u32 = 64
+
+/// Where the innermost braces around end, or the item.
+priv fn last_of(c: Code, groups: Vec<u32>) -> u32 {
+    let k = groups.len()
+    while k > 0 {
+        k -= 1
+        if c.sym(groups[k]) == bandage.lex.LBRACE { return c.partner[groups[k].to_u64()] }
+    }
+    c.to
+}
+
+/// Where a name counts from that a pattern after `i` binds. `[x.id for x in xs]` uses it before.
+priv fn first_of(c: Code, groups: Vec<u32>, i: u32) -> u32 {
+    if groups.len() > 0 && c.sym(groups[groups.len() - 1]) == bandage.lex.LBRACKET { groups[groups.len() - 1] } else { i }
+}
+
+priv fn Scope.bind(mut s: Scope, sym: u32, at: u32, from: u32, to: u32, value: u32, is_let: bool = false) {
+    let last = s.last[sym.to_u64()]
+    let before = if last.to_u64() < s.binds.len() && s.binds[last.to_u64()].sym == sym { last } else { NONE }
+    s.last[sym.to_u64()] = s.binds.len().to_u32()
+    s.binds.push(Bind { sym, at, from, to, value, before, is_let })
+}
+
+/// Which name `sym` is at the token `i`: of those that count there the last to begin.
+@inline
+priv fn Scope.find(s: Scope, sym: u32, i: u32) -> Option<u64> {
+    let k = s.last[sym.to_u64()]
+    if k.to_u64() >= s.binds.len() || s.binds[k.to_u64()].sym != sym { return .None }
+    let first = s.binds[k.to_u64()]
+    if first.before == NONE { return if first.from <= i && i < first.to { .Some(k.to_u64()) } else { .None } }
+    let found: Option<u64> = .None
+    while k != NONE {
+        let b = s.binds[k.to_u64()]
+        if b.from <= i && i < b.to && (found is .None || (found is .Some(f) && s.binds[f].from < b.from)) { found = .Some(k.to_u64()) }
+        k = b.before
+    }
+    found
+}
+
+/// The name that is written at the token `at`.
+priv fn Scope.written(s: Scope, sym: u32, at: u32) -> Option<u32> {
+    let k = s.last[sym.to_u64()]
+    if k.to_u64() >= s.binds.len() || s.binds[k.to_u64()].sym != sym { return .None }
+    while k != NONE {
+        if s.binds[k.to_u64()].at == at { return .Some(k) }
+        k = s.binds[k.to_u64()].before
+    }
+    .None
+}
+
+/// Of the words in `lo..hi` each may be a name that a pattern binds, but for those of a path or a call. Nothing is known of
+/// what they stand for.
+priv fn Scope.hide(mut s: Scope, c: Code, lo: u32, hi: u32, from: u32, to: u32, binding: bool = false) {
+    let braces: u32 = 0
+    for k in lo..hi {
+        if c.key(k) == bandage.lex.LBRACE { braces += 1 } else if c.key(k) == bandage.lex.RBRACE && braces > 0 { braces -= 1 }
+        if !c.is_name(k) || (k > lo && c.key(k - 1) == bandage.lex.DOT) || c.key(k + 1) is bandage.lex.DOT | bandage.lex.LPAREN { continue }
+        // The name of a field is no local: `{ keys: old }` only makes `old`.
+        if braces > 0 && c.key(k + 1) == bandage.lex.COLON { continue }
+        s.bind(c.sym(k), k, from, to, UNKNOWN, binding && c.key(k + 1) != bandage.lex.COLON)
+    }
+}
+
+/// The names before the arrow at `i`, of a match or a closure. What is before those on the line may be taken for more.
+priv fn Scope.hide_arm(mut s: Scope, c: Code, groups: Vec<u32>, i: u32) {
+    if groups.len() == 0 { return }
+    let open = groups[groups.len() - 1]
+    let k = i
+    while k > open + 1 {
+        if k < i && c.newline(k) && !(c.key(k) is bandage.lex.IF | bandage.lex.ARROW) && c.key(k - 1) != bandage.lex.ARROW && !c.goes_on(k) { break }
+        if c.key(k - 1) == bandage.lex.FAT_ARROW { break }
+        k = if c.sym(k - 1) is bandage.lex.RPAREN | bandage.lex.RBRACE | bandage.lex.RBRACKET { c.partner[(k - 1).to_u64()] } else { k - 1 }
+    }
+    // Skip the preceding arm's result, even a block ending in a comma. At the start of the
+    // braces a top-level comma can instead separate a closure's parameters.
+    if k > open + 1 {
+        while c.find(bandage.lex.COMMA, k, i) is .Some(comma) { k = comma + 1 }
+    }
+    // Only an arm has a condition, and the names in that are used there, not given.
+    let guard = c.find(bandage.lex.IF, k + 1, i)
+    let pattern = guard is .Some(_) || c.key(k) == bandage.lex.DOT || c.is_variant(k, i)
+    let end = guard ?? i
+    let close = c.partner[open.to_u64()]
+    s.hide(c, k, end, k, if pattern { c.arm_end(i, close) } else { close }, pattern)
+    if !pattern && c.only_names(k, i) { s.hide(c, k, i, k, if c.find(bandage.lex.FAT_ARROW, i + 1, close) is .Some(_) { c.arm_end(i, close) } else { close }, true) }
+    // A closure inside a guard has its arrow before the arm's own. Read the pattern before either.
+    let at = s.arms.len()
+    s.arms.push((end, i, open, k))
+    while at > 0 && s.arms[at - 1].0 > end {
+        s.arms[at] = s.arms[at - 1]
+        at -= 1
+    }
+    s.arms[at] = (end, i, open, k)
+}
+
+/// Whether `from..to` is a pattern that names its type, as `Shape.Dot { x } | Shape.Dash(x)`, with or without a condition.
+priv fn Code.is_variant(c: Code, from: u32, to: u32) -> bool {
+    let i = from
+    while i < to {
+        if !c.is_word(i) { return false }
+        while c.key(i + 1) == bandage.lex.DOT && c.is_word(i + 2) && !c.newline(i + 1) { i += 2 }
+        if !c.is_upper(i) { return false }
+        i += 1
+        if i < to && c.key(i) is bandage.lex.LPAREN | bandage.lex.LBRACE && !c.newline(i) { i = c.past(i) }
+        if i == to || c.key(i) == bandage.lex.IF { return true }
+        if c.key(i) != bandage.lex.PIPE { return false }
+        i += 1
+    }
+    false
+}
+
+/// Whether what is before an arrow only gives names, as `x`, `mut x` or `(a, b), c`.
+priv fn Code.only_names(c: Code, from: u32, to: u32) -> bool {
+    for i in from..to {
+        if !c.is_name(i) && !(c.key(i) is bandage.lex.COMMA | bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.BLANK | bandage.lex.LPAREN | bandage.lex.RPAREN) { return false }
+    }
+    from < to
+}
+
+/// The parameters of `|mut t: T, n| ..`, if that opens at `i` and is not between two values or patterns.
+priv fn Scope.add_piped(mut s: Scope, c: Code, i: u32, close: u32, mut v: Values) {
+    if i == 0 || !(c.key(i - 1) is bandage.lex.LPAREN | bandage.lex.COMMA | bandage.lex.ASSIGN | bandage.lex.COLON | bandage.lex.LBRACE | bandage.lex.LBRACKET | bandage.lex.FAT_ARROW | bandage.lex.MOVE | bandage.lex.RETURN | bandage.lex.ELSE) && !c.newline(i) { return }
+    // A line can go on with an operator.
+    if c.goes_on_with(i) { return }
+    let .Some(end) = c.find(bandage.lex.PIPE, i + 1, close) else { return }
+    if c.find(bandage.lex.FAT_ARROW, i + 1, end) is .Some(_) || c.key(i + 1) == bandage.lex.DOT || c.is_upper(i + 1) { return }
+    // A dotted parameter like `math.Vec2` is a type. A closure can have an expression body after its return type.
+    if c.key(i + 2) == bandage.lex.DOT { return }
+    let to = c.statement_end(end, c.param_end(end + 1, close))
+    s.hide(c, i + 1, end, i, to, c.only_names(i + 1, end))
+    s.closure_types(c, i + 1, end, end, mut v)
+}
+
+/// Whether the `|` at the start of a line has a value behind it that is no parameter.
+priv fn Code.goes_on_with(c: Code, i: u32) -> bool {
+    let k = i + 1
+    if c.key(k) == bandage.lex.LPAREN { return !c.only_names(k + 1, c.partner[k.to_u64()]) }
+    while c.key(k) is bandage.lex.MUT | bandage.lex.MOVE { k += 1 }
+    c.is_word(k) && !(c.key(k + 1) is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.PIPE)
+}
+
+/// Apply the annotations in `|x: A|`, `{ x: A => .. }` or `{ (x: A) -> B => .. }` to the names already bound. After `body`
+/// such a name is always the parameter, while the types beside it can still name a namespace that is called the same.
+priv fn Scope.closure_types(mut s: Scope, c: Code, from: u32, end: u32, body: u32, mut v: Values) {
+    let k = from
+    while k < end {
+        let next = c.param_end(k, end)
+        while c.key(k) is bandage.lex.MUT | bandage.lex.MOVE { k += 1 }
+        if c.is_name(k) && c.key(k + 1) == bandage.lex.COLON && s.written(c.sym(k), k) is .Some(b) {
+            let value = s.typed(c, k + 2, next, mut v)
+            s.binds[b.to_u64()].value = value
+            s.bind(c.sym(k), k, body, s.binds[b.to_u64()].to, value, true)
+        }
+        k = c.next_param(next)
+    }
+}
+
+/// The index after the dotted name of the variant or struct at `at`. The next line may begin with a name of its own,
+/// as after `assert x is .None`.
+priv fn Code.pattern_name(c: Code, at: u32) -> u32 {
+    let i = at
+    while (c.is_word(i) || c.key(i) == bandage.lex.DOT) && !(i > at && c.newline(i)) { i += 1 }
+    i
+}
+
+/// The index after the pattern at `at` with all of its alternatives, unless the last of them has nothing in brackets.
+priv fn Code.past_patterns(c: Code, at: u32) -> Option<u32> {
+    let i = at
+    loop {
+        i = c.pattern_name(i)
+        let binds = c.key(i) is bandage.lex.LPAREN | bandage.lex.LBRACE && !c.newline(i)
+        if binds {
+            let next = c.past(i)
+            // As in hide_matched, do not take a branch body for the last alternative's fields.
+            if c.key(i) == bandage.lex.LBRACE && (c.ends_before(next) || c.key(next) == bandage.lex.ELSE) { return .None }
+            i = next
+        }
+        if c.key(i) != bandage.lex.PIPE { return if binds { .Some(i) } else { .None } }
+        i += 1
+    }
+}
+
+/// The names in the pattern after the `is` at `i`.
+priv fn Scope.hide_matched(mut s: Scope, c: Code, groups: Vec<u32>, i: u32) {
+    let k = i + 1
+    while k < c.to {
+        k = c.pattern_name(k)
+        let open = c.sym(k)
+        // The brackets in the next line are a statement of their own.
+        if open is bandage.lex.LPAREN | bandage.lex.LBRACE && !c.newline(k) {
+            let after = c.past(k)
+            // Braces with nothing of a condition behind them are what is done if it matches.
+            if open == bandage.lex.LBRACE && (c.ends_before(after) || c.key(after) == bandage.lex.ELSE) { return }
+            let start = first_of(c, groups, i)
+            s.hide(c, k, after, start, last_of(c, groups))
+            if c.key(after) != bandage.lex.PIPE { s.hide(c, k, after, if start < i { start } else { after }, c.matched_to(c.after_condition(i, after)), true) }
+            k = after
+        }
+        if c.key(k) != bandage.lex.PIPE { return }
+        k += 1
+    }
+}
+
+/// Up to where the names certainly count of a pattern after an `is` that ends before `at`: through the braces of the
+/// condition, or while it goes on.
+priv fn Code.matched_to(c: Code, at: u32) -> u32 {
+    let i = at
+    while i < c.to {
+        if c.newline(i) && !c.goes_on(i) && c.key(i) != bandage.lex.LBRACE { return i }
+        match c.key(i) {
+            bandage.lex.RPAREN | bandage.lex.RBRACE | bandage.lex.RBRACKET | bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.OR | bandage.lex.FAT_ARROW | bandage.lex.COALESCE | bandage.lex.PIPE => return i
+            bandage.lex.IF => { i = c.past_if(i); continue }
+            bandage.lex.LBRACE => { if !c.has_more(i) { return c.partner[i.to_u64()] } }
+            _ => {}
+        }
+        i = c.past(i)
+    }
+    i
+}
+
+/// Notes the type parameters and the parameters declared from `at` on, which count up to `to`.
+priv fn Scope.add_params(mut s: Scope, c: Code, at: u32, to: u32, mut v: Values) {
+    let i = at
+    if c.key(i) == bandage.lex.LT {
+        let depth: u32 = 0
+        let fresh = true
+        while i < c.to {
+            let k = c.key(i)
+            if k == bandage.lex.LT { depth += 1 }
+            else if k == bandage.lex.GT { depth -= std.num.min(depth, 1) }
+            else if k == bandage.lex.SHR { depth -= std.num.min(depth, 2) }
+            else if depth == 1 && c.is_word(i) && (fresh || c.newline(i)) { s.add_param(c, i) }
+            fresh = depth == 1 && (k == bandage.lex.LT || k == bandage.lex.COMMA)
+            i = c.past(i)
+            if depth == 0 { break }
+        }
+    }
+    if c.key(i) != bandage.lex.LPAREN { return }
+    s.add_typed(c, i, to, mut v)
+    if c.body_after(c.past(i), to) is .Some(body) { s.settle(c, i, body) }
+}
+
+/// The braces with the code of the function whose parameters end before `at`, if it has any.
+priv fn Code.body_after(c: Code, at: u32, to: u32) -> Option<u32> {
+    let i = at
+    while i < to {
+        match c.key(i) {
+            // Braces in a contract, as `requires if x { true } else { false }`, have more of it or the body after them.
+            bandage.lex.LBRACE => {
+                let has_more = c.key(c.past(i)) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE
+                if !has_more && !(c.key(i - 1) is bandage.lex.NEEDS | bandage.lex.FROM | bandage.lex.FAILS | bandage.lex.REQUIRES | bandage.lex.ENSURES) { return .Some(i) }
+            }
+            bandage.lex.FN | bandage.lex.ASSIGN | bandage.lex.SEMI | bandage.lex.RBRACE => return .None
+            _ => {}
+        }
+        i = c.past(i)
+    }
+    .None
+}
+
+/// Inside the braces at `body`, and in what is required before them, a name in the parenthesis at `open` is always the
+/// parameter, never a function or a namespace of that name. The types beside it can still name those.
+priv fn Scope.settle(mut s: Scope, c: Code, open: u32, body: u32) {
+    let close = c.partner[open.to_u64()]
+    let from = c.find(bandage.lex.REQUIRES, close + 1, body) ?? c.find(bandage.lex.ENSURES, close + 1, body) ?? body
+    let i = open + 1
+    while i < close {
+        let end = c.param_end(i, close)
+        while c.is_word(i) && c.is_word(i + 1) { i += 1 }
+        if c.is_name(i) && c.key(i + 1) == bandage.lex.COLON && s.written(c.sym(i), i) is .Some(b) {
+            s.bind(c.sym(i), i, from, c.partner[body.to_u64()], s.binds[b.to_u64()].value, true)
+        }
+        i = c.next_param(end)
+    }
+}
+
+/// A default can touch its type, as in `items: Vec<T>=[]`. Keep the closing angle
+/// bracket and drop the initializer. Ignore comparisons inside array lengths.
+pub fn Code.type_end(c: Code, from: u32, limit: u32) -> u32 {
+    let at = from
+    while at < limit {
+        if c.key(at) == bandage.lex.ASSIGN { return at }
+        if c.key(at) == bandage.lex.GE { return at + 1 }
+        at = c.past(at)
+    }
+    limit
+}
+
+/// Notes the names in the parenthesis at `open`, each with its type.
+priv fn Scope.add_typed(mut s: Scope, c: Code, open: u32, to: u32, mut v: Values) {
+    let close = c.partner[open.to_u64()]
+    let i = open + 1
+    while i < close {
+        let end = c.param_end(i, close)
+        while c.is_word(i) && c.is_word(i + 1) { i += 1 }
+        if c.is_word(i) && i < end && c.key(i + 1) != bandage.lex.DOT {
+            let value = if c.key(i + 1) == bandage.lex.COLON { s.typed(c, i + 2, c.type_end(i + 2, end), mut v) } else { UNKNOWN }
+            s.bind(c.sym(i), i, open, to, value)
+        }
+        i = c.next_param(end)
+    }
+}
+
+/// `loop (i: u64 = 0) { .. }`.
+priv fn Scope.add_loop(mut s: Scope, c: Code, open: u32, to: u32, mut v: Values) {
+    let body = c.past(open)
+    // All the initializers see the outer scope. Only the body sees the new state.
+    let before = s.binds.len()
+    s.add_typed(c, open, if c.key(body) == bandage.lex.LBRACE { c.partner[body.to_u64()] } else { to }, mut v)
+    for i in before..s.binds.len() { s.binds[i].from = body }
+}
+
+/// The value of the type `from..to`.
+priv fn Scope.typed(s: Scope, c: Code, from: u32, to: u32, mut v: Values) -> u32 {
+    let first = v.words.len()
+    for k in from..to {
+        if c.key(k) == bandage.lex.SELF_TYPE && s.subject.1 > 0 { for j in s.subject.0..s.subject.1 { s.push_type_word(c, j, mut v.words) } }
+        else { s.push_type_word(c, k, mut v.words) }
+    }
+    let made = v.add(.Typed, UNKNOWN, first)
+    v.all[made.to_u64()].is_outside = s.is_outside(c, from, to)
+    made
+}
+
+/// Whether the type `from..to` is made of nothing but those of the language and those written with `std`.
+priv fn Scope.is_outside(s: Scope, c: Code, from: u32, to: u32) -> bool {
+    for k in from..to {
+        if !c.is_word(k) || c.key(k) == bandage.lex.STD { continue }
+        if k > from && c.key(k - 1) == bandage.lex.DOT { continue }
+        if c.is_upper(k) || c.key(k + 1) == bandage.lex.DOT || s.param(c, k) is .Some(_) { return false }
+    }
+    from < to
+}
+
+/// Whether the arguments in the parenthesis at `open` can hold no value of a type of the project.
+priv fn Scope.is_plain(s: Scope, c: Code, v: Values, open: u32) -> bool { s.is_plain_in(c, v, open + 1, c.partner[open.to_u64()]) }
+
+/// The same for those in `from..to`.
+priv fn Scope.is_plain_in(s: Scope, c: Code, v: Values, from: u32, to: u32) -> bool {
+    let i = from
+    while i < to {
+        if !c.is_word(i) {
+            if c.key(i) is bandage.lex.LBRACE | bandage.lex.LT | bandage.lex.PIPE || (c.tokens[i.to_u64()].kind() is .Str && c.tokens[i.to_u64()].is_tagged()) { return false }
+        } else if i > from && c.key(i - 1) == bandage.lex.DOT {
+            // It goes on from what was already looked at, or is a variant whose type is the parameter's.
+        } else if c.key(i) != bandage.lex.STD && !(c.key(i) is bandage.lex.MUT | bandage.lex.MOVE) {
+            if !c.is_name(i) { return false }
+            let .Some(b) = s.find(c.sym(i), i) else { return false }
+            if !v.is_outside(s.binds[b].value) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn Values.is_outside(v: Values, i: u32) -> bool { i != UNKNOWN && v.all[i.to_u64()].is_outside }
+
+/// Notes the type parameter at `at` with the trait after its colon. What `std` asks for, or `?Discard`, has no operation
+/// of the project.
+priv fn Scope.add_param(mut s: Scope, c: Code, at: u32) {
+    let from = s.bounds.len()
+    let count: u32 = 0
+    let i = at + 1
+    while c.key(i) is bandage.lex.COLON | bandage.lex.PLUS {
+        let is_ours = !(c.key(i + 1) is bandage.lex.QUEST | bandage.lex.STD)
+        i += if c.key(i + 1) == bandage.lex.QUEST { 2 } else { 1 }
+        let first = i
+        while c.is_word(i) && c.key(i + 1) == bandage.lex.DOT { i += 2 }
+        if i >= c.to { break }
+        i += 1
+        let depth: u32 = 0
+        // `<R: Reads<B>>` ends with one token.
+        let is_shared = false
+        while i < c.to {
+            let k = c.key(i)
+            if k == bandage.lex.LT { depth += 1 } else if depth == 0 { break }
+            else if k == bandage.lex.GT { depth -= 1 }
+            else if k == bandage.lex.SHR { is_shared = depth == 1; depth -= std.num.min(depth, 2) }
+            i = c.past(i)
+            if depth == 0 { break }
+        }
+        if !is_ours || !c.is_word(first) { continue }
+        count += 1
+        for k in first..i { if c.is_word(k) && s.param(c, k) is .Some(_) { s.bounds.push(bandage.lex.AT) } else { push_type_word(c, k, mut s.bounds) } }
+        if is_shared { let _ = s.bounds.try_pop() }
+    }
+    if count != 1 || s.bounds.len() - from > 256 { s.bounds.truncate(from) }
+    s.params.push(Param { sym: c.sym(at), from: from.to_u32(), to: s.bounds.len().to_u32() })
+}
+
+/// The type parameter that the word at `k` is, but not after a dot.
+priv fn Scope.param(s: Scope, c: Code, k: u32) -> Option<Param> {
+    if k > 0 && c.key(k - 1) == bandage.lex.DOT { return .None }
+    let i = s.params.len()
+    while i > 0 { i -= 1; if s.params[i].sym == c.sym(k) { return .Some(s.params[i]) } }
+    .None
+}
+
+/// Adds the token at `k` of a type. A type parameter is an `@`, with a colon and the trait it has after it.
+priv fn Scope.push_type_word(s: Scope, c: Code, k: u32, mut out: Vec<u32>) {
+    let found: Option<Param> = if c.is_word(k) { s.param(c, k) } else { .None }
+    let .Some(x) = found else { push_type_word(c, k, mut out); return }
+    out.push(bandage.lex.AT)
+    if x.from == x.to { return }
+    out.push(bandage.lex.COLON)
+    for i in x.from.to_u64()..x.to.to_u64() { out.push(s.bounds[i]) }
+}
+
+priv fn push_type_word(c: Code, k: u32, mut out: Vec<u32>) {
+    if c.key(k) == bandage.lex.SHR { out.push(bandage.lex.GT); out.push(bandage.lex.GT); return }
+    if c.key(k) == bandage.lex.GE { out.push(bandage.lex.GT); return }
+    out.push(c.sym(k))
+}
+
+priv fn Scope.add_let(mut s: Scope, c: Code, i: u32, close: u32, mut v: Values) {
+    let next = c.key(i + 2)
+    if !c.is_name(i + 1) || !(next is bandage.lex.ASSIGN | bandage.lex.COLON) {
+        if c.is_upper(i + 1) && next is bandage.lex.ASSIGN | bandage.lex.COLON { return }
+        if c.key(i + 1) == bandage.lex.LPAREN {
+            let colon = c.past(i + 1)
+            if c.key(colon) == bandage.lex.COLON && c.key(colon + 1) == bandage.lex.LPAREN && c.key(c.past(colon + 1)) == bandage.lex.ASSIGN {
+                s.add_tuple(c, i + 1, colon + 1, close, mut v)
+                return
+            }
+        }
+        // The pattern has not matched yet in the initializer or the failure branch of `let … else`.
+        if c.find(bandage.lex.ASSIGN, i + 1, close) is .Some(eq) { s.hide(c, i + 1, eq, c.statement_end(eq, close), close, true) }
+        return
+    }
+    let end = i + 2
+    if next == bandage.lex.COLON {
+        while end < close && !(c.key(end) is bandage.lex.ASSIGN | bandage.lex.GE) && !(end > i + 3 && c.ends_before(end)) { end = c.past(end) }
+    }
+    let last = if c.key(end) == bandage.lex.GE { end + 1 } else { end }
+    let value = if next == bandage.lex.COLON { s.typed(c, i + 3, last, mut v) } else { UNKNOWN }
+    // Up to there the name means what it did before.
+    let from = if c.key(end) is bandage.lex.ASSIGN | bandage.lex.GE { end } else { i + 1 }
+    s.bind(c.sym(i + 1), i + 1, c.statement_end(from, close), close, value, true)
+}
+
+/// The types written next to destructured names in `let (x, y): (X, Y) = …`.
+priv fn Scope.add_tuple(mut s: Scope, c: Code, pattern: u32, types: u32, close: u32, mut v: Values) {
+    let end = c.partner[types.to_u64()]
+    let last = c.partner[pattern.to_u64()]
+    let from = c.statement_end(end + 1, close)
+    let k = pattern + 1
+    let at = types + 1
+    while k < last {
+        let next = c.pattern_end(k, last)
+        if k + 1 != next || !c.is_name(k) || at >= end { s.hide(c, k, last, from, close); return }
+        let to = c.param_end(at, end)
+        let value = s.typed(c, at, to, mut v)
+        s.bind(c.sym(k), k, from, close, value, true)
+        k = c.next_param(next)
+        at = c.next_param(to)
+    }
+}
+
+/// Whether `$` is before the name at `i` of a `quote`: a local of the code around that.
+priv fn Code.is_spliced(c: Code, i: u32) -> bool {
+    // No other punctuation without a symbol of its own comes before a name.
+    i > 0 && c.tokens[(i - 1).to_u64()].kind() is .Punct && c.sym(i - 1).to_u64() >= bandage.lex.SEEDS && !c.tokens[i.to_u64()].newline()
+}
+
+priv fn Scope.is_item_param(s: Scope, sym: u32) -> bool {
+    for idx in 0..s.item_params { if s.params[idx].sym == sym { return true } }
+    false
+}
+
+/// What is asked for at the token `i`, if an argument is there that leaves out its type.
+priv fn Scope.asked_at(mut s: Scope, i: u32) -> u32 {
+    while s.asked.len() > 0 && s.asked[s.asked.len() - 1].0 < i { let _ = s.asked.try_pop() }
+    if s.asked.len() > 0 && s.asked[s.asked.len() - 1].0 == i { s.asked[s.asked.len() - 1].1 } else { UNKNOWN }
+}
+
+/// What the chain that begins at `i` goes on from: a value before its dot, or the one its first word stands for. For one that
+/// leaves out its type, that is what is asked for there.
+/// A simple `let` binding also hides a bare name, from the end of the initializer to the end of its scope.
+@inline
+pub fn Scope.before(mut s: Scope, c: Code, i: u32, mut v: Values) -> (u32, bool) {
+    if i < s.quoted_to && !(c.is_name(i) && c.is_spliced(i)) {
+        if i >= s.splice_to || !c.is_name(i) { return (UNKNOWN, false) }
+        return if s.find_spliced(c.sym(i), i) is .Some(b) { (s.binds[b].value, false) } else { (UNKNOWN, false) }
+    }
+    if c.key(i) == bandage.lex.DOT {
+        s.forget(i)
+        let n = s.opens.len()
+        return (if n > 0 && s.opens[n - 1].at == i && !s.opens[n - 1].is_type { s.opens[n - 1].value } else { s.asked_at(i) }, false)
+    }
+    if !c.is_name(i) {
+        if c.is_upper(i) && s.is_item_param(c.sym(i)) && c.key(i + 1) == bandage.lex.DOT && c.is_word(i + 2) && c.key(i + 3) != bandage.lex.DOT {
+            let from = v.words.len()
+            v.words.push(bandage.lex.AT)
+            let made = v.add(.Typed, UNKNOWN, from)
+            v.all[made.to_u64()].is_outside = true
+            return (made, false)
+        }
+        return (UNKNOWN, false)
+    }
+    let sym = c.sym(i)
+    let b = s.last[sym.to_u64()].to_u64()
+    if b >= s.binds.len() || s.binds[b].sym != sym { return (UNKNOWN, false) }
+    if s.binds[b].before == NONE {
+        if s.binds[b].at == i && s.binds[b].is_let { return (UNKNOWN, true) }
+        if i < s.binds[b].from || i >= s.binds[b].to { return (UNKNOWN, false) }
+    } else {
+        if s.written(sym, i) is .Some(w) && s.binds[w.to_u64()].is_let { return (UNKNOWN, true) }
+        let .Some(found) = s.find(sym, i) else { return (UNKNOWN, false) }
+        b = found
+    }
+    let value = s.binds[b].value
+    if value != UNKNOWN && v.all[value.to_u64()].is_open && c.key(i + 1) != bandage.lex.ASSIGN {
+        // Types are told in the order of the code, so only what comes before a use can have settled the one it needs.
+        if v.was_told(value) { value = v.after(if v.all[value.to_u64()].is_needed { .Reused } else { .Told }, value); s.binds[b].value = value }
+        else if c.key(i + 1) is bandage.lex.DOT | bandage.lex.LBRACKET | bandage.lex.QUEST | bandage.lex.IS || (c.key(i + 1) == bandage.lex.LBRACE && i > 0 && c.key(i - 1) == bandage.lex.MATCH) { v.all[value.to_u64()].is_needed = true }
+        if !s.tells_nothing(c, v, i) { v.tell(value) }
+    }
+    (value, s.binds[b].is_let)
+}
+
+/// Whether the use of a name at `i` leaves open what its call left open. It does if the name is only matched, or something
+/// plain is called on it whose result is dropped, compared, or gets a name that is looked after in the same way.
+priv fn Scope.tells_nothing(s: Scope, c: Code, v: Values, i: u32) -> bool {
+    let j = i + 1
+    loop {
+        while c.key(j) == bandage.lex.DOT && c.is_word(j + 1) { j += 2 }
+        if c.key(j) == bandage.lex.LPAREN && !c.newline(j) {
+            if !s.is_plain(c, v, j) { return false }
+            j = c.past(j)
+        }
+        while c.key(j) == bandage.lex.QUEST { j += 1 }
+        if !(c.key(j) == bandage.lex.DOT && c.is_word(j + 1)) { break }
+    }
+    let from = if i > 0 && c.key(i - 1) == bandage.lex.MOVE { i - 1 } else { i }
+    let k = if from == 0 { NONE } else { c.key(from - 1) }
+    match c.key(j) {
+        bandage.lex.IS => true
+        // Both sides have one type.
+        bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.LE => s.is_plain_in(c, v, j + 1, c.compared_end(j + 1))
+        bandage.lex.LBRACE => k is bandage.lex.MATCH | bandage.lex.IN | bandage.lex.IF | bandage.lex.AND | bandage.lex.OR | bandage.lex.BANG | bandage.lex.WHILE
+        // The last statement of a block may be what that gives. A comparison is written with no bracket after it.
+        _ => j > i + 1 && c.ends_before(j) && c.key(j) != bandage.lex.RBRACE && (c.newline(from) || k is bandage.lex.SEMI | bandage.lex.LBRACE | bandage.lex.DEFER | bandage.lex.ERRDEFER
+            || (k == bandage.lex.ASSIGN && from > 2 && c.is_name(from - 2) && c.key(from - 3) is bandage.lex.LET | bandage.lex.MUT))
+    }
+}
+
+/// The end of what is compared from the token `from` on.
+priv fn Code.compared_end(c: Code, from: u32) -> u32 {
+    let i = from
+    while i < c.to && !(i > from && c.ends_before(i)) && !(c.key(i) is bandage.lex.LBRACE | bandage.lex.AND | bandage.lex.OR | bandage.lex.COMMA | bandage.lex.RPAREN | bandage.lex.RBRACKET) { i = c.past(i) }
+    i
+}
+
+/// Whether `sym` is certainly the name of a value at the token `i`.
+pub fn Scope.is_local(s: Scope, sym: u32, i: u32) -> bool { s.find(sym, i) is .Some(b) && s.binds[b].is_let }
+
+@inline
+priv fn Scope.forget(mut s: Scope, i: u32) { while s.opens.len() > 0 && s.opens[s.opens.len() - 1].at < i { let _ = s.opens.try_pop() } }
+
+/// Goes into the expression at `i` if its value is asked for, to ask for those of its parts or branches instead.
+pub fn Scope.enter_value(mut s: Scope, c: Code, i: u32, mut v: Values) {
+    if i < s.quoted_to { return }
+    let k = c.key(i)
+    if k is bandage.lex.FORK | bandage.lex.SCOPE && (c.own_block(i) is .None || s.find(k, i) is .Some(_)) { return }
+    if k == bandage.lex.LBRACKET { s.bind_ahead(c, i, mut v) }
+    s.forget(i)
+    let n = s.opens.len()
+    let goal: Goal = .Nothing
+    if n > 0 && s.opens[n - 1].at == i && s.opens[n - 1].value == UNKNOWN { goal = s.opens[n - 1].goal; let _ = s.opens.try_pop() }
+    else if !(if k is bandage.lex.LPAREN | bandage.lex.LBRACKET { c.is_receiver(i) } else { c.branches_lead_on(i) }) { return }
+    if k == bandage.lex.TRY && goal is .Part(no, part) && !c.newline(i + 1) && no.to_u64() < s.joins.len() && i + 1 < s.joins[no.to_u64()].close && (c.is_word(i + 1) || c.key(i + 1) == bandage.lex.LPAREN) {
+        s.ask(c, i + 1, .TryPart(no, part))
+        return
+    }
+    match k {
+        bandage.lex.LPAREN | bandage.lex.LBRACKET => s.enter_parts(c, i, goal)
+        bandage.lex.FORK => s.enter_fork(c, i, goal, mut v)
+        _ => s.enter_branches(c, i, goal)
+    }
+}
+
+/// The braces of `fork { .. }`, `scope { .. }` or `scope(max_concurrency = 2) { .. }`, unless the word at `i` names a function.
+priv fn Code.own_block(c: Code, i: u32) -> Option<u32> {
+    let open = if c.key(i) is bandage.lex.SCOPE | bandage.lex.LOOP && c.key(i + 1) == bandage.lex.LPAREN { c.past(i + 1) } else { i + 1 }
+    if c.key(open) != bandage.lex.LBRACE || c.newline(open) || c.has_arrow(open) { .None } else { .Some(open) }
+}
+
+/// Whether the group at `i` is a value that something is called on. An argument list in the same position
+/// belongs to a call and its first argument is no evidence about the receiver.
+priv fn Code.is_receiver(c: Code, i: u32) -> bool {
+    let next = c.partner[i.to_u64()] + 1
+    if !c.leads_over(next) { return false }
+    // The first token of a hole.
+    if i == 0 { return true }
+    let k = c.key(i - 1)
+    k is bandage.lex.ASSIGN | bandage.lex.COMMA | bandage.lex.FAT_ARROW | bandage.lex.RETURN | bandage.lex.SEMI | bandage.lex.COLON | bandage.lex.AND | bandage.lex.OR | bandage.lex.BANG
+        | bandage.lex.COALESCE | bandage.lex.MOVE | bandage.lex.IF | bandage.lex.WHILE | bandage.lex.MATCH | bandage.lex.ASSERT | bandage.lex.DEFER | bandage.lex.ERRDEFER | bandage.lex.IN | bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.LE
+        | bandage.lex.LT | bandage.lex.GE | bandage.lex.DOTDOT | bandage.lex.TILDE || c.newline(i) || bandage.lex.is_open(k) || (arithmetic(k) && k != bandage.lex.SHR)
+        || (k is bandage.lex.GT | bandage.lex.SHR && !c.closes_types(i - 1))
+}
+
+/// Whether the `>` or `>>` at `i` may close type arguments, as in `size_of<u64>()`, and does not compare or shift.
+priv fn Code.closes_types(c: Code, i: u32) -> bool {
+    let depth: u32 = 0
+    let k = i + 1
+    while k > 0 && i + 1 - k < FAR {
+        k -= 1
+        match c.key(k) {
+            bandage.lex.GT => { depth += 1 }
+            bandage.lex.SHR => { depth += 2 }
+            bandage.lex.LT => { if depth <= 1 { return true }; depth -= 1 }
+            _ => { if !bandage.calls.is_in_type(c.tokens[k.to_u64()]) { return false } }
+        }
+    }
+    true
+}
+
+/// Whether something is called on what the branches at `i` give, as in `if a { x } else { y }.f()`.
+priv fn Code.branches_lead_on(c: Code, i: u32) -> bool {
+    let k = c.key(i)
+    let last = if k == bandage.lex.IF {
+        // The first `if` asks for all of them.
+        if i > 0 && c.key(i - 1) == bandage.lex.ELSE { return false }
+        c.last_else(i)
+    } else if k is bandage.lex.MATCH | bandage.lex.PROVIDE { c.body_of(i) } else if k == bandage.lex.LOOP { c.own_block(i) } else { return false }
+    let .Some(open) = last else { return false }
+    let next = c.past(open)
+    if c.key(next) == bandage.lex.IS { return true }
+    c.key(next) == bandage.lex.DOT && c.is_word(next + 1) && !(c.newline(next) && c.is_upper(next + 1))
+}
+
+/// The braces of the `else` that ends the `if` at `from`.
+priv fn Code.last_else(c: Code, from: u32) -> Option<u32> {
+    let i = from
+    loop {
+        let .Some(open) = c.block_before_else(i) else { return .None }
+        let next = c.past(open) + 1
+        if c.key(next) == bandage.lex.LBRACE { return .Some(next) }
+        if c.key(next) != bandage.lex.IF { return .None }
+        i = next
+    }
+}
+
+/// The braces after the condition or the loop head at `i`, if an `else` comes after them.
+priv fn Code.block_before_else(c: Code, i: u32) -> Option<u32> {
+    let open = i + 1
+    while open < c.to && !(c.key(open) == bandage.lex.LBRACE && c.key(c.past(open)) == bandage.lex.ELSE) {
+        open = c.past(open)
+        // The opening brace may be on its own line after a multiline condition.
+        if c.key(open) != bandage.lex.LBRACE && c.ends_before(open) { return .None }
+    }
+    if open < c.to { .Some(open) } else { .None }
+}
+
+/// The end of the expression at `from` in brackets that close at `close`.
+priv fn Code.part_end(c: Code, from: u32, close: u32) -> u32 {
+    let i = from
+    while i < close && !(c.key(i) is bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.FOR) {
+        // The commas in `Map<K, V>.new()` separate no parts, and `a < b` opens nothing.
+        let after = if c.key(i) == bandage.lex.LT { bandage.calls.after_types(c.tokens, i.to_u64()).to_u32() } else { i }
+        i = if after > i { after } else { c.past(i) }
+    }
+    std.num.min(i, close)
+}
+
+/// The parts of the tuple or the list that opens at `i`, or what is in the parenthesis.
+priv fn Scope.enter_parts(mut s: Scope, c: Code, i: u32, goal: Goal) {
+    let close = c.partner[i.to_u64()]
+    let no = s.joins.len().to_u32()
+    let first = s.opens.len()
+    let first_end = c.part_end(i + 1, close)
+    let shape: Shape = if c.key(i) == bandage.lex.LBRACKET { if c.key(first_end) == bandage.lex.FOR { .Comprehension } else { .List } }
+        else if first_end < close { .Tuple } else { .Parens }
+    let most = if shape == .Tuple { MOST_PARTS } else { MOST_ALIKE }
+    let at = i + 1
+    let part: u32 = 0
+    while at < close && part < most {
+        s.ask(c, at, .Part(no, part))
+        let end = c.part_end(at, close)
+        if c.key(end) != bandage.lex.COMMA { break }
+        at = end + 1
+        part += 1
+    }
+    s.join(first, Join { shape, close, goal, made: UNKNOWN, count: 0 })
+}
+
+/// Asks for the operands of the value at `i` instead, if that is asked for and made with operators, or for the ends of the
+/// range at `i`. All operands have one type, but a number can stand beside a vector. What is behind a shift does not tell it.
+pub fn Scope.split(mut s: Scope, c: Code, i: u32, mut v: Values) {
+    if s.opens.len() == 0 || i < s.quoted_to { return }
+    s.forget(i)
+    let first = s.opens.len()
+    if first == 0 || s.opens[first - 1].at != i || s.opens[first - 1].value != UNKNOWN { return }
+    let goal = s.opens[first - 1].goal
+    first -= 1
+    let no = s.joins.len().to_u32()
+    let allow_cmp = true
+    match goal {
+        .Let(_) => {}
+        .Part(of, _) => {
+            if of.to_u64() >= s.joins.len() { return }
+            let shape = s.joins[of.to_u64()].shape
+            if shape is .Operands | .Not { return }
+            if shape is .Compare | .Range { allow_cmp = false }
+        }
+        .Each(_) => {
+            let .Some((dots, close)) = c.range_at(i) else { return }
+            let _ = s.opens.try_pop()
+            s.ask(c, i, .Part(no, 0))
+            s.ask(c, c.past_dots(dots), .Part(no, 1))
+            s.join(first, Join { shape: .Range, close, goal, made: UNKNOWN, count: 2 })
+            // An end may have operands.
+            s.split(c, i, mut v)
+            return
+        }
+        _ => return
+    }
+    let (kind, end, cmp_at) = c.operator_end(i, allow_cmp)
+    if kind is .None { return }
+    let _ = s.opens.try_pop()
+    match kind {
+        .Compare => {
+            s.ask(c, i, .Part(no, 0))
+            s.ask(c, cmp_at + 1, .Part(no, 1))
+            s.join(first, Join { shape: .Compare, close: end, goal, made: UNKNOWN, count: 0 })
+            s.split(c, i, mut v)
+        }
+        .Not => {
+            let k = i
+            while k < end && c.key(k) == bandage.lex.BANG { k += 1 }
+            if k >= end { return }
+            s.ask(c, k, .Part(no, 0))
+            s.join(first, Join { shape: .Not, close: end, goal, made: UNKNOWN, count: 0 })
+        }
+        .Arith => {
+            let count: u32 = 0
+            let k = i
+            loop {
+                while c.key(k) is bandage.lex.MINUS | bandage.lex.TILDE | bandage.lex.BANG { k += 1 }
+                s.ask(c, k, .Part(no, count))
+                count += 1
+                while k < end && !arithmetic(c.key(k)) { k = c.past_piece(k) }
+                if k >= end || c.key(k) is bandage.lex.SHL | bandage.lex.SHR { break }
+                k += 1
+            }
+            s.join(first, Join { shape: .Operands, close: end, goal, made: UNKNOWN, count })
+        }
+        .None => {}
+    }
+}
+
+/// Past the `..` or `..=` at `i`.
+@inline
+priv fn Code.past_dots(c: Code, i: u32) -> u32 { if c.key(i + 1) == bandage.lex.ASSIGN { i + 2 } else { i + 1 } }
+
+/// The dots of the range that begins at `i` and what comes after it: the braces of a loop, or the end of a list or its `if`.
+priv fn Code.range_at(c: Code, i: u32) -> Option<(u32, u32)> {
+    let dots: Option<u32> = .None
+    let k = i
+    while k < c.to && k - i < FAR {
+        match c.key(k) {
+            bandage.lex.DOTDOT => { dots = .Some(k) }
+            bandage.lex.LBRACE | bandage.lex.RBRACKET | bandage.lex.IF | bandage.lex.FOR => return if dots is .Some(at) { .Some((at, k)) } else { .None }
+            bandage.lex.SEMI | bandage.lex.RBRACE | bandage.lex.FAT_ARROW => return .None
+            _ => {}
+        }
+        k = c.past_piece(k)
+    }
+    .None
+}
+
+/// A number or a character at `i`, which says its type, or takes that of what is beside it.
+pub fn Scope.follow_number(mut s: Scope, c: Code, i: u32, mut v: Values) {
+    let n = s.opens.len()
+    let is_asked = n > 0 && s.opens[n - 1].at == i
+    if i < s.quoted_to || (!is_asked && !c.leads_on(i + 1)) { return }
+    let goal: Goal = if is_asked { s.opens[n - 1].goal } else { .Nothing }
+    if is_asked { let _ = s.opens.try_pop() }
+    if c.number_type(i) is .Some(sym) {
+        s.finish(c, goal, v.number(sym), i + 1, mut v)
+        return
+    }
+    match goal {
+        .Let(_) => { if c.ends_before(i + 1) { s.finish(c, goal, v.arithmetic(.Arithmetic, UNKNOWN), i + 1, mut v) } }
+        .Part(no, _) => {
+            if c.leads_on(i + 1) || no.to_u64() >= s.joins.len() { return }
+            if s.joins[no.to_u64()].shape is .Operands | .Range { if s.joins[no.to_u64()].count > 0 { s.joins[no.to_u64()].count -= 1 } }
+            else if s.joins[no.to_u64()].shape is .Tuple | .Branches { s.finish(c, goal, v.arithmetic(.Arithmetic, UNKNOWN), i + 1, mut v) }
+        }
+        _ => {}
+    }
+}
+
+/// Asks for the value that begins at `at`.
+priv fn Scope.ask(mut s: Scope, c: Code, at: u32, goal: Goal) {
+    let i = at
+    while c.key(i) is bandage.lex.MUT | bandage.lex.MOVE { i += 1 }
+    s.opens.push(Open { at: i, value: UNKNOWN, goal, is_type: false })
+}
+
+/// The next token to come is the last of `opens`, so those from `first` on, which were asked for in order, turn round.
+priv fn Scope.join(mut s: Scope, first: u64, j: Join) {
+    if s.opens.len() == first { return }
+    let (lo, hi) = (first, s.opens.len() - 1)
+    while lo < hi {
+        let x = s.opens[lo]
+        s.opens[lo] = s.opens[hi]
+        s.opens[hi] = x
+        lo += 1
+        hi -= 1
+    }
+    s.joins.push(j)
+}
+
+/// The results of the branches of the expression at `i`.
+priv fn Scope.enter_branches(mut s: Scope, c: Code, i: u32, goal: Goal) {
+    let first = s.opens.len()
+    let part: Goal = .Part(s.joins.len().to_u32(), 0)
+    let shape: Shape = .Branches
+    let close = match c.key(i) {
+        bandage.lex.IF | bandage.lex.FOR | bandage.lex.WHILE => s.ask_else(c, i, part)
+        bandage.lex.LOOP => match c.own_block(i) {
+            .Some(open) => { s.ask_breaks(c, open, part); c.partner[open.to_u64()] }
+            .None => NONE
+        }
+        bandage.lex.MATCH => match c.body_of(i) { .Some(open) => s.ask_arms(c, open, part), .None => NONE }
+        bandage.lex.PROVIDE => match c.body_of(i) { .Some(open) => s.ask_block(c, open, part), .None => NONE }
+        bandage.lex.SCOPE => match c.own_block(i) { .Some(open) => s.ask_block(c, open, part), .None => NONE }
+        bandage.lex.TRY => {
+            let after = c.past(i + 1)
+            // Without a `catch` it makes a `Result`.
+            if c.key(i + 1) != bandage.lex.LBRACE { NONE }
+            else if c.key(after) != bandage.lex.CATCH { shape = .Attempt; s.ask_block(c, i + 1, part) }
+            else if c.key(after + 1) == bandage.lex.LBRACE { let _ = s.ask_block(c, i + 1, part); s.ask_arms(c, after + 1, part) }
+            else { NONE }
+        }
+        bandage.lex.LBRACE => if c.has_arrow(i) { NONE } else { s.ask_block(c, i, part) }
+        _ => NONE
+    }
+    if close == NONE { s.opens.truncate(first) } else { s.join(first, Join { shape, close, goal, made: UNKNOWN, count: 0 }) }
+}
+
+/// The block after the `match x` or the `provide x` at `i`, where `x` may have braces too. What is called on such braces
+/// belongs to `x` if there are more.
+priv fn Code.body_of(c: Code, i: u32) -> Option<u32> {
+    let k = i + 1
+    // In `match provide { L } { value } { .. }` the second pair of braces belongs to the provider.
+    if c.key(i) == bandage.lex.PROVIDE && c.key(k) == bandage.lex.LBRACE && c.key(c.past(k)) == bandage.lex.LBRACE { return .Some(c.past(k)) }
+    let last: Option<u32> = .None
+    while k < c.to && !(c.key(k) is bandage.lex.SEMI | bandage.lex.COMMA | bandage.lex.RPAREN | bandage.lex.RBRACE | bandage.lex.RBRACKET) {
+        let next = c.past(k)
+        if c.key(k) == bandage.lex.LBRACE && !(c.key(next) == bandage.lex.LBRACE && !c.newline(next)) && (c.key(next) != bandage.lex.DOT || (c.newline(next) && c.is_upper(next + 1))) {
+            return .Some(k)
+        }
+        if c.key(k) == bandage.lex.LBRACE && c.key(next) == bandage.lex.DOT { last = .Some(k) }
+        if c.newline(next) && !c.goes_on(next) { return last }
+        k = next
+    }
+    last
+}
+
+/// Every branch of the `if` at `from`, whose last `else` always gives a value. That of a loop does too, while its body gives
+/// one where it breaks. Answers where the last branch closes, or `NONE`.
+priv fn Scope.ask_else(mut s: Scope, c: Code, from: u32, part: Goal) -> u32 {
+    let i = from
+    loop {
+        let .Some(open) = c.block_before_else(i) else { return NONE }
+        if c.key(i) == bandage.lex.IF { let _ = s.ask_block(c, open, part) } else { s.ask_breaks(c, open, part) }
+        let next = c.past(open) + 1
+        if c.key(next) == bandage.lex.LBRACE { return s.ask_block(c, next, part) }
+        if c.key(next) != bandage.lex.IF { return NONE }
+        i = next
+    }
+}
+
+/// What the loop with the body at `open` breaks with. A `break` in a loop further inside is about that one.
+priv fn Scope.ask_breaks(mut s: Scope, c: Code, open: u32, part: Goal) {
+    let close = c.partner[open.to_u64()]
+    let i = open + 1
+    let count: u32 = 0
+    while i < close && count < MOST_ALIKE {
+        if c.key(i) is bandage.lex.FOR | bandage.lex.WHILE | bandage.lex.LOOP && c.block_after(i + 1, close) is .Some(body) { i = c.past(body); continue }
+        if c.key(i) == bandage.lex.BREAK && c.key(i - 1) != bandage.lex.DOT && !c.ends_part(i + 1) { s.ask(c, i + 1, part); count += 1 }
+        i += 1
+    }
+}
+
+/// The result of the block that opens at `open`, which is its last statement. Answers where it closes.
+priv fn Scope.ask_block(mut s: Scope, c: Code, open: u32, part: Goal) -> u32 {
+    let close = c.partner[open.to_u64()]
+    s.ask_last(c, open + 1, close, part)
+    close
+}
+
+/// The last of the statements in `from..close`.
+priv fn Scope.ask_last(mut s: Scope, c: Code, from: u32, close: u32, part: Goal) {
+    let at = from
+    while at < close {
+        let end = c.statement_end(at, close)
+        if end >= close { s.ask(c, at, part); break }
+        at = if c.key(end) == bandage.lex.SEMI { end + 1 } else { end }
+    }
+}
+
+/// Asks for what the code of the `fork` at `i` gives. The task is one even if that is not told.
+priv fn Scope.enter_fork(mut s: Scope, c: Code, i: u32, goal: Goal, mut v: Values) {
+    let open = i + 1
+    let first = s.opens.len()
+    let close = s.ask_block(c, open, .Part(s.joins.len().to_u32(), 0))
+    let start = Open { at: i, value: UNKNOWN, goal, is_type: false }
+    if s.opens.len() == first { s.finish(c, goal, v.add(.Forked, UNKNOWN, v.words.len()), close + 1, mut v); return }
+    s.runs.push(Run { start, next: open, returns: s.returns, failures: s.failures })
+    s.join(first, Join { shape: .Fork, close, goal, made: UNKNOWN, count: 0 })
+}
+
+/// Asks for what the closure gives that is the last argument of the call `start..after`, whose name ends before `next`. The
+/// call gets its value when the closure was read.
+priv fn Scope.enter_call(mut s: Scope, c: Code, start: Open, next: u32, after: u32, mut v: Values) -> bool {
+    let .Some(open) = s.closure_in(c, next, after) else { return false }
+    let first = s.opens.len()
+    let part: Goal = .Part(s.joins.len().to_u32(), 0)
+    // `{ (x: A) -> B => .. }` and `|x: A| -> B { .. }`
+    let (told_from, told_to) = (NONE, NONE)
+    if c.key(open) == bandage.lex.LBRACE {
+        let close = c.partner[open.to_u64()]
+        let .Some(arrow) = c.find(bandage.lex.FAT_ARROW, open + 1, close) else { return false }
+        if c.key(open + 1) == bandage.lex.LPAREN && c.key(c.past(open + 1)) == bandage.lex.ARROW { told_from = c.past(open + 1) + 1; told_to = arrow }
+        else { s.ask_last(c, arrow + 1, close, part) }
+    } else {
+        let .Some(bar) = c.find(bandage.lex.PIPE, open + 1, after - 1) else { return false }
+        if c.key(bar + 1) == bandage.lex.ARROW {
+            told_from = bar + 2
+            told_to = c.find(bandage.lex.LBRACE, told_from, after - 1) ?? told_from
+        } else { s.ask(c, bar + 1, part) }
+    }
+    if told_to != NONE {
+        // Whether it can fail is told by its code. What it fails with is no part of what it gives.
+        told_to = std.num.min(c.find(bandage.lex.FAILS, told_from, told_to) ?? told_to, c.find(bandage.lex.FROM, told_from, told_to) ?? told_to)
+        if told_to <= told_from { return false }
+        let told = s.typed(c, told_from, told_to, mut v)
+        s.runs.push(Run { start, next, returns: s.returns, failures: s.failures, told })
+        s.joins.push(Join { shape: .Call, close: after - 1, goal: start.goal, made: UNKNOWN, count: 0 })
+        return true
+    }
+    if s.opens.len() == first { return false }
+    s.runs.push(Run { start, next, returns: s.returns, failures: s.failures })
+    s.join(first, Join { shape: .Call, close: after - 1, goal: start.goal, made: UNKNOWN, count: 0 })
+    true
+}
+
+/// The brace or the bar that opens the closure which the call ending before `after` is given last, after its name.
+priv fn Scope.closure_in(s: Scope, c: Code, next: u32, after: u32) -> Option<u32> {
+    let close = after - 1
+    let open = c.partner[close.to_u64()]
+    if open < next { return .None }
+    if c.key(open) == bandage.lex.LBRACE { return .Some(open) }
+    if c.key(open) != bandage.lex.LPAREN || !s.is_marked(open) { return .None }
+    let at = open + 1
+    let end = c.param_end(at, close)
+    while end + 1 < close { at = c.next_param(end); end = c.param_end(at, close) }
+    c.closure_at(at, end)
+}
+
+/// The brace or the bar that opens the closure which the argument `from..to` is, after its name.
+priv fn Code.closure_at(c: Code, from: u32, to: u32) -> Option<u32> {
+    let at = if c.names_arg(from) { from + 2 } else { from }
+    if c.key(at) == bandage.lex.MOVE { at += 1 }
+    let is_it = c.key(at) == bandage.lex.PIPE || (c.key(at) == bandage.lex.LBRACE && c.past(at) == to && c.has_arrow(at))
+    if is_it { .Some(at) } else { .None }
+}
+
+/// Whether the argument `from..to` is a call that leaves out its type, as `.fill()`. A variant is no call.
+priv fn Code.leaves_out(c: Code, from: u32, to: u32) -> bool {
+    if c.key(from) != bandage.lex.DOT || !c.is_word(from + 1) || c.is_upper(from + 1) { return false }
+    let end = c.past_call(from + 2, false)
+    end > from + 2 && end == to
+}
+
+/// Whether `from..to` is certainly one argument. Those on lines of their own need no comma between them, and one in
+/// `a < b, c > d` may not be seen.
+priv fn Code.is_single(c: Code, from: u32, to: u32) -> bool {
+    let i = from
+    // The commas between what a closure takes separate no arguments.
+    if c.closure_at(from, to) is .Some(open) && c.key(open) == bandage.lex.PIPE { i = c.find(bandage.lex.PIPE, open + 1, to) ?? from }
+    i = c.past(i)
+    while i < to { if c.newline(i) || c.key(i) == bandage.lex.COMMA { return false }; i = c.past(i) }
+    true
+}
+
+/// Whether the argument at `at` begins with the name of its parameter.
+@inline
+priv fn Code.names_arg(c: Code, at: u32) -> bool { c.is_name(at) && c.key(at + 1) == bandage.lex.COLON }
+
+/// Where the parenthesis or the closure behind the type arguments at `at` opens, if there are any.
+priv fn Code.past_types(c: Code, at: u32) -> u32 { if c.key(at) == bandage.lex.LT { bandage.calls.after_types(c.tokens, at.to_u64()).to_u32() } else { at } }
+
+/// Notes that the code around may end at the token `i`. A `return` without a value gives none.
+pub fn Scope.note_exit(mut s: Scope, c: Code, i: u32) {
+    if c.key(i) != bandage.lex.RETURN { s.failures += 1 } else if !c.ends_part(i + 1) { s.returns += 1 }
+}
+
+/// The results of the arms in the braces at `open`. Answers where they close.
+priv fn Scope.ask_arms(mut s: Scope, c: Code, open: u32, part: Goal) -> u32 {
+    let close = c.partner[open.to_u64()]
+    let at = open + 1
+    for _ in 0..MOST_ARMS {
+        let .Some(arrow) = c.find(bandage.lex.FAT_ARROW, at, close) else { break }
+        let end = c.arm_end(arrow, close)
+        s.ask(c, arrow + 1, part)
+        at = std.num.max(end, arrow + 1)
+    }
+    close
+}
+
+/// The first of them have to tell the type. More arms in a large table would only repeat it.
+priv const MOST_ARMS: u32 = 32
+
+/// Most `?` operators followed in one `try { ... } catch { ... }` block.
+priv const MOST_TRY_QS: u64 = 8
+
+/// Note a `try { ... } catch { ... }` whose body propagates failures only through `?`.
+pub fn Scope.open_try(mut s: Scope, c: Code, i: u32, names: bandage.lex.Names, has_bad_hole: bool) {
+    if s.try_close != 0 || has_bad_hole || i < s.quoted_to || c.key(i) != bandage.lex.TRY || c.key(i + 1) != bandage.lex.LBRACE { return }
+    let try_open = i + 1
+    let try_close = c.partner[try_open.to_u64()]
+    if try_close <= try_open || try_close >= c.to || c.key(try_close + 1) != bandage.lex.CATCH || c.key(try_close + 2) != bandage.lex.LBRACE { return }
+    let catch_open = try_close + 2
+    let catch_close = c.partner[catch_open.to_u64()]
+    if catch_close <= catch_open || catch_close >= c.to { return }
+    s.try_qs.clear()
+    let k = try_open + 1
+    while k < try_close {
+        let sym = c.key(k)
+        if sym == bandage.lex.QUEST {
+            if s.try_qs.len() >= MOST_TRY_QS { s.try_qs.clear(); return }
+            s.try_qs.push(k)
+        } else if sym is bandage.lex.TRY | bandage.lex.CATCH | bandage.lex.FAT_ARROW | bandage.lex.PIPE {
+            s.try_qs.clear()
+            return
+        } else if c.is_word(k) && !c.tokens[k.to_u64()].raw() && !c.is_upper(k) && names.text_of(c.sym(k)) == "fail"
+            && !(k > try_open + 1 && c.key(k - 1) == bandage.lex.DOT) && c.key(k + 1) != bandage.lex.COLON {
+            s.try_qs.clear()
+            return
+        }
+        k += 1
+    }
+    if s.try_qs.len() == 0 { return }
+    s.try_close = try_close
+    s.try_catch_open = catch_open
+    s.try_catch_close = catch_close
+    s.try_matched = 0
+    s.try_failed = UNKNOWN
+}
+
+/// Whether `leave` and `split` have nothing to do at the token `i`.
+@inline(always)
+pub fn Scope.is_quiet(s: Scope, i: u32) -> bool {
+    let (n, m) = (s.joins.len(), s.opens.len())
+    (n == 0 || s.joins[n - 1].close > i) && (m == 0 || s.opens[m - 1].at > i) && (s.try_close == 0 || s.try_close > i)
+}
+
+/// Gives each expression that ends before or at the token `i` its value, now that all of its parts were read.
+@inline
+pub fn Scope.leave(mut s: Scope, c: Code, i: u32, mut v: Values) {
+    while s.joins.len() > 0 && s.joins[s.joins.len() - 1].close <= i {
+        let j = s.joins[s.joins.len() - 1]
+        let _ = s.joins.try_pop()
+        // Nothing stands where a part was asked for, as in an empty block or the range `1..`.
+        while s.opens.len() > 0 && s.opens[s.opens.len() - 1].goal is .Part(no, _) | .TryPart(no, _) && no.to_u64() >= s.joins.len() { let _ = s.opens.try_pop() }
+        if j.shape is .Operands | .Compare | .Not | .Range {
+            let made = finish_operator(j, mut v)
+            if made != UNKNOWN { s.finish(c, j.goal, made, j.close, mut v) }
+            continue
+        }
+        if j.shape is .Call | .Fork { s.leave_run(c, j, mut v); continue }
+        // Whatever is in it, brackets make a list (or a `Vec` for a comprehension).
+        if j.shape is .List | .Comprehension { s.finish(c, j.goal, v.listed(j.made, j.shape == .Comprehension), j.close + 1, mut v) }
+        else if j.made != UNKNOWN {
+            let result = if j.shape == .Attempt { v.after(.Attempted, j.made) } else if j.shape == .Some { v.after(.Wrapped, j.made) } else { j.made }
+            s.finish(c, j.goal, result, j.close + 1, mut v)
+        }
+    }
+    if s.try_close != 0 && s.try_close <= i {
+        if s.try_matched == s.try_qs.len().to_u32() && s.try_failed != UNKNOWN {
+            s.catches.push((s.try_catch_open, s.try_catch_close, s.try_failed))
+        }
+        s.try_close = 0
+        s.try_qs.clear()
+    }
+}
+
+/// Builds the result value for a completed operator, comparison, negation, or range join.
+priv fn finish_operator(j: Join, mut v: Values) -> u32 {
+    match j.shape {
+        .Operands => if j.made == UNKNOWN { v.arithmetic(.Arithmetic, UNKNOWN) } else if j.count > 0 { v.arithmetic(.Combined(UNKNOWN), j.made) } else { j.made }
+        .Compare => if j.made == UNKNOWN { UNKNOWN } else if j.count == 1 { v.arithmetic(.Compare(UNKNOWN), j.made) } else { j.made }
+        .Not => if j.made != UNKNOWN { v.after(.Not, j.made) } else { UNKNOWN }
+        .Range => v.after(.Listed, if j.made == UNKNOWN { v.arithmetic(if j.count == 0 { .Count } else { .Arithmetic }, UNKNOWN) } else { j.made })
+        _ => UNKNOWN
+    }
+}
+
+/// Gives a call its value, or a `fork`, now that the code which that runs was read. If the code can also return something
+/// before its end, what it gives is not told.
+priv fn Scope.leave_run(mut s: Scope, c: Code, j: Join, mut v: Values) {
+    let .Some(run) = s.runs.try_pop() else { return }
+    let given = if run.told != UNKNOWN { run.told } else if s.returns == run.returns { j.made } else { UNKNOWN }
+    let value = if j.shape == .Fork { v.add(.Forked, given, v.words.len()) } else { s.of_chain(c, run.start, run.next, true, false, mut v, 0, given, true) }
+    if value == UNKNOWN { return }
+    v.all[value.to_u64()].code = if s.failures == run.failures { .Safe } else { .Failing }
+    s.finish(c, j.goal, value, j.close + 1, mut v)
+}
+
+/// Adds the value of one part to those before it.
+priv fn Scope.put_part(mut s: Scope, no: u32, part: u32, value: u32, mut v: Values) {
+    if no.to_u64() >= s.joins.len() { return }
+    let j = s.joins[no.to_u64()]
+    if j.shape == .Tuple {
+        while j.count <= part {
+            j.made = v.add(.Joined(if j.count == part { value } else { UNKNOWN }), j.made, v.words.len())
+            j.count += 1
+        }
+    } else if j.shape == .Operands {
+        j.made = if j.made == UNKNOWN { v.arithmetic(.Arithmetic, value) } else { v.arithmetic(.Combined(value), j.made) }
+        if j.count > 0 { j.count -= 1 }
+    } else if j.shape == .Compare {
+        if j.count == 0 { j.made = value } else { j.made = v.arithmetic(.Compare(value), j.made) }
+        j.count += 1
+    } else if j.shape == .Not {
+        j.made = value
+        j.count += 1
+    } else if j.shape == .Range {
+        j.made = if j.made == UNKNOWN { value } else { v.after(.Either(value), j.made) }
+        if j.count > 0 { j.count -= 1 }
+    } else if j.count < MOST_ALIKE {
+        if j.made == UNKNOWN { j.made = value }
+        else if !v.is_open_number(value) || !v.is_open_number(j.made) { j.made = v.after(.Either(value), j.made) }
+        j.count += 1
+    }
+    s.joins[no.to_u64()] = j
+}
+
+/// `[x.id for x in xs]` uses `x` before it says what that is. So look at `xs` first if it is a mere name or a call.
+priv fn Scope.bind_ahead(mut s: Scope, c: Code, i: u32, mut v: Values) {
+    if i > 0 && (c.is_word(i - 1) || c.key(i - 1) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.QUEST) && !c.newline(i) && !(c.key(i - 1) is bandage.lex.IN | bandage.lex.RETURN | bandage.lex.MOVE | bandage.lex.ELSE | bandage.lex.ASSERT | bandage.lex.IF | bandage.lex.MATCH) { return }
+    let close = c.partner[i.to_u64()]
+    let at = c.part_end(i + 1, close)
+    if c.key(at) != bandage.lex.FOR { return }
+    let .Some(end) = c.find(bandage.lex.IN, at + 1, std.num.min(close, at + FAR)) else { return }
+    let to = std.num.min(c.find(bandage.lex.IF, end + 1, close) ?? close, c.find(bandage.lex.FOR, end + 1, close) ?? close)
+    let value = s.each_of(c, end + 1, to, mut v)
+    if value != UNKNOWN { s.open_pattern(c, at + 1, end, value, .None, mut v) }
+}
+
+/// Whether `sym` is the name of a value anywhere in the item.
+pub fn Scope.names_value(s: Scope, sym: u32) -> bool {
+    if sym.to_u64() >= s.last.len() { return false }
+    let last = s.last[sym.to_u64()].to_u64()
+    last < s.binds.len() && s.binds[last].sym == sym
+}
+
+/// Whether the expression in a string gives a name to anything.
+pub fn Scope.is_binding(s: Scope) -> bool { for b in s.binds { if b.at != NONE { break true } } else { false } }
+
+/// Notes that the braces at `i` have the code of a `quote`.
+pub fn Scope.quote(mut s: Scope, c: Code, i: u32) {
+    if i >= s.quoted_to { s.quoted_from = i }
+    s.quoted_to = std.num.max(s.quoted_to, c.partner[i.to_u64()])
+    s.splice_to = 0
+}
+
+/// The expression in `$(...)` runs in the generator's package. Names bound by the generated code are out of scope there.
+pub fn Scope.splice(mut s: Scope, c: Code, i: u32) { s.splice_from = i; s.splice_to = c.partner[i.to_u64()] }
+
+/// Which name `sym` is at the token `i` in such an expression, unless the generated code around gives something that name.
+priv fn Scope.find_spliced(s: Scope, sym: u32, i: u32) -> Option<u64> {
+    let k = s.last[sym.to_u64()]
+    if k.to_u64() >= s.binds.len() || s.binds[k.to_u64()].sym != sym { return .None }
+    while k != NONE {
+        let b = s.binds[k.to_u64()]
+        if b.from > s.quoted_from && b.from < s.splice_from { return .None }
+        k = b.before
+    }
+    s.find(sym, i)
+}
+
+pub fn Scope.has_quote(s: Scope) -> bool { s.quoted_to > 0 }
+
+pub fn Scope.in_quote(s: Scope, at: u32) -> bool { at < s.quoted_to && at >= s.splice_to }
+
+/// Notes what the value after a `let`, `for` or `match` at `i` is for, and at an arrow what is before that.
+pub fn Scope.expect(mut s: Scope, c: Code, i: u32, mut v: Values) {
+    let k = c.key(i)
+    if k is bandage.lex.FAT_ARROW | bandage.lex.IF { s.open_arm(c, i, mut v); return }
+    if k == bandage.lex.ASSIGN { s.expect_assignment(c, i, v); return }
+    let (at, goal): (u32, Goal) = if k == bandage.lex.MATCH { (i + 1, .Match) }
+        else if k == bandage.lex.FOR { match c.find(bandage.lex.IN, i + 1, std.num.min(c.to, i + FAR)) { .Some(end) => (end + 1, .Each(i + 1)), .None => return } }
+        else if k != bandage.lex.LET { return }
+        else if c.is_name(i + 1) && c.key(i + 2) == bandage.lex.ASSIGN && s.written(c.sym(i + 1), i + 1) is .Some(b) { (i + 3, .Let(b)) }
+        // A tuple annotation already supplied each type, even when its initializer is opaque.
+        else if c.key(i + 1) == bandage.lex.LPAREN && c.key(c.past(i + 1)) == bandage.lex.COLON { return }
+        else if !c.is_name(i + 1) || c.key(i + 2) == bandage.lex.DOT {
+            let eq = c.initializer(i + 1)
+            if eq == i + 1 { return }
+            if s.expect_parts(c, i + 1, eq + 1) { return }
+            // `let Pair { a, .. } = ..` says itself what it opens.
+            s.open_pattern(c, i + 1, eq, UNKNOWN, .None, mut v)
+            (eq + 1, .Open(i + 1))
+        }
+        else { return }
+    while c.key(at) is bandage.lex.MUT | bandage.lex.MOVE { at += 1 }
+    if c.key(at) == bandage.lex.TRY && (c.is_word(at + 1) || c.key(at + 1) == bandage.lex.LPAREN) {
+        match goal {
+            .Let(b) => { at += 1; goal = .Catch(b) }
+            .Open(from) => { at += 1; goal = .OpenCaught(from) }
+            .Match => { at += 1; goal = .MatchCaught }
+            _ => {}
+        }
+    }
+    s.opens.push(Open { at, value: UNKNOWN, goal, is_type: false })
+}
+
+priv fn Scope.expect_assignment(mut s: Scope, c: Code, i: u32, v: Values) {
+    // An unannotated loop state, as in `loop (row = first(), i = 0) { ... }`.
+    if i >= 2 && c.key(i - 2) is bandage.lex.LPAREN | bandage.lex.COMMA && c.is_name(i - 1) &&
+        s.written(c.sym(i - 1), i - 1) is .Some(b) && s.binds[b.to_u64()].from > i && !s.binds[b.to_u64()].is_let {
+        s.opens.push(Open { at: i + 1, value: UNKNOWN, goal: .Let(b), is_type: false })
+    } else if i >= 2 && c.is_name(i - 1) && (c.newline(i - 1) || c.key(i - 2) is bandage.lex.LBRACE | bandage.lex.SEMI | bandage.lex.FAT_ARROW) && s.find(c.sym(i - 1), i - 1) is .Some(b) {
+        // What a name is given later has the same type.
+        let was = s.binds[b].value
+        if was == UNKNOWN || (c.sym(i + 1) != c.sym(i - 1) && (v.was_told(was) || v.all[was.to_u64()].is_open)) { s.ask(c, i + 1, .Let(b.to_u32())) }
+    }
+}
+
+/// Each name in `let (a, b) = (x, y)` stands for the value at its own place.
+priv fn Scope.expect_parts(mut s: Scope, c: Code, pattern: u32, values: u32) -> bool {
+    if c.key(pattern) != bandage.lex.LPAREN || c.key(values) != bandage.lex.LPAREN { return false }
+    let (last, end) = (c.partner[pattern.to_u64()], c.partner[values.to_u64()])
+    if !c.ends_before(end + 1) { return false }
+    let found: Vec<(u32, u32)> = []
+    let (k, at) = (pattern + 1, values + 1)
+    while k < last && at < end {
+        let next = c.pattern_end(k, last)
+        let name = if c.key(k) == bandage.lex.MUT { k + 1 } else { k }
+        while c.key(at) is bandage.lex.MUT | bandage.lex.MOVE { at += 1 }
+        if name + 1 == next && c.is_name(name) && s.written(c.sym(name), name) is .Some(b) { found.push((at, b)) }
+        k = c.next_param(next)
+        at = c.next_param(c.param_end(at, end))
+    }
+    // The one that comes first is asked for first.
+    while found.try_pop() is .Some((from, b)) { s.opens.push(Open { at: from, value: UNKNOWN, goal: .Let(b), is_type: false }) }
+    true
+}
+
+priv fn Code.wraps_value(c: Code, i: u32, next: u32, goal: Goal) -> bool {
+    next == i + 2 && c.key(i + 1) == bandage.lex.SOME && c.key(next) == bandage.lex.LPAREN && !c.newline(next)
+        && goal is .Let(_) | .Open(_) | .Part(_, _) | .Match
+}
+
+/// Follows the text at `i`, or the chain `i..next`, to the next dot or to where the value is used.
+pub fn Scope.follow(mut s: Scope, c: Code, i: u32, next: u32, mut v: Values) {
+    let is_leading = c.key(i) == bandage.lex.DOT
+    if i < s.quoted_to { return }
+    // In `match (a, b) { .. }` the tuple is the matched value, not a call with a trailing closure.
+    if c.key(i) is bandage.lex.ASSERT | bandage.lex.DEFER | bandage.lex.ERRDEFER | bandage.lex.TRY | bandage.lex.MATCH && next == i + 1 { return }
+    s.forget(i)
+    let n = s.opens.len()
+    if (n == 0 || (s.opens[n - 1].at != i && c.key(next) != bandage.lex.CATCH)) && !(c.key(next) is bandage.lex.LT | bandage.lex.LPAREN | bandage.lex.LBRACE) && !c.is_tag(next) && !c.leads_on(next) { return }
+    let start = Open { at: i, value: UNKNOWN, goal: .Nothing, is_type: false }
+    if n > 0 && s.opens[n - 1].at == i { start = s.opens[n - 1]; let _ = s.opens.try_pop() } else if is_leading {
+        // In `v.col(.of(.fill()))` the type that is left out also has what is called there.
+        let type = s.asked_at(i)
+        if type != UNKNOWN { s.callback(c, Open { value: type, is_type: true, ..start }, next, c.past_call(next, false), mut v, true) }
+        return
+    }
+    if is_leading && start.value == UNKNOWN && c.wraps_value(i, next, start.goal) {
+        let first = s.opens.len()
+        s.ask(c, next + 1, .Part(s.joins.len().to_u32(), 0))
+        s.join(first, Join { shape: .Some, close: c.partner[next.to_u64()], goal: start.goal, made: UNKNOWN, count: 0 })
+        return
+    }
+    if c.tokens[i.to_u64()].kind() is .Number | .Str { s.follow_literal(c, i, next, start.goal, mut v); return }
+    if !is_leading && !c.is_word(i) || (is_leading && start.value == UNKNOWN) { return }
+    if !is_leading && c.is_tag(next) {
+        // `sql"..$x"` is what `sql.begin(..).finish()` gives.
+        if start.goal is .Nothing && !c.leads_on(next + 1) { return }
+        let made = s.tagged(c, i, next, mut v)
+        if made != UNKNOWN { s.finish(c, start.goal, made, next + 1, mut v) }
+        return
+    }
+    if !is_leading && c.key(next) == bandage.lex.LT && c.is_upper(next - 1) && s.follow_type(c, start, next, mut v) { return }
+    s.follow_call(c, i, next, start, is_leading, mut v)
+}
+
+priv fn Scope.follow_call(mut s: Scope, c: Code, i: u32, next: u32, start: Open, is_leading: bool, mut v: Values) {
+    let called = c.past_call(next, start.goal is .Match | .MatchCaught)
+    if called > next { s.callback(c, start, next, called, mut v) }
+    if s.has_open_number && !is_leading && c.key(next) == bandage.lex.LPAREN { s.settle_numbers(c, i, next, mut v) }
+    let literal = called == next && s.is_literal(c, start.goal, next)
+    if start.goal is .Nothing && !literal && !c.leads_on(called) && c.key(called) != bandage.lex.CATCH { return }
+    // `for x in (a ?? b)` calls nothing that is called `in`.
+    if c.key(i) == bandage.lex.IN && next == i + 1 && i > 0 && (c.is_word(i - 1) || c.key(i - 1) is bandage.lex.RPAREN | bandage.lex.RBRACE) && !c.newline(i) { return }
+    if called > next && s.enter_call(c, start, next, called, mut v) { return }
+    let value = s.of_chain(c, start, next, called > next, literal, mut v)
+    if value == UNKNOWN { return }
+    let j = if literal { c.past(next) } else { called }
+    s.finish(c, start.goal, value, j, mut v)
+}
+
+priv fn Scope.follow_literal(mut s: Scope, c: Code, i: u32, next: u32, goal: Goal, mut v: Values) {
+    if goal is .Nothing && !c.leads_on(next) { return }
+    if c.tokens[i.to_u64()].kind() is .Number {
+        // The preceding value includes tuple projections such as `p.0`.
+        if i > 0 && c.key(i - 1) == bandage.lex.DOT { return }
+        let value = v.add(.Number, UNKNOWN, v.words.len())
+        s.finish(c, goal, value, next, mut v)
+        return
+    }
+    if c.tokens[i.to_u64()].is_tagged() { return }
+    let from = v.words.len()
+    v.words.push(bandage.lex.STR)
+    let value = v.add(.Typed, UNKNOWN, from)
+    v.all[value.to_u64()].is_outside = true
+    s.finish(c, goal, value, next, mut v)
+}
+
+priv fn Scope.is_literal(s: Scope, c: Code, goal: Goal, next: u32) -> bool {
+    if next == 0 || c.key(next) != bandage.lex.LBRACE || c.newline(next) || !c.is_upper(next - 1) { return false }
+    if goal is .Part(no, _) && no.to_u64() < s.joins.len() && s.joins[no.to_u64()].shape is .Operands | .Compare | .Range {
+        return c.is_used_literal(next)
+    }
+    goal is .Let(_) | .Open(_) | .Part(_, _) || c.leads_over(c.past(next))
+}
+
+/// The value of a string whose tag is `from..to`.
+priv fn Scope.tagged(s: Scope, c: Code, from: u32, to: u32, mut v: Values) -> u32 {
+    if !(c.is_name(from) || c.is_upper(from)) || s.find(c.sym(from), from) is .Some(_) { return UNKNOWN }
+    let first = v.words.len()
+    for k in from..to { if c.is_word(k) { v.words.push(c.sym(k)) } }
+    v.words.push(bandage.lex.BEGIN)
+    let begun = v.add(.PathCall, UNKNOWN, first)
+    v.all[begun.to_u64()].is_plain = true
+    v.all[begun.to_u64()].is_followed = true
+    first = v.words.len()
+    v.words.push(bandage.lex.FINISH)
+    let made = v.add(.Call, begun, first)
+    v.all[made.to_u64()].is_plain = true
+    v.all[made.to_u64()].is_followed = true
+    made
+}
+
+/// After `let n = 256` it is a call such as `Buffer.silent(rate, n)` that tells the type of `n`: the one it takes there. Only
+/// the first two arguments are looked at, as those are what a signature keeps.
+priv fn Scope.settle_numbers(mut s: Scope, c: Code, from: u32, open: u32, mut v: Values) {
+    if s.find(c.sym(from), from) is .Some(_) { return }
+    let close = c.partner[open.to_u64()]
+    let at = open + 1
+    for nth in 0u32..2 {
+        if at >= close { return }
+        let end = c.param_end(at, close)
+        if at + 1 == end && c.is_name(at) && s.find(c.sym(at), at) is .Some(b) && v.is_open_number(s.binds[b].value) {
+            let first = v.words.len()
+            for k in from..open { if c.is_word(k) { v.words.push(c.sym(k)) } }
+            let taken = v.add(.Taken(nth), UNKNOWN, first)
+            s.binds[b].value = v.arithmetic(.Arithmetic, taken)
+        }
+        if !c.is_single(at, end) { return }
+        at = end + 1
+    }
+}
+
+/// A literal or static call with explicit type arguments, such as `Box<u64>.make(..)`.
+priv fn Scope.follow_type(mut s: Scope, c: Code, start: Open, next: u32, mut v: Values) -> bool {
+    let end = bandage.calls.after_types(c.tokens, next.to_u64()).to_u32()
+    if end <= next { return false }
+    let made = c.key(end) == bandage.lex.LBRACE && !c.newline(end) && (start.goal is .Let(_) | .Open(_) | .Part(_, _) || c.leads_over(c.past(end)))
+    if !made && !(c.key(end) == bandage.lex.DOT && c.is_word(end + 1)) { return false }
+    let value = s.typed(c, start.at, end, mut v)
+    if made { s.finish(c, start.goal, value, c.past(end), mut v) }
+    else { s.opens.push(Open { at: end, value, goal: start.goal, is_type: true }) }
+    true
+}
+
+/// A path may begin with a local binding, a dot after a value, or a name to resolve across files. If the call is given a
+/// closure, that gives `given`.
+priv fn Scope.of_chain(s: Scope, c: Code, start: Open, next: u32, called: bool, literal: bool, mut v: Values, depth: u32 = 0, given: u32 = UNKNOWN, has_closure: bool = false) -> u32 {
+    let first = start.at
+    let of = start.value
+    if c.key(first) != bandage.lex.DOT {
+        if s.find(c.sym(first), first) is .Some(b) {
+            if !c.is_name(first) { return UNKNOWN }
+            of = s.binds[b].value
+            if of == UNKNOWN { return UNKNOWN }
+            first += 1
+            // Calling a local function value does not preserve its type.
+            if next == first { return if called { v.after(.Invoked, of) } else { of } }
+        } else if s.param(c, first) is .Some(_) { return UNKNOWN }
+        else if !c.is_name(first) && !c.is_upper(first) { return UNKNOWN }
+    }
+    if start.is_type && !called && !literal && !(next == first + 2 && c.is_upper(first + 1)) { return UNKNOWN }
+    let step: Step = if start.is_type { .TypeCall }
+        else if of != UNKNOWN { if called { .Call } else { .Field } }
+        else if called { .PathCall }
+        else if literal { .Built }
+        else { .Path }
+    s.make_chain(c, first, next, step, of, called, mut v, depth, given, has_closure)
+}
+
+/// Process nested arguments before writing this call's name. That keeps its words together without copying them.
+priv fn Scope.make_chain(s: Scope, c: Code, first: u32, next: u32, step: Step, receiver: u32, called: bool, mut v: Values,
+    depth: u32, given: u32, has_closure: bool) -> u32 {
+    let of = receiver
+    let open = if step is .PathCall | .Call { c.past_types(next) } else { next }
+    let has_args = called && c.key(open) == bandage.lex.LPAREN
+    let runs_code = called && s.runs_code(c, open)
+    let is_plain = has_args && s.is_plain(c, v, open) && !(c.key(c.past(open)) == bandage.lex.LBRACE && bandage.calls.starts_closure(c.tokens, c.partner, c.past(open).to_u64()))
+    // Also follow the arguments of `copy(make())`: two of them, or more if a closure is given that they can tell of. A stack of
+    // nested calls must take bounded work per call.
+    let args = Args {}
+    let is_followed = false
+    if (step is .PathCall || (step is .Call && !has_closure)) && depth < 2 && has_args {
+        args = s.args_of(c, open, if has_closure { MOST_PARTS } else { 2 }, mut v, depth + 1)
+        if step is .PathCall && args.first != UNKNOWN && !is_plain && !runs_code {
+            let close = c.partner[open.to_u64()]
+            let (rest, all) = s.more_args(c, c.param_end(open + 1, close) + 1, close, mut v, depth + 1)
+            of = rest
+            is_followed = all
+        }
+    }
+    if step is .Built && depth > 0 && depth < 6 && next > first + 1 && c.is_name(first) {
+        // What an `image.Image { .. }` holds matters if that type is not here.
+        let (parts, all) = s.more_args(c, next + 1, c.partner[next.to_u64()], mut v, depth + 1)
+        of = parts
+        is_followed = all
+    }
+    let from = v.words.len()
+    for k in first..next { if c.is_word(k) { v.words.push(c.sym(k)) } }
+    for k in next..open { s.push_type_word(c, k, mut v.words) }
+    let made = v.add(step, of, from)
+    let at = made.to_u64()
+    v.all[at].arg = args.all
+    v.all[at].is_many = args.is_many
+    if has_closure && step is .PathCall { v.all[at].step = .PathCallWith; v.all[at].of = args.all; v.all[at].arg = given }
+    if has_closure && step is .Call { v.all[at].arg = given; v.all[at].is_many = false }
+    v.all[at].is_plain = is_plain
+    v.all[at].is_followed = is_followed
+    v.all[at].takes_open = is_followed && s.names_open(c, v, open + 1, c.partner[open.to_u64()])
+    v.all[at].is_open = v.all[at].is_open || (called && (is_plain || is_followed))
+    v.all[at].is_outside = step is .Field && v.is_outside(of)
+    v.all[at].runs_code = runs_code
+    made
+}
+
+/// The arguments of a call: the first one, and `all` that are followed. That is a tuple if there are more.
+@derive(Copy)
+priv struct Args { first: u32 = UNKNOWN, all: u32 = UNKNOWN, is_many: bool = false }
+
+/// The first `most` arguments in the parenthesis at `open`, up to one with a name or what may be several.
+priv fn Scope.args_of(s: Scope, c: Code, open: u32, most: u32, mut v: Values, depth: u32) -> Args {
+    let close = c.partner[open.to_u64()]
+    let at = open + 1
+    let end = c.param_end(at, close)
+    if end == at { return Args {} }
+    let first = s.part_value(c, at, end, mut v, depth) ?? v.add(.Number, UNKNOWN, v.words.len())
+    let args = Args { first, all: first }
+    // Those that nothing is known of keep their places if another follows.
+    let missing: u32 = 0
+    for _ in 1..most {
+        if !c.is_single(at, end) { break }
+        at = c.next_param(end)
+        if at >= close || c.names_arg(at) { break }
+        end = c.param_end(at, close)
+        let one = s.part_value(c, at, end, mut v, depth) ?? UNKNOWN
+        if one == UNKNOWN { missing += 1; continue }
+        if !args.is_many { args.all = v.add(.Joined(first), UNKNOWN, v.words.len()); args.is_many = true }
+        for _ in 0..missing { args.all = v.add(.Joined(UNKNOWN), args.all, v.words.len()) }
+        missing = 0
+        args.all = v.add(.Joined(one), args.all, v.words.len())
+    }
+    args
+}
+
+/// Whether a name among `from..to` has a value with a type argument that may be open.
+priv fn Scope.names_open(s: Scope, c: Code, v: Values, from: u32, to: u32) -> bool {
+    for i in from..to {
+        if c.is_name(i) && c.key(i - 1) != bandage.lex.DOT && s.find(c.sym(i), i) is .Some(b) && s.binds[b].value != UNKNOWN && v.all[s.binds[b].value.to_u64()].is_open { return true }
+    }
+    false
+}
+
+/// The arguments in `from..close` that are not plain, as a tuple, if all of those can be followed.
+priv fn Scope.more_args(s: Scope, c: Code, from: u32, close: u32, mut v: Values, depth: u32) -> (u32, bool) {
+    let all = UNKNOWN
+    let count: u32 = 0
+    let i = from
+    while i < close {
+        let end = c.param_end(i, close)
+        if c.is_name(i) && c.key(i + 1) == bandage.lex.COLON { i += 2 }
+        if !s.is_plain_in(c, v, i, end) {
+            if count >= 64 { return (UNKNOWN, false) }
+            let one = s.part_value(c, i, end, mut v, depth) ?? UNKNOWN
+            if one == UNKNOWN { return (UNKNOWN, false) }
+            all = v.add(.Joined(one), all, v.words.len())
+            count += 1
+        }
+        i = end + 1
+    }
+    (all, true)
+}
+
+/// Whether a function may be among the arguments of the call at `at`.
+priv fn Scope.runs_code(s: Scope, c: Code, at: u32) -> bool {
+    // `at` is behind the type arguments.
+    if c.key(at) != bandage.lex.LPAREN || c.key(c.past(at)) == bandage.lex.LBRACE { return true }
+    for i in at + 1..c.partner[at.to_u64()] {
+        if c.key(i) is bandage.lex.FAT_ARROW | bandage.lex.PIPE { return true }
+        // A name that is no local, or a field, may be that of a function.
+        if c.is_name(i) && c.key(i + 1) is bandage.lex.COMMA | bandage.lex.RPAREN && (c.key(i - 1) == bandage.lex.DOT || s.find(c.sym(i), i) is .None) { return true }
+    }
+    false
+}
+
+/// The value of the whole expression `from..to`, if that is a chain. It is noted here before the names in it are reached.
+priv fn Scope.chain_value(s: Scope, c: Code, from: u32, to: u32, mut v: Values, depth: u32 = 0) -> u32 {
+    let i = from
+    while i < to && c.key(i) is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.VIEW { i += 1 }
+    if i >= to { return UNKNOWN }
+    if i + 1 == to && c.tokens[i.to_u64()].kind() is .Number { return v.add(.Number, UNKNOWN, v.words.len()) }
+    // `kept(try load())`. A block after it has a value of its own, which is not followed here.
+    if c.key(i) == bandage.lex.TRY { return if depth > 5 || c.key(i + 1) == bandage.lex.LBRACE { UNKNOWN } else { v.after(.Caught, s.chain_value(c, i + 1, to, mut v, depth + 1)) } }
+    if i < to && c.tokens[i.to_u64()].kind() is .Str && !c.tokens[i.to_u64()].is_tagged() && i + 1 == to {
+        let first = v.words.len()
+        v.words.push(bandage.lex.STR)
+        let text = v.add(.Typed, UNKNOWN, first)
+        v.all[text.to_u64()].is_outside = true
+        return text
+    }
+    let value = UNKNOWN
+    if c.key(i) == bandage.lex.LPAREN {
+        let close = c.partner[i.to_u64()]
+        if close >= to || depth > 5 || c.param_end(i + 1, close) < close { return UNKNOWN }
+        let (inner, after) = c.postfix(s.part_value(c, i + 1, close, mut v, depth + 1) ?? UNKNOWN, close + 1, mut v)
+        if inner == UNKNOWN || (after < to && c.key(after) != bandage.lex.DOT) { return UNKNOWN }
+        value = inner
+        i = after
+    } else if !c.is_word(i) { return UNKNOWN }
+    s.chain_tail(c, i, to, value, mut v, depth)
+}
+
+priv fn Scope.chain_tail(s: Scope, c: Code, from: u32, to: u32, receiver: u32, mut v: Values, depth: u32) -> u32 {
+    let i = from
+    let value = receiver
+    while i < to {
+        let next = if c.key(i) == bandage.lex.DOT { i + 2 } else { i + 1 }
+        if !c.is_word(next - 1) { return UNKNOWN }
+        while c.key(next) == bandage.lex.DOT && c.is_word(next + 1) && !(c.newline(next) && c.is_upper(next + 1)) { next += 2 }
+        if value == UNKNOWN && next < to && c.is_tag(next) {
+            // `sql"..".query_as<Row>()` goes on from what the tag makes.
+            let (text, after) = c.postfix(s.tagged(c, i, next, mut v), next + 1, mut v)
+            if text == UNKNOWN || (after < to && c.key(after) != bandage.lex.DOT) { return UNKNOWN }
+            value = text
+            i = after
+            continue
+        }
+        let called = c.past_call(next, false)
+        let literal = called == next && c.key(next) == bandage.lex.LBRACE && c.is_upper(next - 1)
+        value = s.of_chain(c, Open { at: i, value, goal: .Nothing, is_type: false }, next, called > next, literal, mut v, depth)
+        if value == UNKNOWN { return UNKNOWN }
+        let (then, after) = c.postfix(value, if literal { c.past(next) } else { called }, mut v)
+        value = then
+        i = after
+        if i < to && c.key(i) == bandage.lex.CATCH && c.key(i + 1) == bandage.lex.LBRACE {
+            let (handled, after2) = c.postfix(v.after(.Handled, value), c.past(i + 1), mut v)
+            value = handled
+            i = after2
+        }
+        if i < to && c.key(i) != bandage.lex.DOT { return UNKNOWN }
+    }
+    if i == to { value } else { UNKNOWN }
+}
+
+/// The value of the expression `from..to`, or nothing if that is a number that does not say its type. Like `chain_value` this is
+/// for one that is asked for before the names in it are reached.
+priv fn Scope.part_value(s: Scope, c: Code, from: u32, to: u32, mut v: Values, depth: u32 = 0) -> Option<u32> {
+    if from >= to || depth > 5 { return .Some(UNKNOWN) }
+    let (kind, end, cmp_at) = c.operator_end(from, true, to)
+    if end == to {
+        match kind {
+            .Compare => {
+                let lhs = s.part_value(c, from, cmp_at, mut v, depth + 1) ?? UNKNOWN
+                let rhs = s.part_value(c, cmp_at + 1, to, mut v, depth + 1) ?? UNKNOWN
+                return .Some(if lhs == UNKNOWN && rhs == UNKNOWN { UNKNOWN } else if lhs == UNKNOWN { v.arithmetic(.Compare(UNKNOWN), rhs) } else { v.arithmetic(.Compare(rhs), lhs) })
+            }
+            .Arith => return .Some(s.operands_value(c, from, to, mut v, depth))
+            .Not => {
+                let k = from
+                while k < to && c.key(k) == bandage.lex.BANG { k += 1 }
+                let inner = if k < to { s.part_value(c, k, to, mut v, depth + 1) ?? UNKNOWN } else { UNKNOWN }
+                return .Some(v.after(.Not, inner))
+            }
+            .None => {}
+        }
+    }
+    if from + 1 == to && c.tokens[from.to_u64()].kind() is .Number | .Char {
+        let .Some(sym) = c.number_type(from) else { return .None }
+        return .Some(v.number(sym))
+    }
+    .Some(s.chain_value(c, from, to, mut v, depth))
+}
+
+/// What operators make in `from..to`.
+priv fn Scope.operands_value(s: Scope, c: Code, from: u32, to: u32, mut v: Values, depth: u32) -> u32 {
+    let made = UNKNOWN
+    let missing = false
+    let at = from
+    while at < to {
+        while c.key(at) is bandage.lex.MINUS | bandage.lex.TILDE | bandage.lex.BANG { at += 1 }
+        let end = at
+        while end < to && !arithmetic(c.key(end)) { end = c.past_piece(end) }
+        if s.part_value(c, at, end, mut v, depth + 1) is .Some(value) {
+            if value == UNKNOWN { missing = true }
+            else { made = if made == UNKNOWN { v.arithmetic(.Arithmetic, value) } else { v.arithmetic(.Combined(value), made) } }
+        }
+        if c.key(end) is bandage.lex.SHL | bandage.lex.SHR { break }
+        at = end + 1
+    }
+    if made == UNKNOWN { v.arithmetic(.Arithmetic, UNKNOWN) } else if missing { v.arithmetic(.Combined(UNKNOWN), made) } else { made }
+}
+
+/// The type that the number at `i` says. A character says none.
+priv fn Code.number_type(c: Code, i: u32) -> Option<u32> { if c.tokens[i.to_u64()].kind() is .Number { c.names.type_of_number(c.sym(i)) } else { .None } }
+
+/// What one goes through in the list or the range `from..to`.
+priv fn Scope.each_of(s: Scope, c: Code, from: u32, to: u32, mut v: Values) -> u32 {
+    if c.find(bandage.lex.DOTDOT, from, to) is .Some(dots) {
+        let first = s.part_value(c, from, dots, mut v)
+        let last = s.part_value(c, c.past_dots(dots), to, mut v)
+        // Only numbers without a type leave both open.
+        if first is .None && last is .None { return v.arithmetic(.Count, UNKNOWN) }
+        let (one, other) = (first ?? UNKNOWN, last ?? UNKNOWN)
+        return if one == UNKNOWN && other == UNKNOWN { v.arithmetic(.Arithmetic, UNKNOWN) } else if one == UNKNOWN { other } else if other == UNKNOWN { one } else { v.after(.Either(other), one) }
+    }
+    if c.key(from) == bandage.lex.LBRACKET && c.past(from) == to {
+        let end = c.param_end(from + 1, to - 1)
+        return if end == from + 1 || c.key(from + 1) == bandage.lex.DOTDOT { UNKNOWN } else { s.chain_value(c, from + 1, end, mut v) }
+    }
+    v.after(.Element, s.chain_value(c, from, to, mut v))
+}
+
+
+/// The index after the arguments and the closure that the name before `at` is called with, or `at`. The braces after what is
+/// matched are no closure.
+priv fn Code.past_call(c: Code, at: u32, is_matched: bool) -> u32 {
+    let k = if c.key(at) == bandage.lex.LT { bandage.calls.after_types(c.tokens, at.to_u64()).to_u32() } else { at }
+    if c.key(at) == bandage.lex.LT && k == at { return at }
+    let end = at
+    if c.key(k) == bandage.lex.LPAREN && !c.newline(k) { k = c.past(k); end = k }
+    if !is_matched && !c.newline(k) && bandage.calls.starts_closure(c.tokens, c.partner, k.to_u64()) { end = c.past(k) }
+    end
+}
+
+/// Whether something is made of the value that ends before `i`.
+priv fn Code.leads_on(c: Code, i: u32) -> bool { c.key(i) is bandage.lex.DOT | bandage.lex.QUEST | bandage.lex.LBRACKET | bandage.lex.IS | bandage.lex.CATCH }
+
+/// The same behind braces, which may be those of a loop: `for x in ALL { .. }` has nothing to do with a `.None` in the next line.
+priv fn Code.leads_over(c: Code, i: u32) -> bool { c.leads_on(i) && !(c.newline(i) && (c.key(i) != bandage.lex.DOT || c.is_upper(i + 1))) }
+
+/// Whether the braces at `open` are those of a closure and not of a literal.
+priv fn Code.has_arrow(c: Code, open: u32) -> bool { c.find(bandage.lex.FAT_ARROW, open + 1, c.partner[open.to_u64()]) is .Some(_) }
+
+priv fn arithmetic(k: u32) -> bool {
+    (k >= bandage.lex.PLUS && k <= bandage.lex.CARET) || k is bandage.lex.PIPE | bandage.lex.SHL | bandage.lex.SHR
+}
+
+priv fn comparison(k: u32) -> bool {
+    k is bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE
+}
+
+@derive(Copy, Eq)
+priv enum ExprKind { None, Arith, Compare, Not }
+
+/// Top-level steps scanned in one operator expression (balanced groups count as one step each).
+priv const MAX_EXPR_STEPS: u32 = 256
+
+/// The index after `<...>` type arguments at `i` in an expression, or `i` if `<` is a comparison.
+priv fn Code.type_args_end(c: Code, i: u32, limit: u32) -> u32 {
+    if c.key(i) != bandage.lex.LT || i == 0 || !c.is_word(i - 1) || c.newline(i) { return i }
+    let after = bandage.calls.after_types(c.tokens, i.to_u64()).to_u32()
+    if after <= i || after > limit || !(c.key(after) is bandage.lex.LPAREN | bandage.lex.LBRACE | bandage.lex.DOT) || (c.newline(after) && c.key(after) != bandage.lex.DOT) { return i }
+    let k = i + 1
+    while k < after - 1 {
+        let sym = c.key(k)
+        if sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.SEMI { return i }
+        k = c.past(k)
+    }
+    after
+}
+
+/// Whether token `j` can appear inside an operand of an arithmetic or comparison expression.
+priv fn Code.is_operand_token(c: Code, j: u32, k: u32) -> bool {
+    if k is bandage.lex.TRY | bandage.lex.PROVIDE || (k is bandage.lex.FORK | bandage.lex.SCOPE && c.own_block(j) is .Some(_)) { return false }
+    k is bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LBRACE | bandage.lex.DOT | bandage.lex.QUEST | bandage.lex.BANG
+        || c.is_name(j) || c.is_upper(j) || c.tokens[j.to_u64()].kind() is .Number | .Char
+}
+
+/// A dot after the closing brace distinguishes `Word { .. }.val() >> 8` from a condition followed by its body.
+priv fn Code.is_used_literal(c: Code, open: u32) -> bool {
+    if open == 0 || c.newline(open) || !c.is_upper(open - 1) { return false }
+    let next = c.past(open)
+    c.key(next) == bandage.lex.DOT && !c.newline(next)
+}
+
+/// The kind and end of the operator expression at `start`, plus the comparison token if any.
+/// Scans only the outer expression, stopping at logical or pattern operators.
+priv fn Code.operator_end(c: Code, start: u32, allow_cmp: bool, limit: u32 = NONE) -> (ExprKind, u32, u32) {
+    let bound = std.num.min(c.to, limit)
+    if start >= bound { return (.None, start, NONE) }
+    // A closure can begin with a pipe, and no operand with the dot of a variant.
+    let first = c.key(start)
+    if first == bandage.lex.DOT || (arithmetic(first) && first != bandage.lex.MINUS) || comparison(first) { return (.None, start, NONE) }
+    let j = start
+    let steps: u32 = 0
+    let has_arith = false
+    let cmp_at = NONE
+    while j < bound && steps < MAX_EXPR_STEPS {
+        steps += 1
+        let k = c.key(j)
+        if (j > start && c.ends_before(j)) || k is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.COMMA | bandage.lex.DOTDOT { break }
+        if k == bandage.lex.IS { return (.None, start, NONE) }
+        if k == bandage.lex.LT { let after = c.type_args_end(j, bound); if after > j { j = after; continue } }
+        if k == bandage.lex.LBRACE && !c.has_arrow(j) && !(j > start && c.is_used_literal(j)) { break }
+        if comparison(k) {
+            if !allow_cmp { break }
+            if cmp_at != NONE { return (.None, start, NONE) }
+            cmp_at = j
+            j += 1
+            continue
+        }
+        let next = c.past(j)
+        if arithmetic(k) || k == bandage.lex.TILDE { has_arith = true }
+        else if !c.is_operand_token(j, k) { return (.None, start, NONE) }
+        j = next
+    }
+    expression_kind(start, first, j, steps, cmp_at, has_arith)
+}
+
+priv fn expression_kind(start: u32, first: u32, j: u32, steps: u32, cmp_at: u32, has_arith: bool) -> (ExprKind, u32, u32) {
+    if steps >= MAX_EXPR_STEPS { return (.None, start, NONE) }
+    if cmp_at != NONE { return if cmp_at > start && cmp_at + 1 < j { (.Compare, j, cmp_at) } else { (.None, start, NONE) } }
+    if has_arith { (.Arith, j, NONE) } else if first == bandage.lex.BANG && j > start + 1 { (.Not, j, NONE) } else { (.None, start, NONE) }
+}
+
+/// The index after the token at `i`, or after the group or the type arguments that open there.
+priv fn Code.past_piece(c: Code, i: u32) -> u32 {
+    if c.key(i) == bandage.lex.LT { std.num.max(c.type_args_end(i, c.to), i + 1) } else { c.past(i) }
+}
+
+/// Apply `?`, indexing, slicing and the parts of a tuple in order and return the first token left.
+priv fn Code.postfix(c: Code, was: u32, at: u32, mut v: Values, stop_at_try: bool = false) -> (u32, u32) {
+    let value = was
+    let j = at
+    loop {
+        let k = c.key(j)
+        if c.newline(j) && k != bandage.lex.DOT { break }
+        if k == bandage.lex.QUEST { if stop_at_try { break }; value = v.after(.Tried, value); j += 1 }
+        else if k == bandage.lex.LBRACKET {
+            let end = c.partner[j.to_u64()]
+            value = v.after(if c.find(bandage.lex.DOTDOT, j + 1, end) is .Some(_) { .Part } else { .Element }, value)
+            j = end + 1
+        } else if k == bandage.lex.DOT && !c.newline(j) && c.is_part(j + 1) {
+            value = v.after(.TuplePart(c.sym(j + 1) - bandage.lex.FIRST), value)
+            j += 2
+        } else { break }
+    }
+    (value, j)
+}
+
+/// Whether the token at `i` is the number of a tuple's part.
+@inline
+priv fn Code.is_part(c: Code, i: u32) -> bool { i < c.to && c.tokens[i.to_u64()].kind() is .Number && c.sym(i) >= bandage.lex.FIRST && c.sym(i) <= bandage.lex.LAST }
+
+/// Whether the value that ends before `i` is all there is of a part or a branch.
+priv fn Code.ends_part(c: Code, i: u32) -> bool { c.key(i) is bandage.lex.COMMA | bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.FOR || c.ends_before(i) }
+
+/// Whether the value that ends before `i` is all there is of an operand, or of an end of a range.
+priv fn Code.ends_operand(c: Code, i: u32) -> bool { arithmetic(c.key(i)) || comparison(c.key(i)) || c.key(i) is bandage.lex.DOTDOT | bandage.lex.LBRACE | bandage.lex.IF || c.ends_part(i) }
+
+/// Whether what follows the `??` at `i` is all a default, and not compared or added to something.
+priv fn Code.is_default(c: Code, i: u32) -> bool {
+    let j = i + 1
+    while !c.ends_part(j) {
+        let k = c.key(j)
+        if k is bandage.lex.AND | bandage.lex.OR | bandage.lex.IS | bandage.lex.GT | bandage.lex.LT | bandage.lex.DOTDOT || (k >= bandage.lex.EQUAL && k <= bandage.lex.SHL) { return false }
+        j = c.past(j)
+    }
+    true
+}
+
+/// Apply `?`, indexing, slicing and the parts of a tuple in order, recording `?` inside an active `try { ... } catch { ... }`.
+priv fn Scope.postfix(mut s: Scope, c: Code, was: u32, at: u32, mut v: Values) -> (u32, u32) {
+    if s.try_close == 0 { return c.postfix(was, at, mut v) }
+    let value = was
+    let i = at
+    loop {
+        let (next, end) = c.postfix(value, i, mut v, true)
+        if c.key(end) != bandage.lex.QUEST || c.newline(end) { break (next, end) }
+        s.note_try_q(end, next, mut v)
+        value = v.after(.Tried, next)
+        i = end + 1
+    }
+}
+
+priv fn Scope.note_try_q(mut s: Scope, q: u32, value: u32, mut v: Values) {
+    if s.try_close == 0 || value == UNKNOWN { return }
+    for k in 0..s.try_qs.len() {
+        if s.try_qs[k] == q {
+            s.try_qs[k] = NONE
+            s.try_matched += 1
+            let one = v.after(.FailOf, value)
+            s.try_failed = if s.try_failed == UNKNOWN { one } else { v.after(.FailBoth(one), s.try_failed) }
+            return
+        }
+    }
+}
+
+/// Continue a chain at a dot or apply its value to the surrounding binding or pattern.
+priv fn Scope.finish(mut s: Scope, c: Code, goal: Goal, was: u32, at: u32, mut v: Values) {
+    let (value, j) = s.postfix(c, was, at, mut v)
+    // What the call gives if it does not fail. Its handler gives the same or leaves.
+    if c.key(j) == bandage.lex.CATCH && c.key(j + 1) == bandage.lex.LBRACE && !(goal is .Catch(_) | .OpenCaught(_) | .MatchCaught) {
+        let fail_of = v.after(.FailOf, value)
+        if fail_of != UNKNOWN { s.catches.push((j + 1, c.partner[(j + 1).to_u64()], fail_of)) }
+        let (handled, after) = s.postfix(c, v.after(.Handled, value), c.past(j + 1), mut v)
+        value = handled
+        j = after
+    }
+    if c.key(j) == bandage.lex.DOT && c.is_word(j + 1) && !(c.newline(j) && c.is_upper(j + 1)) {
+        s.opens.push(Open { at: j, value, goal, is_type: false })
+        return
+    }
+    if c.key(j) == bandage.lex.IS { s.open_if(c, j, value, mut v); return }
+    if goal is .Part(no, part) && no.to_u64() < s.joins.len() && s.joins[no.to_u64()].shape is .Operands | .Compare | .Not | .Range && c.ends_operand(j) { s.put_part(no, part, value, mut v); return }
+    s.apply_goal(c, goal, value, j, mut v)
+}
+
+priv fn Scope.finish_binding(mut s: Scope, c: Code, b: u32, was: u32, j: u32, mut v: Values) {
+    let value = was
+    if c.key(j) == bandage.lex.COALESCE { value = v.after(.Coalesced, value) }
+    else if !(c.ends_before(j) || c.key(j) is bandage.lex.RPAREN | bandage.lex.COMMA) { return }
+    // An unsuffixed number on a later assignment takes the type the binding already has.
+    if v.is_open_number(value) && s.binds[b.to_u64()].value != UNKNOWN { return }
+    if value != UNKNOWN || s.binds[b.to_u64()].value == UNKNOWN { s.binds[b.to_u64()].value = value }
+    if v.is_open_number(value) { s.has_open_number = true }
+}
+
+priv fn Scope.apply_goal(mut s: Scope, c: Code, goal: Goal, value: u32, j: u32, mut v: Values) {
+    match goal {
+        .Let(b) => s.finish_binding(c, b, value, j, mut v)
+        .Catch(b) => { if c.ends_before(j) { s.binds[b.to_u64()].value = v.after(.Caught, value) } }
+        .OpenCaught(from) => { if c.key(j) == bandage.lex.ELSE || c.ends_before(j) { s.open_pattern(c, from, c.initializer(from), v.after(.Caught, value), .None, mut v) } }
+        .Open(from) => {
+            if c.key(j) == bandage.lex.COALESCE && c.is_default(j) { s.open_pattern(c, from, c.initializer(from), v.after(.Coalesced, value), .None, mut v) }
+            else if c.key(j) == bandage.lex.ELSE || c.ends_before(j) { s.open_pattern(c, from, c.initializer(from), value, .None, mut v) }
+        }
+        .Each(from) => {
+            if c.key(j) == bandage.lex.DOTDOT {
+                let counter = v.add(.Number, UNKNOWN, v.words.len())
+                s.open_pattern(c, from, from, counter, .None, mut v)
+                return
+            }
+            let to: Option<u32> = if c.key(j) == bandage.lex.LBRACE { .Some(c.partner[j.to_u64()]) } else if c.key(j) is bandage.lex.RBRACKET | bandage.lex.IF { .None } else { return }
+            s.open_pattern(c, from, from, v.after(.Element, value), to, mut v)
+        }
+        .Match => {
+            if c.key(j) == bandage.lex.LBRACE { s.matches.push((j, c.partner[j.to_u64()], value)) }
+            // Only the success value reaches the arms in `match value ?? fail error() { .. }`.
+            else if c.key(j) == bandage.lex.COALESCE && c.is_default(j) && c.body_of(j) is .Some(open) {
+                s.matches.push((open, c.partner[open.to_u64()], v.after(.Coalesced, value)))
+            }
+        }
+        .MatchCaught => { if c.key(j) == bandage.lex.LBRACE { s.matches.push((j, c.partner[j.to_u64()], v.after(.Caught, value))) } }
+        .TryPart(no, part) => {
+            if c.ends_part(j) { s.put_part(no, part, v.after(.Caught, value), mut v) }
+        }
+        .Part(no, part) => {
+            if c.key(j) == bandage.lex.COALESCE { if c.is_default(j) { s.put_part(no, part, v.after(.Coalesced, value), mut v) } }
+            else if c.ends_part(j) { s.put_part(no, part, value, mut v) }
+        }
+        .Nothing => {}
+    }
+}
+
+/// Tells what the names in the pattern `at..end` stand for where `of` is matched, up to `to` if that is not where they count
+/// to already. Stop at very deep nesting and leave the inner bindings unknown.
+priv fn Scope.open_pattern(mut s: Scope, c: Code, at: u32, end: u32, of: u32, to: Option<u32>, mut v: Values, depth: u32 = 0) {
+    if depth >= 128 { return }
+    let bar = c.find(bandage.lex.PIPE, at, end) ?? end
+    s.open_one(c, at, of, to, mut v, depth)
+    if bar >= end { return }
+    let starts: Vec<u32> = [at]
+    let from = bar + 1
+    while from < end {
+        let next = c.find(bandage.lex.PIPE, from, end) ?? end
+        // The names count that the last one binds. A few of the others are enough to tell what those are.
+        if starts.len() < MOST_ALIKE.to_u64() || next == end { s.open_one(c, from, of, to, mut v, depth); starts.push(from) }
+        from = next + 1
+    }
+    s.share_names(c, starts.view_of(), end, to, mut v)
+}
+
+/// Each of the alternatives that begin at `starts`, of which the last ends at `end`, binds the same names to values of the same
+/// types. So whatever is known of one of them tells what the name stands for. Code that is not finished may not do so, and
+/// then nothing is told.
+priv fn Scope.share_names(mut s: Scope, c: Code, starts: [u32], end: u32, to: Option<u32>, mut v: Values) {
+    let last = starts[starts.len() - 1]
+    for k in last..end {
+        if !c.is_name(k) { continue }
+        let .Some(b) = s.written(c.sym(k), k) else { continue }
+        let value = s.binds[b.to_u64()].value
+        for first in starts[0..starts.len() - 1] {
+            let .Some(other) = s.bound_in(c, first, c.find(bandage.lex.PIPE, first, end) ?? end, c.sym(k)) else { value = UNKNOWN; break }
+            let known = s.binds[other.to_u64()].value
+            if value == UNKNOWN { value = known } else if known != UNKNOWN { value = v.after(.Either(known), value) }
+        }
+        s.binds[b.to_u64()].value = value
+        if value != UNKNOWN && to is .Some(limit) { s.binds[b.to_u64()].to = limit }
+    }
+    for k in starts[0]..last {
+        if c.is_name(k) && s.written(c.sym(k), k) is .Some(b) && s.bound_in(c, last, end, c.sym(k)) is .None { s.binds[b.to_u64()].value = UNKNOWN }
+    }
+}
+
+/// The name `sym` that is written in the pattern `from..to`.
+priv fn Scope.bound_in(s: Scope, c: Code, from: u32, to: u32, sym: u32) -> Option<u32> {
+    for k in from..to { if c.sym(k) == sym && c.is_name(k) && s.written(sym, k) is .Some(b) { break .Some(b) } } else { .None }
+}
+
+/// The same for one that has no alternatives but in its own brackets.
+priv fn Scope.open_one(mut s: Scope, c: Code, at: u32, of: u32, to: Option<u32>, mut v: Values, depth: u32) {
+    let i = at
+    while c.key(i) is bandage.lex.MUT | bandage.lex.MOVE { i += 1 }
+    if c.is_name(i) && c.key(i + 1) != bandage.lex.DOT {
+        if of != UNKNOWN && s.written(c.sym(i), i) is .Some(b) {
+            s.binds[b.to_u64()].value = of
+            if to is .Some(end) { s.binds[b.to_u64()].to = end }
+        }
+        return
+    }
+    if c.key(i) == bandage.lex.LPAREN {
+        let close = c.partner[i.to_u64()]
+        let k = i + 1
+        let part: u32 = 0
+        while k < close {
+            let next = c.pattern_end(k, close)
+            s.open_pattern(c, k, next, v.after(.TuplePart(part), of), to, mut v, depth + 1)
+            k = c.next_param(next)
+            part += 1
+        }
+        return
+    }
+    let first = i
+    if c.key(i) == bandage.lex.DOT { i += 1 }
+    if !c.is_word(i) { return }
+    while c.key(i + 1) == bandage.lex.DOT && c.is_word(i + 2) { i += 2 }
+    let open = i + 1
+    if !(c.key(open) is bandage.lex.LPAREN | bandage.lex.LBRACE) || !c.is_upper(i) || c.newline(open) { return }
+    let base = of
+    let variant = c.sym(i)
+    let close = c.partner[open.to_u64()]
+    // A path names the type itself, though not what its type arguments are.
+    if i >= first + 2 && c.is_upper(i - 2) { base = s.hinted(c, of, first, i - 1, true, mut v) }
+    else if c.key(first) != bandage.lex.DOT && c.key(open) == bandage.lex.LBRACE { base = s.hinted(c, of, first, open, false, mut v); variant = bandage.lex.BLANK }
+    let k = open + 1
+    let count: u32 = 0
+    while k < close {
+        let next = c.pattern_end(k, close)
+        if c.key(k) == bandage.lex.DOTDOT { k = c.next_param(next); continue }
+        let field = k
+        while c.key(field) is bandage.lex.MUT | bandage.lex.MOVE { field += 1 }
+        let part = UNKNOWN
+        let is_field = c.key(open) == bandage.lex.LBRACE
+        if base != UNKNOWN {
+            let from = v.words.len()
+            v.words.push(variant)
+            if is_field { v.words.push(bandage.lex.COLON); v.words.push(c.sym(field)) }
+            part = v.add(.Opened(count), base, from)
+        }
+        s.open_pattern(c, if is_field && c.key(field + 1) == bandage.lex.COLON { field + 2 } else { k }, next, part, to, mut v, depth + 1)
+        k = c.next_param(next)
+        count += 1
+    }
+}
+
+/// `of`, which is matched by a pattern for the type `from..to`, or for a variant of that.
+priv fn Scope.hinted(s: Scope, c: Code, of: u32, from: u32, to: u32, is_variant: bool, mut v: Values) -> u32 {
+    let told = s.typed(c, from, to, mut v)
+    if told == UNKNOWN { return of }
+    if of == UNKNOWN && !is_variant { return told }
+    let begin = v.words.len()
+    if is_variant { v.words.push(c.sym(to + 1)) }
+    let made = v.add(.Hinted(told), of, begin)
+    v.all[made.to_u64()].is_outside = of != UNKNOWN && v.is_outside(of) && v.is_outside(told)
+    made
+}
+
+/// The `=` behind the pattern of the `let` that begins at `from`, however many fields that has.
+priv fn Code.initializer(c: Code, from: u32) -> u32 {
+    let i = from
+    for _ in 0..FAR {
+        if i >= c.to || c.key(i) is bandage.lex.SEMI | bandage.lex.RBRACE { break }
+        if c.key(i) == bandage.lex.ASSIGN { return i }
+        i = c.past(i)
+    }
+    from
+}
+
+/// Where the part of a pattern ends that begins at `from`. Fields may be on lines of their own without a comma.
+priv fn Code.pattern_end(c: Code, from: u32, close: u32) -> u32 {
+    let i = from
+    while i < close && c.key(i) != bandage.lex.COMMA {
+        if i > from && c.newline(i) && !(c.key(i - 1) is bandage.lex.COLON | bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.PIPE | bandage.lex.DOT) && (!c.goes_on(i) || c.key(i) == bandage.lex.DOTDOT) { return i }
+        i = c.past(i)
+    }
+    i
+}
+
+/// Whether the condition with the token `at` in it is that of an `if` or a `while`, whose braces may begin a line.
+priv fn Code.is_head(c: Code, at: u32) -> bool {
+    let i = at
+    for _ in 0..MAX_EXPR_STEPS {
+        if i == 0 { break }
+        i -= 1
+        match c.sym(i) {
+            bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE => {
+                if c.partner[i.to_u64()] >= i { return false }
+                i = c.partner[i.to_u64()]
+            }
+            bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LBRACE | bandage.lex.SEMI | bandage.lex.COMMA | bandage.lex.FAT_ARROW | bandage.lex.LET | bandage.lex.ASSIGN => return false
+            bandage.lex.IF | bandage.lex.WHILE => return !c.tokens[i.to_u64()].raw()
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A match can be grouped in `if (m is .Some(x)) && x.ready()`. Do not look through
+/// negation, a disjunction or the parentheses of a call.
+priv fn Code.after_condition(c: Code, is_at: u32, after: u32) -> u32 {
+    if c.key(after) != bandage.lex.RPAREN { return after }
+    let open = c.partner[after.to_u64()]
+    if open == 0 || open >= is_at || !(c.key(open - 1) is bandage.lex.IF | bandage.lex.WHILE | bandage.lex.AND | bandage.lex.ASSERT) { return after }
+    if c.find(bandage.lex.OR, open + 1, is_at) is .Some(_) || c.find(bandage.lex.BANG, open + 1, is_at) is .Some(_) { return after }
+    after + 1
+}
+
+/// `if value is .Some(x) && .. { .. }`, where the `is` is at `at`: the name counts to the end of the braces.
+priv fn Scope.open_if(mut s: Scope, c: Code, at: u32, value: u32, mut v: Values) {
+    let .Some(after) = c.past_patterns(at + 1) else { return }
+    let from = c.after_condition(at, after)
+    let i = from
+    while i < c.to {
+        if c.newline(i) && !c.goes_on(i) && !(c.key(i) == bandage.lex.LBRACE && c.is_head(at)) { break }
+        match c.key(i) {
+            bandage.lex.RPAREN | bandage.lex.RBRACE | bandage.lex.RBRACKET | bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.OR | bandage.lex.FAT_ARROW => break
+            bandage.lex.COALESCE => return
+            // `x is .Some(y) && y.kind is .Row { .. } | .Column`
+            bandage.lex.PIPE => { if i == from { return } }
+            bandage.lex.IF => { i = c.past_if(i); continue }
+            bandage.lex.LBRACE => {
+                // `x is .Some(y) && y.any { z => .. } { .. }`, `x is .Some(y) && y is .Row { id } { .. }`
+                if c.has_more(i) { i = c.past(i); continue }
+                s.open_pattern(c, at + 1, after, value, .Some(c.partner[i.to_u64()]), mut v)
+                return
+            }
+            _ => {}
+        }
+        i = c.past(i)
+    }
+    if c.key(from) == bandage.lex.AND { s.open_both(c, at + 1, after, value, i, mut v) }
+}
+
+/// `value is .Some(x) && x.ok()` without braces after it, whose pattern is `from..to`: the name counts for what is after
+/// the `&&`, which ends at `end`. What it means behind that is not looked into.
+priv fn Scope.open_both(mut s: Scope, c: Code, from: u32, to: u32, value: u32, end: u32, mut v: Values) {
+    let ends: Vec<(u32, u32)> = []
+    for k in from..to { if c.is_name(k) && s.written(c.sym(k), k) is .Some(b) { ends.push((b, s.binds[b.to_u64()].to)) } }
+    s.open_pattern(c, from, to, value, .Some(end), mut v)
+    for (b, last) in ends {
+        let x = s.binds[b.to_u64()]
+        if x.value == UNKNOWN || last <= end { s.binds[b.to_u64()].to = last } else { s.bind(x.sym, NONE, end, last, UNKNOWN) }
+    }
+}
+
+/// Whether a condition goes on behind the braces at `i`, which are those of a closure or a pattern in it.
+priv fn Code.has_more(c: Code, i: u32) -> bool { c.key(c.past(i)) is bandage.lex.LBRACE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE }
+
+/// The index after the last branch of the `if` at `i`, which is itself part of a condition.
+priv fn Code.past_if(c: Code, i: u32) -> u32 {
+    let k = i + 1
+    while k < c.to && !(c.key(k) is bandage.lex.SEMI | bandage.lex.RBRACE | bandage.lex.RPAREN) {
+        let next = c.past(k)
+        if c.key(k) == bandage.lex.LBRACE && !c.has_more(k) {
+            if c.key(next) != bandage.lex.ELSE { return next }
+            if c.key(next + 1) == bandage.lex.LBRACE { return c.past(next + 1) }
+        }
+        k = next
+    }
+    k
+}
+
+priv fn Code.arm_end(c: Code, arrow: u32, close: u32) -> u32 {
+    if arrow + 1 >= close { return close }
+    // The result can start on the next line, including with a leading-dot variant.
+    let end = c.statement_end(arrow + 1, close)
+    // An arm binding is still in scope inside the body of a multiline if.
+    if c.key(arrow + 1) == bandage.lex.IF && end < close && c.key(end) == bandage.lex.LBRACE {
+        end = c.statement_end(end, close)
+    }
+    let i = arrow + 1
+    while i < end {
+        if c.key(i) == bandage.lex.COMMA { return i }
+        let after = if c.key(i) == bandage.lex.LT { bandage.calls.after_types(c.tokens, i.to_u64()).to_u32() } else { i }
+        i = if after > i { after } else { c.past(i) }
+    }
+    end
+}
+
+/// `pattern => ..`, whose arrow is at `i`.
+priv fn Scope.open_arm(mut s: Scope, c: Code, i: u32, mut v: Values) {
+    while s.next_arm < s.arms.len() && s.arms[s.next_arm].0 < i { s.next_arm += 1 }
+    if s.next_arm >= s.arms.len() || s.arms[s.next_arm].0 != i || i < s.quoted_to { return }
+    let (_, arrow, open, start) = s.arms[s.next_arm]
+    while s.matches.len() > 0 && s.matches[s.matches.len() - 1].1 < i { let _ = s.matches.try_pop() }
+    while s.catches.len() > 0 && s.catches[s.catches.len() - 1].1 < i { let _ = s.catches.try_pop() }
+    let catch_of = for (at, _, value) in s.catches { if at == open { break value } } else { UNKNOWN }
+    let of = if open > 0 && c.key(open - 1) == bandage.lex.ENSURES {
+        v.add(.Returned, UNKNOWN, v.words.len())
+    } else { for (at, _, value) in s.matches { if at == open { break value } } else { UNKNOWN } }
+    if start == open + 1 && c.key(start) == bandage.lex.LPAREN && c.key(c.past(start)) is bandage.lex.ARROW | bandage.lex.FAT_ARROW {
+        s.closure_types(c, start + 1, c.partner[start.to_u64()], i, mut v)
+    } else if start == open + 1 { s.closure_types(c, start, i, i, mut v) }
+    let from = start
+    // An arm before it may be on the same line.
+    let alternatives = false
+    let k = start
+    while k < i {
+        match c.key(k) {
+            bandage.lex.COMMA => { from = k + 1; alternatives = false }
+            bandage.lex.PIPE => { alternatives = true }
+            bandage.lex.IF => break
+            _ => {}
+        }
+        k = c.past(k)
+    }
+    if catch_of != UNKNOWN {
+        let p = from
+        while c.key(p) is bandage.lex.MUT | bandage.lex.MOVE { p += 1 }
+        if (!alternatives && c.is_name(p) && p + 1 == k) || c.key(from) == bandage.lex.DOT {
+            let from_words = v.words.len()
+            s.push_excluded(c, open, s.next_arm, mut v.words)
+            of = v.add(.Failure, catch_of, from_words)
+        }
+    }
+    let to = c.arm_end(arrow, c.partner[open.to_u64()])
+    s.open_pattern(c, from, k, of, .Some(to), mut v)
+}
+
+/// Record struct error types unconditionally matched by earlier arms of the same `catch` block.
+priv fn Scope.push_excluded(s: Scope, c: Code, open: u32, cur: u64, mut out: Vec<u32>) {
+    let start_len = out.len()
+    let m = cur
+    let steps: u32 = 0
+    while m > 0 && s.arms[m - 1].2 >= open && steps < 256 && out.len() - start_len < 512 {
+        m -= 1
+        steps += 1
+        let (_, arrow, arm_open, start) = s.arms[m]
+        if arm_open != open { continue }
+        let from = start
+        let k = start
+        let guarded = false
+        while k < arrow {
+            match c.key(k) {
+                bandage.lex.COMMA => { from = k + 1 }
+                bandage.lex.IF => { guarded = true; break }
+                _ => {}
+            }
+            k = c.past(k)
+        }
+        if guarded { continue }
+        let p = from
+        while p < k && out.len() - start_len < 512 {
+            let seg_end = c.find(bandage.lex.PIPE, p, k) ?? k
+            if full_struct_end(c, p, seg_end) is .Some(type_end) {
+                for idx in p..type_end { s.push_type_word(c, idx, mut out) }
+                out.push(bandage.lex.SEMI)
+            }
+            p = seg_end + 1
+        }
+    }
+}
+
+/// If `from..to` is an unconditional struct pattern `Path { a, b: c, .. }`, returns the index of `{`.
+priv fn full_struct_end(c: Code, from: u32, to: u32) -> Option<u32> {
+    let i = from
+    if !c.is_word(i) { return .None }
+    while i + 2 < to && c.key(i + 1) == bandage.lex.DOT && c.is_word(i + 2) { i += 2 }
+    if !c.is_upper(i) || (i >= from + 2 && c.is_upper(i - 2)) || i + 1 >= to || c.key(i + 1) != bandage.lex.LBRACE { return .None }
+    let open = i + 1
+    let close = c.partner[open.to_u64()]
+    if close <= open || close + 1 != to { return .None }
+    if c.has_field_bindings(open, close) { .Some(open) } else { .None }
+}
+
+priv fn Code.has_field_bindings(c: Code, open: u32, close: u32) -> bool {
+    let k = open + 1
+    while k < close {
+        if c.key(k) == bandage.lex.DOTDOT { k += 1 }
+        else {
+            if c.key(k) is bandage.lex.MUT | bandage.lex.MOVE { k += 1 }
+            if !c.is_name(k) { return false }
+            k += 1
+            if k < close && c.key(k) == bandage.lex.COLON {
+                k += 1
+                while k < close && c.key(k) is bandage.lex.MUT | bandage.lex.MOVE { k += 1 }
+                if k >= close || (!c.is_name(k) && c.key(k) != bandage.lex.BLANK) { return false }
+                k += 1
+            }
+        }
+        if k < close && c.key(k) == bandage.lex.COMMA { k += 1 }
+        else if k < close && !c.newline(k) { return false }
+    }
+    true
+}
+
+/// Tells the names that each closure given to the call `start..next` takes by what the call passes to that, and what is asked
+/// for where an argument leaves out its type, or `only_asked`. The call and its arguments are read once for all of them.
+priv fn Scope.callback(mut s: Scope, c: Code, start: Open, next: u32, after: u32, mut v: Values, only_asked: bool = false) {
+    if start.goal is .Match | .MatchCaught || c.key(start.at) is bandage.lex.CATCH | bandage.lex.MATCH | bandage.lex.TRY | bandage.lex.ELSE { return }
+    let open = c.past_types(next)
+    let source: Option<u32> = .None
+    let place: u32 = 0
+    // Whether an argument up to here has a name, or may be several, so that the places of the others are not known.
+    let is_named = false
+    // Those that leave out their type.
+    let left_out: Vec<(u32, u32)> = []
+    let past = open
+    if c.key(open) == bandage.lex.LPAREN {
+        past = c.past(open)
+        // The places of the arguments only matter to a closure among them or behind them.
+        let at = if s.is_marked(open) || (past < after && !only_asked) { open + 1 } else { past }
+        while at < past - 1 {
+            let end = c.param_end(at, past - 1)
+            let following = c.next_param(end)
+            is_named = is_named || c.names_arg(at)
+            let is_single = c.is_single(at, end)
+            if !is_named && c.leaves_out(at, end) { left_out.push((at, place)) }
+            if !only_asked && c.closure_at(at, end) is .Some(k) {
+                let slot = Slot { place: if is_named { NO_PLACE } else { place }, index: 0, count: 0, is_last: is_single && following >= past - 1 && past == after }
+                s.pass(c, start, next, k, end, slot, mut source, mut v)
+            }
+            is_named = is_named || !is_single
+            at = following
+            place += 1
+        }
+    }
+    if left_out.len() > 0 { s.ask_types(c, start, next, left_out, mut v) }
+    if past < after && !only_asked { s.pass(c, start, next, c.partner[(after - 1).to_u64()], after, Slot { place: if is_named { NO_PLACE } else { place }, index: 0, count: 0, is_last: true }, mut source, mut v) }
+}
+
+/// Notes what the call `start..next` asks for in the places of the arguments `left_out`, each with the token it begins at.
+priv fn Scope.ask_types(mut s: Scope, c: Code, start: Open, next: u32, left_out: Vec<(u32, u32)>, mut v: Values) {
+    let is_path = c.key(start.at) != bandage.lex.DOT && s.find(c.sym(start.at), start.at) is .None
+    let on = UNKNOWN
+    if !is_path {
+        if next < start.at + 2 || c.key(next - 2) != bandage.lex.DOT { return }
+        on = if next == start.at + 2 { start.value } else { s.of_chain(c, start, next - 2, false, false, mut v) }
+        if on == UNKNOWN { return }
+    } else if s.param(c, start.at) is .Some(_) || !(c.is_name(start.at) || c.is_upper(start.at)) { return }
+    let from = v.words.len()
+    for k in (if is_path { start.at } else { next - 1 })..next { if c.is_word(k) { v.words.push(c.sym(k)) } }
+    let is_method = !is_path && !start.is_type
+    let first = v.add(.Asked(0), on, from)
+    let k = left_out.len()
+    while k > 0 {
+        k -= 1
+        let (at, place) = left_out[k]
+        s.asked.push((at, v.again(first, if is_method { .AskedOn(place + 1) } else { .Asked(place) })))
+    }
+}
+
+/// Does that for the closure `open..to`. `source` is the call, once that was needed.
+priv fn Scope.pass(mut s: Scope, c: Code, start: Open, next: u32, open: u32, to: u32, slot: Slot, mut source: Option<u32>, mut v: Values) {
+    let end = c.find(if c.key(open) == bandage.lex.PIPE { bandage.lex.PIPE } else { bandage.lex.FAT_ARROW }, open + 1, to) ?? open
+    let names: Vec<(u32, u8)> = []
+    let at = open + 1
+    let count: u8 = 0
+    while at < end {
+        if count.to_u32() >= MOST_PARTS { return }
+        let past = c.param_end(at, end)
+        if c.key(at) is bandage.lex.MUT | bandage.lex.MOVE { at += 1 }
+        if at + 1 == past && c.is_name(at) && s.written(c.sym(at), at) is .Some(b) { names.push((b, count)) }
+        count += 1
+        at = past + 1
+    }
+    if names.len() == 0 { return }
+    let from = source ?? s.passing(c, start, next, mut v)
+    source = .Some(from)
+    if from == UNKNOWN { return }
+    for (b, index) in names {
+        let one = Slot { index, count, ..slot }
+        s.binds[b.to_u64()].value = v.again(from, if v.all[from.to_u64()].step is .Call { .Callback(one) } else { .PathCallback(one) })
+    }
+}
+
+/// The call `start..next` with its arguments, as what it passes to a closure is told from.
+priv fn Scope.passing(s: Scope, c: Code, start: Open, next: u32, mut v: Values) -> u32 {
+    if c.key(start.at) != bandage.lex.DOT && s.find(c.sym(start.at), start.at) is .None {
+        let made = s.of_chain(c, start, next, true, false, mut v, 0, UNKNOWN, true)
+        return if made != UNKNOWN && v.all[made.to_u64()].step is .PathCallWith { made } else { UNKNOWN }
+    }
+    if next < start.at + 2 || c.key(next - 2) != bandage.lex.DOT { return UNKNOWN }
+    let on = if next == start.at + 2 { start.value } else { s.of_chain(c, start, next - 2, false, false, mut v) }
+    if on == UNKNOWN { return UNKNOWN }
+    let open = c.past_types(next)
+    let args = if c.key(open) == bandage.lex.LPAREN { s.args_of(c, open, MOST_PARTS, mut v, 1) } else { Args {} }
+    let from = v.words.len()
+    v.words.push(c.sym(next - 1))
+    for k in next..open { s.push_type_word(c, k, mut v.words) }
+    let made = v.add(.Call, on, from)
+    v.all[made.to_u64()].arg = args.all
+    v.all[made.to_u64()].is_many = args.is_many
+    made
+}
+
+/// The other bracket of each in a hole, or nothing if they do not match.
+pub fn partners(tokens: [bandage.lex.Token], mut out: Vec<u32>) -> bool {
+    out.clear()
+    let open: Vec<u32> = []
+    for i in 0..tokens.len() {
+        out.push(i.to_u32())
+        if bandage.lex.is_open(tokens[i].sym) { open.push(i.to_u32()) }
+        else if tokens[i].sym is bandage.lex.RPAREN | bandage.lex.RBRACE | bandage.lex.RBRACKET {
+            let .Some(k) = open.try_pop() else { return false }
+            if tokens[k.to_u64()].sym + 1 != tokens[i].sym { return false }
+            out[k.to_u64()] = i.to_u32()
+            out[i] = k
+        }
+    }
+    open.len() == 0
+}
+
+/// Keeps type parameters, parameters, result and failure marker, as in `<T> Box<T>, , T, { T, u64 => T } -> T fails Bad`. A
+/// parameter has its place even if nothing is kept of it, unless none is kept after that.
+///
+/// The type of the first one is kept, and that of a later one if it has one of the type parameters or is only a name. For a
+/// closure that is what it takes, in braces, and if it comes last also what it gives.
+pub fn push_signature(c: Code, at: u32, mut out: Vec<u32>) {
+    let from = out.len()
+    let i = push_params(c, at, mut out)
+    let params = out.len()
+    if c.key(i) != bandage.lex.LPAREN { return }
+    let close = c.partner[i.to_u64()]
+    let place: u32 = 0
+    // How many commas are due before the next one that is kept.
+    let commas: u32 = 0
+    let is_closure = false
+    let k = i + 1
+    while k < close {
+        let end = c.param_end(k, close)
+        let next = c.next_param(end)
+        let before = out.len()
+        for _ in 0..commas { out.push(bandage.lex.COMMA) }
+        let first = out.len()
+        if c.find(bandage.lex.COLON, k, end) is .Some(colon) { push_param(c, colon + 1, end, place, next >= close, from, params, mut out) }
+        if out.len() == first { out.truncate(before) } else { commas = 0; is_closure = out[first] == bandage.lex.LBRACE }
+        commas += 1
+        place += 1
+        k = next
+    }
+    // Otherwise the closure would seem to be the last one.
+    if is_closure && commas > 1 { out.push(bandage.lex.COMMA) }
+    out.push(bandage.lex.ARROW)
+    i = close + 1
+    if c.key(i) != bandage.lex.ARROW { push_failure(c, i, mut out); return }
+    let first = i + 1
+    i = first
+    while i < c.to && !(c.key(i) is bandage.lex.LBRACE | bandage.lex.RBRACE | bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM | bandage.lex.REQUIRES | bandage.lex.ENSURES | bandage.lex.ASSIGN | bandage.lex.SEMI) && !(i > first && c.newline(i)) { i = c.past(i) }
+    push_type(c, first, i, mut out)
+    push_failure(c, i, mut out)
+}
+
+/// Adds what is kept of the parameter whose type begins at `at` and that ends before `limit`. The type parameters are
+/// `out[from..params]`.
+priv fn push_param(c: Code, at: u32, limit: u32, place: u32, is_last: bool, from: u64, params: u64, mut out: Vec<u32>) {
+    let to = c.type_end(at, limit)
+    let first = out.len()
+    if c.closure_type(at, to) is .Some((lo, hi, gives)) {
+        out.push(bandage.lex.LBRACE)
+        push_type(c, lo, hi, mut out)
+        if !(is_last && push_given(c, gives, to, from, params, mut out)) && lo == hi { out.truncate(first); return }
+        out.push(bandage.lex.RBRACE)
+        return
+    }
+    if c.find(bandage.lex.ARROW, at, to) is .Some(_) { return }
+    push_type(c, at, to, mut out)
+    // One such as `u64` is short, and tells what a number is that is given for it.
+    let is_small = place == 1 && to == at + 1 && c.is_word(at) && !c.is_upper(at)
+    if place > 0 && !is_small && !c.is_type_path(at, to) && !has_any(out, first, from, params) { out.truncate(first) }
+}
+
+/// Whether the type `from..to` is only a name, as `ui.Box`, which an argument such as `.fill()` leaves out.
+priv fn Code.is_type_path(c: Code, from: u32, to: u32) -> bool {
+    let i = from
+    while c.key(i) is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.VIEW && i + 1 < to { i += 1 }
+    while i + 2 < to && c.is_word(i) && c.key(i + 1) == bandage.lex.DOT { i += 2 }
+    i + 1 == to && c.is_upper(i)
+}
+
+/// Where a closure's type `from..to` says what it takes, and where what it gives begins. The parentheses around a single type
+/// can be left out.
+priv fn Code.closure_type(c: Code, from: u32, to: u32) -> Option<(u32, u32, u32)> {
+    let open = if c.key(from) == bandage.lex.FN { from + 1 } else { from }
+    let end = match c.key(open) {
+        bandage.lex.LPAREN => c.partner[open.to_u64()]
+        bandage.lex.PIPE => c.find(bandage.lex.PIPE, open + 1, to) ?? to
+        _ => {
+            let i = open
+            while i < to && c.key(i) != bandage.lex.ARROW { i = c.past_piece(i) }
+            return if i < to && i > open { .Some((open, i, i + 1)) } else { .None }
+        }
+    }
+    // A closure with no result can be written `|[u8], mut [u8]|`.
+    if end < to && end + 1 == to && c.key(open) == bandage.lex.PIPE { return .Some((open + 1, end, to)) }
+    if end + 1 < to && c.key(end + 1) == bandage.lex.ARROW { .Some((open + 1, end, end + 2)) } else { .None }
+}
+
+/// Whether one of the names in the brackets `from..to` is among the words from `at` on.
+priv fn has_any(words: Vec<u32>, at: u64, from: u64, to: u64) -> bool {
+    for i in from + 1..to - 1 { for k in at..words.len() { if words[k] == words[i] { return true } } }
+    false
+}
+
+/// Adds the name and the signature of each operation in the braces of a trait or a service, with a semicolon after it.
+pub fn push_operations(c: Code, open: u32, mut out: Vec<u32>) {
+    let from = out.len()
+    let close = c.partner[open.to_u64()]
+    let i = open + 1
+    while i < close {
+        // Such a type stands for another in each impl.
+        if c.key(i) == bandage.lex.TYPE { out.truncate(from); return }
+        if c.key(i) == bandage.lex.FN && c.is_word(i + 1) {
+            out.push(c.sym(i + 1))
+            push_signature(c, i + 2, mut out)
+            out.push(bandage.lex.SEMI)
+            i += 1
+        }
+        i = c.past(i)
+    }
+}
+
+/// Adds `fails` if that is among what follows the result, and what is in the braces after it.
+priv fn push_failure(c: Code, at: u32, mut out: Vec<u32>) {
+    let i = at
+    while i < c.to && !(c.key(i) is bandage.lex.FAILS | bandage.lex.ASSIGN | bandage.lex.SEMI | bandage.lex.FN | bandage.lex.RBRACE) {
+        // What follows `needs`, `from` and `ensures` may have braces of its own.
+        if c.key(i) == bandage.lex.LBRACE && !(c.key(i - 1) is bandage.lex.NEEDS | bandage.lex.FROM | bandage.lex.ENSURES) { return }
+        i = c.past(i)
+    }
+    if c.key(i) != bandage.lex.FAILS { return }
+    out.push(bandage.lex.FAILS)
+    if c.key(i + 1) == bandage.lex.LBRACE { push_type(c, i + 2, c.partner[(i + 1).to_u64()], mut out) }
+}
+
+/// Adds an arrow and the type at `from` that a closure gives, if that has one of the type parameters `out[own..params]`.
+priv fn push_given(c: Code, from: u32, close: u32, own: u64, params: u64, mut out: Vec<u32>) -> bool {
+    let end = from
+    while end < close && !(c.key(end) is bandage.lex.FROM | bandage.lex.FAILS | bandage.lex.COMMA | bandage.lex.ASSIGN) {
+        // The result of a function that is given itself is no part of this.
+        if c.key(end) == bandage.lex.ARROW { return false }
+        end = c.past_piece(end)
+    }
+    let first = out.len()
+    out.push(bandage.lex.FAT_ARROW)
+    push_type(c, from, end, mut out)
+    if has_any(out, first, own, params) { return true }
+    out.truncate(first)
+    false
+}
+
+/// Adds the type parameters that open at `at`, if any, in brackets and without what is asked of them. Answers what comes after.
+pub fn push_params(c: Code, at: u32, mut out: Vec<u32>) -> u32 {
+    out.push(bandage.lex.LT)
+    let i = at
+    if c.key(i) == bandage.lex.LT {
+        let depth: u32 = 0
+        let fresh = false
+        while i < c.to {
+            let k = c.key(i)
+            if k == bandage.lex.LT { depth += 1 }
+            else if k == bandage.lex.GT { depth -= std.num.min(depth, 1) }
+            else if k == bandage.lex.SHR { depth -= std.num.min(depth, 2) }
+            else if depth == 1 && c.is_word(i) && (fresh || c.newline(i)) { out.push(c.sym(i)) }
+            fresh = depth == 1 && (k == bandage.lex.LT || k == bandage.lex.COMMA)
+            i = c.past(i)
+            if depth == 0 { break }
+        }
+    }
+    out.push(bandage.lex.GT)
+    i
+}
+
+pub fn push_type(c: Code, from: u32, to: u32, mut out: Vec<u32>) { for k in from..to { push_type_word(c, k, mut out) } }
+
+/// Adds each field in the braces that open at `open` as its name, a colon, its type and a semicolon.
+pub fn push_fields(c: Code, open: u32, mut out: Vec<u32>, separator: u32 = bandage.lex.SEMI) {
+    let close = c.partner[open.to_u64()]
+    let i = open + 1
+    while i < close {
+        if !(c.is_word(i) && c.key(i + 1) == bandage.lex.COLON) { i = c.past(i); continue }
+        out.push(c.sym(i))
+        out.push(bandage.lex.COLON)
+        let from = i + 2
+        i = from
+        let depth: u32 = 0
+        while i < close {
+            let k = c.key(i)
+            if k == bandage.lex.GE { break }
+            if depth == 0 && (k is bandage.lex.COMMA | bandage.lex.ASSIGN | bandage.lex.SEMI || (i > from && c.newline(i) && !(c.key(i - 1) is bandage.lex.ARROW))) { break }
+            if k == bandage.lex.LT { depth += 1 } else if k == bandage.lex.GT { depth -= std.num.min(depth, 1) } else if k == bandage.lex.SHR { depth -= std.num.min(depth, 2) }
+            i = c.past(i)
+        }
+        push_type(c, from, if c.key(i) == bandage.lex.GE { i + 1 } else { i }, mut out)
+        out.push(separator)
+        // What it is if nothing else is said may have labels of its own.
+        if c.key(i) is bandage.lex.ASSIGN | bandage.lex.GE { while i < close && c.key(i) != bandage.lex.COMMA && !(c.newline(i) && (c.is_word(i) || c.key(i) == bandage.lex.AT)) { i = c.past(i) } }
+    }
+}
+
+/// Adds what a variant holds, without the attributes of its fields, as in `Text { @wire("t") text: str }`.
+priv fn push_parts(c: Code, from: u32, to: u32, mut out: Vec<u32>) {
+    let i = from
+    while i < to {
+        if c.key(i) == bandage.lex.AT {
+            i += 2
+            while c.key(i) == bandage.lex.DOT { i += 2 }
+            if c.key(i) == bandage.lex.LPAREN && !c.newline(i) { i = c.past(i) }
+            continue
+        }
+        let next = c.past(i)
+        push_type(c, i, std.num.min(next, to), mut out)
+        i = next
+    }
+}
+
+/// Adds each variant in the braces that open at `open` as its name, what it holds in its brackets, and a semicolon.
+pub fn push_variants(c: Code, open: u32, mut out: Vec<u32>) {
+    let close = c.partner[open.to_u64()]
+    let i = open + 1
+    while i < close {
+        if c.is_upper(i) && c.key(i + 1) is bandage.lex.LPAREN | bandage.lex.LBRACE && !c.newline(i + 1) {
+            push_type(c, i, i + 2, mut out)
+            if c.key(i + 1) == bandage.lex.LBRACE {
+                // Struct variants admit defaults and attributes just as ordinary fields do.
+                push_fields(c, i + 1, mut out, bandage.lex.COMMA)
+                out.push(bandage.lex.RBRACE)
+            } else { push_parts(c, i + 2, c.past(i + 1), mut out) }
+            out.push(bandage.lex.SEMI)
+            i += 1
+        }
+        i = c.past(i)
+    }
+}
+
+/// Whether the token at `i` is a string with the name before it as its tag.
+priv fn Code.is_tag(c: Code, i: u32) -> bool {
+    if i == 0 || i >= c.to || !(c.tokens[i.to_u64()].kind() is .Str) || !c.tokens[i.to_u64()].is_tagged() { return false }
+    let k = c.key(i - 1)
+    !(k == bandage.lex.TEST || (k != NONE && k >= bandage.lex.IS && k < bandage.lex.DERIVE))
+}
+
+/// Adds the names that the code of a hole may bind for the holes in its strings: all but those that go on after them.
+pub fn note_binders(tokens: [bandage.lex.Token], mut out: Vec<u32>) {
+    for i in 0..tokens.len() {
+        if !(tokens[i].kind() is .Word) || tokens[i].is_upper() || (i > 0 && tokens[i - 1].sym == bandage.lex.DOT) { continue }
+        let goes_on = i + 1 < tokens.len() && !tokens[i + 1].newline() && tokens[i + 1].sym is bandage.lex.DOT | bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.QUEST | bandage.lex.COALESCE | bandage.lex.EQUAL
+            | bandage.lex.UNEQUAL | bandage.lex.GT | bandage.lex.LT | bandage.lex.AND | bandage.lex.OR
+        if !goes_on && !out.contains(tokens[i].sym) { out.push(tokens[i].sym) }
+    }
+}

@@ -1,0 +1,122 @@
+/// Soundness guards for newly modeled SDK/bundled/absent packages and their shadowing.
+namespace bandage.check
+
+test "sub-namespace shadows closed, bundled, and absent SDK packages" {
+    let all_deps = """
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Net] },
+        Dep { name: "sql", source: .Blood },
+        Dep { name: "math", source: .Blood },
+        Dep { name: "verify", source: .Blood },
+        Dep { name: "ui", source: .Blood },
+        Dep { name: "jsonrpc", source: .Blood },
+        Dep { name: "pg", source: .Blood }
+        """
+    let sub = (
+        "sub.blood",
+        """
+        namespace app.toml
+        pub const ITEM: app.B = app.b()
+        pub struct Box { pub v: app.B }
+        pub fn parse() -> app.B { app.b() }
+
+        namespace app.http
+        pub const ITEM: app.B = app.b()
+        pub struct Client {}
+        pub fn Client.execute() -> app.B { app.b() }
+        pub fn parse_url() -> app.B { app.b() }
+
+        namespace app.sql
+        pub fn tx_write(body: |app.B| -> u64) -> u64 { body(app.b()) }
+
+        namespace app.verify
+        pub fn check(body: |app.B| -> u64) -> u64 { body(app.b()) }
+
+        namespace app.math
+        pub struct Vec2 {}
+        pub fn Vec2.new() -> app.B { app.b() }
+
+        namespace app.ui
+        pub struct Window {}
+        pub fn Window.open() -> app.B { app.b() }
+
+        namespace app.ui.canvas
+        pub fn draw() -> app.B { app.b() }
+
+        namespace app.jsonrpc
+        pub struct Server {}
+        pub fn Server.new(_: u64) -> app.B { app.b() }
+
+        namespace app.pg
+        pub fn connect(_: str) -> app.B { app.b() }
+        """
+    )
+    for uses in [
+        "toml.parse().go()"
+        "let x = toml.ITEM\nx.go()"
+        "let bx = toml.Box { v: b() }\nbx.v.go()"
+        "http.Client.execute().go()"
+        "http.parse_url().go()"
+        "let x = http.ITEM\nx.go()"
+        "sql.tx_write({ x => x.go() })"
+        "verify.check({ x => x.go() })"
+        "math.Vec2.new().go()"
+        "ui.Window.open().go()"
+        "ui.canvas.draw().go()"
+        "jsonrpc.Server.new(0).go()"
+        "pg.connect(\"x\").go()"
+    ] { std.test.assert_eq_str(uses, idle_with_sdk(uses, "", all_deps, [sub.clone()]), "A") }
+}
+
+test "foreign trait impls callable via UFCS on bundled and absent SDK types stay live" {
+    let deps = """
+        Dep { name: "http", source: .Blood, caps: [.Net] },
+        Dep { name: "sql", source: .Blood },
+        Dep { name: "ui", source: .Blood }
+        """
+    let more = """
+        pub trait ExtHttp { fn custom_http(x: Self) -> B; fn mk_http() -> B; fn def_http(x: Self) -> B { b() } }
+        impl ExtHttp for http.Response {
+            fn custom_http(_r: http.Response) -> B { b() }
+            fn mk_http() -> B { b() }
+        }
+        pub trait ExtSql { fn custom_sql(x: Self) -> B; }
+        impl ExtSql for sql.Dialect { fn custom_sql(_d: sql.Dialect) -> B { b() } }
+        pub trait ExtUi { fn custom_ui(x: Self) -> B; fn mk_ui() -> B; }
+        impl ExtUi for ui.Color {
+            fn custom_ui(_c: ui.Color) -> B { b() }
+            fn mk_ui() -> B { b() }
+        }
+        fn use_col(col: ui.Color) -> u64 { ui.Color.custom_ui(col).go() }
+        """
+    for uses in [
+        "let r = http.Response.text(200, \"ok\")\nhttp.Response.custom_http(r).go()"
+        "http.Response.mk_http().go()"
+        "let r = http.Response.text(200, \"ok\")\nhttp.Response.def_http(r).go()"
+        "sql.Dialect.custom_sql(sql.Dialect.Sqlite).go()"
+        "ui.Color.mk_ui().go()"
+        "use_col(ui.Color.from_rgb(0, 1.0))"
+    ] { std.test.assert_eq_str(uses, if idle_with_sdk(uses, more, deps).contains("B") { "B unused" } else { "" }, "") }
+    // Local trait impls do not disable bundled modeling for unrelated names on SDK types.
+    let local_trait = "\npub trait Local { fn text(x: Self) -> u64; }\nimpl Local for A { fn text(_x: A) -> u64 { 0 } }"
+    std.test.assert_eq_str("local trait unrelated", idle_with_sdk("http.Response.text(200, \"ok\").go()", local_trait, deps), "AB")
+}
+
+test "untyped queue and channel passed to absent package keep element methods live" {
+    let deps = "Dep { name: \"http\", source: .Blood, caps: [.Net] }"
+    for uses in [
+        "let q = std.VecDeque.new()\nq.push_back(b())\nlet w = http.With.new(200, move q)\nif w.into_body().pop_front() is .Some(v) { v.go() }"
+        "let ch = std.sync.Channel.unbounded()\nlet _ = ch.send(b())\nlet w = http.With.new(200, move ch)\nif w.into_body().try_recv() is .Some(v) { v.go() }"
+    ] { std.test.assert_eq_str(uses, if idle_with_sdk(uses, "", deps).contains("B") { "B unused" } else { "" }, "") }
+}
+
+test "http.Call.execute returns a ClientResponse like http.Client.execute" {
+    let deps = "Dep { name: \"http\", source: .Blood, caps: [.Net] }"
+    std.test.assert_eq_str("Call.execute headers", idle_with_sdk("let r = http.Call.execute(http.ClientRequest.get(\"http://x\"))?\nr.go()\nr.headers.go()", "", deps), "AB")
+    std.test.assert_eq_str("Call.execute json", if idle_with_sdk("let r = http.Call.execute(http.ClientRequest.get(\"http://x\"))?\nr.json()?.go()", "", deps).contains("B") { "B unused" } else { "" }, "")
+}
+
+test "fetched cli dependency is not misclassified as std cli" {
+    let dep = "Dep { name: \"cli\", source: .Git { url: \"https://example.invalid/cli.git\" } }"
+    std.test.assert_eq_str("git cli run", if idle_with_sdk("cli.run<B> { x => x.go() }", "", dep).contains("A") { "A unused" } else { "" }, "")
+}

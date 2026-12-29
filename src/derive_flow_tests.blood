@@ -1,0 +1,581 @@
+/// Derives whose code takes a turn on the way to the type that a function gives. Blood takes these programs as they are, but
+/// where something is missing, and `blood lint --dead` finds the same methods unused.
+namespace bandage.check
+
+/// Which method nothing uses in `files`. There `LIVE` is the type that the turn leads to, and `OTHER` one that only seems to
+/// be it. They are `A` and `B` and then the other way round, so that a guess by name shows.
+fn idle_flow(files: Vec<(str, str)>) -> str {
+    let told: Vec<str> = []
+    for (live, other) in [("A", "B"), ("B", "A")] {
+        let ids = found([(path.clone(), text.replace("LIVE", live).replace("OTHER", other)) for (path, text) in files], [.Dead])
+        if ids.starts_with("project: ") { return ids }
+        let ends = "$ids\n"
+        told.push("${if ends.contains(".$live.go\n") { "LIVE" } else { "" }}${if ends.contains(".$other.go\n") { "OTHER" } else { "" }}")
+    }
+    if told[0] == told[1] { told[0].clone() } else { "${told[0]}, then ${told[1]}" }
+}
+
+/// Compares all of the programs, each with a label and the method that nothing uses, and names every one that differs.
+fn expect_flow(cases: Vec<(str, Vec<(str, str)>, str)>) needs { std.test.Asserts } {
+    let wrong: Vec<str> = []
+    for (label, files, want) in cases {
+        let got = idle_flow(files)
+        if got != want { wrong.push("$label: '$got', not '$want'") }
+    }
+    std.test.assert_eq_str("derives", std.text.join(wrong, "\n"), "")
+}
+
+const FLOW_TYPES: str = "@derive(Default) pub struct A { n: u64 }\npub fn A.go(a: A) -> u64 { a.n }\n@derive(Default) pub struct B { n: u64 }\npub fn B.go(b: B) -> u64 { b.n }\npub fn blank<T: std.Default>() -> T { std.Default.default() }\n"
+
+const ROW: str = "@derive(app.Keeps) struct Row { n: u64 }"
+
+fn def_of(name: str) -> str { "std.meta.declared_use(s, \"app.$name\")?" }
+
+fn type_of(name: str) -> str { makes(def_of(name)) }
+
+/// What a derive writes as `name`, which returns `ty`.
+fn loads(ty: str, name: str = "$$name.load") -> str { ".Fn { name: \"$name\", params: [], return_type: $ty, needs: [], overflow: .Default, body }" }
+
+/// The trait `name`, whose derive is the function `by`.
+fn trait_with(name: str, by: str, outputs: str = "\"fn {T}.load\"") -> str { "@deriver($by, outputs: [$outputs], uses: [app.LIVE, app.OTHER, app.blank])\npub trait $name {}\n" }
+
+/// The function `name` with the code `body` of a derive.
+fn code_of(name: str, body: str) -> str {
+    """
+    pub fn $name(s: std.meta.Schema) -> std.meta.DerivePlan {
+        try { ${name}_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+    }
+    pub fn ${name}_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+        let b = std.meta.builder(s)
+        let info = std.meta.def_info(s, s.target)
+        let name = info.name
+        let make = std.meta.declared_use(s, "app.blank")?
+        let body = quote { $$make() }
+        $body
+    }
+
+    """
+}
+
+/// Code that writes the one function, which returns `ty`.
+fn gives(ty: str) -> str { "std.meta.items(b, [${loads(ty)}])" }
+
+/// A program where the code of the derive `Keeps` is `body`, beside `more`. The derive `Loads` plainly gives `OTHER`.
+fn flow(body: str, more: str = "", row: str = ROW, uses: str = "let _ = Row.load().go()", outputs: str = "\"fn {T}.load\"") -> Vec<(str, str)> {
+    let traits = "${trait_with("Loads", "load_it")}${trait_with("Keeps", "keep_it", outputs)}"
+    app(uses, "$FLOW_TYPES$traits${code_of("load_it", gives(type_of("OTHER")))}${code_of("keep_it", body)}$more\n$row")
+}
+
+const FILLS: str = "fn made(move name: str, return_type: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item { .Fn { name, params: [], return_type, needs: [], overflow: .Default, body } }\n"
+
+/// How the code of a derive may leave it to something else to build a function that gives `LIVE`, and what that is.
+fn flow_ways() -> Vec<(str, str, str)> {
+    [
+        ("function", "let return_type = ${type_of("LIVE")}\nstd.meta.items(b, [made(\"$$name.load\", return_type, body)])", FILLS.clone())
+        ("method", "let ty = ${type_of("LIVE")}\nlet p = Plan { items: [] }\np.add(\"$$name.load\", ty, body)\nstd.meta.items(b, p.items)",
+            "${FILLS}struct Plan { items: Vec<std.meta.Item> }\nfn Plan.add(mut p: Plan, name: str, ty: std.meta.Ty, body: std.meta.Expr) { p.items.push(made(name.clone(), ty, body)) }")
+        ("impl", "let ty = ${type_of("LIVE")}\nlet it = One { n: 1 }\nstd.meta.items(b, [it.item(\"$$name.load\", ty, body)])",
+            "${FILLS}struct One { n: u64 }\ntrait Makes { fn item(m: Self, name: str, ty: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item }\nimpl Makes for One { fn item(m: Self, name: str, ty: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item { made(name.clone(), ty, body) } }")
+    ]
+}
+
+fn check_builder(which: u64) needs { std.test.Asserts } {
+    let cases: Vec<(str, Vec<(str, str)>, str)> = []
+    let other = "{ return load_it_plan(s)? }"
+    let (way, body, more) = flow_ways()[which]
+    for (first, on_enum, on_others) in [
+        ("", "OTHER", "OTHER"), ("if !(info.shape is .Enum { .. }) $other\n", "OTHER", "LIVE"), ("if info.shape is .Enum { .. } $other\n", "LIVE", "OTHER")
+    ] {
+        for kind in ["enum Row { One, Two }", "struct Row { n: u64 }", "service Row { fn all() -> u64 }"] {
+            let want = if kind.starts_with("enum") { on_enum } else { on_others }
+            cases.push(("$way, $first$kind", flow("$first$body", more, "@derive(app.Keeps) $kind"), want.clone()))
+        }
+        // Both are used where one derive is on two kinds of item.
+        let both = flow("$first$body", more, "$ROW\n@derive(app.Keeps) enum Far { One, Two }", "let _ = Row.load().go() + Far.load().go()")
+        cases.push(("$way, $first both", both, if first == "" { "OTHER" } else { "" }))
+    }
+    cases.push(("$way, the other derive", flow(body, more, "@derive(app.Loads) struct Row { n: u64 }"), "LIVE"))
+    expect_flow(cases)
+}
+
+test "a derive sends the type to a function for the selected item kind" { check_builder(0) }
+test "a derive sends the type through a method for the selected item kind" { check_builder(1) }
+test "a derive sends the type through an impl for the selected item kind" { check_builder(2) }
+
+test "two functions of a derive whose names end alike are two" {
+    let outputs = "\"struct {T}.Part\", \"fn {T}.Part.load\", \"fn {T}.load\", \"fn {T}.save\""
+    let begin = "let part = \"$$name.Part\"\nlet other = ${type_of("OTHER")}\nlet live = ${type_of("LIVE")}\nlet items: Vec<std.meta.Item> = [.Struct { name: part.clone(), fields: [] }, ${loads("other", "$$part.load")}]\n"
+    let cases: Vec<(str, Vec<(str, str)>, str)> = []
+    for (label, body) in [
+        ("in a loop", "${begin}for op in [\"load\", \"save\"] { items.push(${loads("live", "$$name.$$op")}) }\nstd.meta.items(b, items)")
+        ("whole", "${begin}let full = \"$$name.load\"\nitems.push(${loads("live", "$$full")})\nitems.push(${loads("live", "$$name.save")})\nstd.meta.items(b, items)")
+    ] {
+        cases.push((label.clone(), flow(body, "", ROW, "let _ = Row.load().go()", outputs), "OTHER"))
+        cases.push(("$label, part", flow(body, "", ROW, "let _ = Row.Part.load().go()", outputs), "LIVE"))
+        cases.push(("$label, both", flow(body, "", ROW, "let _ = Row.load().go() + Row.Part.load().go()", outputs), ""))
+    }
+    expect_flow(cases)
+}
+
+fn used_as(code: str) -> str { "fn used(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { $code }" }
+
+const HELD: str = "struct Held { target: std.meta.Def, more: std.meta.Def }"
+
+test "a type is the one that the code comes to, whatever it is called on the way" {
+    let held = "let held = Held { target: ${def_of("LIVE")}, more: ${def_of("OTHER")} }\n"
+    let shadowed = "let ty = ${type_of("OTHER")}\nlet all: Vec<std.meta.Ty> = [${type_of("LIVE")}]\nlet some: Option<std.meta.Ty> = .Some(all[0])\nlet items: Vec<std.meta.Item> = []\n"
+    let push = "items.push(${loads("ty")})"
+    let renames = used_as("let other = if name == \"OTHER\" { \"LIVE\" } else { \"OTHER\" }\nstd.meta.declared_use(s, \"app.$$other\")?")
+    let early = used_as("if name == \"OTHER\" { return s.uses[0] }\nstd.meta.declared_use(s, \"app.OTHER\")?")
+    let own_push = "fn push_ty(mut b: std.meta.Builder, _: std.meta.TyNode, def: std.meta.Def) -> std.meta.Ty { std.meta.push_ty(mut b, .Named { def, args: [] }) }"
+    let own_use = "fn declared_use(s: std.meta.Schema, _: str) -> std.meta.Def fails { std.meta.Refused } { ${def_of("LIVE")} }"
+    let cases: Vec<(str, Vec<(str, str)>, str)> = []
+    // The first of each gives `LIVE`, and the second, which differs in little, `OTHER`.
+    for (label, live, other, more) in [
+        ("a field called target", "$held${gives(makes("held.target"))}", "$held${gives(makes("held.more"))}", HELD.clone())
+        ("a name for another", gives(makes("used(s, \"OTHER\")?")), gives(makes("used(s, \"LIVE\")?")), renames)
+        ("an early return", gives(makes("used(s, \"OTHER\")?")), gives(makes("used(s, \"LIVE\")?")), early)
+        ("a loop", "${shadowed}for ty in all { $push }\nlet _ = (ty, some)\nstd.meta.items(b, items)", "${shadowed}for ty in all { let _ = ty }\n$push\nlet _ = some\nstd.meta.items(b, items)", "")
+        ("a pattern", "${shadowed}if some is .Some(ty) { $push }\nlet _ = ty\nstd.meta.items(b, items)", "${shadowed}if some is .Some(ty) { let _ = ty }\n$push\nstd.meta.items(b, items)", "")
+        ("an own push_ty", gives("push_ty(mut b, .Named { def: ${def_of("OTHER")}, args: [] }, ${def_of("LIVE")})"), gives(type_of("OTHER")), own_push)
+        ("an own declared_use", gives(makes("declared_use(s, \"app.OTHER\")?")), gives(type_of("OTHER")), own_use)
+    ] {
+        cases.push((label.clone(), flow(live, more), "OTHER"))
+        cases.push(("$label, the other", flow(other, more), "LIVE"))
+    }
+    expect_flow(cases)
+}
+
+/// A program whose traits are in `kit`, with the code of `Keeps` in `tool` and a part of that in `help`. The package `without`
+/// is not here.
+fn flow_across(row: str, body: str, without: str = "") -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = [
+        ("workspace.blood", "Workspace { members: [\"app\", \"base\", \"kit\", \"tool\", \"help\"] }")
+        ("app/package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [${needs_path("kit")}] }")
+        ("app/main.blood", "namespace app\npub fn main() { let _ = Row.load().go() }\n$row")
+        ("base/package.blood", manifest("base", ""))
+        ("base/base.blood", "namespace base\n$FLOW_TYPES")
+        ("kit/package.blood", manifest("kit", "${needs_path("base")}, ${needs_path("tool")}"))
+        ("kit/kit.blood", "namespace kit\n${trait_with("Loads", "load_it")}${trait_with("Keeps", "tool.keep_it")}${code_of("load_it", gives(type_of("OTHER")))}")
+        ("tool/package.blood", manifest("tool", needs_path("help")))
+        ("tool/tool.blood", "namespace tool\n${code_of("keep_it", body)}")
+        ("help/package.blood", manifest("help", ""))
+        ("help/help.blood", "namespace help\npub $FILLS")
+    ]
+    [(path.clone(), text.replace("app.LIVE", "base.LIVE").replace("app.OTHER", "base.OTHER").replace("app.blank", "base.blank").replace(", \"$without\"", "")) for (path, text) in files if without == "" || !path.starts_with(without)]
+}
+
+test "another package may build the function, if it is here" {
+    let helped = "let return_type = ${type_of("LIVE")}\nstd.meta.items(b, [help.made(\"$$name.load\", return_type, body)])"
+    let (row, plain) = ("@derive(kit.Keeps) struct Row { n: u64 }", "@derive(kit.Loads) struct Row { n: u64 }")
+    expect_flow([
+        ("helped", flow_across(row, helped), "OTHER")
+        ("the other derive", flow_across(plain, helped), "LIVE")
+        ("without help", flow_across(row, helped, "help"), "")
+        ("without the code", flow_across(row, helped, "tool"), "")
+        ("the other derive without help", flow_across(plain, helped, "help"), "LIVE")
+        ("the other derive without the code", flow_across(plain, helped, "tool"), "LIVE")
+        ("needless", flow_across(row, gives(type_of("LIVE")), "help"), "OTHER")
+    ])
+}
+
+test "parallel derivers keep separate plans for methods with the same name" {
+    // Both traits generate Row.load. Only one reaches the helper in the other package.
+    let body = "let return_type = ${type_of("LIVE")}\nstd.meta.items(b, [help.made(\"$$name.load\", return_type, body)])"
+    for (which, idle) in [("Keeps", "B"), ("Loads", "A")] {
+        let project = flow_across("@derive(kit.$which) struct Row { n: u64 }", body)
+        let files = [(path.clone(), text.replace("LIVE", "A").replace("OTHER", "B")) for (path, text) in project]
+        provide { std.tasks.PoolTasks, bandage.source.Held(files.clone()) } {
+            for groups in [[bandage.rules.Group.Dead].to_vec(), bandage.rules.EVERYTHING.to_vec()] {
+                let expected = found(files, groups)
+                assert expected.contains("base.$idle.go")
+                let p = bandage.project.build(bandage.source.of(files), bandage.config.Config.new(), groups)?
+                let report = run(p)
+                std.test.assert_eq_str(which, std.text.join([f.id() for f in report.findings], "\n"), expected)
+            }
+        }
+    }
+}
+
+test "a type is not told where a part of the code that finds it is not here" {
+    let cases: Vec<(str, Vec<(str, str)>, str)> = []
+    for (way, body, more) in flow_ways() {
+        let left = more.replace(FILLS, "")
+        cases.push(("$way without what builds it", flow(body, left), ""))
+        // A string and a type are at hand, but not what is done with them.
+        cases.push(("$way with a part of it", flow(body, "$left\nfn made(move name: str, return_type: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item { far.made(name, return_type, body) }"), ""))
+    }
+    for of in ["used(s, \"LIVE\")?", "help.used(s, \"LIVE\")?", "held.target", "s.uses[missing(s)]"] {
+        cases.push((of.clone(), flow(gives(makes(of))), ""))
+    }
+    let held = "let held = missing(Held { target: ${def_of("LIVE")}, more: ${def_of("OTHER")} })\n"
+    cases.push(("a missing change", flow("$held${gives(makes("held.target"))}", HELD), ""))
+    cases.push(("a missing choice", flow("let ty = if missing(s) { ${type_of("LIVE")} } else { ${type_of("OTHER")} }\n${gives("ty")}"), ""))
+    expect_flow(cases)
+}
+
+test "a type that only running the code would tell is never the wrong one" {
+    let held = "let held = Held { target: ${def_of("OTHER")}, more: ${def_of("LIVE")} }\n"
+    let types = "let all: Vec<std.meta.Ty> = [${type_of("OTHER")}, ${type_of("LIVE")}]\n"
+    let wrong: Vec<str> = []
+    // All of them give `LIVE`. What reads a derive may say so, or that it does not know.
+    for (label, body, more) in [
+        ("an index", "$types${gives("all[info.name.len() % 2]")}", "")
+        ("a choice", "${types}let at = if info.name.ends_with(\"w\") { 1 } else { 0 }\n${gives("all[at]")}", "")
+        ("a changed local", "${types}let ty = all[0]\nfor x in all { ty = x }\n${gives("ty")}", "")
+        ("a changed list", "${types}all.reverse()\n${gives("all[0]")}", "")
+        ("a changed field", "${held}held.target = held.more\n${gives(makes("held.target"))}", HELD)
+        ("a field that a function changes", "${held}turn(mut held)\n${gives(makes("held.target"))}", "$HELD\nfn turn(mut h: Held) { h.target = h.more }")
+        ("changed items", "let items: Vec<std.meta.Item> = [${loads(type_of("OTHER"))}]\nitems.clear()\nitems.push(${loads(type_of("LIVE"))})\nstd.meta.items(b, items)", "")
+        ("a function that calls itself", gives(makes("again(s, \"OTHER\", 41)?")),
+            "fn again(s: std.meta.Schema, name: str, n: u64) -> std.meta.Def fails { std.meta.Refused } {\nif n == 0 { return std.meta.declared_use(s, \"app.$$name\")? }\nagain(s, if name == \"OTHER\" { \"LIVE\" } else { \"OTHER\" }, n - 1)?\n}")
+    ] {
+        let got = idle_flow(flow(body, more))
+        if got != "" && got != "OTHER" { wrong.push("$label: '$got'") }
+    }
+    std.test.assert_eq_str("derives", std.text.join(wrong, "\n"), "")
+}
+
+test "a known pattern or a definite assignment selects a generated method's type" {
+    let initial = "let ty = ${type_of("OTHER")}\n"
+    let some = "${initial}let wrapped: Option<std.meta.Ty> = .Some(${type_of("LIVE")})\n"
+    let other = loads("ty")
+    let live = loads(type_of("LIVE"))
+    let from_shape = "${initial}let item: std.meta.Item = match info.shape { .Struct { .. } => { $live } .Enum { .. } => { $other } _ => { $other } }\nstd.meta.items(b, [item])"
+    let by_size = "let wide = match info.shape { .Struct { fields, .. } => fields.len() >= 2, _ => false }\n"
+    let body = "$by_size${gives("if wide { ${type_of("LIVE")} } else { ${type_of("OTHER")} }")}"
+    expect_flow([
+        ("pattern shadows outer ty", flow("${some}let item: std.meta.Item = match wrapped { .Some(ty) => $other, .None => $other }\nstd.meta.items(b, [item])"), "OTHER")
+        ("assigned", flow("${initial}let update = true\nif update { ty = ${type_of("LIVE")} }\n${gives("ty")}"), "OTHER")
+        ("unchanged", flow("${initial}let update = false\nif update { ty = ${type_of("LIVE")} }\n${gives("ty")}"), "LIVE")
+        ("struct", flow(from_shape), "OTHER")
+        ("enum", flow(from_shape, "", "@derive(app.Keeps) enum Row { One, Two }"), "LIVE")
+        ("one field", flow(body), "LIVE")
+        ("two fields", flow(body, "", "@derive(app.Keeps) struct Row { n: u64, m: u64 }"), "OTHER")
+    ])
+}
+
+test "a generated method follows the impl of the helper's receiver" {
+    let more = "struct One {}\nstruct Two {}\ntrait Writes { fn item(w: Self, name: str, a: std.meta.Ty, b: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item }\n"
+    for (owner, result) in [("One", "a"), ("Two", "b")] {
+        more = "${more}impl Writes for $owner { fn item(w: Self, name: str, a: std.meta.Ty, b: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item { ${loads(result)} } }\n"
+    }
+    let both = "let a = ${type_of("LIVE")}\nlet b_ty = ${type_of("OTHER")}\n"
+    let call = "std.meta.items(b, [w.item(name, a, b_ty, body)])"
+    expect_flow([
+        ("first impl", flow("${both}let w = One {}\n$call", more), "OTHER")
+        ("second impl", flow("${both}let w = Two {}\n$call", more), "LIVE")
+        ("unknown receiver", flow("${both}let w = outside()\n$call", more), "")
+    ])
+}
+
+test "a generated method can be the only reference to its target" {
+    let inputs = flow(gives(type_of("LIVE")), "", "$ROW\n@derive(app.Keeps) struct Spare { n: u64 }\nstruct Plain { n: u64 }")
+    let findings = found([(path.clone(), text.replace("LIVE", "A").replace("OTHER", "B")) for (path, text) in inputs], [.Dead])
+    assert findings.contains("app.Plain") && !findings.contains("app.Spare")
+}
+
+test "impl-only outputs do not keep an unused derive target live" {
+    let used = "let _ = Used {}"
+    for (output, dead) in [
+        ("default", true), ("impl app.Extra for {T}", true), ("struct {T}Part", false), ("fn {T}.read", false)
+    ] {
+        let inputs = app(used, "@deriver(build, outputs: [\"$output\"]) trait Extra {}\nfn build() {}\n@derive(Extra) struct Spare {}\nstruct Used {}")
+        let result = found(inputs, [.Dead])
+        std.test.assert_eq_str(output, "${result.contains("app.Spare")}", "$dead")
+    }
+}
+
+test "a derive can call a local function that hides a top-level helper" {
+    let pre = "let ta = ${type_of("LIVE")}\nlet tb = ${type_of("OTHER")}\nlet _ = pick(ta, tb)\n"
+    let helper = "fn pick(a: std.meta.Ty, b: std.meta.Ty) -> std.meta.Ty { b }"
+    let choose = "let pick: fn(std.meta.Ty, std.meta.Ty) -> std.meta.Ty = { x, _ => x }\n"
+    let emit = gives("pick(ta, tb)")
+    expect_flow([
+        ("local", flow("$pre$choose$emit", helper), "OTHER")
+        ("top level", flow("$pre$emit", helper), "LIVE")
+        ("unknown value", flow("${pre}let pick = outside()\n$emit", helper), "")
+    ])
+}
+
+test "the last assignment in a derive branch determines the result" {
+    let initial = "let ty = ${type_of("OTHER")}\nlet a = ${type_of("LIVE")}\nlet b2 = ty\n"
+    let emit = gives("ty")
+    expect_flow([
+        ("last write", flow("${initial}if true { ty = b2\nty = a }\n$emit"), "OTHER")
+        ("nested write", flow("${initial}if true { ty = a\nif true { ty = b2 } }\n$emit"), "LIVE")
+        ("shadow", flow("${initial}if true { ty = a\nlet ty = b2 }\n$emit"), "OTHER")
+        ("else if", flow("${initial}if true { ty = a } else if true { ty = b2 }\n$emit"), "OTHER")
+        ("uncertain", flow("${initial}if true { ty = a\nif outside() { ty = b2 } }\n$emit"), "")
+        ("condition mutates", flow("${initial}if update(mut ty) { }\n$emit"), "")
+    ])
+}
+
+test "a generated method called new can return an unrelated type" {
+    let pre = "let ty = ${type_of("LIVE")}\nlet all = [ty, ty]\nlet part = \"$$name.Part\"\n"
+    let path = "\"struct {T}.Part\", \"fn {T}.Part.new\""
+    let call = "let _ = Row.Part.new().go()"
+    let create = "std.meta.items(b, [.Struct { name: part.clone(), fields: [] }, ${loads("all[index]", "$$part.new")}])"
+    let row = "@derive(app.Keeps) enum Row { One, Two }\nfn Row.get(row: Row) -> LIVE { LIVE { n: 1 } }"
+    expect_flow([
+        ("same type", flow("${pre}let index = all.len() - 2\n$create", "", ROW, call, path), "OTHER")
+        ("uncertain", flow("${pre}let index = outside()\n$create".replace("[ty, ty]", "[ty, outside()]"), "", ROW, call, path), "")
+        ("variant", flow(gives(type_of("OTHER")), "", row, "let _ = Row.One.get().go()"), "OTHER")
+    ])
+}
+
+test "return statements in a helper cut off the rest of the derive" {
+    let live = "return ${def_of("LIVE")}"
+    let cond = "info.shape is .Struct { .. }"
+    let select = gives(makes("pick(s, info)?"))
+    let maybe = "fn empty() -> Option<u64> { .None }\nfn ok() -> bool { true }\n"
+    let head = "${maybe}fn pick(s: std.meta.Schema, info: std.meta.DefInfo) -> std.meta.Def fails { std.meta.Refused } {\n"
+    let tail = "\n${def_of("OTHER")}\n}"
+    let cases: Vec<(str, Vec<(str, str)>, str)> = []
+    for (label, code) in [
+        ("match arm", "match info.shape { .Struct { .. } => { $live } _ => {} }")
+        ("else if", "if false { ${def_of("OTHER")} } else if $cond { $live }")
+        ("conditional value", "let x = if $cond { $live } else { 1 }\nlet _ = x")
+        ("let else", "let .Some(_) = empty() else { $live }")
+        ("loop", "loop { if ok() { $live }\nbreak }")
+        ("two patterns", "if $cond || info.shape is .Enum { .. } { $live }")
+    ] {
+        cases.push((label.clone(), flow(select, "$head$code$tail"), "OTHER"))
+    }
+    expect_flow(cases)
+}
+
+test "a derive can skip a different method even if the condition spans several lines" {
+    let finish = gives(type_of("LIVE"))
+    let early = "return load_it_plan(s)?"
+    let more = "fn no() -> bool { false }\nfn yes() -> bool { true }"
+    let pattern = "let flag: Option<bool> = .Some(false)\nif flag is .Some(true) { $early }\n"
+    expect_flow([
+        ("while break", flow("while true { if yes() { break }\n$early }\n$finish", more), "OTHER")
+        ("next line", flow("let ok = info.shape is .Struct { .. }\n  && no()\nif ok { $early }\n$finish", more), "OTHER")
+        ("literal pattern", flow("$pattern$finish"), "OTHER")
+        ("changing branches", flow("if outside() { $early }\n$finish"), "")
+    ])
+}
+
+test "a derive shadows a local with a record and rejects stale or partial types" {
+    let init = "let ty = ${type_of("OTHER")}\nlet h = Held { ty: ${type_of("LIVE")} }\n"
+    let record = "struct Held { ty: std.meta.Ty }"
+    let stale = gives("h.ty")
+    let tuple = "let pair = ([${type_of("OTHER")}], 2)\npair.0.clear()\nlet (v, _) = pair\n"
+    expect_flow([
+        ("field pattern", flow("${init}let Held { ty } = h\n${gives("ty")}", record), "OTHER")
+        ("generic mutation", flow("${init}h.set<u64>(0)\n$stale", record), "")
+        ("closure mutation", flow("${init}h.edit { value => value.ty = ty }\n$stale", record), "")
+        ("tuple change", flow("${tuple}${gives("v[0]")}"), "")
+        ("chained method", flow(gives("std.meta.push_ty(mut b, std.meta.TyNode.Scalar(.U64).replace())")), "")
+    ])
+}
+
+test "a derive resolves a value helper on its actual receiver" {
+    let both = "let a = ${def_of("LIVE")}\nlet b2 = ${def_of("OTHER")}\n"
+    let decoy = "struct One { n: u64 }\nfn One.pick(o: One, _: std.meta.Def, b: std.meta.Def) -> std.meta.Def { let _ = o; b }\n"
+    let choose = "enum Pick { One { n: u64 }, Two { n: u64 } }\nfn Pick.pick(p: Pick, a: std.meta.Def, _: std.meta.Def) -> std.meta.Def { let _ = p; a }"
+    let generic = "struct Two { n: u64 }\nfn Two.pick<T>(p: Two, move a: T, _: T) -> T { let _ = p; a }"
+    let maybe = "fn One.unwrap_or(o: One, _: std.meta.Def) -> std.meta.Def { other() }"
+    let member = "fn used(s: std.meta.Schema) -> std.meta.Def { s.uses[1] }\nfn One.used(o: One, s: std.meta.Schema) -> std.meta.Def { let _ = o; s.uses[0] }"
+    let selected = gives(makes("it.pick(a, b2)"))
+    expect_flow([
+        ("enum variant", flow("${both}let it = Pick.One { n: 1 }\n$selected", "$decoy$choose"), "OTHER")
+        ("generic method", flow("${both}let it = Two { n: 1 }\n$selected", "$decoy$generic"), "OTHER")
+        ("existing option", flow("${both}let it: Option<std.meta.Def> = .Some(a)\n${gives(makes("it.unwrap_or(b2)"))}", "$decoy$maybe"), "OTHER")
+        ("absent option", flow("${both}let it: Option<std.meta.Def> = .None\n${gives(makes("it.unwrap_or(a)"))}", "$decoy$maybe"), "OTHER")
+        ("hidden namespace", flow("let app = One { n: 1 }\n${gives(makes("app.used(s)"))}", "$decoy$member"), "OTHER")
+        ("function value", flow("let used: fn(std.meta.Schema) -> std.meta.Def = pick\n${gives(makes("used(s)"))}", "$decoy$member\nfn pick(s: std.meta.Schema) -> std.meta.Def { s.uses[0] }"), "OTHER")
+    ])
+}
+
+test "a generated body consisting of one known call can settle an unknown signature" {
+    let factory = "fn create() -> LIVE { LIVE { n: 3 } }"
+    let pre = "let f = ${def_of("create")}\nlet ty = build_type()\n"
+    let body = "${pre}let body = quote { $$f() }\n${gives("ty")}"
+    let known = flow(body, factory)
+    let supplied = [(path.clone(), text.replace("app.blank]", "app.blank, app.create]")) for (path, text) in known]
+    expect_flow([
+        ("single call", supplied, "OTHER")
+        ("generic result", flow(gives("build_type()")), "")
+        ("unavailable", flow(body), "")
+        ("more than one expression", flow(body.replace("$$f()", "let _ = $$f(); other()"), factory), "")
+        ("missing return type", flow(body, "fn create() {}"), "")
+        ("changed body", flow(body.replace("$$f()", "$$f().other()"), factory), "")
+    ])
+}
+
+test "a helper reads the receiver and its fields before a method mutates it" {
+    let kit = "${FILLS}struct Out { items: Vec<std.meta.Item>, name: str, ty: std.meta.Ty, body: std.meta.Expr }\nfn Out.emit(mut o: Out) { o.items.push(made(\"$${o.name}.load\", o.ty, o.body)) }"
+    let emit = "let out = Out { items: [], name: name.clone(), ty: ${type_of("LIVE")}, body }\nout.emit()\nstd.meta.items(b, out.items)"
+    let finish = gives(type_of("LIVE"))
+    let clear = "match move info.shape { .Struct { fields, .. } => { fields.clear()\nif fields.len() >= 1 { return load_it_plan(s)? } } _ => {} }\n$finish"
+    expect_flow([
+        ("mutating helper", flow(emit, kit), "OTHER")
+        ("empty fields", flow(clear), "OTHER")
+        ("possibly empty fields", flow(clear.replace("fields.clear()", "if unknown() { fields.clear() }")), "")
+        ("original field count", flow(clear.replace("fields.clear()", "")), "LIVE")
+    ])
+}
+
+test "a separate file can forward a mutable builder without mentioning meta types" {
+    let kit = "${FILLS}pub struct Out { items: Vec<std.meta.Item>, name: str, ty: std.meta.Ty, body: std.meta.Expr }\npub fn put(mut o: Out) { o.items.push(made(\"$${o.name}.load\", o.ty, o.body)) }"
+    let emit = "let out = Out { items: [], name: name.clone(), ty: ${type_of("LIVE")}, body }\napp.extra.build(mut out)\nstd.meta.items(b, out.items)"
+    let files = flow(emit, kit)
+    files.push(("extra.blood", "namespace app.extra\npub fn build(mut x: app.Out) { app.put(mut x) }"))
+    expect_flow([("forwarding", files, "OTHER")])
+}
+
+test "a derive can iterate over name and type pairs and read a helper's receiver" {
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\n"
+    let both = "\"fn {T}.load\", \"fn {T}.save\""
+    let cases = "let pairs = [(\"load\", a), (\"save\", other)].to_vec()\nlet out: Vec<std.meta.Item> = []\nfor (op, ty) in pairs { out.push(${loads("ty", "$$name.$$op")}) }\nstd.meta.items(b, out)"
+    let pick = "struct Pick { ty: std.meta.Ty }\nfn Pick.same(p: Pick) -> Pick { p }"
+    let via = "let box = Pick { ty: a }\nlet alias = box\nlet value = alias.same()\n"
+    let keep = "let short = \"LIVE\"\nlet part = match info.shape { .Enum { .. } => \"OTHER\", _ => \"$${short}\" }\n"
+    expect_flow([
+        ("tuple list", flow("$types$cases", "", ROW, "let _ = Row.load().go()", both), "OTHER")
+        ("second pair", flow("$types$cases", "", ROW, "let _ = Row.save().go()", both), "LIVE")
+        ("read-only method", flow("$types$via${gives("value.ty")}", pick), "OTHER")
+        ("name length", flow("$types${gives("if name.len() > 1 { a } else { other }")}"), "OTHER")
+        ("uses length", flow("$types${gives("if s.uses.len() < 4 { a } else { other }")}"), "OTHER")
+        ("name from an arm", flow("$keep${gives(type_of("$$part"))}"), "OTHER")
+    ])
+}
+
+test "a derive can take the type from a selected variant and a fallback" {
+    let defs = "enum From { No, One(std.meta.Ty), Both { left: std.meta.Ty, right: std.meta.Ty } }\nfn take(x: From, other: std.meta.Ty) -> std.meta.Ty { match x { .No => other, .One(a) => a, .Both { left, .. } => left } }"
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\n"
+    let pair = "let it = From.Both { left: a, right: other }\n"
+    let some = "let one: Option<std.meta.Ty> = Option.Some(a)\n"
+    let missing = "let one: Option<std.meta.Ty> = .None\n"
+    expect_flow([
+        ("unit", flow("$types${gives("take(.No, a)")}", defs), "OTHER")
+        ("tuple", flow("$types${gives("take(.One(a), other)")}", defs), "OTHER")
+        ("qualified", flow("$types${gives("take(From.One(a), other)")}", defs), "OTHER")
+        ("record", flow("$types$pair${gives("take(it, other)")}", defs), "OTHER")
+        ("some", flow("$types$some${gives("one ?? other")}"), "OTHER")
+        ("none", flow("$types$missing${gives("one ?? a")}"), "OTHER")
+        ("alternatives", flow("$types${gives("if (info.shape is .Struct { .. } | .Enum { .. }) { a } else { other }")}"), "OTHER")
+        ("option test", flow("$types$some${gives("if (one is .Some(_)) && name.len() == 3 { a } else { other }")}"), "OTHER")
+    ])
+}
+
+test "a derive can use a block result and the last write from a known loop" {
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\nlet next = other\n"
+    let end = gives("next")
+    let last = "fn final_ty(tys: Vec<std.meta.Ty>, fallback: std.meta.Ty) -> std.meta.Ty { let result = fallback\nfor ty in tys { result = ty }\nresult }"
+    let more = "let all: Vec<std.meta.Ty> = [other, a]\n"
+    expect_flow([
+        ("expression", flow("$types${gives("{ next = a\nnext }")}"), "OTHER")
+        ("write", flow("${types}let _ = { next = a\nother }\n$end"), "OTHER")
+        ("scope", flow("${types}let next = { let other = a\nother }\n$end"), "OTHER")
+        ("last", flow("${types}for ty in [other, a] { next = ty }\n$end"), "OTHER")
+        ("early break", flow("${types}for ty in [a, other] { next = ty\nbreak }\n$end"), "OTHER")
+        ("shadow", flow("${types}next = a\nfor next in [other] { let _ = next }\n$end"), "OTHER")
+        ("helper", flow("$types$more${gives("final_ty(all, other)")}", last), "OTHER")
+        ("empty", flow("$types${gives("final_ty([], a)")}", last), "OTHER")
+    ])
+}
+
+test "a derive observes writes to a local through a helper's mutable parameter" {
+    let ty = "struct Boxed { ty: std.meta.Ty, alt: std.meta.Ty }"
+    let copy = "fn replace(mut to: Boxed, from: Boxed) { to = from }"
+    let put = "fn Boxed.fill(mut to: Boxed, from: Boxed) { to.ty = from.ty\nto.alt = from.alt }"
+    let flip = "fn Boxed.flip(mut to: Boxed) { let old = to.ty\nto.ty = to.alt\nto.alt = old }"
+    let kit = "$ty\n$copy\n$put\n$flip"
+    let start = "let a = ${type_of("LIVE")}\nlet b2 = ${type_of("OTHER")}\nlet first = Boxed { ty: b2, alt: a }\nlet second = Boxed { ty: a, alt: b2 }\n"
+    let end = gives("first.ty")
+    expect_flow([
+        ("direct", flow("${start}first.ty = a\n$end", kit), "OTHER")
+        ("function", flow("${start}replace(mut first, second)\n$end", kit), "OTHER")
+        ("method", flow("${start}first.fill(second)\n$end", kit), "OTHER")
+        ("field snapshot", flow("${start}first.flip()\n$end", kit), "OTHER")
+        ("preserves old", flow("${start}first.flip()\n${gives("first.alt")}", kit), "LIVE")
+        ("conditional", flow("${start}if unknown() { first.fill(second) }\n$end", kit), "")
+        ("unknown", flow("${start}first.touch()\n$end", kit), "")
+    ])
+}
+
+test "a derive reads a method on a record literal and a closure's captured value" {
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\n"
+    let records = """
+        trait Select { fn take(h: Self, ty: std.meta.Ty) -> std.meta.Ty }
+        struct Stored { inner: std.meta.Ty }
+        struct Given { inner: std.meta.Ty }
+        impl Select for Stored { fn take(h: Self, ty: std.meta.Ty) -> std.meta.Ty { h.inner } }
+        impl Select for Given { fn take(h: Self, ty: std.meta.Ty) -> std.meta.Ty { ty } }
+        """
+    let closure = "fn choose(ty: std.meta.Ty, f: std.meta.Ty -> std.meta.Ty) -> std.meta.Ty { f(ty) }"
+    expect_flow([
+        ("member", flow("$types${gives("Stored { inner: a }.take(other)")}", records), "OTHER")
+        ("argument", flow("$types${gives("Given { inner: other }.take(a)")}", records), "OTHER")
+        ("capture", flow("$types${gives("choose(other, { x => a })")}", closure), "OTHER")
+        ("shadow", flow("$types${gives("choose(a, { other => other })")}", closure), "OTHER")
+        ("local", flow("$types${gives("choose(other, { x => if name == \"Row\" { a } else { x } })")}", closure), "OTHER")
+    ])
+}
+
+test "a derive can count a short range and stop at a known bound" {
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\nlet ty = other\n"
+    let end = gives("ty")
+    let iter = "let i: u64 = 0\nwhile i < 2 { ty = if i == 1 { a } else { other }\ni += 1 }"
+    let via = "fn choose(n: u64, a: std.meta.Ty, other: std.meta.Ty) -> std.meta.Ty { let t = other\nfor i in 1..n { if i == 1 { t = a } }\nt }"
+    expect_flow([
+        ("range", flow("${types}for i in 0..2 { if i == 1 { ty = a } }\n$end"), "OTHER")
+        ("continue", flow("${types}for i in 0..2 { if i != 1 { continue }\nty = a }\n$end"), "OTHER")
+        ("empty", flow("${types}for i in 0..0 { ty = a }\n$end"), "LIVE")
+        ("counter", flow("$types$iter\n$end"), "OTHER")
+        ("parameter", flow("$types${gives("choose(2, a, other)")}", via), "OTHER")
+        ("unbounded", flow("${types}for i in 0..count { if i == 1 { ty = a } }\n$end"), "")
+        ("dynamic stop", flow("${types}while possible() { ty = a }\n$end"), "")
+        ("budget", flow("${types}for i in 0..1000000000 { if i == 999999999 { ty = a } }\n$end"), "")
+    ])
+}
+
+test "a possible continue in a derive does not hide unrelated types or preserve a conditional write" {
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\nlet ty = other\n"
+    let scan = "for op in operations { if skip(op) { continue }\nty = a }\n"
+    let fixed = "for op in [a, other] { if skip(op) { continue }\nty = op }\n"
+    expect_flow([
+        ("outside", flow("$types$scan${gives("a")}"), "OTHER")
+        ("inside", flow("$types$scan${gives("ty")}"), "")
+        ("unknown skip", flow("$types$fixed${gives("ty")}"), "")
+    ])
+}
+
+test "a derive can append a type or assign it from a callback" {
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\nlet ty = other\n"
+    let end = gives("ty")
+    let call = "fn visit(n: u64, do_it: u64 -> ()) { for n2 in 0..n { do_it(n2) } }"
+    let cb = "{ i => if i < 2 { ty = a } }"
+    let list = "let ts: Vec<std.meta.Ty> = [other]\n"
+    let scan = "for t in ts { ty = t }\n"
+    expect_flow([
+        ("calls", flow("${types}visit(2, $cb)\n$end", call), "OTHER")
+        ("never", flow("${types}visit(0, $cb)\n$end", call), "LIVE")
+        ("state", flow("${types}visit(2, { i => ty = if i == 0 { a } else { ty } })\n$end", call), "OTHER")
+        ("unknown count", flow("${types}visit(count, $cb)\n$end", call), "")
+        ("unknown call", flow("${types}visit(2, $cb)\n$end"), "")
+        ("push", flow("$types${list}ts.push(a)\n$scan$end"), "OTHER")
+        ("maybe push", flow("$types${list}if cond { ts.push(a) }\n$scan$end"), "")
+        ("index", flow("$types${list}ts.push(a)\n${gives("ts[1]")}"), "OTHER")
+    ])
+}
+
+test "a derive compares the value of a literal even when a letter was escaped" {
+    let types = "let a = ${type_of("LIVE")}\nlet other = ${type_of("OTHER")}\n"
+    let src = "if name == \"R\\x6fw\" { a } else { other }"
+    let letter = "if name == \"R\\u{6f}w\" { a } else { other }"
+    let diff = "if name == \"R\\u{6e}w\" { a } else { other }"
+    let check = "let op = \"lo\\x61d\"\n"
+    let item = loads("a", "$$name.$$op")
+    expect_flow([
+        ("hex", flow("$types${gives(src)}"), "OTHER")
+        ("scalar", flow("$types${gives(letter)}"), "OTHER")
+        ("distinct", flow("$types${gives(diff)}"), "LIVE")
+        ("interpolated", flow("$types${check}std.meta.items(b, [$item])"), "OTHER")
+        ("malformed", flow("$types${gives("if name == \"R\\u{D800}w\" { a } else { other }")}"), "")
+    ])
+}

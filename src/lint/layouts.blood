@@ -1,0 +1,89 @@
+/// Judges the types that name others from elsewhere, once it is known which those are.
+namespace bandage.check
+
+/// The layouts of the project's types, by their nodes. Those with type parameters are not kept.
+priv struct Shelf {
+    resolve: bandage.graph.Resolver
+    shapes: Map<u32, bandage.lint.types.Shape>
+    /// The name that is looked up.
+    path: Vec<u32>
+    /// How many more declarations the one at hand may lead to.
+    fuel: u32
+}
+
+fn check_layouts(p: bandage.project.Project, g: bandage.graph.Graph, mut sink: bandage.finding.Sink) {
+    let shelf = Shelf { resolve: bandage.graph.Resolver.new(), shapes: Map.new(), path: [], fuel: 0 }
+    for i in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[i]
+        if !file.layouts.pending() { continue }
+        for w in file.layouts.wrappers {
+            let caller = g.nodes[(g.first[i] + w.caller).to_u64()]
+            let ids: view Vec<u32> = p.ids[file.batch.to_u64()]
+            if shelf.all_plain(p, g, caller, ids, w.calls) { sink.lint(file.path, w.hit, 0, w.hit.message) }
+        }
+        for plan in file.layouts.plans {
+            if plan.ask is .Nothing { continue }
+            shelf.fuel = bandage.lint.types.FUEL
+            let s = shelf.laid(p, g, g.first[i] + plan.item, plan, Vec.filled(plan.params.to_u64(), bandage.lint.types.any_copy()), 0)
+            let item = file.parsed.items[plan.item.to_u64()]
+            let path = file.parsed.path(item)
+            let .Some((rule, message)) = plan.ask.answer(s, p.names.text_of(path[path.len() - 1]), plan.params > 0) else { continue }
+            sink.lint(file.path, bandage.lint.Hit { rule, line: item.line, name: file.parsed.full_name(p.names, item), message: message.clone(), edit: .None, advisory: false }, 0, message)
+        }
+    }
+}
+
+/// Missing, ambiguous, inline and unscanned callees leave the annotation unjudged.
+priv fn Shelf.all_plain(mut b: Shelf, p: bandage.project.Project, g: bandage.graph.Graph, caller: bandage.graph.Node, ids: Vec<u32>, calls: Vec<Vec<u32>>) -> bool {
+    for path in calls {
+        b.path.clear()
+        for word in path { b.path.push(ids[word.to_u64()]) }
+        let .Some(found) = b.resolve.exact(g, b.path.view_of(), caller) else { return false }
+        let n = g.nodes[found.to_u64()]
+        if !(n.kind is .Fn) || n.file == caller.file { return false }
+        let known: view Vec<bool> = p.files[n.file.to_u64()].layouts.plain_calls
+        if n.item.to_u64() >= known.len() || !known[n.item.to_u64()] { return false }
+    }
+    true
+}
+
+/// How the declaration at `node` is laid out for a use of it with these type arguments.
+priv fn Shelf.laid(mut b: Shelf, p: bandage.project.Project, g: bandage.graph.Graph, node: u32, plan: bandage.lint.types.Plan,
+    move args: Vec<bandage.lint.types.Shape>, depth: u32) -> bandage.lint.types.Shape {
+    if plan.params.to_u64() != args.len() || depth > bandage.lint.types.DEEPEST || b.fuel == 0 { return bandage.lint.types.unknown() }
+    b.fuel -= 1
+    let is_generic = args.len() > 0
+    if !is_generic {
+        if b.shapes.lookup(node) is .Some(s) { return s }
+        // Until it is done, a type that leads back to itself is unknown.
+        b.shapes.insert(node, bandage.lint.types.unknown())
+    }
+    let here = g.nodes[node.to_u64()]
+    let parts: view Vec<bandage.lint.types.Part> = p.files[here.file.to_u64()].layouts.parts
+    let run = bandage.lint.types.Run.new(plan, move args)
+    while run.next(parts) is .Some(need) { run.push(b.named(p, g, here, parts, need, depth)) }
+    let s = run.shape()
+    if !is_generic { b.shapes.insert(node, s) }
+    s
+}
+
+/// The type that the declaration `here` names.
+priv fn Shelf.named(mut b: Shelf, p: bandage.project.Project, g: bandage.graph.Graph, here: bandage.graph.Node,
+    parts: Vec<bandage.lint.types.Part>, need: bandage.lint.types.Need, depth: u32) -> bandage.lint.types.Shape {
+    need.name(parts, mut b.path)
+    let ids: view Vec<u32> = p.ids[p.files[here.file.to_u64()].batch.to_u64()]
+    for sym in mut b.path { sym = ids[sym.to_u64()] }
+    let .Some(node) = b.resolve.exact(g, b.path, here) else { return bandage.lint.types.outside(p.names, b.path, need) }
+    let to = g.nodes[node.to_u64()]
+    let is_alias = to.kind is .Alias
+    if !is_alias && !(to.kind is .Struct | .Enum) { return need.open() }
+    if need.is_viewed && !is_alias { return bandage.lint.types.Width.Thin.shape() }
+    let layouts: view bandage.lint.types.Layouts = p.files[to.file.to_u64()].layouts
+    // One that moves, or is in a file that is not checked, has no plan.
+    let .Some(plan) = layouts.plan(to.item) else { return need.open() }
+    if need.is_viewed { return plan.width(layouts.parts).shape() }
+    if plan.ask is .Mark { return bandage.lint.types.owned() }
+    let args = need.args.clone()
+    let s = b.laid(p, g, node, plan, move args, depth + 1)
+    if is_alias { s } else { s.marked(need.args) }
+}

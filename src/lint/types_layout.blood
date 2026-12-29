@@ -1,0 +1,452 @@
+/// How much room types take and whether they copy. A declaration is put down once as the parts it is made of, with the types
+/// it names left open. Those of the same file are looked up at once. Where another file has to tell, the parts are kept
+/// until the names of the whole project are known, so that no file is read twice.
+namespace bandage.lint.types
+
+@derive(Copy)
+priv enum Copies { Yes, No, Unknown }
+
+/// How a type is laid out: the fewest and the most bytes it may take, which are the same if all of it is known.
+@derive(Copy)
+pub struct Shape {
+    priv least: u64
+    priv most: u64
+    priv align: u64
+    /// How many values of its niche scalar it never has. An enum around it can use them in place of a tag.
+    priv spare: u64
+    /// Byte offset of that niche scalar within the type (0 for scalars/thin views, 8 for slices/wide views).
+    priv niche_at: u8
+    priv copies: Copies
+    /// A pointer from C is in it. Whether that may be copied is for its owner to say.
+    priv is_foreign: bool
+    /// Another file may know more of it.
+    priv is_open: bool
+    /// This field carries an explicit `@align(N)`, which disables wrapper and shared-niche packing.
+    priv field_aligned: bool
+}
+
+/// Stands for a size that is not known, and for all that are absurd.
+priv const MANY: u64 = 1u64 << 48
+/// Stands for a `spare` that is not known.
+priv const UNSURE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn Shape.is_exact(s: Shape) -> bool { s.least == s.most && s.most < MANY }
+
+pub fn unknown() -> Shape { Shape { least: 0, most: MANY, align: 1, spare: UNSURE, niche_at: 0, copies: .Unknown, is_foreign: false, is_open: false, field_aligned: false } }
+
+/// Something that never copies. How large it is does not matter then.
+pub fn owned() -> Shape { Shape { copies: .No, ..unknown() } }
+
+fn plain(size: u64, align: u64) -> Shape { Shape { least: size, most: size, align, spare: 0, niche_at: 0, copies: .Yes, is_foreign: false, is_open: false, field_aligned: false } }
+
+/// Whether a view of a type has a length beside its pointer, as that of a text or a slice does.
+@derive(Copy)
+pub enum Width { Thin, Wide, Either }
+
+pub fn Width.shape(w: Width) -> Shape {
+    match w {
+        .Thin => Shape { spare: 1, ..plain(8, 8) }
+        .Wide => Shape { spare: 0xFFFE, niche_at: 8, ..plain(16, 8) }
+        .Either => Shape { most: 16, spare: UNSURE, ..plain(8, 8) }
+    }
+}
+
+/// `@repr`: none, as in C, all fields in one place, or an enum's tag of so many bytes.
+@derive(Copy)
+priv enum Repr { Blood, C, Union, Tag(u8), Other }
+
+/// A step in laying out a type. It comes after the parts it is made of and takes their place.
+@derive(Copy)
+pub enum Part {
+    Unknown
+    /// What never copies: a text, a buffer, a closure.
+    Owned
+    /// All there is to know of a type. Its alignment is the power of two.
+    Solid { size: u32, spare: u16, align: u8, niche_at: u8, is_foreign: bool }
+    /// What the type parameter at this place stands for.
+    Param(u32)
+    /// So many types, one after the other.
+    Tuple(u32)
+    /// An array and both halves of its length.
+    Array { low: u32, high: u32 }
+    /// An array of who knows how many.
+    Several
+    View(Width)
+    /// A view of the type that so many words after this name.
+    ViewOf(u32)
+    /// The type that `words` after this name, with the `args` before it.
+    Named { words: u32, args: u32 }
+    Word(u32)
+    /// The `@align(N)` of a field. Zero if it cannot be read.
+    Raised(u32)
+    /// A struct. Its own `@align(N)` is a power of two and one more, and zero without one.
+    Fields { count: u32, repr: Repr, align: u8 }
+    /// So many fields of an enum's variant.
+    Variant(u32)
+    /// An enum of all the variants so far.
+    Variants { repr: Repr, align: u8 }
+    /// A `type` with a name of its own. Its condition may leave values unused.
+    Refined(Width)
+}
+
+/// What to say about a declaration once all of it is known.
+@derive(Copy, Eq)
+pub enum Ask { Nothing, Size, Mark }
+
+/// The rule that a type breaks, and how, if it does.
+pub fn Ask.answer(ask: Ask, s: Shape, name: view str, is_generic: bool) -> Option<(bandage.rules.Rule, str)> {
+    match ask {
+        .Nothing => .None
+        .Size => {
+            if s.least <= MOST_BYTES { return .None }
+            let size = if s.is_exact() { "${s.least}" } else { "at least ${s.least}" }
+            .Some((.LargeCopyStruct, "`$name` takes $size bytes, and each use may copy all of them. Drop `Copy` from structs over $MOST_BYTES bytes, so that values move."))
+        }
+        .Mark => {
+            if !(s.copies is .Yes) || s.is_foreign || s.most >= MANY || (if is_generic { s.least } else { s.most }) > MOST_BYTES { return .None }
+            .Some((.UnmarkedCopy, "Everything in `$name` can be copied, but it moves. Add `@derive(Copy)`, or list it under `affine` if it should stay move-only."))
+        }
+    }
+}
+
+/// Where the parts of a declaration are, and how many type parameters it has.
+@derive(Copy)
+pub struct Plan { pub item: u32, pub from: u32, pub to: u32, pub params: u16, pub ask: Ask }
+
+/// A wrapper with no visible arithmetic. Each unresolved direct call must
+/// stay a call for its caller's overflow annotation to be redundant.
+pub struct WrapCheck {
+    pub caller: u32
+    pub calls: Vec<Vec<u32>>
+    pub hit: bandage.lint.Hit
+}
+
+/// Declarations other files may name and checks that still need those names.
+pub struct Layouts {
+    /// In the order of their items.
+    pub plans: Vec<Plan> = []
+    pub parts: Vec<Part> = []
+    pub plain_calls: Vec<bool> = []
+    pub wrappers: Vec<WrapCheck> = []
+    priv waits: bool = false
+}
+
+pub fn Layouts.new() -> Layouts { Layouts {} }
+
+/// Whether some type can only be judged with the names of the project.
+pub fn Layouts.pending(l: Layouts) -> bool { l.waits || l.wrappers.len() != 0 }
+
+/// Marks the names that stand in parts.
+pub fn Layouts.mark_used(l: Layouts, mut used: Vec<bool>) {
+    for part in l.parts { if part is .Word(sym) { used[sym.to_u64()] = true } }
+    for w in l.wrappers { for path in w.calls { for sym in path { used[sym.to_u64()] = true } } }
+}
+
+/// What is kept of the declaration that is the item `item`.
+pub fn Layouts.plan(l: Layouts, item: u32) -> Option<Plan> {
+    let (lo, hi): (u64, u64) = (0, l.plans.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.plans[mid].item < item { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < l.plans.len() && l.plans[lo].item == item { .Some(l.plans[lo]) } else { .None }
+}
+
+/// Whether a view of the `type` declared by the parts has a length.
+pub fn Plan.width(plan: Plan, parts: Vec<Part>) -> Width { if parts[plan.to.to_u64() - 1] is .Refined(w) { w } else { .Either } }
+
+/// Keeps a declaration that `s` tells all about in one part, and else `parts`.
+fn Layouts.keep(mut l: Layouts, plan: Plan, s: Shape, parts: Vec<Part>) {
+    let from = l.parts.len().to_u32()
+    let last = parts[plan.to.to_u64() - 1]
+    if plan.params == 0 && plan.ask is .Nothing && s.solid() is .Some(all) {
+        l.parts.push(all)
+        if last is .Refined(_) { l.parts.push(last) }
+    } else {
+        for i in plan.from..plan.to { l.parts.push(parts[i.to_u64()]) }
+    }
+    l.waits = l.waits || !(plan.ask is .Nothing)
+    l.plans.push(Plan { from, to: l.parts.len().to_u32(), ..plan })
+}
+
+/// A list that grew has room for up to as much again.
+fn Layouts.fit(mut l: Layouts) {
+    l.plans = l.plans.view_of().to_vec()
+    l.parts = l.parts.view_of().to_vec()
+}
+
+/// The shape as a single part, if nothing about it is open and the numbers are small enough.
+priv fn Shape.solid(s: Shape) -> Option<Part> {
+    if s.is_open || !s.is_exact() || !(s.copies is .Yes) || s.least > 0xFFFF_FFFF || (s.spare >= 0xFFFF && s.spare != UNSURE) { return .None }
+    .Some(.Solid { size: s.least.to_u32(), spare: (s.spare & 0xFFFF).to_u16(), align: s.align.trailing_zeros().to_u8(), niche_at: s.niche_at, is_foreign: s.is_foreign })
+}
+
+/// Lays out one declaration, part by part.
+pub struct Run {
+    priv at: u64
+    priv to: u64
+    /// What the type parameters stand for.
+    priv args: Vec<Shape>
+    /// What the parts so far have come to.
+    priv made: Vec<Shape>
+    priv rows: Vec<Vec<Shape>>
+}
+
+/// A type that a run cannot go on without, or a view of one. Its name is in the `words` parts from `from` on.
+pub struct Need { pub is_viewed: bool, priv from: u64, priv words: u64, pub args: Vec<Shape> }
+
+pub fn Run.new(plan: Plan, move args: Vec<Shape>) -> Run { Run { at: plan.from.to_u64(), to: plan.to.to_u64(), args, made: [], rows: [] } }
+
+/// Goes on up to the next name. Whoever asks looks that up and gives what it stands for to `Run.push`.
+pub fn Run.next(mut r: Run, parts: Vec<Part>) -> Option<Need> {
+    while r.at < r.to {
+        let part = parts[r.at]
+        r.at += 1
+        let s = match part {
+            .Unknown | .Word(_) => unknown()
+            .Owned => owned()
+            .Solid { size, spare, align, niche_at, is_foreign } =>
+                Shape { spare: if spare == 0xFFFF { UNSURE } else { spare.to_u64() }, niche_at, is_foreign, ..plain(size.to_u64(), 1u64 << align) }
+            .Param(i) => if i.to_u64() < r.args.len() { r.args[i.to_u64()] } else { unknown() }
+            .Tuple(count) => lay(r.last(count), false)
+            .Array { low, high } => repeated(r.pop(), .Some((high.to_u64() << 32) | low.to_u64()))
+            .Several => repeated(r.pop(), .None)
+            .View(width) => width.shape()
+            .ViewOf(words) => return .Some(r.need(true, words, 0))
+            .Named { words, args } => return .Some(r.need(false, words, args))
+            .Raised(align) => raised_field(r.pop(), align.to_u64())
+            .Fields { count, repr, align } => fields_shape(r.last(count), repr, written(align))
+            .Variant(count) => { r.rows.push(r.last(count)); continue }
+            .Variants { repr, align } => choice(std.mem.take(mut r.rows), repr, written(align))
+            .Refined(_) => {
+                let inner = r.pop()
+                if inner.niche_at > 0 { inner } else { Shape { spare: UNSURE, ..inner } }
+            }
+        }
+        r.made.push(s)
+    }
+    .None
+}
+
+pub fn Run.push(mut r: Run, s: Shape) { r.made.push(s) }
+
+/// The whole, once nothing is needed any more.
+pub fn Run.shape(r: Run) -> Shape { if r.made.len() == 1 { r.made[0] } else { unknown() } }
+
+priv fn Run.pop(mut r: Run) -> Shape { r.made.try_pop() ?? unknown() }
+
+/// Takes the last `count`, in their order.
+priv fn Run.last(mut r: Run, count: u32) -> Vec<Shape> {
+    let from = r.made.len() - std.num.min(count.to_u64(), r.made.len())
+    let out = r.made.view_of()[from..].to_vec()
+    r.made.truncate(from)
+    out
+}
+
+priv fn Run.need(mut r: Run, is_viewed: bool, words: u32, args: u32) -> Need {
+    let need = Need { is_viewed, from: r.at, words: words.to_u64(), args: r.last(args) }
+    r.at += need.words
+    need
+}
+
+/// What it may be as long as it is not found.
+pub fn Need.open(n: Need) -> Shape { Shape { is_open: true, ..if n.is_viewed { Width.Either.shape() } else { unknown() } } }
+
+/// Puts the words of the name in `path`, in place of what is there.
+pub fn Need.name(n: Need, parts: Vec<Part>, mut path: Vec<u32>) {
+    path.clear()
+    for i in n.from..n.from + n.words { if parts[i] is .Word(sym) { path.push(sym) } }
+}
+
+/// The shape of a type marked as one that copies, which it does if all of its arguments do.
+pub fn Shape.marked(s: Shape, args: Vec<Shape>) -> Shape {
+    let out = Shape { copies: .Yes, ..s }
+    for a in args { out.copies = both(out.copies, a.copies); out.is_open = out.is_open || a.is_open }
+    out
+}
+
+/// The `N` that a `Part` has for an `@align(N)`.
+priv fn written(align: u8) -> u64 { if align == 0 { 0 } else { 1u64 << (align - 1) } }
+
+/// `size` rounded up to a multiple of `align`.
+priv fn aligned(size: u64, align: u64) -> u64 { if size >= MANY { MANY } else { (size + align - 1) / align * align } }
+
+/// The same with what is said of both, for a type that has `p` in it.
+priv fn Shape.join(mut s: Shape, p: Shape) {
+    s.copies = both(s.copies, p.copies)
+    s.is_foreign = s.is_foreign || p.is_foreign
+    s.is_open = s.is_open || p.is_open
+}
+
+/// Where fields end up: by falling alignment and size in a plain struct, and as written elsewhere.
+priv fn lay(move parts: Vec<Shape>, sorts: bool) -> Shape {
+    let s = plain(0, 1)
+    let is_exact = true
+    for p in parts {
+        s.join(p)
+        s.align = std.num.max(s.align, p.align)
+        is_exact = is_exact && p.is_exact()
+    }
+    if is_exact {
+        if sorts { parts.sort_by({ a, b => if a.align != b.align { b.align.cmp(a.align) } else { b.least.cmp(a.least) } }) }
+        for p in parts { s.least = std.num.min(MANY, aligned(s.least, p.align) + p.least) }
+        s.least = aligned(s.least, s.align)
+        s.most = s.least
+        return s
+    }
+    for p in parts {
+        s.least = std.num.min(MANY, s.least + p.least)
+        s.most = std.num.min(MANY, s.most + aligned(p.most, s.align))
+    }
+    s.least = aligned(s.least, s.align)
+    s
+}
+
+priv fn both(a: Copies, b: Copies) -> Copies { if a is .No || b is .No { .No } else if a is .Yes && b is .Yes { .Yes } else { .Unknown } }
+
+priv fn fields_shape(move parts: Vec<Shape>, repr: Repr, align: u64) -> Shape {
+    let can_wrap = parts.len() == 1 && align == 0 && repr is .Blood && !parts[0].field_aligned
+    let spare = if can_wrap { parts[0].spare } else { 0 }
+    let niche_at = if can_wrap { parts[0].niche_at } else { 0 }
+    let s = match repr {
+        .Union => overlaid(parts)
+        .Other => { let s = lay(move parts, false); Shape { copies: s.copies, is_open: s.is_open, ..unknown() } }
+        _ => lay(move parts, repr is .Blood)
+    }
+    Shape { spare, niche_at, field_aligned: false, ..raised(s, align) }
+}
+
+/// The same with the alignment of an `@align(N)`. An empty one takes no room, but still moves what is beside it.
+priv fn raised(s: Shape, align: u64) -> Shape {
+    if align <= s.align { return s }
+    Shape { align, least: aligned(s.least, align), most: aligned(s.most, align), ..s }
+}
+
+/// A field with an `@align(N)`. Its size stays as it is.
+priv fn raised_field(s: Shape, align: u64) -> Shape {
+    if align == 0 {
+        Shape { least: 0, most: MANY, field_aligned: true, ..s }
+    } else {
+        Shape { align: std.num.max(align, s.align), spare: if align > s.align || s.niche_at > 0 { 0 } else { UNSURE }, niche_at: 0, field_aligned: true, ..s }
+    }
+}
+
+/// The fields of a C union.
+priv fn overlaid(parts: Vec<Shape>) -> Shape {
+    let s = plain(0, 1)
+    for p in parts {
+        s.join(p)
+        s.least = std.num.max(s.least, p.least)
+        s.most = std.num.max(s.most, p.most)
+        s.align = std.num.max(s.align, p.align)
+    }
+    Shape { least: aligned(s.least, s.align), most: aligned(s.most, s.align), ..s }
+}
+
+/// `[T; N]`.
+priv fn repeated(of: Shape, count: Option<u64>) -> Shape {
+    let .Some(n) = count else { return Shape { least: 0, most: MANY, spare: 0, niche_at: 0, field_aligned: false, ..of } }
+    Shape { least: times(of.least, n), most: times(of.most, n), spare: 0, niche_at: 0, field_aligned: false, ..of }
+}
+
+fn times(size: u64, n: u64) -> u64 { if size == 0 || n == 0 { 0 } else if n >= MANY / size { MANY } else { size * n } }
+
+/// An enum: a tag and room for the largest variant. Without one if a single variant holds a single value with enough
+/// unused values for all the others, or if one single-field variant's word niche at offset `o > 0` holds the rest.
+priv fn choice(move rows: Vec<Vec<Shape>>, repr: Repr, align: u64) -> Shape {
+    let count = rows.len()
+    if count == 0 { return plain(0, std.num.max(align, 1)) }
+    let tag: u64 = if repr is .Tag(bytes) { bytes.to_u64() } else if count <= 256 { 1 } else if count <= 65536 { 2 } else { 4 }
+    let s = plain(0, tag)
+    let (full, only): (u64, Option<Shape>) = (0, .None)
+    let is_together = !(repr is .Blood)
+    let payload = plain(0, 1)
+    let singles: Vec<Option<Shape>> = []
+    let all_single = true
+    for row in move rows {
+        if row.len() == 0 { singles.push(.None); continue }
+        full += 1
+        if row.len() == 1 {
+            only = .Some(row[0])
+            singles.push(.Some(row[0]))
+        } else {
+            only = .None
+            singles.push(.None)
+            all_single = false
+        }
+        let v = lay(move row, false)
+        s.join(v)
+        s.align = std.num.max(s.align, v.align)
+        s.least = std.num.max(s.least, if v.least == 0 { 0 } else { std.num.min(MANY, aligned(tag, v.align) + v.least) })
+        s.most = std.num.max(s.most, if v.most == 0 { 0 } else { std.num.min(MANY, aligned(tag, v.align) + v.most) })
+        payload = Shape { least: std.num.max(payload.least, v.least), most: std.num.max(payload.most, v.most), align: std.num.max(payload.align, v.align), ..payload }
+    }
+    if repr is .Other | .C { return Shape { copies: s.copies, is_foreign: s.is_foreign, is_open: s.is_open, spare: 0, ..unknown() } }
+    // In C all variants start at the same place.
+    if is_together {
+        s.least = std.num.min(MANY, aligned(tag, payload.align) + payload.least)
+        s.most = std.num.min(MANY, aligned(tag, payload.align) + payload.most)
+    }
+    s.least = aligned(std.num.max(s.least, tag), s.align)
+    s.most = aligned(std.num.max(s.most, tag), s.align)
+    if full == 0 {
+        let values: u64 = if tag >= 8 { UNSURE - 1 } else { 1u64 << (tag * 8) }
+        s.spare = if align > tag { 0 } else { values - std.num.min(count, values) }
+        return raised(s, align)
+    }
+    if is_together || align != 0 { return raised(s, align) }
+    if full == 1 {
+        let .Some(inner) = only else { return s }
+        if inner.niche_at > 0 && (inner.field_aligned || inner.niche_at.to_u64() + 8 > inner.least) { return s }
+        if inner.spare == UNSURE { return Shape { least: std.num.min(s.least, inner.least), spare: UNSURE, niche_at: inner.niche_at, ..s } }
+        if inner.spare < count - 1 || inner.spare == 0 { return s }
+        return Shape { copies: s.copies, is_foreign: s.is_foreign, is_open: s.is_open, spare: inner.spare - (count - 1), field_aligned: false, ..inner }
+    }
+    if !all_single { return s }
+    shared_niche(singles, s) ?? s
+}
+
+/// A word niche at offset `o > 0` shared across multiple single-field variants, when every other
+/// non-unit variant fits in the `o` bytes before the niche word with alignment `<= 8`.
+priv fn shared_niche(singles: Vec<Option<Shape>>, tagged: Shape) -> Option<Shape> {
+    let count = singles.len()
+    for d in 0..count {
+        let .Some(primary) = singles[d] else { continue }
+        if primary.field_aligned || primary.niche_at == 0 || !primary.is_exact() { continue }
+        let off = primary.niche_at.to_u64()
+        if off + 8 > primary.least || primary.spare == UNSURE || primary.spare == 0 || primary.spare < count - 1 { continue }
+        let (fits, exact) = (true, true)
+        for i in 0..count {
+            if i == d { continue }
+            let .Some(other) = singles[i] else { continue }
+            if other.field_aligned || other.align > 8 || other.least > off { fits = false; break }
+            if other.most > off { exact = false }
+        }
+        if !fits { continue }
+        if !exact { return .Some(Shape { least: std.num.min(tagged.least, primary.least), spare: UNSURE, niche_at: primary.niche_at, ..tagged }) }
+        return .Some(Shape { copies: tagged.copies, is_foreign: tagged.is_foreign, is_open: tagged.is_open, spare: primary.spare - (count - 1), field_aligned: false, ..primary })
+    }
+    .None
+}
+
+/// What a name stands for that nothing in sight declares: a type of `std`, or unknown. Another file may declare it.
+pub fn outside(names: bandage.lex.Names, path: [u32], need: Need) -> Shape {
+    let open = need.open()
+    if path.len() == 0 { return open }
+    let args: [Shape] = need.args.view_of()
+    let name = names.text_of(path[path.len() - 1])
+    let is_whole = path[0] == bandage.lex.STD
+    if is_whole && path.len() == 3 && names.text_of(path[1]) == "ffi" && name is "Ptr" | "MutPtr" | "CFn" | "Ctx" {
+        return if need.is_viewed { Width.Thin.shape() } else { Shape { is_foreign: true, ..plain(8, 8) } }
+    }
+    if path.len() != (if is_whole { 2 } else { 1 }) { return open }
+    if need.is_viewed { return if name is "Option" | "Result" | "Ordering" | "Map" || is_owner(name) { Width.Thin.shape() } else { open } }
+    if name == "Option" && args.len() == 1 { return choice([[], [args[0]]], .Blood, 0) }
+    if name == "Result" && args.len() == 2 { return choice([[args[0]], [args[1]]], .Blood, 0) }
+    // Without arguments to go by, it could as well be one of the project's.
+    if name == "Ordering" && args.len() == 0 { return Shape { is_open: !is_whole, ..choice([[], [], []], .Blood, 0) } }
+    if (args.len() == 1 && is_owner(name)) || (args.len() == 2 && name == "Map") { Shape { copies: .No, ..open } } else { open }
+}
+
+/// Whether `std` has a type of this name with one argument that owns something.
+priv fn is_owner(name: view str) -> bool { name is "Vec" | "Set" | "Box" | "Shared" | "Mutex" | "Atomic" }

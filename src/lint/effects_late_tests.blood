@@ -1,0 +1,358 @@
+/// Cross-file tests for `dead-provide-arena` and `unused-pure-result`, including auto-fix safety,
+/// shadowed `Arena`, unknown/ambiguous calls, interior mutability, and watch invalidation.
+namespace bandage.check
+
+fn late_report(files: Vec<(str, str)>, config: bandage.config.Config = bandage.config.Config.new(), groups: Vec<bandage.rules.Group> = [.Lint]) -> Report needs { std.tasks.Tasks } {
+    let all = [(path.clone(), if path is "main.blood" | "other.blood" | "third.blood" && !text.starts_with("namespace") && !text.starts_with("//") { "namespace app\n$text" } else { text.clone() }) for (path, text) in files]
+    if !all.any({ f => f.0.ends_with("package.blood") }) { all.push(("package.blood", "Package { name: \"app\" }")) }
+    try { checked(all, config, groups)? } catch { bandage.project.Bad { message } => { assert message == ""; Report { files: 0, lines: 0, findings: [], suppressed: 0, complex: .None, duplication: .None, notes: [] } } }
+}
+
+priv fn late_found(files: Vec<(str, str)>, config: bandage.config.Config = bandage.config.Config.new()) -> str needs { std.tasks.Tasks } {
+    let report = late_report(files, config)
+    let out: Vec<str> = []
+    for f in report.findings {
+        if !(f.rule is .DeadProvideArena | .UnusedPureResult) { continue }
+        let tag = match f.rule {
+            .DeadProvideArena => "arena"
+            .UnusedPureResult => "result:${f.message.split("`")[1]}"
+            _ => "other"
+        }
+        let stem = std.text.strip_suffix(f.path, ".blood") ?? f.path
+        out.push("$stem:${f.line} $tag")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn late_two(main: str, other: str, config: bandage.config.Config = bandage.config.Config.new()) -> str needs { std.tasks.Tasks } {
+    let all = late_found([("main.blood", main.clone()), ("other.blood", other.clone())], config)
+    std.text.join([line.clone() for line in all.split("\n") if line.starts_with("main:")], "\n")
+}
+
+priv fn late_in_std(files: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [
+        ("std/package.blood", "Package { name: \"std\" }")
+        ("std/mem.blood", "namespace std\npub service std.mem.Arena {}\npub fn std.mem.trim_heap() -> bool { false }\npub fn std.dbg(x: u64) -> u64 { x }\n")
+        ("std/slice.blood", "namespace std\npub fn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic(\"region_slice_new\");\n")
+        ("std/sync.blood", "namespace std.sync\n@interior_mut\npub struct Atomic<T> { priv cell: T }\npub linear struct Mutex<T> { priv ptr: u64 }\npub struct Shared<T> { priv ptr: u64 }\n")
+        ("workspace.blood", "Workspace { members: [\"*\"] }")
+    ]
+    for (path, text) in files { all.push((path.clone(), text.clone())) }
+    all
+}
+
+priv fn late_in_std_app(main_src: str, lib_src: str) -> str needs { std.tasks.Tasks } {
+    let files = late_in_std([
+        ("app/package.blood", "Package { name: \"app\" }")
+        ("app/main.blood", "namespace app\n$main_src")
+        ("app/lib.blood", "namespace app\n$lib_src")
+    ])
+    let all = late_found(files)
+    std.text.join([line.clone() for line in all.split("\n") if line.starts_with("app/main:")], "\n")
+}
+
+priv fn late_snap(r: Report) -> str {
+    let a = [f.line for f in r.findings if f.path == "main.blood" && f.rule is .DeadProvideArena]
+    let u = [f.line for f in r.findings if f.path == "main.blood" && f.rule is .UnusedPureResult]
+    "arena:${a.len()} pure:${u.len()}"
+}
+
+priv fn late_apply_fix(files: Vec<(str, str)>, closed_world: bool = true) -> (Vec<bandage.finding.Finding>, Map<str, str>) needs { std.tasks.Tasks } {
+    let all = [(path.clone(), if path is "main.blood" | "other.blood" && !text.starts_with("namespace") && !text.starts_with("//") { "namespace app\n$text" } else { text.clone() }) for (path, text) in files]
+    if !all.any({ f => f.0.ends_with("package.blood") }) { all.push(("package.blood", "Package { name: \"app\" }")) }
+    let config = bandage.config.Config.new()
+    config.repairs = true
+    config.closed_world = closed_world
+    let (findings, rewritten) = provide { bandage.source.Held(all.clone()) } {
+        let p = try { bandage.project.build(bandage.source.of(all), config, [.Lint])? } catch { bandage.project.Bad { .. } => bandage.project.Project.empty() }
+        let report = run(p)
+        let changes = bandage.repairs.plan(p, report.findings)
+        let out: Map<str, str> = Map.new()
+        for ch in changes { out.insert(ch.path.clone(), ch.patch.after(ch.source)) }
+        (report.findings, out)
+    }
+    (findings, rewritten)
+}
+
+test "late effects: the provider must be redundant for every reachable layer and requirement" {
+    provide { std.tasks.PoolTasks } {
+        let group = """
+pub service Svc { fn go() -> u64; }
+pub layer Leaf: Svc needs { std.mem.Arena } { fn go() -> u64 { std.slice.new<u8>(4u64, 0u8).len() } }
+pub layer Group = { Leaf }
+"""
+        let nested = "fn run() -> u64 { provide { std.mem.Arena } { let _ = 1u64; provide { Group } { Svc.go() } } }"
+        assert late_two(nested, group) == ""
+        let quiet = "pub service Svc { fn go() -> u64; }\npub layer Leaf: Svc { fn go() -> u64 { 1u64 } }\npub layer Group = { Leaf }"
+        assert late_two(nested, quiet) == "main:2 arena"
+        assert late_two(nested, "layer Group = { Alias }\nlayer Alias = { Group }") == ""
+        // The function's Bundle is the one in other, even when app declares a service of that name.
+        let main = """
+namespace other
+pub fn allocate() -> u64 needs { Bundle } { std.slice.new<u8>(4u64, 0u8).len() }
+namespace app
+fn main() -> u64 { provide { std.mem.Arena } { other.allocate() } }
+"""
+        assert late_found([
+            ("main.blood", main)
+            ("other.blood", "namespace other\npub bundle Bundle = { std.mem.Arena }")
+            ("third.blood", "service Bundle { fn noop() -> u64; }")
+        ]) == ""
+    }
+}
+
+test "late effects: repeated paths to a service do not multiply requirements" {
+    provide { std.tasks.PoolTasks } {
+        let levels: Vec<str> = ["pub service Svc { fn go() -> u64; }"]
+        let last = "Svc"
+        // A small graph, but a million paths if every reference is expanded again.
+        for level in 0..6 {
+            let names = ["Group${level}_$k" for k in 0..10]
+            for name in names { levels.push("pub bundle $name = { $last }") }
+            last = std.text.join(names, ", ")
+        }
+        levels.push("pub bundle All = { $last }")
+        levels.push("pub fn call() -> u64 needs { All } { Svc.go() }")
+        let caller = "fn run() -> u64 needs { Svc } { provide { std.mem.Arena } { call() } }"
+        assert late_two(caller, std.text.join(levels, "\n")) == "main:2 arena"
+        levels[1] = "pub bundle Group0_0 = { Svc, std.mem.Arena }"
+        assert late_two(caller, std.text.join(levels, "\n")) == ""
+    }
+}
+
+test "late effects: prelude names and familiar methods may hide arena allocations" {
+    provide { std.tasks.PoolTasks } {
+        let alloc = "pub struct Box {}\npub fn Box.alloc(n: u64) -> [u8] needs { std.mem.Arena } { std.slice.new<u8>(n, 0u8) }\npub fn plain() -> u64 { 1u64 }"
+        assert late_two("fn f() -> u64 { provide { std.mem.Arena } { Box.alloc(4u64).len() } }", alloc) == ""
+        assert late_two("fn f() -> u64 { provide { std.mem.Arena } { let _ = plain(); Box.alloc(4u64).len() } }", alloc) == ""
+        let lib = "pub struct Evil {}\npub fn Evil.to_u8(e: Evil) -> u8 needs { std.mem.Arena } { std.slice.new<u8>(4u64, 0u8).len().to_u8() }\npub fn make() -> Evil { Evil {} }"
+        let receiver = "struct Holder { e: Evil }\nfn run(h: Holder, xs: Vec<Evil>) -> u8"
+        for expr in ["h.e.to_u8()", "xs[0].to_u8()", "make().to_u8()"] {
+            assert late_two("$receiver { provide { std.mem.Arena } { $expr } }", lib) == ""
+        }
+        assert late_two("fn f(n: u64) -> u64 { provide { std.mem.Arena } { let v: Vec<u64> = Vec.new(); v.push(n); v[0] } }", "") == "main:2 arena"
+        assert late_two("struct X { n: u8 }\nfn f(x: X) -> u64 { provide { std.mem.Arena } { x.n.to_u64() } }", "") == "main:3 arena"
+    }
+}
+
+test "late effects: cross-file dead-provide-arena resolves signatures, intrinsics, layers, bundles, and methods" {
+    provide { std.tasks.PoolTasks } {
+        let rt = "priv fn rt_get(slot: u8) -> u64 = @intrinsic(\"rt_get\");\npriv fn rt_put(base: u64, off: u64, v: u8) = @intrinsic(\"rt_put\");\npub fn arena_alloc(n: u64) -> u64 { n }\npub fn arena_release() {}\nstruct Boxed { n: u64 }\nfn Boxed.read(b: Boxed) -> u64 { b.n }\nservice Log { fn say(); }\nlayer QuietLog: Log { fn say() {} }\n"
+        // Positive: runtime calls + intrinsic calls + harmless `.to_u8()` across files need no Arena.
+        assert late_two("test \"rt\" {\n    provide { std.mem.Arena } {\n        let p = arena_alloc(rt_get(1u8))\n        rt_put(p, 0u64, (p & 255u64).to_u8())\n        arena_release()\n    }\n}", rt) == "main:3 arena"
+        // Positive: prelude `provide { Arena }` with cross-file non-arena calls.
+        assert late_two("fn f() -> u64 {\n    provide { Arena } {\n        arena_alloc(rt_get(1u8))\n    }\n}", rt) == "main:3 arena"
+        // Positive: cross-file method on typed receiver and inner non-arena layer.
+        assert late_two("fn f(b: Boxed) -> u64 {\n    provide { std.mem.Arena } {\n        provide { QuietLog } { b.read() }\n    }\n}", rt) == "main:3 arena"
+        // Positive: works even when `unused-needs` and `unused-fails` are turned off.
+        let cfg = try { bandage.config.parse("[rules]\nunused-needs = \"off\"\nunused-fails = \"off\"\n")? } catch { bandage.config.Bad { .. } => bandage.config.Config.new() }
+        assert late_two("fn f() -> u64 { provide { std.mem.Arena } { arena_alloc(1u64) } }", rt, cfg) == "main:2 arena"
+    }
+}
+
+test "late effects: cross-file dead-provide-arena stays quiet when arena is used, ambiguous, unknown, or generic impl needs it" {
+    provide { std.tasks.PoolTasks } {
+        let lib = "pub fn uses_std_arena(n: u64) -> [u8] needs { std.mem.Arena } { std.slice.new<u8>(n, 0u8) }\npub fn uses_prelude_arena(n: u64) -> [u8] needs { Arena } { std.slice.new<u8>(n, 0u8) }\nservice Svc { fn go(); }\nlayer ArenaLay: Svc needs { std.mem.Arena } { fn go() {} }\nbundle ArenaBundle = { ArenaLay }\n@target(linux) pub fn ambig() -> u64 { 1 }\n@target(macos) pub fn ambig() -> u64 needs { std.mem.Arena } { 2 }\npub fn plain() -> u64 { 1 }\n"
+        // Callee needs std.mem.Arena or prelude Arena or intrinsic std.slice.new.
+        assert late_in_std_app("fn f() -> u64 { provide { std.mem.Arena } { uses_std_arena(4u64).len() } }", lib) == ""
+        assert late_in_std_app("fn f() -> u64 { provide { Arena } { uses_prelude_arena(4u64).len() } }", lib) == ""
+        assert late_in_std_app("fn f() -> u64 { provide { Arena } { std.slice.new<u8>(4u64, 0u8).len() } }", lib) == ""
+        // Inner provide layer or bundle needs Arena.
+        assert late_in_std_app("fn f() { provide { std.mem.Arena } { provide { ArenaLay } { Svc.go() } } }", lib) == ""
+        assert late_in_std_app("fn f() { provide { std.mem.Arena } { provide { ArenaBundle } { Svc.go() } } }", lib) == ""
+        // Unknown or ambiguous callee fails closed.
+        assert late_in_std_app("fn f() -> u64 { provide { std.mem.Arena } { ambig() } }", lib) == ""
+        assert late_in_std_app("fn f() -> u64 { provide { std.mem.Arena } { missing_fn(1u64) } }", lib) == ""
+        // Handed function (both pure and arena-needing) stays conservative.
+        assert late_in_std_app("fn apply(g: |u64| -> u64) -> u64 { g(1u64) }\nfn f() -> u64 { provide { std.mem.Arena } { apply(plain) } }", lib) == ""
+        assert late_in_std_app("fn apply(g: |u64| -> [u8]) -> u64 { g(1u64).len() }\nfn f() -> u64 { provide { std.mem.Arena } { apply(uses_std_arena) } }", lib) == ""
+        // Generic callee when an impl in another file needs std.mem.Arena fails closed.
+        let gen_lib = "pub trait Work { fn run(w: Self) -> u64; }\npub struct S {}\nimpl Work for S { fn run(w: S) -> u64 needs { std.mem.Arena } { std.slice.new<u8>(1u64, 0u8).len() } }\npub fn run_work<T: Work>(x: T) -> u64 { x.run() }\n"
+        assert late_in_std_app("fn f(s: S) -> u64 { provide { std.mem.Arena } { run_work(s) } }", gen_lib) == ""
+        // Harmless method name overridden with `needs { std.mem.Arena }` in another file fails closed.
+        let method_lib = "pub struct Evil {}\npub fn Evil.to_u8(e: Evil) -> u8 needs { std.mem.Arena } { std.slice.new<u8>(1u64, 0u8)[0] }\n"
+        assert late_in_std_app("fn f(e: Evil) -> u8 { provide { std.mem.Arena } { e.to_u8() } }", method_lib) == ""
+        // Outer std.mem.Arena is dead when inner std.mem.Arena covers the arena call.
+        assert late_in_std_app("fn f() -> u64 {\n    provide { std.mem.Arena } {\n        provide { std.mem.Arena } { uses_std_arena(2u64).len() }\n    }\n}", lib) == "app/main:3 arena"
+    }
+}
+
+test "late effects: shadowed Arena in another file suppresses prelude dead-provide-arena" {
+    provide { std.tasks.PoolTasks } {
+        // Same-namespace service/struct/ambiguous Arena in another file shadows prelude Arena.
+        assert late_two("fn f() -> u8 { provide { Arena } { 1u8 } }", "service Arena { fn mark(); }") == ""
+        assert late_two("fn f() -> u8 { provide { Arena } { plain() } }", "service Arena { fn mark(); }\nfn plain() -> u8 { 1u8 }") == ""
+        assert late_two("fn f() -> u8 { provide { Arena } { 1u8 } }", "struct Arena { n: u64 }") == ""
+        assert late_two("fn f() -> u8 { provide { Arena } { 1u8 } }", "@target(linux) service Arena {}\n@target(macos) service Arena {}") == ""
+        // Inner bare `provide { Arena }` shadowed in another file must not spare outer `provide { std.mem.Arena }`.
+        assert late_two("fn f() -> u8 { provide { std.mem.Arena } { provide { Arena } { lend() } } }", "service Arena {}\nfn lend() -> u8 needs { std.mem.Arena } { 1u8 }") == ""
+        // Unrelated namespace `other.Arena` does NOT shadow prelude `Arena` in `namespace app`.
+        let other_ns = "namespace other\npub service Arena { fn mark(); }\n"
+        assert late_found([("main.blood", "namespace app\nfn f() -> u8 { provide { Arena } { 1u8 } }"), ("other.blood", other_ns)]) == "main:2 arena"
+        // Unscanned generated file in open-world mode fails closed for callees defined in it.
+        let open_cfg = bandage.config.Config.new()
+        open_cfg.closed_world = false
+        assert late_found([
+            ("main.blood", "namespace app\nfn f() -> u8 { provide { std.mem.Arena } { gen_fn() } }")
+            ("gen.blood", "// @generated\nnamespace app\npub fn gen_fn() -> u8 { 1u8 }\n")
+        ], open_cfg) == ""
+    }
+}
+
+test "late effects: deferred dead-provide-arena preserves safe auto-fixes and withholds unsafe edits" {
+    provide { std.tasks.PoolTasks } {
+        let lib = "pub fn plain() -> u8 { 7u8 }\n"
+        // Safe cross-file fix: removes `provide { std.mem.Arena } ` and keeps `{ plain() }`.
+        let (f1, r1) = late_apply_fix([("main.blood", "fn f() -> u8 {\n    provide { std.mem.Arena } { plain() }\n}\n"), ("other.blood", lib.clone())])
+        assert f1.len() == 1 && f1[0].rule is .DeadProvideArena && f1[0].repair != 0
+        assert r1.get_view("main.blood") == .Some("namespace app\nfn f() -> u8 {\n    { plain() }\n}\n")
+        // Safe prelude Arena fix when unshadowed.
+        let (f2, r2) = late_apply_fix([("main.blood", "fn f() -> u8 {\n    provide { Arena } { plain() }\n}\n"), ("other.blood", lib.clone())])
+        assert f2.len() == 1 && f2[0].rule is .DeadProvideArena && f2[0].repair != 0
+        assert r2.get_view("main.blood") == .Some("namespace app\nfn f() -> u8 {\n    { plain() }\n}\n")
+        // Shadowed prelude Arena produces neither finding nor edit.
+        let (f3, r3) = late_apply_fix([("main.blood", "fn f() -> u8 { provide { Arena } { plain() } }\n"), ("other.blood", "service Arena {}\n$lib")])
+        assert f3.len() == 0 && r3.len() == 0
+        // Unsafe rewrite contexts still emit advisory finding with `repair == 0` and no edit.
+        for bad in [
+            "fn f() -> u8 { provide { std.mem.Arena } { plain() } + 1u8 }\n"
+            "fn f() -> u8 { provide { std.mem.Arena }\n// keep comment\n{ plain() } }\n"
+            "fn f(n: u8) -> u8 { add(provide { std.mem.Arena } { plain() }, n) }\nfn add(a: u8, b: u8) -> u8 { a + b }\n"
+        ] {
+            let (fb, rb) = late_apply_fix([("main.blood", bad.clone()), ("other.blood", lib.clone())])
+            let arenas = [x.repair for x in fb if x.rule is .DeadProvideArena]
+            assert arenas == [0u32] && rb.len() == 0
+        }
+        // Generated file in closed-world mode reports finding without edit.
+        let (fg, rg) = late_apply_fix([("main.blood", "// @generated\nnamespace app\nfn f() -> u8 { provide { std.mem.Arena } { plain() } }\n"), ("other.blood", lib.clone())], true)
+        let gen_arenas = [x.repair for x in fg if x.rule is .DeadProvideArena]
+        assert gen_arenas == [0u32] && rg.len() == 0
+    }
+}
+
+test "late effects: cross-file unused-pure-result resolves plain signatures and excludes impure, ambiguous, and runtime callees" {
+    provide { std.tasks.PoolTasks } {
+        let lib = """
+namespace app
+@overflow(trap)
+priv fn mark_remote(s: u64, addr: u64, k: u64) -> bool { s + addr + k == 0u64 }
+pub struct Point { x: u64, y: u64 }
+pub type PointAlias = Point
+pub struct Node { v: u64, next: Option<Box<Node>> }
+pub enum Shape { Empty, Pair(Point, u64) }
+pub fn measure(p: PointAlias, n: Node, sh: Shape) -> u64 { p.x + n.v }
+pub fn Point.norm(p: Point) -> u64 { p.x + p.y }
+pub fn returns_unit(x: u64) { let _ = x }
+pub fn returns_empty(x: u64) -> () { let _ = x }
+pub fn diverges(x: u64) -> Never { loop {} }
+pub fn takes_mut(mut x: u64) -> u64 { x += 1u64; x }
+pub fn has_needs(x: u64) -> u64 needs { std.sys.Clock } { x }
+pub struct Bad {}
+pub fn has_fails(x: u64) -> u64 fails { Bad } { if x == 0u64 { fail Bad {} }; x }
+pub fn forwards<E>(f: || -> u64 fails E) -> u64 fails E { f()? }
+pub fn generic_id<T>(x: T) -> T { x }
+pub fn takes_cb(f: || -> u64) -> u64 { f() }
+pub fn body_assert(x: u64) -> bool { assert x > 0u64; true }
+pub fn body_dbg(x: u64) -> u64 { dbg(x) }
+pub fn is_intrinsic(x: u64) -> u64 = @intrinsic("id");
+@target(linux) pub fn ambig(x: u64) -> u64 { x }
+@target(macos) pub fn ambig(x: u64) -> u64 { x + 1u64 }
+@interior_mut
+pub struct Cell { v: u64 }
+pub struct WrapCell { c: Cell }
+pub enum HasCell { Triple(u64, Cell, u64) }
+pub linear struct Handle { fd: u64 }
+pub fn touch_cell(w: WrapCell) -> bool { true }
+pub fn touch_enum_cell(e: HasCell) -> bool { true }
+pub fn close_handle(move h: Handle) -> bool { true }
+"""
+        // Positive: priv same-namespace fn, cross-file plain struct/alias/enum/recursive struct, static method, and local fn taking cross-file plain struct.
+        let pos = """
+namespace app
+fn local_with_remote(p: Point) -> u64 { p.x }
+test "pure" {
+    mark_remote(1u64, 2u64, 0u64)
+    measure(Point { x: 1u64, y: 2u64 }, Node { v: 1u64, next: .None }, Shape.Empty)
+    Point.norm(Point { x: 1u64, y: 2u64 })
+    local_with_remote(Point { x: 1u64, y: 2u64 })
+    assert true
+}
+"""
+        assert late_found([("main.blood", pos), ("other.blood", lib.clone())]) == "main:4 result:mark_remote\nmain:5 result:measure\nmain:6 result:norm\nmain:7 result:local_with_remote"
+        // Negative: all impure, ambiguous, unknown, discarded-intentionally, concurrency-arm, and shadowed cases stay quiet.
+        let neg = """
+namespace app
+fn caller(mut x: u64, w: WrapCell, e: HasCell, move h: Handle, mark_remote: |u64| -> bool) -> u64 {
+    let _ = Point.norm(Point { x: 1u64, y: 2u64 })
+    returns_unit(x)
+    returns_empty(x)
+    diverges(x)
+    takes_mut(mut x)
+    has_needs(x)
+    has_fails(x)
+    generic_id(x)
+    takes_cb(|| 1u64)
+    body_assert(x)
+    body_dbg(x)
+    is_intrinsic(x)
+    ambig(x)
+    nowhere(x)
+    touch_cell(w)
+    touch_enum_cell(e)
+    close_handle(move h)
+    mark_remote(x)
+    let (_, _) = all {
+        Point.norm(Point { x: 1u64, y: 2u64 })
+        Point.norm(Point { x: 2u64, y: 3u64 })
+    }
+    x
+}
+"""
+        assert late_found([("main.blood", neg), ("other.blood", lib.clone())]) == ""
+        // Negative: `std.dbg`, `std.mem.trim_heap`, `std.sync.Atomic`, `std.sync.Mutex`, and `Shared<Atomic<u64>>` stay quiet.
+        let std_neg = late_in_std([
+            ("app/package.blood", "Package { name: \"app\" }")
+            ("app/lib.blood", "namespace app\npub fn use_atomic(a: std.sync.Atomic<u64>) -> bool { true }\npub fn use_mutex(m: std.sync.Mutex<u64>) -> bool { true }\npub fn use_shared_atomic(s: std.sync.Shared<std.sync.Atomic<u64>>) -> bool { true }\n")
+            ("app/main.blood", "namespace app\nfn f(a: std.sync.Atomic<u64>, m: std.sync.Mutex<u64>, s: std.sync.Shared<std.sync.Atomic<u64>>) {\n    std.dbg(1u64)\n    std.mem.trim_heap()\n    use_atomic(a)\n    use_mutex(m)\n    use_shared_atomic(s)\n    ()\n}\n")
+        ])
+        assert late_found(std_neg) == ""
+        // Positive even when `unused-needs` and `unused-fails` are off.
+        let cfg = try { bandage.config.parse("[rules]\nunused-needs = \"off\"\nunused-fails = \"off\"\n")? } catch { bandage.config.Bad { .. } => bandage.config.Config.new() }
+        assert late_two("fn f() { mark_remote(1u64, 2u64, 0u64); () }", lib, cfg) == "main:2 result:mark_remote"
+    }
+}
+
+test "late effects: watch updates invalidate cross-file arena, shadowing, and purity decisions" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\" }")
+            ("main.blood", "namespace app\npub fn f(p: Boxed) -> u64 {\n    let a = provide { std.mem.Arena } { helper() }\n    let b = provide { Arena } { 1u64 }\n    check_box(p)\n    a + b\n}\n")
+            ("lib.blood", "namespace app\npub struct Boxed { n: u64 }\npub fn helper() -> u64 { 1u64 }\npub fn check_box(p: Boxed) -> bool { p.n == 0u64 }\n")
+        ]
+        let cfg = bandage.config.Config.new()
+        let l = provide { bandage.source.Held(files.clone()) } {
+            bandage.live.Live.open(bandage.source.of(files), cfg, [.Lint])?
+        }
+        assert late_snap(l.report()) == "arena:2 pure:1" && late_snap(l.report()) == late_snap(late_report(files, cfg))
+
+        let steps: Vec<(str, str)> = [
+            // 1. helper now needs std.mem.Arena -> only bare Arena remains dead.
+            ("namespace app\npub struct Boxed { n: u64 }\npub fn helper() -> u64 needs { std.mem.Arena } { 1u64 }\npub fn check_box(p: Boxed) -> bool { p.n == 0u64 }\n", "arena:1 pure:1")
+            // 2. Shadow bare Arena in lib.blood -> neither Arena is dead.
+            ("namespace app\npub service Arena { fn mark(); }\npub struct Boxed { n: u64 }\npub fn helper() -> u64 needs { std.mem.Arena } { 1u64 }\npub fn check_box(p: Boxed) -> bool { p.n == 0u64 }\n", "arena:0 pure:1")
+            // 3. Body-only edit adding `assert` to check_box -> pure finding disappears even with identical declarations.
+            ("namespace app\npub service Arena { fn mark(); }\npub struct Boxed { n: u64 }\npub fn helper() -> u64 needs { std.mem.Arena } { 1u64 }\npub fn check_box(p: Boxed) -> bool { assert p.n == 0u64; true }\n", "arena:0 pure:0")
+            // 4. Remove Arena shadow & helper's Arena need, but mark Boxed `@interior_mut` -> both arenas dead, check_box stays impure.
+            ("namespace app\n@interior_mut\npub struct Boxed { n: u64 }\npub fn helper() -> u64 { 1u64 }\npub fn check_box(p: Boxed) -> bool { p.n == 0u64 }\n", "arena:2 pure:0")
+            // 5. Restore plain Boxed -> all three findings return.
+            ("namespace app\npub struct Boxed { n: u64 }\npub fn helper() -> u64 { 1u64 }\npub fn check_box(p: Boxed) -> bool { p.n == 0u64 }\n", "arena:2 pure:1")
+        ]
+        for (lib_src, want) in steps {
+            files[2] = ("lib.blood", lib_src.clone())
+            l.named.insert("lib.blood")
+            let _ = provide { bandage.source.Held(files.clone()) } { l.follow(bandage.source.of(files), cfg)? }
+            let got = late_snap(l.report_update())
+            assert got == want && got == late_snap(late_report(files, cfg))
+        }
+    }
+}

@@ -1,0 +1,744 @@
+/// Cross-file facts and pending checks for `dead-provide-arena` and `unused-pure-result`.
+/// Tokens are gone once `lint.scan` returns, so only symbol IDs, item indices, and deferred
+/// hit slots stay here for the workspace pass in `bandage.check.effects`.
+namespace bandage.lint.effects
+
+/// Cross-file data collected per file for late arena and pure-result checks.
+pub struct Late {
+    /// Whether this file's declarations were scanned for late facts.
+    pub is_read: bool = false
+    /// Locally pure functions in this file, sorted by `item`. Any function absent here is not pure.
+    pub fns: Vec<FnPurity> = []
+    /// Locally plain structs, enums, and type aliases in this file, sorted by `item`.
+    pub types: Vec<TypePlain> = []
+    /// Pending `dead-provide-arena` candidates awaiting workspace verification.
+    pub arenas: Vec<PendingArena> = []
+    /// Questions collected inside pending `dead-provide-arena` blocks.
+    pub arena_asks: Vec<ArenaAsk> = []
+    /// Pending `unused-pure-result` candidates awaiting workspace verification.
+    pub calls: Vec<PendingCall> = []
+    /// Dotted paths referenced by `fns`, `types`, `arena_asks`, and `calls`.
+    pub paths: Vec<Path> = []
+    /// Batch-local symbol IDs backing `paths`.
+    pub words: Vec<u32> = []
+}
+
+/// A function whose local signature and body allow it to be pure once its parameter types are verified plain.
+@derive(Copy)
+pub struct FnPurity {
+    pub item: u32
+    /// Non-basic type paths referenced by its parameters (`from..to` in `Late.paths`).
+    pub type_refs: Span
+}
+
+/// A struct, enum, or type alias that is locally plain (not `linear`, not `@interior_mut`, no closures/`mut`).
+@derive(Copy)
+pub struct TypePlain {
+    pub item: u32
+    /// Non-basic type paths referenced by its fields, variants, or alias target (`from..to` in `Late.paths`).
+    pub type_refs: Span
+}
+
+/// What a pending `dead-provide-arena` block needs checked across the workspace.
+@derive(Copy, Eq)
+pub enum ArenaAskKind {
+    /// A direct call `path(...)` or typed method `Type.method(...)`.
+    Call
+    /// A prelude call unless the workspace declares a type or namespace of that name.
+    Prelude
+    /// A layer, bundle, or service inside an inner `provide { path }`.
+    Provider
+    /// Resolve a local declaration's requirement in that declaration's scope.
+    Needs(u32)
+    /// A harmless or std-value method name: confirm no reachable function by that name needs `Arena`.
+    MethodAny
+}
+
+@derive(Copy)
+pub struct ArenaAsk {
+    pub kind: ArenaAskKind
+    pub path: Path
+}
+
+/// A deferred `DeadProvideArena` hit in `file.lints[hit]`.
+@derive(Copy)
+pub struct PendingArena {
+    /// Enclosing item index (`g.nodes[g.first[file] + item]`).
+    pub item: u32
+    /// Index of the deferred `Hit` in `file.lints` (preserves safe `Edit` for `--fix`).
+    pub hit: u32
+    /// Whether bare `Arena` was used (or skipped as an inner `provide { Arena }`) and must not be shadowed.
+    pub check_shadow: bool
+    pub asks_from: u32
+    pub asks_to: u32
+}
+
+/// A statement-position call whose callee must be resolved and checked for purity across files.
+pub struct PendingCall {
+    pub item: u32
+    pub line: u32
+    pub path: Path
+    pub name: str
+}
+
+pub fn Late.new() -> Late { Late {} }
+
+pub fn Late.pending(l: Late) -> bool { l.arenas.len() > 0 || l.calls.len() > 0 }
+
+pub fn Late.mark_used(l: Late, mut used: Vec<bool>) {
+    for w in l.words { used[w.to_u64()] = true }
+}
+
+pub fn Late.paths_of(l: Late, s: Span) -> [Path] from { l } {
+    l.paths.view_of()[s.from.to_u64()..s.to.to_u64()]
+}
+
+pub fn Late.words_of(l: Late, p: Path) -> [u32] from { l } {
+    l.words.view_of()[p.at.to_u64()..(p.at + p.len).to_u64()]
+}
+
+pub fn Late.of_fn(l: Late, item: u32) -> Option<FnPurity> {
+    let (lo, hi): (u64, u64) = (0, l.fns.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.fns[mid].item < item { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < l.fns.len() && l.fns[lo].item == item { .Some(l.fns[lo]) } else { .None }
+}
+
+pub fn Late.of_type(l: Late, item: u32) -> Option<TypePlain> {
+    let (lo, hi): (u64, u64) = (0, l.types.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.types[mid].item < item { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < l.types.len() && l.types[lo].item == item { .Some(l.types[lo]) } else { .None }
+}
+
+/// Whether a same-file function is locally pure except for parameter types declared in other files.
+fn Late.may_defer_local(l: Late, item: u32) -> bool {
+    l.of_fn(item) is .Some(fp) && fp.type_refs.from < fp.type_refs.to
+}
+
+priv fn Late.push_words(mut l: Late, words: [u32]) -> Path {
+    let at = l.words.len().to_u32()
+    for w in words { l.words.push(w) }
+    Path { at, len: l.words.len().to_u32() - at }
+}
+
+priv fn Late.push_path_tokens(mut l: Late, tokens: [bandage.lex.Token], last: u32) -> Path {
+    let at = l.words.len().to_u32()
+    push_path(tokens, last, mut l.words)
+    Path { at, len: l.words.len().to_u32() - at }
+}
+
+priv fn Late.push_dotted(mut l: Late, c: bandage.lint.Code, first: u32, last: u32) -> Path {
+    let at = l.words.len().to_u32()
+    let i = first
+    while i <= last { l.words.push(c.t.sym(i)); i += 2 }
+    Path { at, len: l.words.len().to_u32() - at }
+}
+
+/// Records local purity and type-plainness facts for all declarations in this file.
+fn Late.tell(mut l: Late, c: bandage.lint.Code, w: World) {
+    l.is_read = true
+    for d in w.decls {
+        let item = c.parsed.items[d.item.to_u64()]
+        match item.kind {
+            .Fn => l.tell_fn(c, d, item)
+            .Struct | .Enum | .Alias => l.tell_type(c, d.item, item)
+            _ => {}
+        }
+    }
+}
+
+priv fn has_decl_modifier(c: bandage.lint.Code, item: bandage.syntax.Item, sym: u32) -> bool {
+    for i in item.from..item.name_at { if c.t.sym(i) == sym { break true } } else { false }
+}
+
+fn has_generics(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    let path = c.parsed.path(item)
+    if path.len() == 0 { return false }
+    let after = item.name_at + (path.len() * 2 - 1).to_u32()
+    after < item.to && c.t.sym(after) == bandage.lex.LT
+}
+
+/// Collects type parameter names declared in `<T, U: Trait = Default>` right after `item`'s name
+/// and records non-basic type paths from any default type arguments into `Late.paths`.
+/// Returns `.None` if `<...>` is unbalanced or a default type argument contains an impurity marker.
+priv fn Late.collect_type_params(mut l: Late, c: bandage.lint.Code, item: bandage.syntax.Item) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    let path = c.parsed.path(item)
+    if path.len() == 0 { return .Some(out) }
+    let start = item.name_at + (path.len() * 2 - 1).to_u32()
+    if start >= item.to || c.t.sym(start) != bandage.lex.LT { return .Some(out) }
+    let i = start + 1
+    let depth: u32 = 1
+    let expect_name = true
+    let has_default = false
+    while i < item.to && depth > 0 {
+        let sym = c.t.sym(i)
+        if depth == 1 && expect_name {
+            if sym == bandage.lex.GT { depth = 0; i += 1; break }
+            if sym == bandage.lex.SHR { return .None }
+            if !c.t.is_word(i) || sym == bandage.lex.CONST { return .None }
+            out.push(sym)
+            expect_name = false
+            i += 1
+            continue
+        }
+        if depth == 1 && sym == bandage.lex.COMMA {
+            expect_name = true
+            i += 1
+            continue
+        }
+        if depth == 1 && sym == bandage.lex.ASSIGN { has_default = true }
+        if sym == bandage.lex.LT || bandage.lex.is_open(sym) { depth += 1 }
+        else if sym == bandage.lex.SHR {
+            if depth < 2 { return .None }
+            depth -= 2
+        } else if sym == bandage.lex.GT {
+            depth -= 1
+        } else if sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE {
+            if depth <= 1 { return .None }
+            depth -= 1
+        }
+        i += 1
+    }
+    if depth != 0 { return .None }
+    if !has_default { return .Some(out) }
+    let end = i
+    i = start + 1
+    depth = 1
+    let in_default = false
+    let saw_default = false
+    while i < end && depth > 0 {
+        let sym = c.t.sym(i)
+        if depth == 1 && sym == bandage.lex.COMMA {
+            if in_default && !saw_default { return .None }
+            in_default = false
+            saw_default = false
+            i += 1
+            continue
+        }
+        if depth == 1 && sym == bandage.lex.ASSIGN {
+            if in_default { return .None }
+            in_default = true
+            saw_default = false
+            i += 1
+            continue
+        }
+        if in_default && (sym is bandage.lex.MUT | bandage.lex.FN | bandage.lex.ARROW | bandage.lex.PIPE | bandage.lex.OR | bandage.lex.AT | bandage.lex.COLON) {
+            return .None
+        }
+        if in_default && c.t.is_word(i) && !c.t.tokens[i.to_u64()].raw() && c.t.text(i) == "inline" {
+            return .None
+        }
+        if sym == bandage.lex.LT || bandage.lex.is_open(sym) {
+            if in_default { saw_default = true }
+            depth += 1
+            i += 1
+            continue
+        }
+        if sym == bandage.lex.SHR {
+            if depth < 2 { return .None }
+            depth -= 2
+            i += 1
+            continue
+        }
+        if sym == bandage.lex.GT {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE {
+            if depth <= 1 { return .None }
+            depth -= 1
+            i += 1
+            continue
+        }
+        if !in_default { i += 1; continue }
+        saw_default = true
+        let next = past_plain_token(c, start, i, false, out)
+        if next > i { i = next; continue }
+        let first = i
+        while i + 2 < end && c.t.sym(i + 1) == bandage.lex.DOT && c.t.is_word(i + 2) { i += 2 }
+        l.paths.push(l.push_dotted(c, first, i))
+        i += 1
+    }
+    if depth != 0 || (in_default && !saw_default) { return .None }
+    .Some(out)
+}
+
+/// Records a function in `Late.fns` when its local signature and body permit purity.
+priv fn Late.tell_fn(mut l: Late, c: bandage.lint.Code, d: Decl, item: bandage.syntax.Item) {
+    if !d.may_be_pure() || d.params == 0 || has_fixed_signature(c, item) { return }
+    if has_decl_modifier(c, item, bandage.lex.EXTERN) || has_generics(c, item) { return }
+    if c.t.sym(d.returns) == bandage.lex.LPAREN && c.t.after(d.returns) == d.returns + 2 { return }
+    if c.t.text(d.returns) == "Never" || (c.t.sym(d.returns) == bandage.lex.STD && c.t.sym(d.returns + 1) == bandage.lex.DOT && c.t.text(d.returns + 2) == "Never") { return }
+    // Skip functions whose body directly asserts or prints via `dbg`.
+    for i in d.open..item.to {
+        if c.t.sym(i) == bandage.lex.ASSERT || (c.t.sym(i + 1) == bandage.lex.LPAREN && c.t.text(i) == "dbg") { return }
+    }
+    let words_mark = l.words.len()
+    let paths_mark = l.paths.len()
+    let .Some(type_refs) = l.scan_plain_params(c, d.params) else {
+        l.words.truncate(words_mark)
+        l.paths.truncate(paths_mark)
+        return
+    }
+    l.fns.push(FnPurity { item: d.item, type_refs })
+}
+
+/// Scans a function's parameter list `(...)` for impurity markers and records non-basic type paths.
+priv fn Late.scan_plain_params(mut l: Late, c: bandage.lint.Code, open: u32) -> Option<Span> {
+    if c.t.sym(open) != bandage.lex.LPAREN { return .None }
+    let close = c.t.partner(open)
+    if close <= open { return .None }
+    let from = l.paths.len().to_u32()
+    let i = open + 1
+    while i < close {
+        let sym = c.t.sym(i)
+        if sym is bandage.lex.MUT | bandage.lex.FN | bandage.lex.ARROW | bandage.lex.PIPE | bandage.lex.OR | bandage.lex.AT { return .None }
+        if c.t.is_word(i) && c.t.text(i) == "inline" { return .None }
+        if sym == bandage.lex.ASSIGN {
+            // Skip default argument value up to next top-level comma or close paren; reject calls/closures inside.
+            i += 1
+            let depth: u32 = 0
+            while i < close {
+                let s = c.t.sym(i)
+                if depth == 0 && s == bandage.lex.COMMA { break }
+                if s is bandage.lex.LPAREN | bandage.lex.LBRACE | bandage.lex.PIPE | bandage.lex.OR | bandage.lex.ARROW | bandage.lex.MUT | bandage.lex.FN | bandage.lex.AT { return .None }
+                if bandage.lex.is_open(s) { depth += 1 }
+                else if s is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE {
+                    if depth == 0 { return .None }
+                    depth -= 1
+                }
+                i += 1
+            }
+            if depth != 0 { return .None }
+            continue
+        }
+        i = l.scan_type_word(c, open, i, close, false, [])
+    }
+    .Some(Span { from, to: l.paths.len().to_u32() })
+}
+
+/// Record a struct, enum or alias only after its whole signature, including
+/// generic defaults, has been checked. Discard partial references on failure.
+priv fn Late.tell_type(mut l: Late, c: bandage.lint.Code, item_idx: u32, item: bandage.syntax.Item) {
+    let words_mark = l.words.len()
+    let from = l.paths.len()
+    if l.collect_plain_type(c, item) {
+        l.types.push(TypePlain { item: item_idx, type_refs: Span { from: from.to_u32(), to: l.paths.len().to_u32() } })
+    } else {
+        l.words.truncate(words_mark)
+        l.paths.truncate(from)
+    }
+}
+
+priv fn Late.collect_plain_type(mut l: Late, c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    let alias = item.kind is .Alias
+    if alias {
+        if has_decl_modifier(c, item, bandage.lex.LINEAR) { return false }
+        for a in c.parsed.attrs(item) { if a == bandage.lex.INTERIOR_MUT { return false } }
+    } else if !is_plain_type(c, item) { return false }
+    let .Some(tparams) = l.collect_type_params(c, item) else { return false }
+    let (open, close) = if alias {
+        let path = c.parsed.path(item)
+        if path.len() == 0 { return false }
+        let eq = past_generics(c, item.name_at + (path.len() * 2 - 1).to_u32(), item.to)
+        if eq >= item.to || c.t.sym(eq) != bandage.lex.ASSIGN { return false }
+        (eq, item.to)
+    } else {
+        if item.to == 0 || c.t.sym(item.to - 1) != bandage.lex.RBRACE { return true }
+        (c.t.partner(item.to - 1), item.to - 1)
+    }
+    if open >= close { return false }
+    let i = open + 1
+    let depth: u32 = 0
+    while i < close {
+        let sym = c.t.sym(i)
+        if alias && depth == 0 && (sym == bandage.lex.SEMI || (c.t.is_word(i) && !c.t.tokens[i.to_u64()].raw() && c.t.text(i) == "where")) { break }
+        if sym is bandage.lex.MUT | bandage.lex.FN | bandage.lex.ARROW | bandage.lex.PIPE | bandage.lex.OR | bandage.lex.AT { return false }
+        if !alias && sym == bandage.lex.ASSIGN {
+            // A field default or discriminant is an expression. A comparison
+            // there cannot open a type argument list that hides later fields.
+            i += 1
+            while i < close && !(c.t.sym(i) is bandage.lex.COMMA | bandage.lex.RBRACE) && !c.t.starts_line(i) {
+                let next = past(c, i)
+                if next <= i || next > close { return false }
+                i = next
+            }
+            continue
+        }
+        if bandage.lex.is_open(sym) || sym == bandage.lex.LT { depth += 1; i += 1; continue }
+        if sym == bandage.lex.SHR { depth -= std.num.min(depth, 2); i += 1; continue }
+        if sym is bandage.lex.GT | bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE { depth -= std.num.min(depth, 1); i += 1; continue }
+        i = l.scan_type_word(c, open, i, close, item.kind is .Enum && depth == 0, tparams)
+    }
+    !alias || i > open + 1
+}
+
+priv fn Late.scan_type_word(mut l: Late, c: bandage.lint.Code, open: u32, i: u32, close: u32, check_variant: bool, tparams: Vec<u32>) -> u32 {
+    let next = past_plain_token(c, open, i, check_variant, tparams)
+    if next > i { return next }
+    let last = i
+    while last + 2 < close && c.t.sym(last + 1) == bandage.lex.DOT && c.t.is_word(last + 2) { last += 2 }
+    l.paths.push(l.push_dotted(c, i, last))
+    last + 1
+}
+
+/// Skips non-type tokens, primitives, built-in `buf<...>`/`simd<...>` heads (keeping their type
+/// arguments to scan), enum variant names, and the owning declaration's own type parameters.
+/// Bare prelude container names and `std.bytes.Bytes` stay in `type_refs` so workspace resolution
+/// checks for local/namespace shadowing before trusting standard-library names.
+fn past_plain_token(c: bandage.lint.Code, open: u32, i: u32, check_variant: bool, tparams: Vec<u32>) -> u32 {
+    let sym = c.t.sym(i)
+    if !c.t.is_word(i) || c.t.sym(i + 1) == bandage.lex.COLON { return i + 1 }
+    if check_variant && is_variant(c, open, i) { return i + 1 }
+    let next_sym = c.t.sym(i + 1)
+    let raw = c.t.tokens[i.to_u64()].raw()
+    if next_sym != bandage.lex.DOT {
+        if !raw && (c.t.names.is_basic(sym) || (sym is bandage.lex.VIEW | bandage.lex.MOVE | bandage.lex.PUB | bandage.lex.PRIV)) {
+            return i + 1
+        }
+        if !raw && next_sym == bandage.lex.LT && (c.t.text(i) is "buf" | "simd") { return i + 1 }
+        if tparams.contains(sym) { return i + 1 }
+    }
+    i
+}
+
+/// Whether `provide { Arena }` at `first..=last` is bare prelude `Arena` (not `std.mem.Arena` and not inside `namespace std.mem`).
+fn is_bare_arena(c: bandage.lint.Code, ns: u32, first: u32, last: u32) -> bool {
+    if first != last { return false }
+    let space: [u32] = c.parsed.namespaces[ns.to_u64()].view_of()
+    !(space.len() == 2 && space[0] == bandage.lex.STD && c.t.names.text_of(space[1]) == "mem")
+}
+
+/// Whether `from..to` contains a nested bare `provide { Arena } { ... }` that single-file `walk` skipped.
+fn has_bare_inner_arena(c: bandage.lint.Code, ns: u32, from: u32, to: u32) -> bool {
+    let space: [u32] = c.parsed.namespaces[ns.to_u64()].view_of()
+    if space.len() == 2 && space[0] == bandage.lex.STD && c.t.names.text_of(space[1]) == "mem" { return false }
+    let i = from
+    while i < to {
+        if c.t.sym(i) == bandage.lex.PROVIDE && c.t.sym(i + 1) == bandage.lex.LBRACE {
+            let end = c.t.partner(i + 1)
+            let name = if end > i + 2 && c.t.sym(end - 1) == bandage.lex.COMMA { end - 2 } else { end - 1 }
+            if end > i + 2 && name == i + 2 && c.t.text(name) == "Arena" && c.t.sym(end + 1) == bandage.lex.LBRACE {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn Late.add_arena(mut l: Late, item: u32, hit: u32, check_shadow: bool, asks_from: u32, asks_to: u32) {
+    l.arenas.push(PendingArena { item, hit, check_shadow, asks_from, asks_to })
+}
+
+/// Records a pending `dead-provide-arena` check when single-file `walk` could not prove the block
+/// arena-free only because of cross-file calls, providers, or methods.
+fn Late.defer_arena(mut l: Late, mut w: World, c: bandage.lint.Code, b: Body, at: u32, open: u32, close: u32, is_bare: bool, mut nest: Nest, mut out: Vec<bandage.lint.Hit>) {
+    if b.item == NONE || open >= close { return }
+    let words_mark = l.words.len()
+    let asks_mark = l.arena_asks.len()
+    let check_shadow = is_bare
+    if !l.scan_arena_block(mut w, c, b, open + 1, close, mut nest, mut check_shadow) {
+        l.words.truncate(words_mark)
+        l.arena_asks.truncate(asks_mark)
+        return
+    }
+    if !check_shadow && l.arena_asks.len() == asks_mark {
+        l.words.truncate(words_mark)
+        return
+    }
+    let prev = out.len()
+    emit_dead_arena(c, at, open, close, mut out)
+    if out.len() > prev {
+        out[out.len() - 1].deferred = true
+        l.add_arena(b.item, (out.len() - 1).to_u32(), check_shadow, asks_mark.to_u32(), l.arena_asks.len().to_u32())
+    } else {
+        l.words.truncate(words_mark)
+        l.arena_asks.truncate(asks_mark)
+    }
+}
+
+priv fn Late.push_arena_ask(mut l: Late, asks_from: u64, kind: ArenaAskKind, path: Path) {
+    // Deduplication is optional. Bound its cost when every call is different.
+    let end = l.arena_asks.len()
+    let start = end - std.num.min(end - asks_from, 16)
+    for i in start..end {
+        let prev = l.arena_asks[i]
+        if prev.kind == kind && prev.path.len == path.len && l.words_of(prev.path) == l.words_of(path) {
+            l.words.truncate(path.at.to_u64())
+            return
+        }
+    }
+    l.arena_asks.push(ArenaAsk { kind, path })
+}
+
+/// Walks `from..to` inside a `provide { Arena } { ... }` block. Answers `false` if anything in the
+/// block locally requires or may dynamically require the arena; otherwise appends deduplicated `ArenaAsk`s.
+priv fn Late.scan_arena_block(mut l: Late, mut w: World, c: bandage.lint.Code, b: Body, from: u32, to: u32, mut nest: Nest, mut check_shadow: bool) -> bool {
+    let tokens = c.t.tokens.view_of()
+    let asks_from = l.arena_asks.len()
+    nest.clear()
+    let hole = first_hole(c, from)
+    let layers_open: u32 = 0
+    let i = from
+    while i < to {
+        nest.step(c, i)
+        if layers_open != 0 && nest.is_directly_in(layers_open, i) { i += 1; continue }
+        if layers_open != 0 && i >= c.t.partner(layers_open) { layers_open = 0 }
+        let t = tokens[i.to_u64()]
+        match t.kind() {
+            .Word => {
+                if c.t.names.text_of(t.sym) == "Arena" { return false }
+                if !t.raw() && !is_member(tokens, i) {
+                    let sym = t.sym
+                    let next = c.t.sym(i + 1)
+                    if sym == bandage.lex.QUOTE && next == bandage.lex.LBRACE {
+                        if !w.is_value(c, b, bandage.lex.QUOTE) { return false }
+                    } else if sym == bandage.lex.PROVIDE && next == bandage.lex.LBRACE {
+                        let after = c.t.after(i + 1)
+                        if c.t.sym(after) == bandage.lex.LBRACE && w.is_only_arena(c, b.ns, i + 1) {
+                            let end = c.t.partner(i + 1)
+                            let name = if end > i + 2 && c.t.sym(end - 1) == bandage.lex.COMMA { end - 2 } else { end - 1 }
+                            if is_bare_arena(c, b.ns, i + 2, name) { check_shadow = true }
+                            let next_i = c.t.after(after)
+                            if next_i <= i { return false }
+                            i = next_i
+                            continue
+                        }
+                        if !l.scan_inner_provide(w, c, b, i + 1, asks_from) { return false }
+                        layers_open = i + 1
+                    } else if next is bandage.lex.LBRACE | bandage.lex.LPAREN && !w.is_value(c, b, sym)
+                        && c.t.names.text_of(sym) is "all" | "race" | "race_ok" | "with_timeout" | "scope" | "fork" {
+                        return false
+                    }
+                }
+            }
+            .Str => {
+                if t.is_tagged() { return false }
+                while hole < c.lexed.holes.len() && c.lexed.holes[hole].owner <= i {
+                    if c.lexed.holes[hole].owner == i && !l.scan_arena_hole(mut w, c, b, c.lexed.holes[hole], asks_from) { return false }
+                    hole += 1
+                }
+            }
+            .Punct => {
+                match t.sym {
+                    bandage.lex.LBRACKET => if c.t.starts_line(i) || !ends_value(c, i - 1) { return false }
+                    bandage.lex.LPAREN => {
+                        if callee(tokens, i) is .Some(last) {
+                            if !is_keyword(tokens, last) && !l.scan_arena_call(mut w, c, b, tokens, last, i, asks_from) { return false }
+                        } else if i > 0 && !c.t.starts_line(i) && c.t.sym(i - 1) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.GT {
+                            return false
+                        }
+                    }
+                    bandage.lex.LBRACE => {
+                        if nest.around.len() > 0 && nest.around[nest.around.len() - 1].of == 0
+                            && c.t.sym(i - 1) != bandage.lex.TRY && provided_by(c, i) is .None {
+                            if callee(tokens, i) is .Some(last) && !is_keyword(tokens, last)
+                                && !(c.t.sym(last) is bandage.lex.FROM | bandage.lex.QUOTE)
+                                && !l.scan_arena_call(mut w, c, b, tokens, last, i, asks_from) { return false }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn Late.scan_arena_hole(mut l: Late, mut w: World, c: bandage.lint.Code, b: Body, hole: bandage.lex.Hole, asks_from: u64) -> bool {
+    let tokens = c.lexed.hole_tokens.view_of()[hole.from.to_u64()..hole.to.to_u64()]
+    for i in 0..tokens.len().to_u32() {
+        let t = tokens[i.to_u64()]
+        if t.is_tagged() { return false }
+        if t.kind() is .Word && c.t.names.text_of(t.sym) == "Arena" { return false }
+        match t.sym {
+            bandage.lex.LPAREN => {
+                if callee(tokens, i) is .Some(last) {
+                    if !is_keyword(tokens, last) && !l.scan_arena_call(mut w, c, b, tokens, last, i, asks_from) { return false }
+                } else if i > 0 { return false }
+            }
+            bandage.lex.LBRACE | bandage.lex.LBRACKET => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Checks layers in a non-arena inner `provide { ... }` list.
+priv fn Late.scan_inner_provide(mut l: Late, w: World, c: bandage.lint.Code, b: Body, open: u32, asks_from: u64) -> bool {
+    let tokens = c.t.tokens.view_of()
+    for y in layers_in(c, open) {
+        if c.t.text(y.last) == "Arena" || (y.service != 0 && c.t.text(y.service) == "Arena") { return false }
+        if w.find(c, tokens, y.first, y.last, b.ns) is .Some(d) {
+            let decl = w.decls[d]
+            if decl.kind is .Layer && decl.open != 0 {
+                if !l.check_local_needs_arena(w, c, decl, asks_from) { return false }
+                continue
+            }
+            if decl.kind is .Service { continue }
+            // Same-file bundle or bodyless layer: resolve in workspace pass.
+        }
+        let path = l.push_dotted(c, y.first, y.last)
+        l.push_arena_ask(asks_from, .Provider, path)
+    }
+    true
+}
+
+/// Checks a same-file function or layer's `needs` clause for `Arena` or cross-file bundles.
+priv fn Late.check_local_needs_arena(mut l: Late, w: World, c: bandage.lint.Code, decl: Decl, asks_from: u64) -> bool {
+    let d = if decl.open != 0 { decl } else { without_body(c, decl) }
+    if d.needs == 0 { return true }
+    let ns = c.parsed.items[d.item.to_u64()].ns
+    let tokens = c.t.tokens.view_of()
+    for e in entries(c, d.needs) {
+        if c.t.text(e.last) == "Arena" { return false }
+        if is_std_bundle(c, tokens, e.first, e.last) {
+            if c.t.text(e.last) != "Host" { return false }
+            continue
+        }
+        if is_std_service(c, tokens, e.first, e.last) { continue }
+        if e.last == e.first + 4 && tokens[e.first.to_u64()].sym == bandage.lex.STD && c.t.text(e.first + 2) == "os" && c.t.text(e.last) == "Libc" { continue }
+        if w.find(c, tokens, e.first, e.last, ns) is .Some(sd) && w.decls[sd].kind is .Service { continue }
+        // Another file's bundle, alias, or service: let the workspace pass check it via the callee.
+        let path = l.push_dotted(c, e.first, e.last)
+        l.push_arena_ask(asks_from, .Needs(d.item), path)
+    }
+    true
+}
+
+/// Checks one call inside a candidate `provide { Arena }` block.
+priv fn Late.scan_arena_call(mut l: Late, mut w: World, c: bandage.lint.Code, b: Body, tokens: [bandage.lex.Token], last: u32, open: u32, asks_from: u64) -> bool {
+    if w.makes_value(c, b, tokens, last, open) { return true }
+    if w.is_handed_function(c, b, tokens, open) { return false }
+    let first = path_start_past_types(tokens, last)
+    let head = tokens[first.to_u64()]
+    let is_plain_path = !is_member(tokens, first) && (head.is_upper() || !w.is_local(c, b, head.sym) || (first < last && !w.has_value(c, b, head.sym)))
+    if is_plain_path {
+        if first == last && (is_param(c, b, head.sym) || c.t.names.text_of(head.sym) == "dbg") { return true }
+        if first == last && w.is_local(c, b, head.sym) { return false }
+        if first == path_start(tokens, last) {
+            if w.find(c, tokens, first, last, b.ns) is .Some(d) {
+                let decl = w.decls[d]
+                if !(decl.kind is .Fn) { return false }
+                if !l.check_local_needs_arena(w, c, decl, asks_from) { return false }
+                if has_generics(c, c.parsed.items[decl.item.to_u64()]) {
+                    let path = l.push_path_tokens(tokens, last)
+                    l.push_arena_ask(asks_from, .Call, path)
+                }
+                return true
+            }
+            if first < last {
+                let dummy = Use { needs: Clause.of([]), fails: Clause.of([]), unlisted: false, arena: true, regions: [] }
+                if w.in_service(c, b.ns, tokens, first, last, mut dummy) { return true }
+                if in_std(c, tokens, first, last, mut dummy) { return true }
+            }
+        }
+        let name = c.t.names.text_of(head.sym)
+        let prelude = first < last && (is_prelude_type(name) || (name == "bind" && is_std_bind(c, tokens, first, last)))
+        let path = l.push_path_tokens(tokens, last)
+        l.push_arena_ask(asks_from, if prelude { .Prelude } else { .Call }, path)
+        return true
+    }
+    if first == last && !is_member(tokens, first) { return false }
+    // Method call on a value.
+    let method_sym = tokens[last.to_u64()].sym
+    if w.callee_of(c, b, tokens, first, last) is .Some(f) && f.method != NONE {
+        if w.is_std_value(c, b, f) {
+            if !l.local_methods_arena_free(w, c, f.method, asks_from) { return false }
+            let path = l.push_words([f.method])
+            l.push_arena_ask(asks_from, .MethodAny, path)
+            return true
+        }
+        if c.t.sym(f.first) == bandage.lex.STD && f.last >= f.first + 2 && !(c.t.text(f.first + 2) is "slice" | "ffi") {
+            let kind: view str = if f.last > f.first + 2 { c.t.text(f.last) } else { "" }
+            if std_needs(c.t.text(f.first + 2), kind, c.t.names.text_of(f.method)) != "?" { return true }
+        }
+        if !w.is_own_param(c, b, c.t.sym(f.first)) {
+            let at = l.words.len().to_u32()
+            let k = f.first
+            while k <= f.last { l.words.push(c.t.sym(k)); k += 2 }
+            l.words.push(f.method)
+            l.push_arena_ask(asks_from, .Call, Path { at, len: l.words.len().to_u32() - at })
+            return true
+        }
+    }
+    if is_harmless(c.t.names.text_of(method_sym)) {
+        if !l.local_methods_arena_free(w, c, method_sym, asks_from) { return false }
+        let path = l.push_words([method_sym])
+        l.push_arena_ask(asks_from, .MethodAny, path)
+        return true
+    }
+    false
+}
+
+priv fn Late.local_methods_arena_free(mut l: Late, w: World, c: bandage.lint.Code, sym: u32, asks_from: u64) -> bool {
+    let at = w.by_name.lookup(sym) ?? NONE
+    while at != NONE {
+        let decl = w.decls[at.to_u64()]
+        if decl.kind is .Fn && !l.check_local_needs_arena(w, c, decl, asks_from) { return false }
+        at = decl.next
+    }
+    true
+}
+
+/// Whether the statement is directly an arm of `all { ... }`, `race { ... }`, `race_ok { ... }`, or a `provide { ... }` layer list.
+fn is_non_stmt_block(c: bandage.lint.Code, nest: Nest, depth: u64, is_last: bool) -> bool {
+    let k = depth
+    if is_last {
+        while k > 0 && nest.around[k - 1].of != 0 && c.t.sym(nest.around[k - 1].of) is bandage.lex.IF | bandage.lex.ELSE {
+            k -= 1
+        }
+    }
+    if k == 0 { return false }
+    let open = nest.around[k - 1].open
+    if open == 0 || c.t.sym(open) != bandage.lex.LBRACE { return false }
+    let prev = open - 1
+    if c.t.sym(prev) == bandage.lex.PROVIDE { return true }
+    c.t.is_word(prev) && !c.t.tokens[prev.to_u64()].raw() && c.t.text(prev) is "all" | "race" | "race_ok"
+}
+
+/// Whether any top-level argument inside `(...)` at `open` uses `mut` or passes a closure literal.
+fn has_impure_call_arg(c: bandage.lint.Code, open: u32) -> bool {
+    if c.t.sym(open) != bandage.lex.LPAREN { return true }
+    let close = c.t.partner(open)
+    if close <= open { return true }
+    let i = open + 1
+    while i < close {
+        let sym = c.t.sym(i)
+        if sym is bandage.lex.MUT | bandage.lex.PIPE | bandage.lex.OR { return true }
+        if sym == bandage.lex.LBRACE {
+            let end = c.t.partner(i)
+            if end <= i || end >= close { return true }
+            let k = i + 1
+            while k < end && !(c.t.sym(k) is bandage.lex.SEMI | bandage.lex.ASSIGN | bandage.lex.LBRACE) {
+                if c.t.sym(k) == bandage.lex.FAT_ARROW { return true }
+                let nk = past(c, k)
+                if nk <= k { return true }
+                k = nk
+            }
+            i = end + 1
+            continue
+        }
+        let next_i = past(c, i)
+        if next_i <= i { return true }
+        i = next_i
+    }
+    false
+}
+
+/// Records a statement-position call whose callee will be resolved and checked for purity in the workspace pass.
+fn Late.add_dropped(mut l: Late, c: bandage.lint.Code, item: u32, first: u32, last: u32) {
+    if item == NONE { return }
+    let path = l.push_dotted(c, first, last)
+    l.calls.push(PendingCall { item, line: c.t.line(first), path, name: c.owner(first) })
+}

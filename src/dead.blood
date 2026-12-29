@@ -9,6 +9,8 @@ priv struct Active {
     unused_variant: bool
     unbuilt_variant: bool
     any_member: bool
+    unused_param: bool
+    unread_local: bool
 }
 
 priv fn active_rules(config: bandage.config.Config) -> Active {
@@ -23,19 +25,25 @@ priv fn active_rules(config: bandage.config.Config) -> Active {
     let unused_field = !(config.severity_of(.UnusedField) is .Off)
     let unused_variant = !(config.severity_of(.UnusedVariant) is .Off)
     let unbuilt_variant = !(config.severity_of(.UnbuiltVariant) is .Off)
-    Active { unused_file, any_def, unused_field, unused_variant, unbuilt_variant, any_member: unused_field || unused_variant || unbuilt_variant }
+    let unused_param = !(config.severity_of(.UnusedParam) is .Off)
+    let unread_local = !(config.severity_of(.UnreadLocal) is .Off)
+    Active { unused_file, any_def, unused_field, unused_variant, unbuilt_variant, any_member: unused_field || unused_variant || unbuilt_variant, unused_param, unread_local }
 }
 
 pub fn has_any_rule(config: bandage.config.Config) -> bool {
     let r = active_rules(config)
-    r.any_def || r.any_member
+    r.any_def || r.any_member || r.unused_param || r.unread_local
 }
 
 pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, c: Named, config: bandage.config.Config, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
     // With a file missing, "nothing uses it" cannot be told from "the missing file uses it".
     if p.incomplete { return }
+    if config.lint_only {
+        if !(config.severity_of(.TestOnlyDefinition) is .Off) { unwired_exports(p, g, r, mut sink) }
+        return
+    }
     let rules = active_rules(config)
-    if !rules.any_def && !rules.any_member { return }
+    if !has_any_rule(config) { return }
     let starts = [i * FILES for i in 0..(p.files.len() + FILES - 1) / FILES]
     for found in move std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
         let own = bandage.finding.Sink.new(config)
@@ -44,30 +52,137 @@ pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reac
     }) { sink.out.append_move(move found) }
 }
 
+/// Plain lint asks a narrower question than a reachability audit. A public function in a
+/// program that is only ever exercised by tests may be a replacement nobody wired in.
+/// Libraries, private helpers and data types stay in the full dead-code report.
+priv fn unwired_exports(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, mut sink: bandage.finding.Sink) {
+    let binary = [pkg.manifest.entry != "" for pkg in p.packages]
+    for n in g.nodes {
+        if !binary[n.pkg.to_u64()] && g.is_main(p.names, n) && !p.files[n.file.to_u64()].in_tests {
+            binary[n.pkg.to_u64()] = true
+        }
+    }
+    let candidates: Vec<(str, u32)> = []
+    for i in 0..g.nodes.len() {
+        if !(r.state[i] is .Test) { continue }
+        let n = g.nodes[i]
+        if !(n.kind is .Fn) || n.vis is .Priv || !binary[n.pkg.to_u64()] { continue }
+        let file: view bandage.project.File = p.files[n.file.to_u64()]
+        if file.ignore_definitions || file.fault is .Some(_) || p.is_test_code(n.file) { continue }
+        let path: view str = file.path
+        if path.starts_with("pkg/") || path.starts_with("std/") || path.starts_with("docs/")
+            || path.starts_with("seed/") || path.starts_with("libs/") || bandage.source.is_fixture(path) { continue }
+        let name = g.name_of(p.names, i.to_u32())
+        if !name.starts_with("std.") { candidates.push((move name, i.to_u32())) }
+    }
+    if candidates.len() == 0 { return }
+
+    // A later search can cover an earlier start, but an earlier search cannot reach a
+    // later start. Repeating the searches in reverse order leaves only source components.
+    // Sorting first chooses the same member of a cycle irrespective of traversal order.
+    candidates.sort_by({ a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    let seen: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let pending: Vec<u32> = []
+    let starts: Vec<u32> = []
+    for (_, i) in candidates {
+        if seen[i.to_u64()] { continue }
+        starts.push(i)
+        cover_helpers(p, g, r, i, mut seen, mut pending)
+    }
+    for bit in mut seen { bit = false }
+    while starts.try_pop() is .Some(i) {
+        if seen[i.to_u64()] { continue }
+        cover_helpers(p, g, r, i, mut seen, mut pending)
+        let n = g.nodes[i.to_u64()]
+        let (line, end) = span(p, n)
+        sink.add(.TestOnlyDefinition, p.files[n.file.to_u64()].path, line, end, g.name_of(p.names, i), "only tests use this public function")
+    }
+}
+
+/// Cross private helpers and implementations, but never cross a test into another API.
+priv fn cover_helpers(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach,
+                      start: u32, mut seen: Vec<bool>, mut pending: Vec<u32>) {
+    pending.push(start)
+    while pending.try_pop() is .Some(i) {
+        if seen[i.to_u64()] { continue }
+        seen[i.to_u64()] = true
+        if !(r.state[i.to_u64()] is .Test) { continue }
+        let n = g.nodes[i.to_u64()]
+        if n.kind is .Test || p.is_test_code(n.file) { continue }
+        if g.uses_owner(n) { pending.push(n.owner) }
+        for use in g.uses_of(n) { if use.resolved(g) { pending.push(use.node) } }
+        for d in g.locals_of(n) { pending.push(d) }
+        let owned = g.first_owned[i.to_u64()]
+        while owned != bandage.graph.NONE {
+            if g.nodes[owned.to_u64()].kind is .Impl { pending.push(owned) }
+            owned = g.next_owned[owned.to_u64()]
+        }
+    }
+}
+
 /// Enough files to be worth a task.
 priv const FILES: u64 = 128
 
 priv fn check_file(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, c: Named, rules: Active, f: u64, mut sink: bandage.finding.Sink) {
-    if p.files[f].role is .Manifest || p.files[f].ignored || p.files[f].fault is .Some(_) { return }
-    if rules.any_def && !is_unused_file(p, g, r, rules, f.to_u32(), mut sink) { definitions(p, g, r, f.to_u32(), mut sink) }
+    if p.files[f].role is .Manifest || p.files[f].ignore_definitions || p.files[f].fault is .Some(_) { return }
+    if rules.any_def && !is_unused_file(p, g, r, rules, f.to_u32(), mut sink) { definitions(p, g, r, f.to_u32(), rules.unused_file, mut sink) }
+    if p.files[f].ignored { return }
     if rules.any_member && !p.files[f].in_tests { members(p, g, r, c, rules, f.to_u32(), mut sink) }
+    unread(p, g, r, c, f.to_u32(), mut sink)
+}
+
+/// What functions do not read, but for those that go anyway.
+priv fn unread(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, c: Named, f: u32, mut sink: bandage.finding.Sink) {
+    let file: view bandage.project.File = p.files[f.to_u64()]
+    let first = g.first[f.to_u64()]
+    for x in file.unread.params {
+        let i = first + x.item
+        if r.state[i.to_u64()] is .Dead || bandage.graph.bit_get(c.more_than_called, i) { continue }
+        sink.add_with_owned(.UnusedParam, file.path, x.line, x.line, "${g.name_of(p.names, i)}.${x.name}", "the function never uses this parameter", 1, [])
+    }
+    for x in file.unread.locals {
+        if !(r.state[(first + x.item).to_u64()] is .Dead) { sink.add(.UnreadLocal, file.path, x.line, x.line, x.name, "added to, but never read") }
+    }
 }
 
 /// What code does with the names of fields and variants, wherever it is reached from.
 pub struct Named {
     /// Bitset by symbol: some code names it after a value, as a variant, or in a pattern.
     priv mentioned: Vec<u64>
+    /// The same: some code adds to it, as in `x.name.push(1)`.
+    priv filled: Vec<u64>
     priv made: Made
+    /// Bitset of the functions with a parameter they do not use that must have it, for all that can be told.
+    priv more_than_called: Vec<u64>
 }
 
 pub fn Named.of(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Named needs { std.tasks.Tasks } {
     let rules = active_rules(config)
-    if !rules.any_member { return Named { mentioned: [], made: Made.empty() } }
+    let more_than_called = if rules.unused_param { more_than_called(p, g) } else { [] }
+    if !rules.any_member { return Named { mentioned: [], filled: [], made: Made.empty(), more_than_called } }
     let (made_out, mentioned_out) = all {
         if rules.unbuilt_variant { made(p, g) } else { Made.empty() }
         mentioned(p, g)
     }
-    Named { mentioned: mentioned_out, made: made_out }
+    let filled: Vec<u64> = Vec.filled(mentioned_out.len(), 0)
+    for l in g.links { for s in l.filled { bandage.graph.bit_set(mut filled, s) } }
+    Named { mentioned: mentioned_out, filled, made: made_out, more_than_called }
+}
+
+priv fn more_than_called(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<u64> {
+    let some: Vec<u64> = Vec.filled((g.nodes.len() + 63) / 64, 0)
+    let nodes: Vec<u32> = []
+    for f in 0..p.files.len() { for x in p.files[f].unread.params { nodes.push(g.first[f] + x.item) } }
+    if nodes.len() == 0 { return some }
+    for i in nodes { bandage.graph.bit_set(mut some, i) }
+    let out = g.more_than_called(some)
+    // A file that did not parse may do anything with what it names.
+    let words: Set<u32> = Set.new()
+    for f in p.files {
+        if f.fault is .Some(_) { bandage.reach.each_raw_word(f.text, { word => if p.names.find(word) is .Some(sym) { let _ = words.insert(sym) } }) }
+    }
+    if words.len() > 0 { for i in nodes { if words.contains(g.trie.sym[g.nodes[i.to_u64()].at.to_u64()]) { bandage.graph.bit_set(mut out, i) } } }
+    out
 }
 
 priv fn mentioned(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<u64> needs { std.tasks.Tasks } {
@@ -96,7 +211,7 @@ priv fn mentioned(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<u64
 }
 
 priv fn mark_mentioned(p: bandage.project.Project, g: bandage.graph.Graph, l_from: u64, l_to: u64, f_from: u64, f_to: u64, mut out: Vec<u64>) {
-    for li in l_from..l_to { for m in g.links[li].mentions { bandage.graph.bit_set(mut out, m) } }
+    for li in l_from..l_to { g.links[li].each_name(g, { name => bandage.graph.bit_set(mut out, name) }) }
     for fi in f_from..f_to {
         let f: view bandage.project.File = p.files[fi]
         for s in f.parsed.field_reads { bandage.graph.bit_set(mut out, s) }
@@ -200,7 +315,7 @@ priv fn is_unused_file(p: bandage.project.Project, g: bandage.graph.Graph, r: ba
     true
 }
 
-priv fn definitions(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, f: u32, mut sink: bandage.finding.Sink) {
+priv fn definitions(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, f: u32, group: bool, mut sink: bandage.finding.Sink) {
     let file: view bandage.project.File = p.files[f.to_u64()]
     let (from, to) = nodes_of(p, g, f)
     // Where the last list of consts ends, and whether any of it is used.
@@ -210,8 +325,12 @@ priv fn definitions(p: bandage.project.Project, g: bandage.graph.Graph, r: banda
         if n.at == bandage.graph.NONE { continue }
         let .Some(rule) = verdict(p, r, n, i) else { continue }
         if p.config.severity_of(rule) is .Off { continue }
-        // A type speaks for its methods.
-        if n.owner != bandage.graph.NONE && verdict(p, r, g.nodes[n.owner.to_u64()], n.owner) == .Some(rule_for(rule, g.nodes[n.owner.to_u64()])) { continue }
+        // With grouping on, a finding for a type covers its methods.
+        if group && n.owner != bandage.graph.NONE {
+            let owner = g.nodes[n.owner.to_u64()]
+            let want = rule_for(rule, owner)
+            if !(p.config.severity_of(want) is .Off) && verdict(p, r, owner, n.owner) == .Some(want) { continue }
+        }
         let (line, end) = span(p, n)
         let name = g.name_of(p.names, i)
         if rule is .UnusedConst && i >= list_to {
@@ -223,17 +342,26 @@ priv fn definitions(p: bandage.project.Project, g: bandage.graph.Graph, r: banda
             sink.add_mild(rule, file.path, line, end, name, "nothing uses this const, but others of its list are used")
             continue
         }
-        let message = def_message(g, rule, n, i)
+        if rule is .UnusedFunction | .UnusedConst && p.config.closed_world && native_entry(file.parsed, n.item) {
+            sink.add_mild(rule, file.path, line, end, name, "no Blood caller found, check native callers or add this name to `entry`")
+            continue
+        }
+        let message = def_message(g, r, rule, n, i)
         sink.add_with_owned(rule, file.path, line, end, move name, move message, 1, [])
     }
 }
 
-priv fn def_message(g: bandage.graph.Graph, rule: bandage.rules.Rule, n: bandage.graph.Node, i: u32) -> str {
+priv fn native_entry(parsed: bandage.syntax.Parsed, item: u32) -> bool {
+    for attr in parsed.attrs(parsed.items[item.to_u64()]) { if attr is bandage.lex.C_FN | bandage.lex.EXPORT { return true } }
+    false
+}
+
+priv fn def_message(g: bandage.graph.Graph, r: bandage.reach.Reach, rule: bandage.rules.Rule, n: bandage.graph.Node, i: u32) -> str {
     match rule {
         .TestOnlyDefinition => "only tests use this ${n.kind.noun()}"
-        .UnusedExport => "public, but nothing in the workspace uses it"
+        .UnusedExport => if n.vis is .Priv { "only unused exports use this ${n.kind.noun()}" } else if r.unused[i.to_u64()] { "public, but nothing in the workspace uses it" } else { "public, but only other unused exports use it" }
         _ => {
-            let methods = if n.kind.is_type() { methods_of(g, i) } else { 0u32 }
+            let methods = if n.kind.is_type() { methods_of(g, r, i) } else { 0u32 }
             let more = if methods > 0 { ", nor its $methods method${if methods == 1 { "" } else { "s" }}" } else { "" }
             "nothing uses this ${n.kind.noun()}$more"
         }
@@ -265,11 +393,10 @@ priv fn is_alike(p: bandage.project.Project, g: bandage.graph.Graph, a: u32, b: 
 
 /// The rule a definition breaks by itself.
 priv fn verdict(p: bandage.project.Project, r: bandage.reach.Reach, n: bandage.graph.Node, i: u32) -> Option<bandage.rules.Rule> {
-    let in_tests = p.files[n.file.to_u64()].in_tests
     match r.state[i.to_u64()] {
         .Live => .None
-        .Test => if in_tests { .None } else { .Some(.TestOnlyDefinition) }
-        .Export => if r.used[n.pkg.to_u64()] && r.why[i.to_u64()] == bandage.reach.ROOT && !r.referenced[i.to_u64()] { .Some(.UnusedExport) } else { .None }
+        .Test => if p.is_test_code(n.file) { .None } else { .Some(.TestOnlyDefinition) }
+        .Export => if r.is_unused_export(i) && r.used[n.pkg.to_u64()] { .Some(.UnusedExport) } else { .None }
         .Dead => .Some(dead_rule(n))
     }
 }
@@ -288,11 +415,14 @@ priv fn rule_for(rule: bandage.rules.Rule, owner: bandage.graph.Node) -> bandage
     if rule is .TestOnlyDefinition | .UnusedExport { rule } else { dead_rule(owner) }
 }
 
-priv fn methods_of(g: bandage.graph.Graph, i: u32) -> u32 {
+priv fn methods_of(g: bandage.graph.Graph, r: bandage.reach.Reach, i: u32) -> u32 {
     let count: u32 = 0
     let o = g.first_owned[i.to_u64()]
     while o != bandage.graph.NONE {
-        if g.nodes[o.to_u64()].kind is .Fn { count += 1 }
+        if g.nodes[o.to_u64()].kind is .Fn {
+            if !(r.state[o.to_u64()] is .Dead) { return 0 }
+            count += 1
+        }
         o = g.next_owned[o.to_u64()]
     }
     count
@@ -307,7 +437,7 @@ priv fn members(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.r
         let item: view bandage.syntax.Item = file.parsed.items[n.item.to_u64()]
         if shape_matters(file.parsed, item) { continue }
         for m in file.parsed.members_of(item) {
-            let .Some((rule, message)) = verdict_on(g, r, c, rules, i, m.name) else { continue }
+            let .Some((rule, message)) = verdict_on(g, r, c, rules, i, m) else { continue }
             let text = p.names.text_of(m.name)
             if text.starts_with("_") { continue }
             sink.add_with_owned(rule, file.path, m.line, m.line, "${g.name_of(p.names, i)}.$text", move message, 1, [])
@@ -326,11 +456,15 @@ priv fn wants_members(n: bandage.graph.Node, r: bandage.reach.Reach, rules: Acti
     }
 }
 
-/// What is wrong with the field or variant `name` of the node `i`.
-priv fn verdict_on(g: bandage.graph.Graph, r: bandage.reach.Reach, c: Named, rules: Active, i: u32, name: u32) -> Option<(bandage.rules.Rule, str)> {
+/// What is wrong with the field or variant `m` of the node `i`.
+priv fn verdict_on(g: bandage.graph.Graph, r: bandage.reach.Reach, c: Named, rules: Active, i: u32, m: bandage.syntax.Member) -> Option<(bandage.rules.Rule, str)> {
     let n = g.nodes[i.to_u64()]
+    let name = m.name
     if n.kind is .Struct {
-        return if bandage.graph.bit_get(c.mentioned, name) { .None } else { .Some((.UnusedField, "set, but never read")) }
+        if bandage.graph.bit_get(c.mentioned, name) { return .None }
+        if !bandage.graph.bit_get(c.filled, name) { return .Some((.UnusedField, "set, but never read")) }
+        // What else a list holds may do something when it is dropped, and a type may have a `push` of its own.
+        return if m.is_plain { .Some((.UnusedField, "added to, but never read")) } else { .None }
     }
     if !bandage.graph.bit_get(c.mentioned, name) && !g.variants.contains(bandage.graph.key(i, name)) {
         return if rules.unused_variant { .Some((.UnusedVariant, "no code names this variant")) } else { .None }

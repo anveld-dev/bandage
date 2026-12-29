@@ -1,0 +1,146 @@
+/// Calls that leave out the type they are of, as `.fill()`. What is asked for in their place says which one that is.
+namespace bandage.check
+
+const VIEWS: str = """
+    struct Box { w: Size, n: u64 }
+    fn Box.fill() -> Box { Box { w: Size.px(1), n: 1 } }
+    fn Box.of(w: Size, n: u64 = 0) -> Box { Box { w, n } }
+    struct Size { n: u64 }
+    fn Size.fill() -> Size { Size { n: 2 } }
+    fn Size.px(n: u64) -> Size { Size { n } }
+    enum Tone { Dim, Rgb(u64) }
+    fn Tone.fill() -> Tone { .Dim }
+    struct View<M> { last: M }
+    fn View.col<M>(mut v: View<M>, b: Box = Box { w: Size.px(1), n: 1 }, body: (mut View<M>) -> ()) { body(mut v) }
+    fn View.bar<M>(mut v: View<M>, w: Size, b: view Box, t: app.Tone) {}
+    fn View.put<M>(mut v: View<M>, m: M, n: u64) {}
+    fn View.pick<M>(mut v: View<M>, on: (M) -> u64, b: Box) {}
+    struct Loop<M> { last: M }
+    fn Loop.draw<M>(mut r: Loop<M>, now: u64, body: (mut View<M>) -> (), paint: (u64) -> ()) -> u64 { now }
+    fn make() -> View<u8> { outside() }
+    fn plain(n: u64, b: Box) {}
+    fn any<T>(x: T, b: Box) {}
+    fn all<T>(x: T) {}
+    fn hold(b: Box, s: Size, t: Tone) {}
+    """
+
+/// Which of the functions called `fill` nothing uses beside `uses`. All of their types are used, as no others can be meant.
+fn unfilled(uses: str, more: str = "") -> str {
+    unused_of(["Box.fill", "Size.fill", "Tone.fill"], "hold(outside(), outside(), outside())\n$uses", "$VIEWS\n$more")
+}
+
+test "a call that leaves out its type is of the one that a parameter has" {
+    for (uses, expected) in [
+        ("make().col(.fill()) { mut w => }", "Size.fill Tone.fill")
+        ("let v = make()\nv.col(.fill()) { mut w => w.col(.fill()) { mut x => } }", "Size.fill Tone.fill")
+        ("let v = make()\nv.col(.fill(), { mut w => })", "Size.fill Tone.fill")
+        ("let v = make()\nv.col(\n    .fill()\n) { mut w => }", "Size.fill Tone.fill")
+        ("let v = make()\nv.bar(.fill(), Box.of(Size.px(1)), .Dim)", "Box.fill Tone.fill")
+        ("let v = make()\nv.bar(.px(1), .fill(), .Dim)", "Size.fill Tone.fill")
+        ("let v = make()\nv.bar(.px(1), .of(.px(2)), .fill(),)", "Box.fill Size.fill")
+        ("let v = make()\nv.bar(.fill(), .fill(), .fill())", "")
+        ("let v = make()\nView.col(mut v, .fill()) { mut w => }", "Size.fill Tone.fill")
+        ("plain(1, .fill())", "Size.fill Tone.fill")
+        ("app.plain(1, .fill())", "Size.fill Tone.fill")
+        ("any(make(), .fill())", "Size.fill Tone.fill")
+        ("let _ = Box.of(.fill())", "Box.fill Tone.fill")
+        ("let v = make()\nlet s = \"$${v.bar(.fill(), .of(.px(1)), .Dim)}\"", "Box.fill Tone.fill")
+        // What a type parameter stands for can be told by the value that the method is called on.
+        ("let v: View<Size> = outside()\nv.put(.fill(), 1)", "Box.fill Tone.fill")
+        ("let v = make()\nv.pick(|a, b| 1, .fill())", "Size.fill Tone.fill")
+    ] { std.test.assert_eq_str(uses, unfilled(uses), expected) }
+}
+
+test "a type that is left out in an argument of another such call is told by that" {
+    for (uses, expected) in [
+        ("let v = make()\nv.col(.of(.fill())) { mut w => }", "Box.fill Tone.fill")
+        ("let v = make()\nv.bar(.px(1), .of(.fill(), 2), .fill())", "Box.fill")
+        ("plain(1, .of(.fill()))", "Box.fill Tone.fill")
+        // Nothing has this function, so what that takes is open.
+        ("plain(1, .off(.fill()))", "")
+    ] { std.test.assert_eq_str(uses, unfilled(uses), expected) }
+}
+
+test "a type is left out in a closure that a call is given beside another" {
+    let nested = "let r: Loop<u8> = outside()\nr.draw(1, |mut v| {\n    v.col(.fill()) { w =>\n        w.bar(.px(1), .of(.px(1)), .Dim)\n    }\n}, |_n: u64| -> () {})"
+    std.test.assert_eq_str(nested, unfilled(nested), "Size.fill Tone.fill")
+    let deeper = "let r: Loop<u8> = outside()\nr.draw(1, |mut v| {\n    v.col(.of(.px(1))) { mut w =>\n        w.bar(.fill(), .of(.px(1)), .Dim)\n    }\n}, |_n: u64| -> () {})"
+    std.test.assert_eq_str(deeper, unfilled(deeper), "Box.fill Tone.fill")
+}
+
+test "where nothing says for sure what is asked for, a call that leaves out its type keeps all of its name" {
+    for uses in [
+        "outside().col(.fill()) { mut w => }"
+        "let v = outside()\nv.col(.fill()) { mut w => }"
+        "elsewhere(1, .fill())"
+        "make().other(.fill())"
+        "let _ = [.fill()]"
+        "all(.fill())"
+        "all<Box>(.fill())"
+        "let plain = outside()\nplain(1, .fill())"
+        // More is made of it.
+        "plain(1, .fill().more())"
+        "plain(1, .fill()?)"
+        "plain(1, .fill() ?? b)"
+        "plain(1, if on { .fill() } else { .fill() })"
+        "plain(1, (.fill(), 2))"
+        // There is no such place.
+        "plain(1, 2, .fill())"
+        // These have a field's name.
+        "plain(1, w: .fill())"
+        "let v = make()\nv.bar(n: 1, .fill())"
+    ] { std.test.assert_eq_str(uses, unfilled(uses), "") }
+}
+
+test "arguments on lines of their own need no commas, so their places are not certain" {
+    for uses in [
+        "make().bar(\n    Size.px(1)\n    Box.of(Size.px(1)),\n    .fill()\n)"
+        "make().bar(\n    one\n    two, .fill())"
+        "make().bar(a < b, c, d > e, .fill())"
+    ] { std.test.assert_eq_str(uses, unfilled(uses), "") }
+    let apart = "make().bar(\n    Size.px(1),\n    .fill(),\n    .Dim\n)"
+    std.test.assert_eq_str(apart, unfilled(apart), "Size.fill Tone.fill")
+}
+
+test "another method of the same name keeps what it asks for while the receiver is not known" {
+    let more = "struct Grid { n: u64 }\nfn Grid.col(mut g: Grid, s: Size) {}\nfn grid() -> Grid { outside() }"
+    for (uses, expected) in [
+        ("let g = grid()\ng.col(.fill())", "Box.fill Tone.fill")
+        ("let g = grid()\nlet v = make()\ng.col(.fill())\nv.col(.fill()) { mut w => }", "Tone.fill")
+        ("let g = outside()\ng.col(.fill())", "")
+        ("for v in outside() { v.col(.fill()) }", "")
+    ] { std.test.assert_eq_str(uses, unfilled(uses, more), expected) }
+}
+
+test "a type that has no function of the name, or one that this cannot call, keeps all others" {
+    for more in [
+        "struct Bare { n: u64 }\nfn take(b: Bare) {}"
+        // It takes an argument.
+        "struct Bare { n: u64 }\nfn Bare.fill(n: u64) -> Bare { Bare { n } }\nfn take(b: Bare) {}"
+        "trait Fills { fn fill() -> Self }\nstruct Bare { n: u64 }\nimpl Fills for Bare { fn fill() -> Bare { Bare { n: 1 } } }\nfn take(b: Bare) {}"
+        "fn take(b: Option<Box>) {}"
+        "fn take(b: [Box]) {}"
+        "fn take(b: (Box, Size)) {}"
+        "fn take(b: lib.Box) {}"
+        "fn take(b: Nowhere) {}"
+        "fn take<Box>(b: Box) {}"
+        "fn take(b: () -> Box) {}"
+        "type Few = u64 where value < 5\nfn take(b: Few) {}"
+        "service Env { fn go() -> u64 }\nfn take(b: Env) {}"
+        // Two of them, for one system each.
+        "fn take(b: Box) {}\nfn take(b: Size) {}"
+        "enum Bare { fill(u64), No }\nfn Bare.fill() -> Bare { .No }\nfn take(b: Bare) {}"
+    ] { std.test.assert_eq_str(more, unfilled("take(.fill())", more), "") }
+}
+
+test "a function that is also a method can be called with its type left out" {
+    let more = "struct Two { n: u64 }\nfn Two.scale(b: Two, by: u64) -> Two { b }\nstruct One { n: u64 }\nfn One.scale(b: One, by: u64) -> One { b }\nfn one() -> One { outside() }\nfn take(b: One, c: Option<Two> = .None) {}"
+    std.test.assert_eq_str("by its type", unused_of(["One.scale", "Two.scale"], "take(.scale(one(), 2))", more), "Two.scale")
+    std.test.assert_eq_str("not known", unused_of(["One.scale", "Two.scale"], "take(one())\nelsewhere(.scale(one(), 2))", more), "")
+}
+
+test "a private function of another file is not the one that is meant" {
+    let files: Vec<(str, str)> = [("package.blood", APP), ("main.blood", "namespace app\npub fn main() { take(.fill()); hold(outside()) }\nfn hold(s: Size) -> u64 { s.n }\nstruct Size { n: u64 }\nfn Size.fill() -> Size { Size { n: 1 } }")
+        ("box.blood", "namespace app\nstruct Box { n: u64 }\npriv fn Box.fill() -> Box { Box { n: 1 } }\nfn take(b: Box) -> u64 { b.n }")]
+    std.test.assert_eq_str("Size.fill stays", found(files, [.Dead]), "unused-function:box.blood:app.Box.fill")
+}

@@ -1,0 +1,525 @@
+namespace bandage.lint.flow
+
+/// What `scan` reports in `src`: the line of each, and what it says.
+priv fn found(rule: bandage.rules.Rule, src: str, path: str = "main.blood") -> Vec<str> {
+    let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out) }, path)
+    ["${h.line} ${h.message}" for h in hits if h.rule == rule]
+}
+
+/// How many there are of this rule, when no other rule here has anything to say.
+priv fn count(rule: bandage.rules.Rule, src: str, path: str = "main.blood") -> u64 {
+    let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out) }, path)
+    for h in hits { assert h.rule == rule }
+    hits.len()
+}
+
+// DuplicateMatchArm
+
+/// How many arms repeat something in `match x { .. }`.
+priv fn repeats(arms: str) -> u64 { count(.DuplicateMatchArm, "namespace app\nfn f(x: T, ok: bool) -> u8 { match x { $arms } }") }
+
+test "an arm that repeats a literal is found" {
+    for arms in [
+        "1 => 1, 2 => 2, 1 => 3, _ => 4"
+        "7u64 => 1, 7 => 2, _ => 3"
+        "18446744073709551615u64 => 1, 18446744073709551615 => 2, _ => 3"
+        "0x10 => 1, 1_6 => 2, _ => 3"
+        "0b101 => 1, 0o5u8 => 2, _ => 3"
+        "-9223372036854775808 => 1, -9223372036854775808i64 => 2, _ => 3"
+        "0 => 1, -0 => 2, _ => 3"
+        "true => 1, true => 2, false => 3"
+        "\"a\" => 1, \"b\" => 2, \"a\" => 3, _ => 4"
+        "'a' => 1, 'b' | 'a' => 2, _ => 3"
+        "'a' => 1, 97 => 2, _ => 3"
+        "'\\n' => 1, '\\n' => 2, _ => 3"
+        "_ => 1, _ => 2"
+    ] { assert repeats(arms) == 1 }
+    assert repeats("-2i8 => 1, -2 => 2, 2i8 => 3, 2 => 4, _ => 5") == 2
+}
+
+test "arms that differ or cannot be compared are left alone" {
+    for arms in [
+        "0 => 1, 1 => 2, 9223372036854775808 => 3, 18446744073709551615 => 4, _ => 5"
+        "-1 => 1, 1 => 2, _ => 3"
+        "true => 1, false => 2"
+        "\"\" => 1, \"a\" => 2, \"A\" => 3, _ => 4"
+        "() => 1, () => 2"
+        "1.0 => 1, 1.0 => 2, 1.0f64 => 3, _ => 4"
+        "18446744073709551616 => 1, 18446744073709551616 => 2, _ => 3"
+        "(1, 2) => 1, (1, 2) => 2, _ => 3"
+        "a => 1, a => 2"
+        ".A(1) => 1, .A(2) => 2, .A(n) => n, .A(m) => m, .B => 3"
+        ".A { x: 1 } => 1, .A { x: 1, .. } => 2, _ => 3"
+        "1 => 1"
+        "'\\n' => 1, 'n' => 2, _ => 3"
+    ] { assert repeats(arms) == 0 }
+}
+
+test "an arm with a guard neither covers a pattern nor repeats one" {
+    for arms in [
+        "1 if ok => 1, 1 => 2, 1 if !ok => 3, _ => 4"
+        "1 | 2 if ok => 1, 2 => 2, 2 | 3 if !ok => 3, _ => 4"
+        "1 | 1 if ok => 1, 1 => 2, _ => 3"
+        ".A if match y { .A => true, _ => false } => 1, .A => 2, _ => 3"
+        "_ if ok => 1, _ => 2"
+    ] { assert repeats(arms) == 0 }
+    // The second without one is still too much.
+    assert repeats("1 if ok => 1, 1 => 2, 1 => 3, _ => 4") == 1
+}
+
+test "alternatives are compared one by one, and an arm is reported once" {
+    assert repeats("1 | 2 => 1, 2 => 2, _ => 3") == 1
+    assert repeats("1 | 2 => 1, 2 | 1 => 2, _ => 3") == 1
+    assert repeats("1 => 1, 2 => 2, 1 | 2 | 3 => 3, 3 => 4, _ => 5") == 2
+    assert repeats("1 | 1 => 1, _ => 2") == 1
+    assert repeats("1 | (2 | 1) => 1") == 1
+    assert repeats("1 | ((((((((((1)))))))))) => 1") == 0
+    assert repeats("1 | 2 | 3 => 1") == 0
+    assert repeats(".A(1) | .B => 1, .A(2) | .C => 2, _ => 3") == 0
+    assert repeats(".B => 1, .A(1) | .B | .C => 2, .C => 3, _ => 4") == 2
+}
+
+test "a variant is the same with and without its type" {
+    for arms in [
+        ".Red | .Red => 1, _ => 2"
+        "Color.Red => 1, .Red | .Green => 2, _ => 3"
+        ".Red => 1, app.Color.Red | .Green => 2, _ => 3"
+        "Color.Red => 1, Red => 2, _ => 3"
+        "Red | Red => 1, _ => 2"
+        ".A { .. } => 1, .A => 2, _ => 3"
+        "E.A {} => 1, E.A { .. } => 2, _ => 3"
+        "LIMIT => 1, LIMIT | 8 => 2, _ => 3"
+        "limits.MOST => 1, limits.MOST => 2, _ => 3"
+    ] { assert repeats(arms) == 1 }
+    for arms in [
+        ".Red => 1, .Green => 2, .Blue => 3"
+        "E1.Boom => 1, E2.Boom => 2, .Boom => 3"
+        "a.K => 1, b.K => 2, K => 3, _ => 4"
+        "K => 1, K2 => 2, _ => 3"
+        "Color.RED => 1, RED => 2, _ => 3"
+    ] { assert repeats(arms) == 0 }
+}
+
+/// How many arms repeat something in a `catch` after a block, and as many after a call.
+priv fn caught(arms: str) -> u64 {
+    let hits = count(.DuplicateMatchArm, "namespace app\nfn f() -> u8 { try { g()? } catch { $arms } }\nfn h() -> u8 { g() catch { $arms } }")
+    assert hits % 2 == 0
+    hits / 2
+}
+
+test "the arms of a catch need the name of the error" {
+    assert caught("_ => 1, _ => 2") == 1
+    assert caught("Err.A => 1, Err.B | Err.A => 2") == 1
+    assert caught("S1 => 1, S1 => 2") == 1
+    assert caught(".A => 1, .A => 2") == 0
+    assert caught("E1.Boom => 1, E2.Boom => 2") == 0
+    assert caught("a.Err.Boom => 1, b.Err.Boom => 2") == 0
+    assert caught("S1 {} => 1, S2 {} => 2, _ => ?") == 0
+    assert caught("Err.S1 => 1, S1 => 2") == 0
+}
+
+test "a long match is looked up in a map, with the same answers" {
+    let many = std.text.join(["$i => 0" for i in 0..40], ", ")
+    assert repeats("$many, _ => 1") == 0
+    assert repeats("$many, 3 => 1, 40 | 40 => 2, 40 | 41 => 3, 0x5 | 0x6 => 4, _ => 5") == 4
+}
+
+/// What is said of the first arm in `arms`, which start on line 3.
+priv fn said(arms: str) -> str { found(.DuplicateMatchArm, "namespace app\nfn f(x: T) -> u8 { match x {\n$arms\n} }")[0].clone() }
+
+test "what is said of an arm tells what to do with it" {
+    assert said("1 => 1\n1 => 2") == "4 An earlier arm already takes `1`, so this one never runs. Delete it, or put a guard on the first."
+    assert said("-1 => 1\n2 |\n-1 => 2") == "5 An earlier arm already takes `-1`. Remove it from this one."
+    assert said(".A(1) | E.B => 1\n.A(2) | E.B { .. } => 2") == "4 An earlier arm already takes `E.B`. Remove it from this one."
+    assert said("\"a\" | \"a\" => 1") == "3 This arm lists `\"a\"` twice. Remove one of them."
+}
+
+test "the value of an arm may hold commas, lines and other arms" {
+    let src = """
+namespace app
+fn f(x: u8) -> u8 {
+    match x {
+        1 => Map.new<u8, str>().len(),
+        2 => each(xs, |a, b| a + b)
+        3 => a
+            .b()
+            + 4
+        4 => { match y { 1 => 2, 2 => 3 } }
+        5 => match z { 1 => 5, _ => 6 }
+        6 => if a is .Some(1) { 1 } else { 2 }
+        | 1 => 9
+        _ => 7
+    }
+}
+"""
+    assert count(.DuplicateMatchArm, src) == 0
+    let last = src.replace("_ => 7", "3 => 7")
+    assert found(.DuplicateMatchArm, last).len() == 0
+    let fixed = last.replace("        | 1 => 9\n", "")
+    assert found(.DuplicateMatchArm, fixed).len() == 1 && found(.DuplicateMatchArm, fixed)[0].starts_with("12 ")
+}
+
+test "the arms are found behind any value" {
+    for value in ["x", "{ x }", "if a { b } else { c }", "if a { b } else if c { d } else { e }", "match y { 1 => 1, _ => 2 }", "f({ a => b })", "try { g()? } catch { _ => 1 }", "loop { break 1 }", "move x", "x[a]", "(x)"] {
+        assert count(.DuplicateMatchArm, "namespace app\nfn f() -> u8 { match $value { 3 | 3 => 1, _ => 2 } }") == 1
+    }
+}
+
+test "names, texts, comments and quotes are no match" {
+    for body in [
+        "r#match(x) { 1 | 1 => 2 }"
+        "x.match { 1 | 1 => 2 }"
+        "\"match x { 1 | 1 => 2 }\""
+        "quote { match x { 1 | 1 => 2 } }"
+        "// match x { 1 | 1 => 2 }\n"
+    ] { assert count(.DuplicateMatchArm, "namespace app\nfn f(x: u8) { $body }") == 0 }
+}
+
+// WildcardEnumMatch
+
+priv fn wild(body: str, path: str = "compiler/query/demo.blood") -> u64 {
+    count(.WildcardEnumMatch, "namespace blood.query\nenum ImplHead { Bool, Str, Unit }\nenum Wrap { Head { h: ImplHead }, Empty }\n$body", path)
+}
+
+priv fn wild_arms(arms: str) -> u64 { wild("fn tag(h: ImplHead) -> u64 { match h { $arms } }") }
+
+test "a wildcard over a closed protocol of the compiler is found" {
+    for arms in ["ImplHead.Bool | ImplHead.Str => 1, _ => 2", ".Bool => 1, _ => 2", "_ => 0", "ImplHead.Bool | _ => 1", "_ | ImplHead.Bool => 1", "(ImplHead.Bool | (ImplHead.Str | _)) => 1", "blood.query.ImplHead.Bool => 1, _ => 2"] { assert wild_arms(arms) == 1 }
+    assert wild("fn f() -> u64 { match make() { _ | ImplHead.Bool => 1 } }") == 1
+    assert wild("fn f(h: view ImplHead) -> u64 { match h { .Bool => 1, _ => 0 } }") == 1
+    assert wild("fn f(move h: ImplHead) -> u64 { match move h { .Bool => 1, _ => 0 } }") == 1
+    assert wild("fn f(e: Each) -> bool { match e.source { std.meta.ForSource.Seq { access, seq } => g(access, seq), _ => false } }") == 1
+}
+
+test "a wildcard over anything else is not" {
+    for arms in ["_ if false => 0, .Bool => 1, .Str => 2, .Unit => 3", ".Bool => 0, other => 1", "ImplHead.Bool | _ if a => 0, .Bool => 1", ".Bool => 1, .Str => 2, .Unit => 3"] { assert wild_arms(arms) == 0 }
+    assert wild("fn f(w: Wrap) -> u64 { match w { Wrap.Head { h: ImplHead.Bool } => 1, _ => 2 } }") == 0
+    assert wild("fn f(w: Wrap) -> u64 { match w { .Head { h: ImplHead.Bool } => 1, _ => 2 } }") == 0
+    assert wild("fn f(a: ImplHead) -> u64 { match (a, a) { (.Bool, _) => 1, _ => 0 } }") == 0
+    assert wild("fn f(h: ImplHead) -> u64 { let h = 1; match h { 1 => 1, _ => 0 } }") == 0
+    assert wild("fn f(h: ImplHead) -> u64 { match h.x { 1 => 1, _ => 0 } }") == 0
+    let arms = "fn f(h: ImplHead) -> u64 { match h { ImplHead.Bool => 1, _ => 2 } }"
+    assert wild(arms, "apps/demo.blood") == 0 && wild(arms, "compiler/demo_tests.blood") == 0
+    assert count(.WildcardEnumMatch, "namespace demo\nenum ImplHead { Bool, Unit }\n$arms", "compiler/demo.blood") == 0
+}
+
+test "the message names the protocol" {
+    let hits = found(.WildcardEnumMatch, "namespace blood.query\nfn f(h: ImplHead) -> u64 { match h {\n.Bool => 1\n_ => 2\n} }", "compiler/a.blood")
+    assert hits.len() == 1 && hits[0].starts_with("4 ") && hits[0].contains("`blood.query.ImplHead`")
+}
+
+// RedundantIsBeforeMatch
+
+priv fn tested(body: str) -> u64 { count(.RedundantIsBeforeMatch, "namespace app\nfn f(x: E) { $body }") }
+
+test "a test right before a match of the same value is found" {
+    for body in [
+        "if x is .A { match x { .A => a(), .B => b() } }"
+        "if x is .A { .. } { match x { .A { .. } => a(), .B => () } }"
+        "if x is E.A { v: 1 } | E.B { match x { .A => a(), .B => b() } }"
+        "if x is .Some(_) { match move x { .Some(v) => a(v), .None => b() } }"
+        "if x is .A(.x, (1, -2), \"t\") { match x { .A => a(), .B => b() }; }"
+        "if a { b() } else if x is .A { match x { .A => a(), .B => b() } }"
+        "if x is .A\n{ match x { .A => a(), .B => b() } }"
+    ] { assert tested(body) == 1 }
+    assert found(.RedundantIsBeforeMatch, "namespace app\nfn f(x: E) {\nif x is .A { match x { .A => a(), .B => b() } }\n}")[0].starts_with("3 `x` is matched again")
+}
+
+test "a test with something else to it is not" {
+    for body in [
+        "if x is .A { a(); match x { .A => a(), .B => b() } }"
+        "if x is .A { match x { .A => a(), .B => b() }; a() }"
+        "if x is .A { match x { .A => a(), .B => b() } } else { a() }"
+        "if x is .A && a { match x { .A => a(), .B => b() } }"
+        "if x is .A { match y { .A => a(), .B => b() } }"
+        "if x is .A { match x.y { .A => a(), .B => b() } }"
+        "if x.y is .A { match x.y { .A => a(), .B => b() } }"
+        "if x is .Some(x) { match x { .A => a(), .B => b() } }"
+        "if x is .A { x } { match x { .A => a(), .B => b() } }"
+        "if x is .A { match x { .A => 1, .B => 2 } + 1 }"
+        "if !(x is .A) { match x { .A => a(), .B => b() } }"
+        "match y { 1 if x is .A => { match x { .A => a(), .B => b() } }, _ => {} }"
+        "if x is .A { b }"
+        "if x == .A { match x { .A => a(), .B => b() } }"
+        "let _ = [y for y in ys if x is .A]"
+    ] { assert tested(body) == 0 }
+}
+
+// IrrefutableLetAssert
+
+priv fn asserted(body: str) -> u64 {
+    count(.IrrefutableLetAssert, "namespace app\nstruct Pair { a: u64, b: u64 }\nenum Opt { None, Some { v: u64 } }\nenum Wrap { One { v: u64 } }\nconst odd: u64 = 3\nfn f(p: Pair, o: Opt) { $body }")
+}
+
+test "an assertion that always holds is found" {
+    for body in [
+        "let assert x = 1"
+        "let assert x: u64 = 1"
+        "let assert _ = 1"
+        "let assert () = ()"
+        "let assert (a, b) = (1, 2)"
+        "let assert (a, (_, b)) = (1, (2, 3))"
+        "let assert Pair { a, b } = p"
+        "let assert Pair { a: _, .. } = p"
+        "let assert geo.Point { x, y } = p"
+        "let assert Opt.None | _ = o"
+        "let assert Wrap.One { v } = w"
+        "let assert (Wrap.One { v }, b) = w"
+        "let assert (_) = 1"
+    ] { assert asserted(body) == 1 }
+}
+
+test "an assertion that may fail, or a plain let, is not" {
+    for body in [
+        "let assert Opt.Some { v } = o"
+        "let assert .Some(v) = o"
+        "let assert Some(v) = o"
+        "let assert Some { v } = o"
+        "let assert Pair { a: 1, b } = p"
+        "let assert (a, Opt.Some { v }) = (1, o)"
+        "let assert (a, .None) = (1, o)"
+        "let assert 1 = n"
+        "let assert -1 = n"
+        "let assert \"a\" = s"
+        "let assert true = ok"
+        "let assert LIMIT = n"
+        "let assert odd = n"
+        "let assert limits.most = n"
+        "let assert Elsewhere.One { v } = w"
+        "let assert Pair2 { a } = p"
+        "let x = 1"
+        "let (a, b) = t else { assert false }"
+        "let assert = 1"
+        "let assert: bool = true"
+        "assert x == 1"
+    ] { assert asserted(body) == 0 }
+}
+
+test "the fix leaves a plain let" {
+    let src = "namespace app\nfn f() { let assert x = 1 }"
+    let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out) })
+    assert hits.len() == 1 && hits[0].edit is .Some(e) && e.replacement == "let" && e.to == e.from + 2
+    let apart = bandage.lint.sample("namespace app\nfn f() { let // why\nassert x = 1 }", { c, mut out => scan(c, mut out) })
+    assert apart.len() == 1 && apart[0].edit is .None
+}
+
+// DivergingBinaryOperand
+
+priv fn dead(body: str) -> Vec<str> { found(.DivergingBinaryOperand, "namespace app\nfn f(n: Option<u8>, x: u8, ok: bool) -> u8 fails { Boom } { $body }") }
+
+test "an operator with an operand that leaves is found" {
+    for body in [
+        "x + (return 1)"
+        "x + return 1"
+        "(fail Boom {}) * x"
+        "(fail .Boom) * x"
+        "(return false) == x"
+        "(return false) && ok"
+        "(return true) || ok"
+        "loop { let _ = (break 0) + x }"
+        "loop { let _ = (continue) + x }"
+        "loop { let _ = (continue(1)) + x }"
+        "(assert false) + x"
+        "(if ok { return 1 } else { return 2 }) + x"
+        "(if ok { return 1 } else if x { fail Boom {} } else { a(); return 2 }) + x"
+        "{ return 1 } + x"
+        "{ let y = x\n return y } + x"
+        "x - (((return 1)))"
+        "x == (return 1)\n.Some(2)"
+        "g(a: (return 1) * x)"
+        "a + (return 1) * x"
+        "a * (return 1) + x"
+        "if (return 1) == x { a() }"
+    ] { let hits = dead(body); assert hits.len() == 1 && !hits[0].contains("??") }
+}
+
+test "a fallback that takes too little of what follows is explained" {
+    for body in ["n ?? (return 2) * x", "n ?? (return 2) * x + x", "n ?? (return 2) == x"] { let hits = dead(body); assert hits.len() == 1 && hits[0].contains("binds tighter than the `??`") }
+    assert dead("(n ?? return 2) * x").len() == 0
+    assert dead("n ?? (return 2)").len() == 0
+    assert dead("n ?? return 2 * x").len() == 0
+}
+
+test "an operator whose operands both have a value is not" {
+    for body in [
+        "ok || (return false)"
+        "ok && (return false)"
+        "ok || return false"
+        "g()? * x"
+        "(if ok { return 1 } else { 2 }) + x"
+        "(if ok { return 1 }) + x"
+        "x * 2"
+        "g(return) + x"
+        "xs[return 1] + x"
+        "x + (return 1).size"
+        "x + (return 1)?"
+        "each(xs, |y| (return y))"
+        "xs.map(|y| return y)"
+        "each(xs) { return 1 } + x"
+        "loop { return 1 } + x"
+        "(return 1, x) == y"
+        "(a ?? return 1) + x"
+        "{ a ??\n return 1 } + x"
+        "{ y => return 1 } + x"
+        "let r: Map<u8, u8> = return 1"
+        "g<u8>(return 1) + x"
+        "-x + (return_value)"
+        "return -x"
+        "x -= 1; return 1"
+        "(return 1)\n-x"
+        "(fail) + x"
+        "(fail.count) + x"
+        "(fail + 1) * x"
+        "(assert ok) + x"
+        "(break_at) + x"
+        "x + { a: 1 }"
+    ] { assert dead(body).len() == 0 }
+}
+
+// ManualForElse
+
+priv fn searches(loop_body: str, before: str = "let hit = false") -> u64 {
+    count(.ManualForElse, "namespace app\nfn f(xs: Vec<u8>, ok: bool) -> bool {\n$before\nfor x in xs { $loop_body }\nhit\n}")
+}
+
+test "a loop that turns a flag over and stops is found" {
+    for body in [
+        "if x == 1 { hit = true; break }"
+        "if x == 1 { hit = true; break; }"
+        "if x == 1 { hit = true\nbreak }"
+        "if x == 1 { hit = true; break () }"
+        "if x == 1 { let y = x; hit = true; break }"
+        "match x { 1 => { hit = true; break }, _ => {} }"
+        "if x == 1 { hit = true; break } else { if x == 2 { return ok }; if x == 3 { hit = true; break } }"
+        "for y in xs { if y == 0 { break } }; if x == 1 { hit = true; break }"
+        "while ok { break }; if x == 1 { hit = true; break }"
+        "for y in ys.filter({ z => for q in z { break true } else { false } }) { break }; if x == 1 { hit = true; break }"
+        "loop { break }; if x == 1 { hit = true; break }"
+        "loop (i: u64 = 0) { if i > 1 { break }; continue(i + 1) }; if x == 1 { hit = true; break }"
+        "errdefer { a() }; if x == 1 { hit = true; break }"
+        "{ defer { a() }; b() }; if x == 1 { hit = true; break }"
+        "let .Some(v) = g(x) else { continue }; if v == 1 { hit = true; break }"
+        "if x.hit { hit = true; break }"
+        "a([y for y in xs if y == 1]); if x == 1 { hit = true; break }"
+        "a(\"$${x}\"); if x == 1 { hit = true; break }"
+        "hit = true; break"
+    ] { assert searches(body) == 1 }
+    let stop = "if x == 1 { hit = true; break }"
+    assert searches(stop, "let hit = false;") == 1
+    assert searches(stop, "let hit: bool = false") == 1
+    assert searches("if x == 1 { hit = false; break }", "let hit = true") == 1
+}
+
+test "a loop that does more with the flag, or stops elsewhere, is not" {
+    for body in [
+        "if x == 1 { hit = true }"
+        "if x == 1 { hit = true; a(); break }"
+        "if x == 1 { hit = true; break; break }"
+        "if x == 1 { hit = true; break (1) }"
+        "if x == 1 { break }"
+        "if x == 1 { hit = true; break }; if x == 2 { break }"
+        "if x == 1 { hit = false; break }"
+        "if x == 1 { hit = ok; break }"
+        "if hit { a() }; if x == 1 { hit = true; break }"
+        "for y in xs { if y == 1 { hit = true; break } }"
+        "while ok { hit = true; break }"
+        "for y in ys.filter({ z => for q in z { break true } else { false } }) { hit = true; break }"
+        "a(|| hit); if x == 1 { hit = true; break }"
+        "a(\"$$hit\"); if x == 1 { hit = true; break }"
+        "a(\"$${hit && ok}\"); if x == 1 { hit = true; break }"
+        "let hit = true; break"
+        "defer a()?; hit = true; break"
+        "defer { a(hit) }; if x == 1 { hit = true; break }"
+        "try { defer a()?; hit = true; break } catch { Boom => () }"
+        "errdefer { hit = true; break }; a()"
+        "try { provide { L } { S.ping(); if x == 0 { hit = true; break } } } catch { Boom => () }"
+        "let _ = [{ hit = true; break } for y in xs]"
+        "scope { a(); hit = true; break }"
+        "all { a(), { hit = true; break } }"
+        "with_timeout(1) { hit = true; break }"
+        "quote { a }; if x == 1 { hit = true; break }"
+    ] { assert searches(body) == 0 }
+    let stop = "if x == 1 { hit = true; break }"
+    for before in ["let hit = false\nlet more = 1", "let hit = false\nhit = ok", "let hit = ok", "let hit = 0", "let hit = false || ok", "hit = false", "let (hit, a) = (false, 1)"] { assert searches(stop, before) == 0 }
+}
+
+priv fn searches_in(code: str, path: str = "main.blood") -> u64 { count(.ManualForElse, "namespace app\n$code", path) }
+
+test "a loop with an else, a source that asks for the flag, a binder of its name and a test are left alone" {
+    assert searches_in("fn f() -> bool { let hit = false; for x in xs { if x == 1 { hit = true; break } } else { a() }; hit }") == 0
+    assert searches_in("fn f() -> bool { let hit = false; for x in g(hit) { if x == 1 { hit = true; break } }; hit }") == 0
+    assert searches_in("fn f() -> bool { let hit = false; for hit in xs { hit = true; break }; hit }") == 0
+    let search = "let hit = false; for x in xs { if x == 1 { hit = true; break } }; assert hit"
+    assert searches_in("fn f() { $search }") == 1
+    assert searches_in("impl T for S { fn f() { $search } }") == 1
+    assert searches_in("test \"a\" { $search }\nfn f() {}") == 0
+    assert searches_in("fn f() { $search }", "src/a_tests.blood") == 0
+}
+
+test "each search inside another is judged by itself" {
+    let hits = found(.ManualForElse, """
+namespace app
+fn f(xs: Vec<Vec<u8>>) -> bool {
+    let hit = false
+    for ys in xs {
+        let small = true
+        for y in ys {
+            if y > 9 { small = false; break }
+        }
+        if small { hit = true; break }
+    }
+    hit
+}
+""")
+    assert hits.len() == 2
+    assert hits[0].starts_with("4 ") && hits[0].contains("`let hit = for .. { .. break true } else { false }`")
+    assert hits[1].starts_with("6 ") && hits[1].contains("`let small = for .. { .. break false } else { true }`")
+}
+
+// All of them
+
+/// Source that is not finished, or that no parser takes. It has pairs, since the lexer refuses one that does not.
+test "nothing here needs the source to be right" {
+    let parts = ["match", "x", "{", "}", "(", ")", "1", "=>", "|", ",", "\n", "if", "is", ".", "A", "..", "let", "assert", "=", "false", ";", "for", "in", "hit", "true", "break", "+", "-", "??", "return", "fail", "else", "catch", "_", ":", "[", "]", "defer", "provide", "loop", "quote", "enum", "fn", "\"a\"", "'b'"]
+    let seed: u64 = 7
+    let hits: u64 = 0
+    for _ in 0..3000 {
+        let src = std.text.Builder.new()
+        let open: Vec<str> = []
+        for _ in 0..40 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let part = parts[(seed >> 33) % parts.len()]
+            if part is "}" | ")" | "]" { continue }
+            src.push_str(part)
+            src.push_str(" ")
+            match part { "{" => open.push("}"), "(" => open.push(")"), "[" => open.push("]"), _ => {} }
+            if (seed >> 40) % 3 == 0 { src.push_str(open.pop() ?? "") }
+        }
+        while open.len() > 0 { src.push_str(open.pop() ?? "") }
+        hits += bandage.lint.sample("namespace app\nfn f() { ${src.finish()} }", { c, mut out => scan(c, mut out) }, "compiler/a.blood").len()
+    }
+    // Some of it does get as far as the rules.
+    assert hits > 100
+}
+
+priv fn deep(open: str, inside: str, close: str) -> str { "${open.repeat(4000)}$inside${close.repeat(4000)}" }
+
+test "deep and long source takes no more than a moment" {
+    for body in [
+        "${deep("(", "return 1", ")")} + x"
+        deep("{ ", "return 1", " } + 1")
+        deep("match x { 1 => ", "2", " }")
+        "match x { ${deep("(", "1", ")")} => 1 }"
+        "let assert ${deep("(a, ", "b", ")")} = x"
+        deep("let a = false; for x in xs { ", "a = true; break", " }")
+        "match ".repeat(4000)
+        "match x { 1 => ${"a |\n".repeat(20000)} a }"
+        "match x { 1 => ${"a if b\n".repeat(20000)} a }"
+        "match x { ${std.text.join(["$i => $i" for i in 0..20000], ", ")}, _ => 1 }"
+        "if x is ${"(".repeat(2000)}${")".repeat(2000)} {}"
+    ] {
+        // The `let` is always found, unless the source did not get here at all.
+        let hits = bandage.lint.sample("namespace app\nfn f() {\nlet assert y = 1\n$body\n}", { c, mut out => scan(c, mut out) })
+        assert hits.len() > 0 && hits[0].rule is .IrrefutableLetAssert && hits[0].line == 3
+    }
+}

@@ -1,0 +1,37 @@
+namespace bandage.check
+
+test "overflow annotations need a resolved non-inline target for each external call" {
+    let main = """
+namespace app
+@cold @overflow(wrap)
+priv fn twice(n: u64) -> u64 { read(read(n)) }
+@overflow(wrap)
+fn qualified(n: u64) -> u64 { lib.increment(n) }
+@overflow(wrap)
+fn mixed(n: u64) -> u64 { read(inline_add(n)) }
+@overflow(wrap)
+fn unresolved(n: u64) -> u64 { read(missing(n)) }
+@overflow(wrap)
+fn ambiguous(n: u64) -> u64 { maybe(n) }
+@overflow(wrap)
+fn local(n: u64) -> u64 { read(n) + 1 }
+@overflow(wrap)
+fn closure(n: u64) -> u64 { apply(n, next) }
+@overflow(wrap)
+fn generic(n: u64) -> u64 { identity(n) }
+"""
+    let lib = """
+namespace app
+fn read(n: u64) -> u64 { n + 1 }
+@inline(always) fn inline_add(n: u64) -> u64 { n + 2 }
+fn apply(n: u64, f: |u64| -> u64) -> u64 { f(n) }
+fn identity<T>(n: T) -> T { n }
+@target(linux) fn maybe(n: u64) -> u64 { n }
+@target(macos) fn maybe(n: u64) -> u64 { n + 2 }
+namespace lib
+pub fn increment(n: u64) -> u64 { n + 1 }
+"""
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", main), ("lib.blood", lib)]
+    let report = check(files, bandage.config.Config.new(), [.Lint])?
+    assert [f.line for f in report.findings if f.rule is .RedundantOverflowWrap] == [3, 5]
+}

@@ -1,4 +1,4 @@
-/// `bandage`: dead code, duplication, dependencies, architecture and complexity for Blood workspaces.
+/// `bandage`: lint, dead code, bugs, duplication, dependencies, architecture and complexity for Blood workspaces.
 Package {
     name: "bandage"
     version: "0.2.2"

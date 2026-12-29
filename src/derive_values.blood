@@ -1,0 +1,548 @@
+/// Resolve a generated method's name and return type from the expressions
+/// that built it. The graph resolves the resulting names in the trait's scope.
+namespace bandage.derived
+
+fn constructor(c: Source, value: Site) -> u32 {
+    let t = c.read(value)
+    let k = t.path_end(value.at)
+    if !t.is_word(value.at) || !t.names.is_upper(t.sym(k)) || t.sym(k + 1) != bandage.lex.LBRACE || t.after(k + 1) != value.end { return bandage.lex.NO_ID }
+    // In Choice.One { ... } the method belongs to Choice, not a struct One.
+    if k >= value.at + 2 && t.names.is_upper(t.sym(k - 2)) {
+        let owner = t.sym(k - 2)
+        if c.plan.code.any({ f => f.owner == owner && f.on_enum }) { return owner }
+        return bandage.lex.NO_ID
+    }
+    t.sym(k)
+}
+
+/// A local can hide a namespace. A known receiver excludes methods on
+/// unrelated owners even if its own implementation is outside this plan.
+fn Run.accepts(r: Run, c: Source, s: Site, call: Call) -> bool {
+    let local = r.local(s.env, c.read(s).sym(call.first))
+    if !call.method { return local is .None }
+    if call.shadowed && local is .None { return false }
+    if call.last != call.first + 2 { return true }
+    let owner = c.plan.code[call.dest.to_u64()].owner
+    let .Some(b) = local else { return true }
+    owner == bandage.lex.NO_ID || b.owner == bandage.lex.NO_ID || b.owner == owner
+}
+
+fn arguments(c: Source, s: Site, call: Call) -> Vec<Site> {
+    let t = c.read(s)
+    let args: Vec<Site> = []
+    if call.method { args.push(if call.last > call.first { s.span(call.first, call.last - 1) } else { UNKNOWN }) }
+    args.append_move(parts(t, s, call.last + 1))
+    args
+}
+
+fn Run.invoke(mut r: Run, c: Source, s: Site, call: Call, emit: bool, depth: u32) -> Site {
+    r.call(c, call.dest, arguments(c, s, call), emit, depth + 1)
+}
+
+fn Run.list(mut r: Run, c: Source, s: Site, depth: u32) -> Option<Vec<Site>> {
+    let a = r.origin(c, s, depth)
+    if a.kind is .Appended(i) {
+        if !r.step(depth) { return .None }
+        let base = r.updates[i.to_u64()].base
+        let .Some(list) = r.list(c, base, depth + 1) else { return .None }
+        list.push(r.updates[i.to_u64()].value)
+        return .Some(move list)
+    }
+    if !a.known() || !(a.kind is .Expr) { return .None }
+    let t = c.read(a)
+    let mid = find(t, a.at, a.end, bandage.lex.DOTDOT)
+    if mid < a.end {
+        let .Some(low) = r.number(c, a.span(a.at, mid), depth + 1) else { return .None }
+        let .Some(high) = r.number(c, a.span(mid + 1, a.end), depth + 1) else { return .None }
+        if high < low || high - low > ITERATIONS { return .None }
+        return .Some([Site { kind: .Number(n), ..a } for n in low..high])
+    }
+    if t.sym(a.at) == bandage.lex.LBRACKET && t.after(a.at) == a.end {
+        if find(t, a.at + 1, a.end - 1, bandage.lex.FOR) < a.end - 1 { return .None }
+        return .Some(parts(t, a, a.at))
+    }
+    if a.end > a.at + 4 && t.sym(a.end - 4) == bandage.lex.DOT && t.text(a.end - 3) == "to_vec" &&
+        t.sym(a.end - 2) == bandage.lex.LPAREN && t.sym(a.end - 1) == bandage.lex.RPAREN {
+        return r.list(c, a.span(a.at, a.end - 4), depth + 1)
+    }
+    .None
+}
+
+/// A complete variant expression. Qualified names have to resolve to an
+/// enum member, so a call or a field with the same spelling cannot match.
+fn Run.variant(r: Run, c: Source, s: Site) -> Option<u32> {
+    if !s.known() || !(s.kind is .Expr) { return .None }
+    let t = c.read(s)
+    let bare = t.sym(s.at) == bandage.lex.DOT
+    let k = if bare { s.at + 1 } else { t.path_end(s.at) }
+    if !t.is_word(k) || !t.names.is_upper(t.sym(k)) { return .None }
+    if k + 1 != s.end && (!(t.sym(k + 1) is bandage.lex.LPAREN | bandage.lex.LBRACE) || t.after(k + 1) != s.end) { return .None }
+    if bare { return .Some(k) }
+    if k == s.at || r.local(s.env, t.sym(s.at)) is .Some(_) { return .None }
+    let option = k == s.at + 2 && t.sym(s.at) == bandage.lex.OPTION && t.text(k) is "Some" | "None"
+    if option || c.plan.code[s.fn_id.to_u64()].variants.contains(k) { .Some(k) } else { .None }
+}
+
+/// Follow a value back to its constructor, retaining the environment of each
+/// argument. Resolve only a complete expression, never a prefix of one.
+fn Run.origin(mut r: Run, c: Source, raw: Site, depth: u32) -> Site {
+    if !raw.known() || !(raw.kind is .Expr) { return raw }
+    if !r.step(depth) { return UNKNOWN }
+    let t = c.read(raw)
+    let (a, b) = (raw.at, raw.end)
+    let first = t.sym(a)
+    if first is bandage.lex.MOVE | bandage.lex.MUT { return r.origin(c, raw.span(a + 1, b), depth + 1) }
+    if t.sym(b - 1) == bandage.lex.QUEST && find(t, a, b, bandage.lex.COALESCE) == b { return r.origin(c, raw.span(a, b - 1), depth + 1) }
+    if t.is_word(a) && b == a + 1 {
+        let .Some(value) = r.lookup(raw.env, first) else { return raw }
+        return r.origin(c, value, depth + 1)
+    }
+    if block_value(t, raw) {
+        return r.origin(c, r.block(c, raw.inside(t, a), false, depth + 1).value, depth + 1)
+    }
+    if first == bandage.lex.MATCH {
+        let open = find(t, a + 1, b, bandage.lex.LBRACE)
+        if open == b || t.after(open) != b { return UNKNOWN }
+        return r.origin(c, r.choose(c, raw, open, false, depth + 1).value, depth + 1)
+    }
+    if first == bandage.lex.IF {
+        let open = brace(t, a + 1, b)
+        if open == b { return UNKNOWN }
+        let (after, result) = r.branch(c, raw, open, false, depth + 1)
+        if after != b { return UNKNOWN }
+        return r.origin(c, result.value, depth + 1)
+    }
+    if first == bandage.lex.LPAREN && t.after(a) == b && find(t, a + 1, b - 1, bandage.lex.COMMA) == b - 1 {
+        return r.origin(c, raw.span(a + 1, b - 1), depth + 1)
+    }
+    let fallback = find(t, a, b, bandage.lex.COALESCE)
+    if fallback != b {
+        return r.fallback(c, raw.span(a, fallback), raw.span(fallback + 1, b), depth + 1)
+    }
+    if b >= a + 5 && t.sym(b - 4) == bandage.lex.DOT && t.sym(b - 3) == bandage.lex.CLONE && t.sym(b - 2) == bandage.lex.LPAREN && t.sym(b - 1) == bandage.lex.RPAREN {
+        return r.origin(c, raw.span(a, b - 4), depth + 1)
+    }
+    if b >= a + 4 && t.sym(b - 3) == bandage.lex.LBRACKET && t.sym(b - 1) == bandage.lex.RBRACKET {
+        return r.indexed(c, raw, depth)
+    }
+    if b >= a + 3 && t.sym(b - 2) == bandage.lex.DOT && t.is_word(b - 1) {
+        if r.variant(c, raw) is .Some(_) { return raw }
+        return r.property(c, raw, depth)
+    }
+    let k = t.path_end(a)
+    if t.is_word(a) && t.sym(k + 1) == bandage.lex.LBRACE && t.after(k + 1) < b {
+        return r.on_record(c, raw, t.after(k + 1), depth)
+    }
+    if t.is_word(a) && t.sym(k + 1) == bandage.lex.LPAREN && t.after(k + 1) == b {
+        if r.variant(c, raw) is .Some(_) { return raw }
+        return r.call_value(c, raw, k, depth)
+    }
+    raw
+}
+
+/// In `T { field }.method(x)` the receiver ends at the closing brace,
+/// outside the dotted path recorded by the linker.
+priv fn Run.on_record(mut r: Run, c: Source, s: Site, dot: u32, depth: u32) -> Site {
+    let t = c.read(s)
+    if t.sym(dot) != bandage.lex.DOT || t.sym(dot + 2) != bandage.lex.LPAREN || t.after(dot + 2) != s.end { return UNKNOWN }
+    let receiver = s.span(s.at, dot)
+    let owner = constructor(c, receiver)
+    if owner == bandage.lex.NO_ID { return UNKNOWN }
+    let dest = bandage.lex.NO_ID
+    for call in c.plan.code[s.fn_id.to_u64()].at(dot + 1) {
+        if !call.method || c.plan.code[call.dest.to_u64()].owner != owner { continue }
+        if dest != bandage.lex.NO_ID { return UNKNOWN }
+        dest = call.dest
+    }
+    if dest == bandage.lex.NO_ID { return UNKNOWN }
+    let args: Vec<Site> = [receiver]
+    args.append_move(parts(t, s, dot + 2))
+    return r.origin(c, r.call(c, dest, args, false, depth + 1), depth + 1)
+}
+
+priv fn Run.indexed(mut r: Run, c: Source, raw: Site, depth: u32) -> Site {
+    let t = c.read(raw)
+    let (a, b) = (raw.at, raw.end)
+    let number: Option<u64> = try std.text.parse_u64(t.text(b - 2))
+    let base = r.origin(c, raw.span(a, b - 3), depth + 1)
+    if base.kind is .Uses {
+        return if number is .Some(index) { Site { kind: .Use(index), ..raw } } else { UNKNOWN }
+    }
+    let .Some(list) = r.list(c, base, depth + 1) else { return UNKNOWN }
+    if number is .Some(index) {
+        if index >= list.len() { return UNKNOWN }
+        return r.origin(c, list[index], depth + 1)
+    }
+    // The index cannot affect the result in a list like [ty, ty].
+    if list.len() == 0 || !t.is_word(b - 2) { return UNKNOWN }
+    let src = c.read(list[0])
+    let name = src.sym(list[0].at)
+    if !src.is_word(list[0].at) || !list.all({ x => x.kind is .Expr && x.fn_id == list[0].fn_id && x.env == list[0].env && x.at + 1 == x.end && src.sym(x.at) == name }) { return UNKNOWN }
+    return r.origin(c, list[0], depth + 1)
+}
+
+priv fn Run.property(mut r: Run, c: Source, raw: Site, depth: u32) -> Site {
+    let t = c.read(raw)
+    let (a, b) = (raw.at, raw.end)
+    let base = r.origin(c, raw.span(a, b - 2), depth + 1)
+    let name = t.text(b - 1)
+    while base.kind is .Updated(i) {
+        if !r.step(depth) { return UNKNOWN }
+        let matches = r.updates[i.to_u64()].field == t.sym(b - 1)
+        let source = if matches { r.updates[i.to_u64()].value } else { r.updates[i.to_u64()].base }
+        base = r.origin(c, source, depth + 1)
+        if matches { return base }
+    }
+    if !base.known() { return UNKNOWN }
+    if base.kind is .Schema {
+        if name == "target" { return Site { kind: .Target, ..raw } }
+        if name == "uses" { return Site { kind: .Uses, ..raw } }
+        if name == "info" { return Site { kind: .Info, ..raw } }
+    }
+    if base.kind is .Info {
+        if name == "shape" { return Site { kind: .Shape, ..raw } }
+        if name == "name" { return Site { kind: .Name, ..raw } }
+    }
+    if base.kind is .Expr {
+        let src = c.read(base)
+        let brace = src.path_end(base.at) + 1
+        if src.is_word(base.at) && src.sym(brace) == bandage.lex.LBRACE && src.after(brace) == base.end {
+            return r.origin(c, field(src, base, brace, name), depth + 1)
+        }
+    }
+    return UNKNOWN
+}
+
+priv fn Run.call_value(mut r: Run, c: Source, raw: Site, k: u32, depth: u32) -> Site {
+    let t = c.read(raw)
+    let a = raw.at
+    let first = t.sym(a)
+    if meta(t, a, "def_info") {
+        let args = parts(t, raw, k + 1)
+        if args.len() == 2 && r.origin(c, args[1], depth + 1).kind is .Target { return Site { kind: .Info, ..raw } }
+        return UNKNOWN
+    }
+    if meta(t, a, "push_ty") || meta(t, a, "declared_use") { return raw }
+    if r.local(raw.env, first) is .Some(binding) {
+        if k == a {
+            return r.indirect(c, raw, binding.value, depth)
+        }
+        if k == a + 2 && binding.owner == bandage.lex.OPTION && t.text(k) == "unwrap_or" {
+            return r.fallback(c, binding.value, raw.inside(t, k + 1), depth)
+        }
+    }
+    let calls: Vec<Call> = []
+    for call in c.plan.code[raw.fn_id.to_u64()].at(k) { if call.first == a && r.accepts(c, raw, call) { calls.push(call) } }
+    if calls.len() != 1 { return UNKNOWN }
+    let result = r.invoke(c, raw, calls[0], false, depth + 1)
+    return r.origin(c, result, depth + 1)
+}
+
+/// A local holding a function can forward the arguments unchanged.
+priv fn Run.indirect(mut r: Run, c: Source, raw: Site, value: Site, depth: u32) -> Site {
+    let t = c.read(raw)
+    let local = r.origin(c, value, depth + 1)
+    if !local.known() || !(local.kind is .Expr) { return UNKNOWN }
+    let args = parts(t, raw, raw.at + 1)
+    let src = c.read(local)
+    if src.sym(local.at) == bandage.lex.LBRACE {
+        let body = r.closure(c, local, args)
+        if !body.known() { return UNKNOWN }
+        return r.origin(c, r.block(c, body, false, depth + 1).value, depth + 1)
+    }
+    let end = src.path_end(local.at)
+    if end + 1 != local.end { return UNKNOWN }
+    let dest = bandage.lex.NO_ID
+    for fn_call in c.plan.code[local.fn_id.to_u64()].at(end) {
+        if fn_call.method || fn_call.first != local.at || !r.accepts(c, local, fn_call) { continue }
+        if dest != bandage.lex.NO_ID { return UNKNOWN }
+        dest = fn_call.dest
+    }
+    if dest == bandage.lex.NO_ID { return UNKNOWN }
+    return r.origin(c, r.call(c, dest, args, false, depth + 1), depth + 1)
+}
+
+priv fn Run.fallback(mut r: Run, c: Source, value: Site, other: Site, depth: u32) -> Site {
+    let opt = r.origin(c, value, depth + 1)
+    let .Some(tag) = r.variant(c, opt) else { return UNKNOWN }
+    let src = c.read(opt)
+    if src.text(tag) == "None" && tag + 1 == opt.end { return r.origin(c, other, depth + 1) }
+    if src.sym(tag) == bandage.lex.SOME && src.sym(tag + 1) == bandage.lex.LPAREN && src.after(tag + 1) == opt.end {
+        return r.origin(c, opt.inside(src, tag + 1), depth + 1)
+    }
+    return UNKNOWN
+}
+
+/// A callback sees the bindings of its declaration, with parameters from
+/// the call. Do not let a parameter fall back to a captured homonym.
+fn Run.closure(mut r: Run, c: Source, local: Site, args: [Site]) -> Site {
+    let t = c.read(local)
+    if t.after(local.at) != local.end { return UNKNOWN }
+    let arrow = find(t, local.at + 1, local.end - 1, bandage.lex.FAT_ARROW)
+    if arrow + 1 >= local.end - 1 { return UNKNOWN }
+    let body = local.span(arrow + 1, local.end - 1)
+    let k = local.at + 1
+    for arg in args {
+        if k >= arrow || !t.is_word(k) { return UNKNOWN }
+        if t.sym(k) != bandage.lex.BLANK { body.env = r.bind(body.env, t.sym(k), arg) }
+        k += 1
+        if k < arrow && t.sym(k) == bandage.lex.COMMA { k += 1 }
+    }
+    if k != arrow { return UNKNOWN }
+    Site { kind: .Expr, ..body }
+}
+
+fn Source.has_shape(c: Source, tag: view str) -> Option<bool> {
+    match tag {
+        "Enum" => .Some(c.kind is .Enum)
+        "Struct" => .Some(c.kind is .Struct)
+        "Service" => .Some(c.kind is .Service)
+        _ => .None
+    }
+}
+
+/// Only decimal literals, already known loop counters and lengths whose
+/// sources we have. In particular, never presume that a missing bound is zero.
+fn Run.number(mut r: Run, c: Source, s: Site, depth: u32) -> Option<u64> {
+    if !s.known() { return .None }
+    let t = c.read(s)
+    let (a, b) = (s.at, s.end)
+    if b > a + 4 && t.sym(b - 4) == bandage.lex.DOT && t.text(b - 3) == "len" &&
+        t.sym(b - 2) == bandage.lex.LPAREN && t.sym(b - 1) == bandage.lex.RPAREN {
+        return match r.origin(c, s.span(a, b - 4), depth + 1).kind {
+            .Fields(n) => .Some(n)
+            .Name => .Some(c.target.len())
+            .Uses => if c.plan.uses.len() == 0 { .None } else { .Some(c.plan.uses.len()) }
+            _ => .None
+        }
+    }
+    let value = r.origin(c, s, depth + 1)
+    if value.kind is .Number(n) { return .Some(n) }
+    if !(value.kind is .Expr) || value.end != value.at + 1 { return .None }
+    let src = c.read(value)
+    if !(src.kind(value.at) is .Number) { return .None }
+    try std.text.parse_u64(src.text(value.at))
+}
+
+priv fn Run.compare_numbers(mut r: Run, c: Source, s: Site, i: u32, depth: u32) -> Option<bool> {
+    let .Some(x) = r.number(c, s.span(s.at, i), depth + 1) else { return .None }
+    let .Some(y) = r.number(c, s.span(i + 1, s.end), depth + 1) else { return .None }
+    .Some(match c.read(s).sym(i) {
+        bandage.lex.LE => x <= y, bandage.lex.GE => x >= y, bandage.lex.LT => x < y, bandage.lex.GT => x > y
+        bandage.lex.EQUAL => x == y, _ => x != y
+    })
+}
+
+/// Decide only conditions that can be answered for this particular target.
+fn Run.truth(mut r: Run, c: Source, raw: Site, depth: u32) -> Option<bool> {
+    if !r.step(depth) { return .None }
+    let s = r.origin(c, raw, depth + 1)
+    if !s.known() || !(s.kind is .Expr) { return .None }
+    let t = c.read(s)
+    let (a, b) = (s.at, s.end)
+    for op in [bandage.lex.OR, bandage.lex.AND] {
+        let split = find(t, a, b, op)
+        if split == b { continue }
+        let .Some(left) = r.truth(c, s.span(a, split), depth + 1) else { return .None }
+        if left == (op == bandage.lex.OR) { return .Some(left) }
+        return r.truth(c, s.span(split + 1, b), depth + 1)
+    }
+    let i = a
+    while i < b {
+        let op = t.sym(i)
+        if op is bandage.lex.EQUAL | bandage.lex.UNEQUAL {
+            if r.compare_numbers(c, s, i, depth) is .Some(result) { return .Some(result) }
+            let x = r.text(c, s.span(a, i), depth + 1)
+            let y = r.text(c, s.span(i + 1, b), depth + 1)
+            if x == "" || y == "" || x.contains("$$") || y.contains("$$") { return .None }
+            return .Some((x == y) == (op == bandage.lex.EQUAL))
+        }
+        if op is bandage.lex.LE | bandage.lex.GE | bandage.lex.LT | bandage.lex.GT {
+            return r.compare_numbers(c, s, i, depth)
+        }
+        if op == bandage.lex.IS {
+            let value = r.origin(c, s.span(a, i), depth + 1)
+            let (_, result) = r.arm(c, value, s.span(i + 1, b), depth + 1)
+            return result
+        }
+        i = t.past(i)
+    }
+    if b == a + 1 {
+        if t.text(a) == "true" { return .Some(true) }
+        if t.text(a) == "false" { return .Some(false) }
+    }
+    if t.sym(a) == bandage.lex.BANG && r.truth(c, s.span(a + 1, b), depth + 1) is .Some(inner) { return .Some(!inner) }
+    .None
+}
+
+priv fn Run.interpolation(mut r: Run, c: Source, env: u32, key: view str, get_name: bool, depth: u32) -> str {
+    let .Some(sym) = c.names.find(key) else { return "" }
+    let .Some(val) = r.lookup(env, sym) else { return "" }
+    if !get_name { return r.text(c, val, depth) }
+    if r.origin(c, val, depth).kind is .Info { "\"${c.target}\"" } else { "" }
+}
+
+/// Decode before comparing names. An unsupported or incomplete escape cannot
+/// safely select either branch of a comparison.
+priv fn escape(bytes: [u8], at: u64) -> Option<(u64, u32)> {
+    let tag = bytes[at + 1]
+    let i = at + 2
+    if tag == 'x' && i + 2 < bytes.len() {
+        let .Some(high) = std.enc.hex_nibble(bytes[i]) else { return .None }
+        let .Some(low) = std.enc.hex_nibble(bytes[i + 1]) else { return .None }
+        if high >= 8 { return .None }
+        return .Some((i + 2, high.to_u32() * 16 + low.to_u32()))
+    }
+    if tag == 'u' && i + 1 < bytes.len() && bytes[i] == '{' {
+        i += 1
+        if bytes[i] == '+' { i += 1 }
+        let parsed: Option<u64> = try std.bytes.parse_u64(bytes, 16, mut i)
+        let .Some(n) = parsed else { return .None }
+        if i >= bytes.len() || bytes[i] != '}' || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { return .None }
+        return .Some((i + 1, n.to_u32()))
+    }
+    let ch: u32 = match tag {
+        '"' | '\'' | '\\' => tag.to_u32(), 'n' => 10, 'r' => 13, 't' => 9, '0' => 0
+        _ => { return .None }
+    }
+    .Some((i, ch))
+}
+
+/// Return a quoted string. Leave an unknown interpolation in place so it may
+/// match any part of a generated name, but never use one as a concrete type.
+fn Run.text(mut r: Run, c: Source, raw: Site, depth: u32) -> str {
+    if !r.step(depth) { return "" }
+    let s = r.origin(c, raw, depth + 1)
+    if !s.known() { return "" }
+    if s.kind is .Name { return "\"${c.target}\"" }
+    let t = c.read(s)
+    if !(s.kind is .Expr) || s.end != s.at + 1 || !(t.kind(s.at) is .Str) { return "" }
+    r.expand(c, t.text(s.at), s.env, depth)
+}
+
+priv fn Run.expand(mut r: Run, c: Source, literal: view str, env: u32, depth: u32) -> str {
+    if literal.len() < 2 || !literal.starts_with("\"") || !literal.ends_with("\"") { return "" }
+    if literal.starts_with("\"\"\"") { return "" }
+    let bytes: [u8] = literal
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 1
+    while i + 1 < bytes.len() {
+        if bytes[i] == '\\' {
+            let .Some((after, ch)) = escape(bytes, i) else { return "" }
+            // A literal dollar is not an interpolation or a name character.
+            if after >= bytes.len() || ch == 0x24 { return "" }
+            out.push(literal[start..i])
+            std.text.push_scalar(mut out, ch)
+            start = after
+            i = after
+            continue
+        }
+        if bytes[i] != '$' { i += 1; continue }
+        if bytes[i + 1] == '$' { return "" }
+        let at = i
+        i += 1
+        let braced = bytes[i] == '{'
+        if braced { i += 1 }
+        let from = i
+        while i < bytes.len() && bandage.lex.is_word_byte(bytes[i]) { i += 1 }
+        let key = literal[from..i]
+        let get_name = braced && literal[i..].starts_with(".name}")
+        if get_name { i += 5 }
+        if braced {
+            if i >= bytes.len() || bytes[i] != '}' { return "" }
+            i += 1
+        }
+        let value = r.interpolation(c, env, key, get_name, depth + 1)
+        if value.len() >= 2 {
+            out = "$out${literal[start..at]}${value[1..value.len() - 1]}"
+            start = i
+        }
+        if out.len() > 2048 { return "" }
+    }
+    "$out${literal[start..]}"
+}
+
+/// Append the type words expected by the ordinary type reader. Resolve paths in
+/// the trait's scope and leave Self for the call site's receiver.
+priv fn Run.definition(mut r: Run, c: Source, raw: Site, mut out: Vec<u32>, depth: u32) -> bool {
+    let def = r.origin(c, raw, depth)
+    if !def.known() { return false }
+    if def.kind is .Target { out.push(bandage.lex.SELF_TYPE); return true }
+    if def.kind is .Use(index) {
+        if index >= c.plan.uses.len() { return false }
+        for word in c.plan.uses[index] { out.push(word) }
+        return true
+    }
+    let t = c.read(def)
+    if !meta(t, def.at, "declared_use") || t.sym(def.at + 5) != bandage.lex.LPAREN || t.after(def.at + 5) != def.end { return false }
+    let args = parts(t, def, def.at + 5)
+    if args.len() != 2 { return false }
+    let .Some(path) = type_path(c.names, r.text(c, args[1], depth + 1)) else { return false }
+    out.append_move(path)
+    true
+}
+
+priv fn Run.read_type(mut r: Run, c: Source, raw: Site, mut out: Vec<u32>, depth: u32) -> bool {
+    if !r.step(depth) || out.len() > 512 { return false }
+    let s = r.origin(c, raw, depth + 1)
+    if !s.known() { return false }
+    let t = c.read(s)
+    if !meta(t, s.at, "push_ty") || t.sym(s.at + 5) != bandage.lex.LPAREN || t.after(s.at + 5) != s.end { return false }
+    let params = parts(t, s, s.at + 5)
+    if params.len() != 2 { return false }
+    let node = r.origin(c, params[1], depth + 1)
+    if !node.known() { return false }
+    let src = c.read(node)
+    let k = src.path_end(if src.sym(node.at) == bandage.lex.DOT { node.at + 1 } else { node.at })
+    match src.text(k) {
+        "Str" => { out.push(bandage.lex.STR); return k + 1 == node.end }
+        "Bool" => { out.push(bandage.lex.AT); return k + 1 == node.end }
+        "Scalar" => { out.push(bandage.lex.AT); return src.sym(k + 1) == bandage.lex.LPAREN && src.after(k + 1) == node.end }
+        "Unit" => { out.push(bandage.lex.LPAREN); out.push(bandage.lex.RPAREN); return k + 1 == node.end }
+        "Named" => if src.sym(k + 1) != bandage.lex.LBRACE || src.after(k + 1) != node.end { return false }
+        _ => return false
+    }
+    if !r.definition(c, field(src, node, k + 1, "def"), mut out, depth + 1) { return false }
+    let args = r.origin(c, field(src, node, k + 1, "args"), depth + 1)
+    if !args.known() { return false }
+    let list = c.read(args)
+    if list.sym(args.at) != bandage.lex.LBRACKET || list.after(args.at) != args.end { return false }
+    let types = parts(list, args, args.at)
+    for j in 0..types.len() {
+        out.push(if j == 0 { bandage.lex.LT } else { bandage.lex.COMMA })
+        if !r.read_type(c, types[j], mut out, depth + 1) { return false }
+    }
+    if types.len() > 0 { out.push(bandage.lex.GT) }
+    true
+}
+
+fn Run.record(mut r: Run, c: Source, s: Site, open: u32, depth: u32) {
+    let t = c.read(s)
+    let name = r.text(c, field(t, s, open, "name"), depth)
+    if name.len() >= 2 && !can_be(name, r.full) { return }
+    let words: Vec<u32> = []
+    let next = if r.read_type(c, field(t, s, open, "return_type"), mut words, depth) {
+        Generated.Signature(move words)
+    } else {
+        let .Some(path) = r.factory(c, field(t, s, open, "body"), depth) else { r.unknown = true; return }
+        Generated.Factory(move path)
+    }
+    if r.result is .Some(old) && old != next { r.unknown = true }
+    else { r.result = .Some(move next) }
+}
+
+/// Only the exact expression `quote { $factory() }` names a result here.
+/// Require a declaration in the deriver's uses list. A call inside a larger
+/// expression, a quoted local, or a reference to an unknown name cannot decide.
+priv fn Run.factory(mut r: Run, c: Source, body: Site, depth: u32) -> Option<Vec<u32>> {
+    let s = r.origin(c, body, depth + 1)
+    if !s.known() || s.end != s.at + 7 { return .None }
+    let t = c.read(s)
+    let i = s.at
+    if t.sym(i) != bandage.lex.QUOTE || t.sym(i + 1) != bandage.lex.LBRACE || t.after(i + 1) != s.end ||
+        t.text(i + 2) != "$$" || !t.is_word(i + 3) || t.sym(i + 4) != bandage.lex.LPAREN || t.sym(i + 5) != bandage.lex.RPAREN { return .None }
+    let path: Vec<u32> = []
+    if !r.definition(c, s.span(i + 3, i + 4), mut path, depth + 1) || !c.plan.uses.contains(path) { return .None }
+    .Some([w for w in path if w != bandage.lex.DOT])
+}

@@ -1,0 +1,219 @@
+/// Soundness guards for derived-function inference: every case here can yield either `A` or `B`
+/// (or an unknown type), so marking either `A.go` or `B.go` dead would be unsafe.
+namespace bandage.check
+
+test "mutated, non-singleton, and mixed type containers keep all receivers" {
+    let tb = makes("std.meta.declared_use(s, \"app.B\")?")
+    let ta = makes("std.meta.declared_use(s, \"app.A\")?")
+    let pre = "let ty_b = $tb\nlet ty_a = $ta\n"
+    for body in [
+        // Mutated lists.
+        "${pre}let tys = [ty_b]\nif yes { tys.push(ty_a) }\nfor ty in tys { if pick() { items.push($WRITES) } }"
+        "${pre}let tys = [ty_b]\nif yes { tys[0] = ty_a }\nfor ty in tys { items.push($WRITES) }"
+        "${pre}let tys = [ty_b]\nif yes { tys = [ty_a] }\nfor ty in tys { items.push($WRITES) }"
+        "${pre}let tys = [ty_b]\nif yes { change(mut tys) }\nfor ty in tys { items.push($WRITES) }"
+        "${pre}let tys = [ty_b]\nif yes { tys[0].id = ty_a.id }\nfor ty in tys { items.push($WRITES) }"
+        "${pre}let tys = [ty_b]\nif yes { tys[0].set(ty_a) }\nfor ty in tys { items.push($WRITES) }"
+        // Non-singleton, newline-separated, chained, and mixed type lists.
+        "${pre}let tys = [ty_b, ty_a]\nfor ty in tys { if pick() { items.push($WRITES) } }"
+        "${pre}let tys = [\n    ty_b\n    ty_a\n]\nfor ty in tys { if pick() { items.push($WRITES) } }"
+        "${pre}let tys = [ty_b, other]\nfor ty in tys { if pick() { items.push($WRITES) } }"
+        "${pre}let tys = [ty_b].concat([ty_a])\nfor ty in tys { if pick() { items.push($WRITES) } }"
+        "${pre}let tys = [if yes { ty_b } else { ty_a }]\nfor ty in tys { items.push($WRITES) }"
+        // Mutated or transformed option containers.
+        "${pre}let opt = .Some(ty_b)\nif yes { opt = .Some(ty_a) }\nif opt is .Some(ty) { items.push($WRITES) }"
+        "${pre}let opt = .Some(ty_b)\nif yes { opt.replace(ty_a) }\nif opt is .Some(ty) { items.push($WRITES) }"
+        "${pre}let opt = .Some(ty_b)\nif yes { change(mut opt) }\nif opt is .Some(ty) { items.push($WRITES) }"
+        "${pre}let opt = .Some(ty_b).map({ t => if yes { ty_a } else { t } })\nif opt is .Some(ty) { items.push($WRITES) }"
+        "${pre}let opt = .Some(if yes { ty_b } else { ty_a })\nif opt is .Some(ty) { items.push($WRITES) }"
+    ] { std.test.assert_eq_str(body, idle_written(body), "") }
+}
+
+test "reassigned record fields and mutated generated names keep all receivers" {
+    let def_b = "std.meta.declared_use(s, \"app.B\")?"
+    let def_a = "std.meta.declared_use(s, \"app.A\")?"
+    let held_decl = "struct Held { target: std.meta.Def }\n"
+    let use_held = one("held.target")
+    for body in [
+        "let held = Held { target: $def_b }\nif yes { held.target = $def_a }\n$use_held"
+        "let held = Held { target: $def_b }\nif yes { held = Held { target: $def_a } }\n$use_held"
+        "let held = Held { target: $def_b }\nif yes { change(mut held) }\n$use_held"
+        "let held = Held { target: $def_b }\nif yes { change(mut held.target) }\n$use_held"
+        "let held = Held { target: $def_b }\nif yes { held.set($def_a) }\n$use_held"
+        "let def = $def_b\nif yes { def = $def_a }\nlet held = Held { target: def }\n$use_held"
+        "let held = Held { target: $def_b }.with_alt($def_a)\n$use_held"
+        "let held = Held { target: $def_b }\nif maybe is .Some(held) { items.push(.Fn { name: \"$$name.load\", params: [], return_type: ${makes("held.target")} }) }"
+    ] { std.test.assert_eq_str(body, idle_written(body, held_decl), "") }
+
+    let tb = makes(def_b)
+    let ta = makes(def_a)
+    let pre = "let ty_b = $tb\nlet ty_a = $ta\n"
+    let emit_part = "if yes { items.push(.Fn { name: \"$$part.load\", params: [], return_type: ty_a }) } else { items.push(.Fn { name: \"$$name.load\", params: [], return_type: ty_b }) }"
+    let emit_full = "if yes { items.push(.Fn { name: full, params: [], return_type: ty_a }) } else { items.push(.Fn { name: \"$$name.load\", params: [], return_type: ty_b }) }"
+    for body in [
+        "${pre}let part = \"$$name.Part\"\nif yes { part = \"$$name\" }\n$emit_part"
+        "${pre}let part = \"$$name.Part\"\nif yes { change(mut part) }\n$emit_part"
+        "${pre}let part = \"$$name.Part\"\nif yes { part.truncate(name.len()) }\n$emit_part"
+        "${pre}let part = \"$$name.Part\"\nif maybe is .Some(part) { items.push(.Fn { name: \"$$part.load\", params: [], return_type: ty_a }) } else { items.push(.Fn { name: \"$$name.load\", params: [], return_type: ty_b }) }"
+        "${pre}let full = \"$$name.Part.load\"\nif yes { full = \"$$name.load\" }\n$emit_full"
+        "${pre}let full = \"$$name.Part.load\"\nif yes { change(mut full) }\n$emit_full"
+        "${pre}let full = \"$$name.Part.load\"\nif yes { full.clear(); full.push_str(\"$$name.load\") }\n$emit_full"
+    ] { std.test.assert_eq_str(body, idle_written(body), "") }
+}
+
+test "shadowed parameters and trailing operators after declared_use stay unknown" {
+    let def_b = "std.meta.declared_use(s, \"app.B\")?"
+    let def_a = "std.meta.declared_use(s, \"app.A\")?"
+    let tb = makes(def_b)
+    let ta = makes(def_a)
+    // Shadowed or reassigned parameters in helpers and derivers.
+    for helper in [
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { let name = if yes { \"A\" } else { name }\nstd.meta.declared_use(s, \"app.$$name\")? }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if yes { name = \"A\" }\nstd.meta.declared_use(s, \"app.$$name\")? }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if opt_in is .Some(name) { return std.meta.declared_use(s, \"app.$$name\")? }\nstd.meta.declared_use(s, \"app.$$name\")? }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if opt_in is .Some(s) { return s.target }\nstd.meta.declared_use(s, \"app.$$name\")? }"
+    ] { std.test.assert_eq_str(helper, idle_written(one("used(s, \"B\")?"), "$helper\n"), "") }
+    for (body, helper) in [
+        (
+            "let ty_b = $tb\nlet ty_a = $ta\nstd.meta.items(b, [writes(\"$$name.load\", ty_b, ty_a)])",
+            "fn writes(move name: str, return_type: std.meta.Ty, alt: std.meta.Ty) -> std.meta.Item { let return_type = if yes { alt } else { return_type }\n.Fn { name, params: [], return_type } }"
+        )
+        (
+            "let ty_b = $tb\nlet ty_a = $ta\nstd.meta.items(b, [writes(\"$$name.load\", ty_b, ty_a)])",
+            "fn writes(move name: str, return_type: std.meta.Ty, alt: std.meta.Ty) -> std.meta.Item { if yes { return_type = alt }\n.Fn { name, params: [], return_type } }"
+        )
+        (
+            "let ty_b = $tb\nlet ty_a = $ta\nif yes { items.push(writes(\"$$name.Part.load\", ty_a, \"$$name.load\")) } else { items.push(.Fn { name: \"$$name.load\", params: [], return_type: ty_b }) }",
+            "fn writes(move name: str, return_type: std.meta.Ty, alt: str) -> std.meta.Item { let name = if yes { alt } else { name }\n.Fn { name, params: [], return_type } }"
+        )
+        (
+            "let ty = wrap_ty(mut b, $def_b, $def_a)\nstd.meta.items(b, [$WRITES])",
+            "fn wrap_ty(mut b: std.meta.Builder, def: std.meta.Def, alt: std.meta.Def) -> std.meta.Ty { let def = if yes { alt } else { def }\nstd.meta.push_ty(mut b, .Named { def, args: [] }) }"
+        )
+        ("let s = if yes { extra.other } else { s }\n${one("s.target")}", "")
+    ] { std.test.assert_eq_str(body, idle_written(body, "$helper\n"), "") }
+
+    // Unrecognized operators, methods, and fallbacks after declared_use or its result.
+    let plain_used = "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$name\")? }\n"
+    for expr in [
+        "std.meta.declared_use(s, \"app.B\") ?? $def_a"
+        "try { std.meta.declared_use(s, \"app.B\")? } catch { _ => $def_a }"
+        "std.meta.declared_use(s, \"app.B\").unwrap_or($def_a)"
+        "std.meta.declared_use(s, \"app.B\")? + other"
+        "std.meta.declared_use(s, \"app.B\".replace(\"B\", suffix))?"
+        "std.meta.declared_use(s, \"app.B\" + suffix)?"
+        "used(s, \"B\") ?? $def_a"
+    ] { std.test.assert_eq_str(expr, idle_written(one(expr), plain_used), "") }
+    for helper in [
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$name\") ?? $def_a }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { try { std.meta.declared_use(s, \"app.$$name\")? } catch { _ => $def_a } }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$name\").unwrap_or($def_a) }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$name\")? + other }"
+    ] { std.test.assert_eq_str(helper, idle_written(one("used(s, \"B\")?"), "$helper\n"), "") }
+    for body in [
+        "let def_b = $def_b\nlet def = def_b ?? $def_a\n${one("def")}"
+        "let ty_b = $tb\nlet ty_a = $ta\nlet ty = ty_b ?? ty_a\nstd.meta.items(b, [$WRITES])"
+        "let ty = $tb ?? $ta\nstd.meta.items(b, [$WRITES])"
+    ] { std.test.assert_eq_str(body, idle_written(body), "") }
+}
+
+test "dynamic early returns and unavailable or out-of-range schema.uses stay unknown" {
+    let def_a = "std.meta.declared_use(s, \"app.A\")?"
+    // Dynamic early-return conditions in helpers.
+    for helper in [
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if yes { return $def_a }\nstd.meta.declared_use(s, \"app.$$name\")? }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if check(s, name) { return $def_a }\nstd.meta.declared_use(s, \"app.$$name\")? }"
+        "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if name == other { return $def_a }\nstd.meta.declared_use(s, \"app.$$name\")? }"
+    ] { std.test.assert_eq_str(helper, idle_written(one("used(s, \"B\")?"), "$helper\n"), "") }
+    // Dynamic early-return conditions in the deriver itself (falling back to `load_it`, which returns `B`).
+    for guard in [
+        "if check(s) { return load_it(s) }"
+        "let flag = check(s)\nif !flag { return load_it(s) }"
+        "if info(s).fields.len() > limit { return load_it(s) }"
+    ] {
+        let keep = "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan {\n$guard\nlet b = std.meta.builder(s)\nlet name = info(s).name\n${one(def_a)}\n}\n"
+        std.test.assert_eq_str(guard, idle_with("app.Keeps", keep), "")
+    }
+    // Unavailable `schema.uses` (no `uses:` on `@deriver`).
+    std.test.assert_eq_str("no uses direct", idle_written(one("s.uses[0]")), "")
+    std.test.assert_eq_str(
+        "no uses helper",
+        idle_written(one("used(s, \"B\")?"), "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if name == \"B\" { return s.uses[0] }\nstd.meta.declared_use(s, \"app.$$name\")? }\n"),
+        ""
+    )
+    // Out-of-range, non-schema, dynamic, and compound indices on declared `uses: [...]`.
+    for (uses_attr, expr, helper) in [
+        ("uses: [app.A]", "s.uses[1]", "")
+        ("uses: []", "s.uses[0]", "")
+        ("uses: [app.A]", "used(s, \"B\")?", "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if name == \"B\" { return s.uses[1] }\nstd.meta.declared_use(s, \"app.$$name\")? }\n")
+        ("uses: [app.A, app.B]", "used(s, \"B\")?", "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { if yes { return s.uses[0] }\nstd.meta.declared_use(s, \"app.$$name\")? }\n")
+        ("uses: [app.B]", "extra.uses[0]", "")
+        ("uses: [app.A, app.B]", "s.uses[idx]", "")
+        ("uses: [app.A, app.B]", "s.uses[0 + idx]", "")
+    ] {
+        let keep = "@deriver(has_uses, outputs: [\"fn {T}.load\"], $uses_attr)\npub trait HasUses {}\n${helper}fn has_uses(s: std.meta.Schema, extra: Extra) -> std.meta.DerivePlan {\nlet b = std.meta.builder(s)\nlet name = info(s).name\n${one(expr)}\n}\n"
+        std.test.assert_eq_str("$uses_attr $expr", idle_with("app.HasUses", keep), "")
+    }
+}
+
+test "ambiguous, foreign, or conflicting helpers keep all receivers" {
+    let def_b = "std.meta.declared_use(s, \"app.B\")?"
+    let def_a = "std.meta.declared_use(s, \"app.A\")?"
+    let tb = makes(def_b)
+    let ta = makes(def_a)
+    let pre = "let ty_b = $tb\nlet ty_a = $ta\n"
+    for (body, helper) in [
+        // Two trait impls with the same method on an unknown receiver.
+        (
+            "${pre}std.meta.items(b, [extra.item(\"$$name.load\", ty_a, ty_b)])",
+            "trait Makes { fn item(m: Self, name: str, ta: std.meta.Ty, tb: std.meta.Ty) -> std.meta.Item }\nstruct One {}\nstruct Two {}\nimpl Makes for One { fn item(m: Self, name: str, ta: std.meta.Ty, tb: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type: tb } } }\nimpl Makes for Two { fn item(m: Self, name: str, ta: std.meta.Ty, tb: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type: ta } } }\n"
+        )
+        // Two inherent item methods with the same name on an unknown receiver.
+        (
+            "${pre}extra.add(\"$$name.load\", ty_a, ty_b)\nstd.meta.items(b, extra.items)",
+            "struct PlanA { items: Vec<std.meta.Item> }\nstruct PlanB { items: Vec<std.meta.Item> }\nfn PlanA.add(mut p: PlanA, name: str, ta: std.meta.Ty, tb: std.meta.Ty) { p.items.push(.Fn { name, params: [], return_type: tb }) }\nfn PlanB.add(mut p: PlanB, name: str, ta: std.meta.Ty, tb: std.meta.Ty) { p.items.push(.Fn { name, params: [], return_type: ta }) }\n"
+        )
+        // Two inherent definition helpers with the same name on an unknown receiver.
+        (
+            one("extra.def(s, \"B\")?"),
+            "struct One {}\nstruct Two {}\nfn One.def(o: One, s: std.meta.Schema, name: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$name\")? }\nfn Two.def(t: Two, s: std.meta.Schema, _: str) -> std.meta.Def { $def_a }\n"
+        )
+        // Foreign-qualified calls must not resolve to a same-named local helper.
+        (
+            one("far.used(s, \"B\")?"),
+            "fn used(s: std.meta.Schema, name: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$name\")? }\n"
+        )
+        (
+            "${pre}std.meta.items(b, [far.writes(\"$$name.load\", ty_b)])",
+            "fn writes(move name: str, return_type: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type } }\n"
+        )
+        (
+            "let ty = far.push_ty(mut b, .Named { def: $def_b, args: [] })\nstd.meta.items(b, [$WRITES])",
+            "fn push_ty(mut b: std.meta.Builder, n: std.meta.TyNode) -> std.meta.Ty { std.meta.push_ty(mut b, n) }\n"
+        )
+        // Dynamic function value selecting between two helpers.
+        (
+            "${pre}let pick_fn = if yes { writes_a } else { writes_b }\nstd.meta.items(b, [pick_fn(\"$$name.load\", ty_a, ty_b)])",
+            "fn writes_a(move name: str, ta: std.meta.Ty, _: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type: ta } }\nfn writes_b(move name: str, _: std.meta.Ty, tb: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type: tb } }\n"
+        )
+        // Helper with a dynamic branch emitting conflicting return types.
+        (
+            "${pre}std.meta.items(b, [writes(\"$$name.load\", ty_a, ty_b)])",
+            "fn writes(move name: str, ta: std.meta.Ty, tb: std.meta.Ty) -> std.meta.Item { if yes { .Fn { name, params: [], return_type: ta } } else { .Fn { name, params: [], return_type: tb } } }\n"
+        )
+        // One item helper called with conflicting return types across branches.
+        (
+            "${pre}if yes { items.push(writes(\"$$name.load\", ty_a)) } else { items.push(writes(\"$$name.load\", ty_b)) }",
+            "fn writes(move name: str, return_type: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type } }\n"
+        )
+        // Local helpers shadowing std.meta names with dynamic branches.
+        (
+            one("declared_use(s, \"B\")?"),
+            "fn declared_use(s: std.meta.Schema, name: str) -> std.meta.Def { if yes { $def_a } else { std.meta.declared_use(s, \"app.$$name\")? } }\n"
+        )
+        (
+            "${pre}let ty = push_ty(mut b, .Named { def: $def_b, args: [] }, ty_a)\nstd.meta.items(b, [$WRITES])",
+            "fn push_ty(mut b: std.meta.Builder, n: std.meta.TyNode, alt: std.meta.Ty) -> std.meta.Ty { if yes { alt } else { std.meta.push_ty(mut b, n) } }\n"
+        )
+    ] { std.test.assert_eq_str(body, idle_written(body, helper), "") }
+}

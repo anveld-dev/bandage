@@ -18,6 +18,10 @@ pub struct Finding {
     /// The weight a baseline or the older version had, or 0.
     pub was: u32
     pub related: Vec<Place>
+    /// Index plus one in the source file's lint hits. Zero means no safe edit was proposed.
+    pub repair: u32 = 0
+    /// Secondary location for source suppressions only.
+    pub subject_line: u32 = 0
 }
 
 /// Stable while code moves within its file. A clone is known by its content and a cycle by its
@@ -60,13 +64,13 @@ pub fn Finding.push_text(f: Finding, prefix: str, mut out: std.bytes.Bytes) {
 pub fn Finding.home(f: Finding) -> u64 { for i in 0..f.related.len() { if f.related[i].path == f.path && f.related[i].line == f.line { break i } } else { f.related.len() } }
 
 /// Collects findings, dropping the ones whose rule is off.
-pub struct Sink { priv severity: [bandage.rules.Severity; 25], priv is_set: [bool; 25], pub out: Vec<Finding> }
+pub struct Sink { priv severity: [bandage.rules.Severity; 92], priv is_set: [bool; 92], pub out: Vec<Finding> }
 
 pub fn Sink.new(config: bandage.config.Config) -> Sink {
-    let severity: [bandage.rules.Severity; 25] = [.Off; 25]
-    let is_set: [bool; 25] = [false; 25]
+    let severity: [bandage.rules.Severity; 92] = [.Off; 92]
+    let is_set: [bool; 92] = [false; 92]
     for i in 0..bandage.rules.COUNT {
-        severity[i] = config.severity[i]
+        severity[i] = config.severity_of(bandage.rules.TABLE[i].rule)
         is_set[i] = config.is_set[i]
     }
     Sink { severity, is_set, out: [] }
@@ -74,6 +78,19 @@ pub fn Sink.new(config: bandage.config.Config) -> Sink {
 
 pub fn Sink.add(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32, end_line: u32, name: str, message: str) {
     s.add_with(rule, path, line, end_line, name, message, 1, [])
+}
+
+/// A clone can be redundant in a read-only argument and still be worth keeping for clarity.
+/// Let the rule distinguish suggestions from warnings unless the project chose a level.
+pub fn Sink.lint(mut s: Sink, path: str, hit: bandage.lint.Hit, index: u64, message: str) {
+    let i = hit.rule.index()
+    if s.severity[i] is .Off { return }
+    let severity = if hit.advisory && !s.is_set[i] { bandage.rules.Severity.Advice } else { s.severity[i] }
+    s.out.push(Finding {
+        rule: hit.rule, severity, path: path.clone(), line: hit.line, end_line: hit.line, name: hit.name.clone(), subject_line: hit.subject_line
+        message: message.clone(), weight: 1, was: 0, related: []
+        repair: if hit.edit is .Some(_) { index.to_u32() + 1 } else { 0 }
+    })
 }
 
 pub fn Sink.add_with(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32, end_line: u32, name: str, message: str, weight: u32, move related: Vec<Place>) {
@@ -107,13 +124,25 @@ pub fn Sink.add_mild(mut s: Sink, rule: bandage.rules.Rule, path: str, line: u32
 
 /// Rule order, the errors of a rule first, then path, line and name, so output never depends on how findings were found.
 pub fn sort(mut all: Vec<Finding>) {
-    all.sort_by({ a, b => cmp_finding(a, b) })
+    if all.len() < 512 {
+        all.sort_by({ a, b => cmp_finding(a, b) })
+        return
+    }
+    // Stable grouping leaves most rules in source order already.
+    all.sort_by_key({ f => f.rule.index() })
+    let start: u64 = 0
+    while start < all.len() {
+        let end = start + 1
+        while end < all.len() && all[end].rule == all[start].rule { end += 1 }
+        let group = all.slice_mut(start, end)
+        group.sort_by({ a, b => cmp_finding(a, b) })
+        start = end
+    }
 }
 
 priv fn cmp_finding(a: Finding, b: Finding) -> std.Ordering {
     if a.rule != b.rule { return a.rule.cmp(b.rule) }
-    let (aw, bw) = (a.severity is .Warn, b.severity is .Warn)
-    if aw != bw { return aw.cmp(bw) }
+    if a.severity != b.severity { return b.severity.cmp(a.severity) }
     let by_path = a.path.cmp(b.path)
     if !(by_path is .Equal) { return by_path }
     if a.line != b.line { return a.line.cmp(b.line) }

@@ -1,0 +1,290 @@
+/// Focused multi-file and file-local tests for branch-assigned and indexed `clone-in-loop` checks.
+namespace bandage.check
+
+priv fn loop_clone_lines(files: Vec<(str, str)>) -> Vec<u32> {
+    let report = check(files, bandage.config.Config.new(), [.Lint]) ?? return []
+    let lines: Vec<u32> = []
+    for f in report.findings {
+        if f.rule is .CloneInLoop && f.path == "main.blood" { lines.push(f.line) }
+    }
+    lines
+}
+
+priv const LIB_TYPES: str = """
+namespace lib
+pub struct Place { pub root: u32, pub steps: Vec<u32> }
+pub struct Request { pub mode: u32, pub path: str, pub tags: Vec<str> }
+pub struct Session { pub ok: bool }
+pub struct Big { pub neg: bool, pub limbs: Vec<u64> }
+@derive(Copy)
+pub struct Point { pub x: u64, pub y: u64 }
+pub struct Bare { pub x: u64 }
+
+pub fn make_request() -> Request { Request { mode: 0, path: "a", tags: [] } }
+pub fn inspect(src: str, req: Request) -> Session { let _ = src; let _ = req; Session { ok: true } }
+pub fn consume_req(move req: Request) { let _ = req }
+pub fn mutate_req(mut req: Request) { req.mode = 1 }
+
+pub fn Big.neg(x: Big) -> Big { Big { neg: !x.neg, limbs: x.limbs.clone() } }
+pub fn Big.add(a: Big, b: Big) -> Big { let _ = b; a.clone() }
+pub fn Big.bit_and(a: Big, b: Big) -> Big { let _ = b; a.clone() }
+pub fn Big.bit_or(a: Big, b: Big) -> Big { let _ = b; a.clone() }
+pub fn Big.bit_xor(a: Big, b: Big) -> Big { let _ = b; a.clone() }
+pub fn Big.bit_not(x: Big) -> Big { x.clone() }
+pub fn Big.take_self(move x: Big) { let _ = x }
+pub fn Big.mut_self(mut x: Big) { x.neg = !x.neg }
+pub fn Big.eat_other(a: Big, move b: Big) { let _ = a; let _ = b }
+pub fn peek_big(x: Big) -> u64 { x.limbs.len() }
+pub fn peek_pt(p: Point) -> u64 { p.x }
+pub fn peek_bare(b: Bare) -> u64 { b.x }
+"""
+
+test "cloning loop: branch locals with unit variant, sibling clone, and struct update fire cleanly" {
+    let main = """
+namespace app
+fn make_op(p: Option<lib.Place>) -> lib.Session { let _ = p; lib.Session { ok: true } }
+fn f(kinds: Vec<bool>, pairs: Vec<u32>, good: str, bad: str) {
+    let whole = Option<lib.Place>.Some(lib.Place { root: 0, steps: [] })
+    for k in kinds {
+        let pl = if k { whole.clone() } else { Option<lib.Place>.None }
+        let _ = make_op(pl.clone())
+        let _ = make_op(pl.clone())
+    }
+    let p0 = Option<lib.Place>.Some(lib.Place { root: 0, steps: [] })
+    let p1 = Option<lib.Place>.Some(lib.Place { root: 1, steps: [] })
+    for slot in pairs {
+        let pl = if slot == 0 { p0.clone() } else { p1.clone() }
+        let _ = make_op(pl.clone())
+        let _ = make_op(pl)
+    }
+    let req = lib.make_request()
+    let selected = req.clone()
+    selected.mode = 2
+    for warm in [false, true] {
+        let ask = if warm { selected.clone() } else { lib.Request { mode: 1, ..selected.clone() } }
+        if warm { let _ = lib.inspect(good, ask) }
+        let _ = lib.inspect(bad, ask)
+    }
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", LIB_TYPES)
+        ("main.blood", main)
+    ]
+    assert loop_clone_lines(files) == [6, 13, 13, 21]
+}
+
+test "cloning loop: outer-indexed clones fire across multi-method uses while inner-loop indices do not" {
+    let main = """
+namespace app
+fn holds(a: lib.Big, b: lib.Big) -> bool { a == b }
+fn f(bases: Vec<lib.Big>, k: u64) {
+    for i in 0..bases.len() {
+        for j in 0..bases.len() {
+            let a: lib.Big = bases[i].clone()
+            let b: lib.Big = bases[j].clone()
+            assert holds(a, b)
+            assert holds(a.neg(), b)
+            assert holds(a, b.neg())
+            assert holds(a.neg(), b.neg())
+        }
+    }
+    for i in 0..bases.len() {
+        for j in 0..bases.len() {
+            let a: lib.Big = bases[i].clone()
+            let b: lib.Big = bases[j].clone()
+            assert a.bit_and(b) == b.bit_and(a)
+            assert a.bit_or(b) == b.bit_or(a)
+            assert a.bit_xor(b) == b.bit_xor(a)
+            assert a.bit_xor(b).bit_xor(a) == b
+            assert a.bit_not().bit_not() == a
+            assert a.bit_not() == a.add(b).neg()
+        }
+    }
+    for j in 0..bases.len() {
+        let _ = lib.peek_big(bases[0].clone())
+        let _ = lib.peek_big(bases[k].clone())
+        let _ = lib.peek_big(bases[k + 1].clone())
+        let _ = lib.peek_big(bases[j].clone())
+    }
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", LIB_TYPES)
+        ("main.blood", main)
+    ]
+    assert loop_clone_lines(files) == [6, 16, 27, 28, 29]
+}
+
+test "cloning loop negative: moving local, branch consumption, and mutating methods do not fire" {
+    let main = """
+namespace app
+fn sink_opt(move p: Option<lib.Place>) { let _ = p }
+fn tweak_opt(mut p: Option<lib.Place>) { p = .None }
+fn f(bases: Vec<lib.Big>, warm_flags: Vec<bool>) -> Vec<Option<lib.Place>> {
+    let whole = Option<lib.Place>.Some(lib.Place { root: 0, steps: [] })
+    let req = lib.make_request()
+    let selected = req.clone()
+    let out: Vec<Option<lib.Place>> = []
+    for warm in warm_flags {
+        let a = if warm { whole.clone() } else { Option<lib.Place>.None }
+        sink_opt(move a)
+        let b = if warm { whole.clone() } else { Option<lib.Place>.None }
+        tweak_opt(mut b)
+        let c = if warm { whole.clone() } else { Option<lib.Place>.None }
+        out.push(move c)
+        let ask = if warm { selected.clone() } else { lib.Request { mode: 1, ..selected.clone() } }
+        lib.consume_req(move ask)
+        let ask2 = if warm { selected.clone() } else { lib.Request { mode: 1, ..selected.clone() } }
+        lib.mutate_req(mut ask2)
+        let d = if warm { whole.clone() } else { Option<lib.Place>.None }
+        if warm { return [d] }
+        let e = if warm { whole.clone() } else { Option<lib.Place>.None }
+        let _ = fork { let _ = e.clone() }
+        let g = if warm { whole.clone() } else { Option<lib.Place>.None }
+        let _ = [g]
+    }
+    for i in 0..bases.len() {
+        for j in 0..bases.len() {
+            let a: lib.Big = bases[i].clone()
+            a.take_self()
+            let b: lib.Big = bases[i].clone()
+            b.mut_self()
+            let c: lib.Big = bases[i].clone()
+            bases[j].eat_other(move c)
+        }
+    }
+    out
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", LIB_TYPES)
+        ("main.blood", main)
+    ]
+    assert loop_clone_lines(files) == []
+}
+
+test "cloning loop negative: changing index, innermost-loop index, slices, and mutable sources do not fire" {
+    let main = """
+namespace app
+fn bump(mut i: u64) { i += 1 }
+fn next_i() -> u64 { 0 }
+fn touch_vec(mut xs: Vec<lib.Big>) { xs.clear() }
+fn touch_opt(mut p: Option<lib.Place>) { p = .None }
+fn f(mut bases: Vec<lib.Big>, text: str, n: u64) {
+    let idx: u64 = 0
+    while idx < bases.len() {
+        let a: lib.Big = bases[idx].clone()
+        let _ = lib.peek_big(a)
+        idx += 1
+    }
+    let idx2: u64 = 0
+    for _ in 0..n {
+        let a: lib.Big = bases[idx2].clone()
+        let _ = lib.peek_big(a)
+        bump(mut idx2)
+    }
+    for i in 0..bases.len() {
+        let a: lib.Big = bases[i].clone()
+        let _ = lib.peek_big(a)
+        let k = i
+        let b: lib.Big = bases[k].clone()
+        let _ = lib.peek_big(b)
+        let c: lib.Big = bases[next_i()].clone()
+        let _ = lib.peek_big(c)
+        let sub: str = text[0..1].clone()
+        assert sub.len() == 1
+    }
+    loop (i: u64 = 0) {
+        if i >= bases.len() { break }
+        let a: lib.Big = bases[i].clone()
+        let _ = lib.peek_big(a)
+        continue(i + 1)
+    }
+    for i in 0..bases.len() {
+        for j in 0..bases.len() {
+            let a: lib.Big = bases[i].clone()
+            let _ = lib.peek_big(a)
+            bases[j] = lib.Big { neg: false, limbs: [] }
+        }
+    }
+    for i in 0..bases.len() {
+        for _ in 0..n {
+            let a: lib.Big = bases[i].clone()
+            let _ = lib.peek_big(a)
+            touch_vec(mut bases)
+        }
+    }
+    for i in 0..bases.len() {
+        for _ in 0..n {
+            let a: lib.Big = bases[i].clone()
+            let _ = lib.peek_big(a)
+            bases.push(lib.Big { neg: false, limbs: [] })
+        }
+    }
+    let _ = [lib.peek_big(bases[j].clone()) for j in 0..bases.len()]
+    let whole = Option<lib.Place>.Some(lib.Place { root: 0, steps: [] })
+    for _ in 0..n {
+        let pl = if n > 0 { whole.clone() } else { Option<lib.Place>.None }
+        let _ = pl.clone()
+        touch_opt(mut whole)
+    }
+    let whole2 = Option<lib.Place>.Some(lib.Place { root: 0, steps: [] })
+    for _ in 0..n {
+        let pl = if n > 0 { whole2.clone() } else { Option<lib.Place>.None }
+        let _ = pl.clone()
+        whole2 = Option<lib.Place>.None
+    }
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", LIB_TYPES)
+        ("main.blood", main)
+    ]
+    assert loop_clone_lines(files) == []
+}
+
+test "cloning loop negative: Copy values and non-owning structs never fire clone-in-loop" {
+    let main = """
+namespace app
+fn use_u64(x: u64) -> u64 { x }
+fn f(nums: Vec<u64>, pts: Vec<lib.Point>, bares: Vec<lib.Bare>, flags: Vec<bool>) {
+    let opt_pt = Option<lib.Point>.Some(lib.Point { x: 1, y: 2 })
+    let opt_bare = Option<lib.Bare>.Some(lib.Bare { x: 1 })
+    for flag in flags {
+        let p = if flag { opt_pt.clone() } else { Option<lib.Point>.None }
+        let _ = p.clone()
+        let b = if flag { opt_bare.clone() } else { Option<lib.Bare>.None }
+        let _ = b.clone()
+    }
+    for i in 0..nums.len() {
+        for j in 0..nums.len() {
+            let a: u64 = nums[i].clone()
+            let _ = use_u64(a + nums[j])
+        }
+    }
+    for i in 0..pts.len() {
+        for j in 0..pts.len() {
+            let a: lib.Point = pts[i].clone()
+            let _ = lib.peek_pt(a) + lib.peek_pt(pts[j])
+        }
+    }
+    for i in 0..bares.len() {
+        for j in 0..bares.len() {
+            let a: lib.Bare = bares[i].clone()
+            let _ = lib.peek_bare(a) + lib.peek_bare(bares[j])
+        }
+    }
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", LIB_TYPES)
+        ("main.blood", main)
+    ]
+    assert loop_clone_lines(files) == []
+}

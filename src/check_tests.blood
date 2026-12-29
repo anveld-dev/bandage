@@ -41,8 +41,8 @@ test "a warning that becomes an error is worse, for a baseline as for an audit a
     let mild = check(app("let _ = KEY_B", list), config, [.Dead])?.findings
     let worse = check(app("", "const KEY_A: u32 = 1"), config, [.Dead])?.findings
     assert mild.len() == 1 && mild[0].severity is .Warn && worse.len() == 1 && worse[0].severity is .Error && mild[0].id() == worse[0].id()
-    let (step, _) = bandage.live.step(mild, bandage.baseline.of(mild), worse)
-    assert step.new.len() == 1 && step.gone.len() == 0 && bandage.live.step(worse, bandage.baseline.of(worse), mild).0.new.len() == 0
+    let step = bandage.live.step(mild, worse)
+    assert step.new.len() == 1 && step.gone.len() == 0 && bandage.live.step(worse, mild).new.len() == 0
     let saved = bandage.baseline.parse(bandage.baseline.render(mild))?
     let left = worse.clone()
     let _ = bandage.baseline.apply(saved, [.Dead], mut left)
@@ -90,7 +90,7 @@ test "a workspace.blood below the root is a module, or keeps its directory to it
 
 test "a file may end in a drop of blood, one with tests too" {
     let files: Vec<(str, str)> = [("package.blood", APP), ("main.blood", "namespace app\npub fn main() { app.x.go() }"), ("x.\u{1FA78}", "namespace app.x\npub fn go() { app.y.help() }\nfn dead() {}"),
-        ("y.blood", "namespace app.y\npub fn help() {}\nfn tested() {}"), ("y_tests.\u{1FA78}", "namespace app.y\npub fn bench_t() { tested() }")]
+        ("y.blood", "namespace app.y\npub fn help() {}\nfn tested() {}"), ("y_tests.\u{1FA78}", "namespace app.y\npub fn bench_t(mut b: std.perf.Bencher) -> u64 { tested(); 0 }")]
     want("drop", found(files, [.Dead]), "unused-function:x.\u{1FA78}:app.x.dead\ntest-only-definition:y.blood:app.y.tested")
 }
 
@@ -102,8 +102,33 @@ test "a member of a workspace may be written with a dot or a slash more" {
     }
 }
 
-test "a public bench is a root" {
-    want("bench", found(app("", "pub fn bench_a() {}\npriv fn bench_b() {}"), [.Dead]), "unused-function:main.blood:app.bench_b")
+test "a public bench with a custom signature is a root only in an open workspace" {
+    let files = app("", "pub fn bench_a() {}\npriv fn bench_b() {}")
+    want("default", found(files, [.Dead]), "unused-function:main.blood:app.bench_a\nunused-function:main.blood:app.bench_b")
+    files.push(("bandage.toml", "closed_world = false"))
+    want("open", found(files, [.Dead]), "unused-function:main.blood:app.bench_b")
+}
+
+test "Blood bench entry points keep helpers live but lookalikes do not" {
+    let files = app("", """
+        fn count() -> u64 { 1 }
+        pub fn bench_run(mut b: std.perf.Bencher) -> u64 { count() }
+        fn bench_bare(mut b: std.perf.Bencher,) -> u64 { count() }
+        """)
+    want("production", found(files, [.Dead]), "")
+    for sig in [
+        "priv fn bench_bad(mut b: std.perf.Bencher) -> u64",
+        "pub fn bench_bad<T>(mut b: std.perf.Bencher) -> u64",
+        "pub fn bench_bad(mut b: app.Bencher) -> u64",
+        "pub fn bench_bad(b: std.perf.Bencher) -> u64",
+        "pub fn bench_bad(mut b: std.perf.Bencher, n: u64) -> u64",
+        "pub fn bench_bad(mut b: std.perf.Bencher) -> u32",
+        "pub fn bench_bad(mut b: std.perf.Bencher) -> u64 needs { std.sys.Fs }",
+        "pub fn bench_bad(mut b: std.perf.Bencher) -> u64 fails { Boom }",
+        "pub fn bench_bad(mut b: std.perf.Bencher) -> u64 requires true",
+    ] {
+        want(sig, found(app("", "$sig { 1 }"), [.Dead]), "unused-function:main.blood:app.bench_bad")
+    }
 }
 
 test "an unused function is found, and one used through a chain, a method, a hole or an attribute is not" {
@@ -117,19 +142,19 @@ test "an unused function is found, and one used through a chain, a method, a hol
 
 test "a definition may name what is beside it in the namespace of its own name" {
     want("beside", found(app("app.sub.go()", "fn app.sub.go() { helper(LIMIT) }\npriv fn app.sub.helper(n: u32) { let _ = n }\nconst app.sub.LIMIT: u32 = 1"), [.Dead]), "")
-    want("method", found(app("app.sub.T.go()", "struct app.sub.T {}\nfn app.sub.T.go() {}\nfn app.sub.helper() {}"), [.Dead]), "unused-function:main.blood:app.sub.helper")
+    want("method", found(app("app.sub.T.go()", "struct app.sub.T {}\nfn app.sub.T.go() {}\nfn app.sub.helper() {}"), [.Dead]), "unused-function:main.blood:app.sub.helper\nunused-type:main.blood:app.sub.T")
     want("method of an outside type", found(app("std.Map.go(1)", "fn std.Map.go(size: u32) { let _ = size }\nfn std.Map.size() {}"), [.Dead]), "unused-function:main.blood:std.Map.size")
 }
 
-test "what follows a local may be a method, even if the whole is the name of a function" {
+test "a method call on a local hides a namespace function of the same name" {
     let files = app("let other = Boxed {}\nother.run()", "struct Boxed {}")
     files.push(("methods.blood", "namespace app\nfn Boxed.run(x: Boxed) { called() }\nfn called() {}"))
     files.push(("other.blood", "namespace other\npub fn run() {}"))
-    want("both", found(files, [.Dead]), "")
+    want("local", found(files, [.Dead]), "unused-function:other.blood:other.run")
 }
 
 test "unused types, consts and services are found under their own rules" {
-    want("type", found(app("", "struct Old { x: u32 }\nfn Old.go(o: Old) { let _ = o.x }"), [.Dead]), "unused-type:main.blood:app.Old")
+    want("type", found(app("", "struct Old { x: u32 }\nfn Old.go(o: Old) { let _ = o.x }"), [.Dead]), "unused-function:main.blood:app.Old.go\nunused-type:main.blood:app.Old")
     want("const", found(app("let _ = NEW", "const OLD: u32 = 1\nconst NEW: u32 = 2"), [.Dead]), "unused-const:main.blood:app.OLD")
     for (label, body, rules, expected) in [
         ("listed", "let _ = KEY_B", "", "warn")
@@ -141,9 +166,10 @@ test "unused types, consts and services are found under their own rules" {
     want("service", found(app("", "service Clock { fn now() -> u64 }"), [.Dead]), "unused-service:main.blood:app.Clock")
 }
 
-test "a file with nothing live in it is one finding" {
+test "an open workspace groups a dead file into one finding" {
     let files = app("", "")
     files.push(("old.blood", "namespace app.old\nfn a() {}\nfn b() {}"))
+    files.push(("bandage.toml", "closed_world = false"))
     want("file", found(files, [.Dead]), "unused-file:old.blood:old.blood")
 }
 
@@ -170,22 +196,34 @@ test "variants and fields nobody names are found, and a derive that reads them k
     want("bound", found(app("let Row { a, b } = Row { a: 1, b: 2 }\nlet _ = a + b", "struct Row { a: u32, b: u32 }"), [.Dead]), "")
 }
 
+const CHECK_EXPORTS: str = "closed_world = false\n[rules]\nunused-export = \"warn\""
+
 test "a public item no other package uses is an unused export when enabled, unless the package is public" {
     let lib = "namespace lib\npub fn used() {}\npub fn spare() {}\npriv fn dead() {}"
     let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used() }", lib)
-    want("off by default", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
-    files.push(("bandage.toml", "[rules]\nunused-export = \"warn\""))
+    want("default", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.spare\nunused-function:lib/lib.blood:lib.dead")
+    files.push(("bandage.toml", "closed_world = false"))
+    want("open", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
+    files[files.len() - 1] = ("bandage.toml", CHECK_EXPORTS)
     want("export", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead\nunused-export:lib/lib.blood:lib.spare")
-    files[files.len() - 1] = ("bandage.toml", "public_packages = [\"lib\"]\n[rules]\nunused-export = \"warn\"")
+    files[files.len() - 1] = ("bandage.toml", "public_packages = [\"lib\"]\n$CHECK_EXPORTS")
     want("public", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
+}
+
+test "a public item that only other unused exports use is one too" {
+    let lib = "namespace lib\npub fn used() { shared() }\npub fn shared() {}\npub fn head() { chained()\nshared()\nhidden() }\npub fn chained() { chained() }\npriv fn hidden() {}\npub fn tested() { helper() }\npub fn helper() {}"
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used() }", lib)
+    files.push(("lib/lib_tests.blood", "namespace lib\ntest \"t\" { tested() }"))
+    files.push(("bandage.toml", CHECK_EXPORTS))
+    want("chain", found(files, [.Dead]), "unused-export:lib/lib.blood:lib.head\nunused-export:lib/lib.blood:lib.chained\nunused-export:lib/lib.blood:lib.hidden\nunused-export:lib/lib.blood:lib.tested\nunused-export:lib/lib.blood:lib.helper")
 }
 
 /// What is found in a library of `text` and one spare function.
 fn found_beside(text: str) -> str {
-    found([("package.blood", "Package { name: \"lib\" }"), ("lib.blood", "namespace lib\n$text\npub fn spare() {}")], [.Dead])
+    found([("package.blood", "Package { name: \"lib\" }"), ("lib.blood", "namespace lib\n$text\npub fn spare() {}"), ("bandage.toml", "closed_world = false")], [.Dead])
 }
 
-test "a method called main makes no program of a library" {
+test "a method called main keeps an open library public" {
     want("method", found_beside("pub struct Page { pub n: u32 }\npub fn Page.main(p: Page) -> u32 { p.n }"), "")
     want("method of a type in lower case", found_beside("pub struct page { pub n: u32 }\npub fn page.main(p: page) -> u32 { p.n }"), "")
     want("method of a type from elsewhere", found_beside("pub fn std.Vec.main() {}"), "")
@@ -196,14 +234,14 @@ test "a method called main makes no program of a library" {
 test "dependencies are checked against what the code uses" {
     let lib = "namespace lib\npub fn used() {}"
     let unused = found(pair(APP_WITH_LIB, "namespace app\npub fn main() {}", lib), [.Dead])
-    want("unused", unused, "unused-dependency:app/package.blood:lib")
+    want("unused", unused, "unused-function:lib/lib.blood:lib.used\nunused-dependency:app/package.blood:lib")
     let bare = "Package { name: \"app\", entry: \"app.main\" }"
     want("unlisted", found(pair(bare, "namespace app\npub fn main() { lib.used() }", lib), [.Dead]), "unlisted-dependency:app/package.blood:lib")
     let tested = pair(APP_WITH_LIB, "namespace app\npub fn main() {}", lib)
     tested.push(("app/main_tests.blood", "namespace app\ntest \"t\" { lib.used() }"))
-    want("test only", found(tested, [.Dead]), "test-only-dependency:app/package.blood:lib")
+    want("test only", found(tested, [.Dead]), "test-only-definition:lib/lib.blood:lib.used\ntest-only-dependency:app/package.blood:lib")
     tested[1] = ("app/package.blood", "Package { name: \"app\", entry: \"app.main\", test_deps: [Dep { name: \"lib\" }] }")
-    want("listed for tests", found(tested, [.Dead]), "")
+    want("listed for tests", found(tested, [.Dead]), "test-only-definition:lib/lib.blood:lib.used")
     let outside = "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"toml\", source: .Blood }] }"
     want("outside", found([("package.blood", outside.clone()), ("main.blood", "namespace app\npub fn main() {}")], [.Dead]), "unused-dependency:package.blood:toml")
     want("outside, used", found([("package.blood", outside), ("main.blood", "namespace app\npub fn main() { let _ = toml.parse(\"\") }")], [.Dead]), "")
@@ -214,6 +252,7 @@ test "a package without code is there for its dependencies" {
     files[0] = ("workspace.blood", "Workspace { members: [\"app\", \"lib\", \"all\"] }")
     files.push(("all/package.blood", "Package { name: \"all\", deps: [Dep { name: \"lib\" }], test_deps: [Dep { name: \"app\" }] }"))
     files.push(("all/all.blood", "namespace all\npub const VERSION: str = \"1\""))
+    files.push(("bandage.toml", "public_packages = [\"all\"]"))
     want("bundle", found(files, [.Dead]), "unused-dependency:all/package.blood:app")
     files.push(("all/go.blood", "namespace all\npub fn go() {}"))
     want("with code", found(files, [.Dead]), "unused-dependency:all/package.blood:app\nunused-dependency:all/package.blood:lib")
@@ -238,12 +277,12 @@ test "a package is used when its methods on types of others are called" {
     let call = "namespace app\npub fn main() { let x: i32 = 1; let _ = x.twice() }"
     let unused = "unused-dependency:app/package.blood:lib"
     want("method", found(pair(APP_WITH_LIB, call, "namespace lib\npub fn std.i32.twice(n: i32) -> i32 { n + n }"), [.Dead]), "")
-    want("another method", found(pair(APP_WITH_LIB, call, "namespace lib\npub fn std.i32.thrice(n: i32) -> i32 { n + n + n }"), [.Dead]).split("\n")[0], unused)
-    want("private method", found(pair(APP_WITH_LIB, call, "namespace lib\npriv fn std.i32.twice(n: i32) -> i32 { n + n }"), [.Dead]).split("\n")[0], unused)
+    want("another method", found_of(unused, pair(APP_WITH_LIB, call, "namespace lib\npub fn std.i32.thrice(n: i32) -> i32 { n + n + n }")), unused)
+    want("private method", found(pair(APP_WITH_LIB, call, "namespace lib\npriv fn std.i32.twice(n: i32) -> i32 { n + n }"), [.Dead]), "unused-function:lib/lib.blood:std.i32.twice\n$unused")
     let twice = "namespace lib\npub trait Twice { fn twice(x: Self) -> i32; }\n"
     want("impl", found(pair(APP_WITH_LIB, call, "${twice}impl Twice for i32 { fn twice(x: i32) -> i32 { x + x } }"), [.Dead]), "")
     want("trait's own", found(pair(APP_WITH_LIB, call, "namespace lib\npub trait Twice { fn twice(x: Self) -> i32 { 2 } }\nimpl Twice for i32 {}"), [.Dead]), "")
-    want("for its own type", found(pair(APP_WITH_LIB, call, "${twice}pub struct T {}\nimpl Twice for T { fn twice(x: T) -> i32 { 2 } }"), [.Dead]).split("\n")[0], unused)
+    want("for its own type", found_of(unused, pair(APP_WITH_LIB, call, "${twice}pub struct T {}\nimpl Twice for T { fn twice(x: T) -> i32 { 2 } }")), unused)
 }
 
 test "nothing is said of dependencies when a file on either side did not parse" {
@@ -416,12 +455,13 @@ test "ignored files report nothing and still count as users" {
 test "an ignored manifest reports nothing" {
     let files = pair(APP_WITH_LIB, "namespace app\npub fn main() {}", "namespace lib\npub fn used() {}")
     files.push(("bandage.toml", "ignore = [\"app/package.blood\"]"))
-    want("ignored", found(files, [.Dead]), "")
+    want("only the manifest", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.used")
 }
 
-test "a generated file reports nothing and still counts as a user" {
+test "an open workspace still counts generated code as a user" {
     let files = app("", "fn kept() {}")
     files.push(("api.blood", "// @generated by a tool; DO NOT EDIT\nnamespace app.api\nfn spare() { app.kept() }"))
+    files.push(("bandage.toml", "closed_world = false"))
     want("generated", found(files, [.Dead]), "")
 }
 
@@ -527,6 +567,304 @@ test "a string with a tag uses the package of the tag" {
     let lib = "namespace lib\npub struct Out { text: str }\n@interpolator\npub fn begin(holes: u64, bytes: u64) -> Out { Out { text: \"\" } }\npub fn Out.lit(mut o: Out, s: str) { o.text.push(s) }\npub fn Out.finish(move o: Out) -> str { o.text }"
     want("tag", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = lib\"a\" }", lib), [.Dead]), "")
     want("in a hole", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = \"$${lib\"a\"}\" }", lib), [.Dead]), "")
-    want("none", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = \"a\" }", lib), [.Dead]), "unused-dependency:app/package.blood:lib")
-    want("a blank", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { let n = 3; assert \"$$n\" == \"3\" }", lib), [.Dead]), "unused-dependency:app/package.blood:lib")
+    let unused = "unused-dependency:app/package.blood:lib"
+    want("none", found_of(unused, pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = \"a\" }", lib)), unused)
+    want("a blank", found_of(unused, pair(APP_WITH_LIB, "namespace app\npub fn main() { let n = 3; assert \"$$n\" == \"3\" }", lib)), unused)
+}
+
+/// The names found by `rule` in a program with these definitions. `main` calls whatever `uses` says.
+fn named(rule: str, uses: str, rest: str, groups: Vec<bandage.rules.Group>) -> str {
+    let ids = found(app(uses, rest), groups)
+    let start = "$rule:main.blood:app."
+    std.text.join([id[start.len()..id.len()].clone() for id in std.text.lines(ids) if id.starts_with(start)], " ")
+}
+
+fn params(uses: str, rest: str) -> str { named("unused-param", uses, rest, [.Dead]) }
+
+fn locals(rest: str) -> str { named("unread-local", "main2(1)", rest, [.Dead]) }
+
+test "a parameter that a private function never reads is found" {
+    want("one of two", params("add(1, 2)", "priv fn add(a: u32, b: u32) -> u32 { let c = a + 1\nc * 2 }"), "add.b")
+    want("a list of a list", params("add([], 2)", "priv fn add(a: Vec<Vec<u32>>, b: u32) -> u32 { let c = b + 1\nc * 2 }"), "add.a")
+    want("a field of that name", params("add(1, 2)", "priv fn add(a: u32, b: P) -> u32 { let c = b.a + 1\nc * 2 }\nstruct P { a: u32 }"), "add.a")
+    want("over lines", params("add(1, 2)", "priv fn add(\n    a: u32,\n    b: u32,\n) -> u32 { let c = a + 1\nc * 2 }"), "add.b")
+    want("beside a local called quote", params("add(1, true)", "priv fn add(a: u32, quote: bool) -> u32 { if quote { return 1 }\n2 * 3 }"), "add.a")
+}
+
+test "a parameter that is read somewhere, or is there to match, is not" {
+    let quiet = [
+        ("in a hole", "priv fn f(a: u32, b: u32) -> str { let c = a + 1\n\"$$b $${c}\" }")
+        ("in a hole with a call", "priv fn f(a: u32, b: u32) -> str { let c = a + 1\n\"$${c + b}\" }")
+        ("in a closure", "priv fn f(a: u32, b: u32) -> u32 { let g = { x => x + b }\ng(a) }")
+        ("with an underscore", "priv fn f(a: u32, _b: u32) -> u32 { let c = a + 1\nc * 2 }")
+        ("open to others", "fn f(a: u32, b: u32) -> u32 { let c = a + 1\nc * 2 }")
+        ("a method", "struct T { n: u32 }\npriv fn T.f(t: T, b: u32) -> u32 { let c = t.n + 1\nc * 2 }")
+        ("a stub", "priv fn f(a: u32, b: u32) -> u32 { todo(\"not yet written\") }")
+        ("a short stub", "priv fn f(a: u32, b: u32) -> u32 { 0 }")
+        ("a value", "priv fn f(a: u32, b: u32) -> u32 { let c = a + 1\nc * 2 }\nfn g() -> u32 { let h = f\nh(1, 2) }")
+        ("a twin", "priv fn f(a: u32, b: u32) -> u32 { let c = a + 1\nc * 2 }\npriv fn g(x: u32, y: u32) -> u32 { let c = x + y\nc * 2 }")
+        ("a witness", "priv fn f(a: u32, w: Witness) -> u32 { let c = a + 1\nc * 2 }\nstruct Witness {}")
+        ("code that writes code", "priv fn f(a: u32, b: u32) -> std.meta.Expr { let c = a + 1\nlet d = quote { b + 1 }\nd }")
+    ]
+    for (label, rest) in quiet { want(label, params("f(1, 2) + g()", rest), "") }
+}
+
+test "a list or a text that is only added to is found" {
+    let filled = [
+        ("a list", "let out: Vec<u32> = []\nfor i in 0..n { out.push(i) }")
+        ("a list with room", "let out = Vec.with_capacity<u32>(8)\nout.push(n)")
+        ("a text", "let out = \"\"\nout.push_str(\"a\")")
+        ("a builder", "let out = std.text.Builder.new()\nif n > 1 { out.push_str(\"a\") }")
+        ("bytes", "let out = std.bytes.Bytes.new()\nout.push_byte(1)")
+    ]
+    for (label, body) in filled { want(label, locals("fn main2(n: u32) -> u32 { $body\nn }"), "main2.out") }
+}
+
+test "a list that is read, handed on or perhaps worth something else is not" {
+    let read = [
+        ("returned", "let out: Vec<u32> = []\nout.push(n)\nout")
+        ("asked", "let out: Vec<u32> = []\nout.push(n)\nif out.len() > 1 { stop() }")
+        ("handed on", "let out: Vec<u32> = []\nout.push(n)\ngive(mut out)")
+        ("in a hole", "let out = \"\"\nout.push_str(\"a\")\nsay(\"got $$out\")")
+        ("in a hole with a call", "let out: Vec<u32> = []\nout.push(n)\nsay(\"got $${out.len()}\")")
+        ("never added to", "let out: Vec<u32> = []\nn")
+        ("not empty", "let out: Vec<u32> = [1]\nout.push(n)")
+        ("a list of handles", "let out: Vec<Held> = []\nout.push(Held.take(n))")
+        ("with an underscore", "let _out: Vec<u32> = []\n_out.push(n)")
+        ("a result that is used", "let out: Vec<u32> = []\nlet k = out.push(n)")
+    ]
+    for (label, body) in read { want(label, locals("fn main2(n: u32) { $body }"), "") }
+}
+
+test "a field that is only added to is unused, and one that is read or of an unknown type is not" {
+    let code = "struct Log { lines: Vec<str>, seen: Vec<str>, held: Vec<Lock> }\nstruct Lock { pub n: u32 }
+fn note(mut l: Log) { l.lines.push(\"a\")\nl.seen.push(\"b\")\nl.held.push(Lock { n: 1 })\nlet _ = l.seen.len() + Lock { n: 1 }.n }"
+    want("field", named("unused-field", "let l = Log { lines: [], seen: [], held: [] }\nnote(mut l)", code, [.Dead]), "Log.lines")
+}
+
+const TWO_FILES: str = "fn One.use(o: One) -> u32 { o.step() }\nstruct One { n: u32 }\npriv fn One.step(o: One) -> u32 { o.n }"
+
+/// A program in which `a.blood` has a private `step` and `b.blood` says `b`.
+fn beside(b: str) -> Vec<(str, str)> {
+    [("package.blood", APP), ("main.blood", "namespace app\npub fn main() { let _ = go() }")
+        ("a.blood", "namespace app\nstruct Two { n: u32 }\npriv fn Two.step(t: Two) -> u32 { t.n }"), ("b.blood", "namespace app\n$b")]
+}
+
+test "a private method is used only from its own file" {
+    let elsewhere = "fn go() -> u32 { One { n: 1 }.use() + Two { n: 2 }.n }\n$TWO_FILES"
+    want("elsewhere", found(beside(elsewhere), [.Dead]), "unused-function:a.blood:app.Two.step")
+    let own: Vec<(str, str)> = [("package.blood", APP), ("main.blood", "namespace app\npub fn main() { let _ = One { n: 1 }.use() }\n$TWO_FILES")]
+    want("its own", found(own, [.Dead]), "")
+    // One in each file that is called the same.
+    let both = "fn go() -> u32 { One { n: 1 }.use() + Two { n: 2 }.n }\n${TWO_FILES.replace("One.step", "One.stop")}"
+    want("each its own", found(beside(both), [.Dead]), "unused-function:a.blood:app.Two.step\nunused-function:b.blood:app.One.stop")
+}
+
+/// What is found in dead code of the one definition called `name`.
+fn found_of(name: str, files: Vec<(str, str)>) -> str {
+    for id in found(files, [.Dead]).split("\n") { if id.ends_with(name) { return id.clone() } }
+    ""
+}
+
+/// A program that calls `size` on a value it does not say the type of, and one of its own that has a type with such a method.
+/// The first depends on what `deps` says, and has `more` in it.
+fn two_programs(deps: str, more: str) -> Vec<(str, str)> {
+    [("workspace.blood", "Workspace { members: [\"app\", \"lib\", \"far\"] }")
+        ("app/package.blood", "Package { name: \"app\", entry: \"app.main\"$deps }")
+        ("app/main.blood", "namespace app\npub fn main() { let _ = given().size() }\n$more")
+        ("lib/package.blood", "Package { name: \"lib\", deps: [Dep { name: \"far\" }] }")
+        ("lib/lib.blood", "namespace lib\npub fn make() -> far.Box { far.make() }")
+        ("far/package.blood", "Package { name: \"far\", entry: \"far.main\" }")
+        ("far/far.blood", "namespace far\npub struct Box { pub n: u64 }\npub fn Box.size(b: Box) -> u64 { b.n }\npub fn make() -> Box { Box { n: 1 } }\npub fn main() { let _ = make().n }")]
+}
+
+test "a method is called only by packages that can have a value of its type" {
+    let unused = "unused-function:far/far.blood:far.Box.size"
+    for (label, deps, more, expected) in [
+        ("apart", "", "", unused.clone())
+        ("depends on it", ", deps: [Dep { name: \"far\" }]", "", "")
+        ("for tests", ", test_deps: [Dep { name: \"far\" }]", "", "")
+        ("by way of another", ", deps: [Dep { name: \"lib\" }]", "", "")
+        ("names it but does not say so", "", "fn given() -> far.Box { far.make() }", "")
+        ("by way of another it does not list", "", "fn given() -> far.Box { lib.make() }", "")
+        ("unreachable quote", "", "fn made() -> std.meta.Expr { quote { given().size() } }", unused)
+        ("says what cannot be read", ", deps: [", "", "")
+    ] {
+        want(label, found_of("Box.size", two_programs(deps, more)), expected)
+    }
+}
+
+test "a field that is called like a method is no use of the method" {
+    let size = "struct Box { n: u64 }\nfn Box.size(b: Box) -> u64 { b.n }\nstruct Page { size: u64 }\nfn page() -> Page { Page { size: Box { n: 1 }.n } }\nfn say(s: str) { let _ = s }\nfn use_it(f: fn(Box) -> u64) { let _ = f }"
+    let unused = "unused-function:main.blood:app.Box.size"
+    for (uses, expected) in [
+        ("let _ = page().size", unused.clone())
+        ("let p = page()\nlet _ = p.size + 1", unused.clone())
+        ("say(\"$${page().size}\")", unused.clone())
+        ("let _ = page().size()", "")
+        ("let p = page()\nlet _ = p.size\nlet _ = p.size()", "")
+        ("let p = page()\nlet _ = p.size()\nlet _ = p.size", "")
+        ("page().size { it => it }", unused.clone())
+        ("say(\"$${page().size()}\")", "")
+        ("use_it(Box.size)\nlet _ = page().size", "")
+        ("use_it(Box<u64>.size)\nlet _ = page().size", "")
+        ("use_it(Box<Vec<u64>>.size)\nlet _ = page().size", "")
+    ] { want(uses, found_of("Box.size", app(uses, size)), expected) }
+    let twice = "fn std.u32.twice(n: u32) -> u32 { n + n }\nfn use_it(f: fn(u32) -> u32) { let _ = f }"
+    want("of a type of the language", found(app("use_it(u32.twice)", twice), [.Dead]), "")
+    want("a field called like that", found(app("use_it(outside().twice)", twice), [.Dead]), "unused-function:main.blood:std.u32.twice")
+}
+
+test "a call with other arguments is no use of a method" {
+    let rest = "struct Box { n: u64 }\nfn Box.put(b: Box, x: u64, y: u64 = 2) -> u64 { b.n + x + y }\nstruct Page { size: u64 }\nfn page() -> Page { Page { size: Box { n: 1 }.n } }"
+    let unused = "unused-function:main.blood:app.Box.put"
+    for (uses, expected) in [
+        ("page().put(1)", "")
+        ("page().put(1, 2)", "")
+        ("page().put(1, 2,)", "")
+        ("page().put(\n1\n2)", "")
+        ("page().put((1, 2, 3), [4, 5, 6])", "")
+        ("page().put(1) { it => it }", "")
+        ("page().put(1) { 3 }", "")
+        ("page().put<u64>(1)", "")
+        ("let b: Box = .put(1, 2, 3)", unused.clone())
+        ("page().put(a: 1, b: 2, c: 3)", "")
+        ("say(\"$${page().put()}\")", "")
+        ("page().put()", unused.clone())
+        ("page().put(1, 2, 3)", unused.clone())
+        ("page().put { it => page().put }", "")
+        ("if page().put < 3 { }", unused)
+    ] { want(uses, found_of("Box.put", app(uses, rest)), expected) }
+}
+
+/// Whether `name` of the type `Box` is unused beside `uses`.
+fn is_idle(name: str, uses: str) -> bool {
+    found_of("Box.$name", app(uses, "struct Box { n: u64 }\ntype Small = u64\nfn Box.make(n: u64) -> Box { Box { n } }\nfn Box.fit(n: Small) -> Box { Box { n } }\nfn Box.new() -> Box { Box { n: 1 } }\nconst Box.MOST: u64 = 9\nfn page() -> u64 { Box { n: 1 }.n }")) != ""
+}
+
+test "what does not take a value of its type is no method" {
+    assert is_idle("make", "page().make(1)") && is_idle("make", "page().make()")
+    assert !is_idle("make", "page()\nlet b: Box = .make(1)") && !is_idle("make", "page()\nlet b = Box.make(1)") && !is_idle("make", "page()\nlet b = Box<u64>.make(1)")
+    assert is_idle("new", "page()\nlet b = Other.new()") && is_idle("new", "page().new()")
+    assert !is_idle("new", "page()\nlet T = Box\nlet b = T.new()") && !is_idle("new", "page()\nlet b: Box = .new()")
+    assert is_idle("MOST", "page().MOST") && !is_idle("MOST", "page()\nlet n = Box.MOST")
+    // `Small` may be another name of the type, but a number has no method of it.
+    assert !is_idle("fit", "page()\noutside().fit()") && is_idle("fit", "page().fit()")
+}
+
+test "a parameter is no use of what is called like it" {
+    let rest = "fn depth(n: u64) -> u64 { n }\nstruct Box { depth: u64 }\nfn Box.wide(b: Box) -> u64 { b.depth }"
+    let unused = "unused-function:main.blood:app.depth"
+    for (more, expected) in [
+        ("fn f(depth: u64) -> u64 { depth + 1 }", unused.clone())
+        ("fn f(depth: Box) -> u64 { let k = depth.wide()\nif k > 1 { depth.depth } else { 0 } }", unused.clone())
+        ("fn f(depth: u64) -> str { \"$$depth $${depth + 1}\" }", unused)
+        ("fn f(n: u64, depth: u64 = depth(4)) -> u64 { n + depth }", "")
+        ("fn f(n: u64) -> u64 { depth(n) }\nfn g(depth: u64) -> u64 { depth }", "")
+        ("macro fn f(depth: u64) -> Code { quote { depth(3) } }", "")
+    ] { want(more, found_of("depth", app("f(1)\ng(1)", "$rest\n$more")), expected) }
+    want("a method", found_of("Box.wide", app("f(1)", "$rest\nfn f(b: Box) -> u64 { b.wide() }")), "")
+    let geo = pair(APP_WITH_LIB, "namespace app\npub fn main() { f() }\nfn f(lib: lib.Area) -> lib.Area { lib.Area { n: lib.n } }", "namespace lib\npub struct Area { pub n: u64 }")
+    want("a type of a package called like it", found(geo, [.Dead]), "")
+}
+
+test "a project of many files is told the same as a small one" {
+    let files: Vec<(str, str)> = [("package.blood", APP)]
+    let calls: Vec<str> = []
+    let expected: Vec<str> = []
+    for i in 0..300 {
+        calls.push("m$i.a()\nm$i.b()\nm$i.c()")
+        let text = "namespace app.m$i\nstruct T$i { n: u64 }\npub fn a() { let t = T$i { n: 1 }\nt.go$i() }\npub fn b() { let _ = T$i.of(1) }\npub fn c() { T$i { n: 2 }.both() }\nfn T$i.go$i(t: T$i) { last() }\nfn T$i.of(n: u64) -> T$i { T$i { n } }\nfn T$i.both(t: T$i) {}\nfn T$i.gone$i(t: T$i) {}\nfn last() {}\n"
+        files.push(("m$i.blood", text))
+        expected.push("unused-function:m$i.blood:app.m$i.T$i.gone$i")
+    }
+    files.push(("main.blood", "namespace app\npub fn main() {\n${std.text.join(calls, "\n")}\n}\n"))
+    expected.sort()
+    provide { std.tasks.PoolTasks } {
+        let got = [f.id() for f in checked(files, bandage.config.Config.new(), [.Dead])?.findings]
+        got.sort()
+        assert got == expected
+    }
+}
+
+fn cuts(rest: str) -> str { named("utf8-slice", "", rest, [.Bugs]) }
+
+test "a cut that is compared with a text or shortens one is found" {
+    let bad = [
+        ("a start", "if s.len() > 5 && s[0..5] == \"Prim.\" { return 1 }")
+        ("a byte", "if s[n..n + 1] == \":\" { return 1 }")
+        ("in brackets", "if n + 5 <= s.len() && s[n..(n + 5)] == \" AND \" { return 1 }")
+        ("an end", "if s[s.len() - 4..s.len()] == \" ASC\" { return 1 }")
+        ("an end by a local", "let k = s.len()\nif k > 3 && std.text.eq_ignore_ascii_case(s[k - 3..k], \"deg\") { return 1 }")
+        ("a column", "if s.len() > 180 { say(s[0..180]) }")
+        ("a most", "say(s[0..std.num.min(s.len(), 60)])")
+        ("lower case", "let low = std.text.ascii_lower_str(s)\nif s.len() > 180 { say(s[0..180]) }")
+    ]
+    for (label, body) in bad { want(label, cuts("fn f(s: str, n: u64) -> u64 { $body\n0 }"), "f.s") }
+}
+
+test "a cut that the function has a reason for is not" {
+    let fine = [
+        ("a known start", "if s.starts_with(\"ab\") { say(s[2..s.len()]) }")
+        ("a boundary", "let k = std.text.floor_char_boundary(s, 60)\nif s.len() > 60 { say(s[0..60]) }")
+        ("bytes looked at", "if s.len() > 60 && s.byte(60) < 0x80 { say(s[0..60]) }")
+        ("a hash", "if s.len() > 12 && is_commit_sha(s) { say(s[0..12]) }")
+        ("a hash told after", "if s.len() == 24 { return s[16..24] == \"-tlsdesc\" && lower_hex(s, 0, 16) }")
+        ("a place that was found", "let max = s.find(\"/\") ?? 0\nif s.len() > max { say(s[0..max]) }")
+        ("one length", "if s.len() == 10 { say(s[0..10]) }")
+    ]
+    for (label, body) in fine { want(label, cuts("fn f(s: str, n: u64) -> u64 { $body\n0 }"), "") }
+    want("a list", cuts("fn f(s: [u8], n: u64) -> u64 { if s.len() > 180 { say(s[0..180]) }\n0 }"), "")
+    want("a hex", cuts("fn f(hex: str) -> u64 { if hex.len() > 12 { say(hex[0..12]) }\n0 }"), "")
+    want("a test", cuts("test \"cut\" { let s: str = made()\nassert s[0..5] == \"Prim.\" }"), "")
+}
+
+/// What is found when a function of C returns `gives`, and `body` calls it.
+fn nulls(gives: str, body: str) -> str {
+    named("ffi-null-check", "f()", "@link(\"c\")\nextern service Lib { fn open(n: i32) -> $gives\nfn close(n: i32) -> i32 }\nfn f() needs { Lib } { $body }", [.Bugs])
+}
+
+test "a NULL looked for in what cannot be NULL is found where the function is declared" {
+    let ptr = "std.ffi.MutPtr<u8>"
+    want("a local", nulls(ptr, "let p = Lib.open(1)\nif p.is_null() { return }"), "Lib.open")
+    want("at once", nulls(ptr, "if Lib.open(1).is_null() { return }"), "Lib.open")
+    want("an Option", nulls("Option<$ptr>", "let p = Lib.open(1)\nif p is .None { return }"), "")
+    want("no look", nulls(ptr, "let p = Lib.open(1)\nuse_it(p)"), "")
+    want("another", nulls(ptr, "let p = other()\nif p.is_null() { return }"), "")
+}
+
+test "the bugs are the same alone and with all other checks" {
+    let code = "fn f(s: str) -> u64 { if s.len() > 5 && s[0..5] == \"Prim.\" { return 1 }\n0 }"
+    want("all", named("utf8-slice", "f(\"\")", code, [.Dead, .Architecture, .Duplication, .Complexity, .Bugs]), named("utf8-slice", "f(\"\")", code, [.Bugs]))
+    want("off", found([("package.blood", APP), ("bandage.toml", "[rules]\nutf8-slice = \"off\"\n"), ("main.blood", "namespace app\npub fn main() {}\n$code")], [.Bugs]), "")
+}
+
+test "lint finds unused scalars in production and respects both suppression spellings" {
+    let files = app("let count: u8 = 17", "")
+    want("lint", found(files, [.Lint]), "unused-local:main.blood:app.main")
+    for code in ["unused_local", "unused-local"] {
+        let quiet = app("\n// bandage-ignore-next-line $code -- migration\nlet count: u8 = 17\n", "")
+        want(code, found(quiet, [.Lint]), "")
+    }
+    want("dead only", found(files, [.Dead]), "")
+    files.push(("bandage.toml", "[rules]\nunused-local = \"off\""))
+    want("configured", found(files, [.Lint]), "")
+}
+
+test "lint duplicate cache domains require the project policy and count spellings across files" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }"),
+        ("compiler/a.blood", "namespace app\nconst A: str = \"blood.first.v1\"\nconst C: str = \"blood.single.v1\""),
+        ("compiler/b.blood", "namespace app\nconst B: str = \"blood.\\x66irst.v1\""),
+        ("extra.blood", "namespace app\nconst D: str = \"blood.single.v1\"")
+    ]
+    let cfg = bandage.config.Config.new()
+    let off_report: Option<Report> = try check(files, cfg, [.Lint])
+    let .Some(off) = off_report else { assert false; return }
+    assert off.findings.len() == 0
+    cfg.cache_keys = true
+    let on_report: Option<Report> = try check(files, cfg, [.Lint])
+    let .Some(on) = on_report else { assert false; return }
+    let duplicates = [f.path.clone() for f in on.findings if f.rule is .CacheKeyDuplicateDomain]
+    assert duplicates == ["compiler/a.blood", "compiler/b.blood"]
 }

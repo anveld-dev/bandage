@@ -1,0 +1,137 @@
+namespace bandage.check
+
+test "a leading dot makes a variant and never means a const of a type" {
+    let more = """
+        struct Icon { at: u64 }
+        const Icon.Clipboard: Icon = Icon { at: 1 }
+        const Icon.Done: Icon = Icon { at: 2 }
+        const Icon.Used: Icon = Icon { at: 3 }
+        enum Reply { Clipboard { id: u64 }, Done(u64) }
+        fn at(i: Icon) -> u64 { i.at }
+        fn send(r: Reply) -> u64 { match r { .Clipboard { id } => id, .Done(n) => n } }
+        """
+    std.test.assert_eq_str("consts", found(app("send(.Clipboard { id: 1 })\nsend(.Done(2))\nlet _ = at(Icon.Used)", more), [.Dead]),
+        "unused-const:main.blood:app.Icon.Clipboard\nunused-const:main.blood:app.Icon.Done")
+}
+
+test "a function has no members, unless a derive adds some" {
+    std.test.assert_eq_str("local", found(app("match outside() { .Err(why) => say(\"$${std.json.Str(\"$${why.code}\").encode()}\"), _ => {} }", "fn say(t: str) { }\nfn why(k: u64) -> u64 { k }"), [.Dead]),
+        "unused-function:main.blood:app.why")
+    // A name beside `Store.decode` is another word than the package `image`.
+    let store = "struct Store { n: u64 }\nfn Store.image(s: Store) -> u64 { s.n }\nfn Store.decode(s: Store) -> u64 { image.probe(s.n, image.Caps { }) }"
+    std.test.assert_eq_str("package", found(app("Store { n: 1 }.decode()", store), [.Dead]), "unused-function:main.blood:app.Store.image")
+    std.test.assert_eq_str("beside", found(app("Store { n: 1 }.decode()", "struct Store { n: u64 }\nfn Store.image(s: Store) -> u64 { s.n }\nfn Store.decode(s: Store) -> u64 { image(s) }"), [.Dead]), "")
+    std.test.assert_eq_str("derived", found(app("LookupPrice.call(1)", "@derive(temporal.activity) fn LookupPrice(item: u64) -> u64 { item }"), [.Dead]), "")
+    std.test.assert_eq_str("arm", found(app("let f = match outside() {\n.A => run\n.B => stop\n}\nf()", "fn run() { }\nfn stop() { }"), [.Dead]), "")
+}
+
+test "the words of an attribute are no names" {
+    let more = "fn wrap(a: u64) -> u64 { a }\n@overflow(wrap) fn mix(a: u64) -> u64 { a * 3 }"
+    std.test.assert_eq_str("unused", found(app("mix(1)", more), [.Dead]), "unused-function:main.blood:app.wrap")
+    std.test.assert_eq_str("used", found(app("mix(wrap(1))", more), [.Dead]), "")
+}
+
+test "a derive of Copy is not of a type with that name" {
+    let more = "struct Copy { n: u64 }\n@derive(Copy) struct B { n: u64 }"
+    std.test.assert_eq_str("unused", found(app("let _ = B { n: 1 }.n", more), [.Dead]), "unused-type:main.blood:app.Copy")
+    std.test.assert_eq_str("field", found(app("let _ = B { n: outside() }.n", "struct Copy { n: u64 }\n@derive(Copy) struct B { n: Copy }"), [.Dead]), "")
+    // Any other name may be that of a trait of the project.
+    std.test.assert_eq_str("own trait", found(app("let _ = B { n: 1 }.n", "trait Table { fn rows(a: Self) -> u64 }\n@derive(Table) struct B { n: u64 }"), [.Dead]), "")
+}
+
+test "a type parameter has only what an impl gives it" {
+    let more = """
+        trait Game { fn turn(mut g: Self, n: u64) }
+        struct Coins { n: u64 }
+        impl Game for Coins { fn turn(mut g: Coins, n: u64) { count(n) } }
+        fn count(n: u64) { }
+        struct Menu { n: u64 }
+        fn Menu.turn(mut m: Menu, n: u64) { }
+        fn Menu.new() -> Menu { Menu { n: 1 } }
+        """
+    std.test.assert_eq_str("parameter", found(app("let _ = Menu.new().n\nplay(mut Coins { n: 1 })", "$more\nfn play<G: Game>(mut g: G) { G.turn(mut g, 1) }"), [.Dead]),
+        "unused-function:main.blood:app.Menu.turn")
+    // A local may begin with a capital, too.
+    std.test.assert_eq_str("local", found(app("let G = Menu.new()\nG.turn(1)\nlet _ = Coins { n: 1 }.n + G.n", more), [.Dead]), "")
+}
+
+test "a path through a package is no call on a local with its name" {
+    let more = """
+        struct Lobby { n: u64 }
+        fn Lobby.open(n: u64) -> Lobby { Lobby { n } }
+        struct Key { n: u64 }
+        fn Key.open(k: Key, n: u64) -> u64 { k.n }
+        """
+    std.test.assert_eq_str("path", found(app("let app = app.Lobby.open(1)\nlet _ = app.n + Key { n: 1 }.n", more), [.Dead]), "unused-function:main.blood:app.Key.open")
+    std.test.assert_eq_str("local", found(app("let app = outside()\nlet _ = app.open(1)\nlet _ = Key { n: 1 }.n + Lobby { n: 1 }.n", more), [.Dead]), "unused-function:main.blood:app.Lobby.open")
+}
+
+test "every parameter of a closure has the type that the function passes" {
+    let more = """
+        struct A { n: u64 }
+        fn A.go(a: A) -> u64 { a.n }
+        struct B { n: u64 }
+        fn B.go(b: B) -> u64 { b.n }
+        fn a() -> A { A { n: 1 } }
+        fn b() -> B { B { n: 1 } }
+        fn both(n: u64, body: (mut A, B) -> u64) -> u64 { body(mut a(), b()) }
+        fn spread<T>(mut all: [T], n: u64, body: |u64, mut [T]| -> ()) { body(n, mut all) }
+        fn play<T>(it: T, n: u64, body: mut T -> ()) { outside(it, body) }
+        fn fold<T>(all: Vec<T>, body: T -> u64) -> u64 { 0 }
+        """
+    for (uses, left) in [
+        ("both(1) { mut x, _ => x.go() }", "B")
+        ("both(1) { _, y => y.go() }", "A")
+        ("let all: Vec<B> = []\nspread(mut all, 1) { i, mut part => for x in part { x.go() } }", "A")
+        ("play(b(), 1) { mut x => x.go() }", "A")
+        ("play(a(), 1) { mut x => x.go() }", "B")
+    ] {
+        let rest = "let _ = fold([a()], { x => x.n }) + b().n\nboth(1) { _, _ => 1 }\nspread(mut [1], 1) { _, _ => {} }\nplay(1, 1) { _ => {} }\n$uses"
+        std.test.assert_eq_str(uses, found(app(rest, more), [.Dead]), "unused-function:main.blood:app.$left.go")
+    }
+    // The first that `fold` of a list passes is what the call began with.
+    let list = "let all: Vec<A> = [a()]\nlet _ = all.fold(b(), { sum, x => sum.go() }) + b().n"
+    std.test.assert_eq_str("fold", found(app(list, "struct A { n: u64 }\nfn a() -> A { A { n: 1 } }\nstruct B { n: u64 }\nfn B.go(b: B) -> B { b }\nfn b() -> B { B { n: 1 } }"), [.Dead]), "")
+}
+
+test "the label of a field in a pattern hides no local" {
+    let more = """
+        struct Key { n: u64 }
+        fn Key.size(k: Key) -> u64 { k.n }
+        struct Other { n: u64 }
+        fn Other.size(o: Other) -> u64 { o.n }
+        fn Other.new() -> Other { Other { n: 1 } }
+        enum Shape { Box { key: u64 }, Dot }
+        fn shape() -> Shape { if outside() { .Dot } else { .Box { key: 1 } } }
+        """
+    std.test.assert_eq_str("label", found(app("let key = Key { n: Other.new().n }\nif shape() is .Box { key: wide } { key.size() + wide }", more), [.Dead]),
+        "unused-function:main.blood:app.Other.size")
+    // Without a label the pattern makes a local with that name, here a number, and after one whatever is written there.
+    std.test.assert_eq_str("short", found(app("let key = Key { n: Other.new().n }\nif shape() is .Box { key } { key.size() }", more), [.Dead]), "unused-function:main.blood:app.Key.size\nunused-function:main.blood:app.Other.size")
+    std.test.assert_eq_str("renamed", found(app("let wide = Key { n: Other.new().n }\nif shape() is .Box { key: wide } { wide.size() }", more), [.Dead]), "unused-function:main.blood:app.Key.size\nunused-function:main.blood:app.Other.size")
+}
+
+test "arithmetic makes no struct" {
+    let more = """
+        struct Rect { n: f32 }
+        fn Rect.rounded(r: Rect) -> Rect { Rect { n: r.n } }
+        """
+    std.test.assert_eq_str("number", found(app("let r = Rect { n: 1.0 }\nlet took = outside().time - r.n\ntook.rounded()", more), [.Dead]), "unused-function:main.blood:app.Rect.rounded")
+    // What a call is given may be a number while it returns something else.
+    std.test.assert_eq_str("given", found(app("let r = Rect { n: 1.0 }\nlet took = outside(r.n - 1.0)\ntook.rounded()", more), [.Dead]), "")
+}
+
+test "numeric literals, ranges and grouped arithmetic call no user-defined conversions" {
+    let more = "struct Code { n: u64 }\nfn Code.to_u8(c: Code) -> u8 { 1 }"
+    for body in [
+        "let x = 6 + outside().len()\nlet _ = x.to_u8()"
+        "let _ = (0xC0u32 | (outside() >> 6u32)).to_u8()"
+        "for i in 0..20 { let _ = ((i * 7 + 3) & 255).to_u8() }"
+        "let x = std.num.min(10, outside())\nlet _ = x.to_u8()"
+    ] { std.test.assert_eq_str(body, found_of("app.Code.to_u8", app(body, more)), "unused-function:main.blood:app.Code.to_u8") }
+    for body in [
+        "let x = (Code { n: 1 }, 7)\nlet _ = x.0.to_u8()"
+        "let i = Code { n: 1 }\nfor i in 0..5 { let _ = i.to_u8() }\ni.to_u8()"
+        "let n = std.num.min(Code { n: 3 }, outside())\nn.to_u8()"
+    ] { std.test.assert_eq_str(body, found_of("app.Code.to_u8", app(body, more)), "") }
+}

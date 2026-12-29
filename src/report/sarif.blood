@@ -40,6 +40,7 @@ priv fn rule(mut out: std.bytes.Bytes, info: bandage.rules.Info) {
 priv fn level(s: bandage.rules.Severity) -> str {
     match s {
         .Off => "none"
+        .Advice => "note"
         .Warn => "warning"
         .Error => "error"
     }

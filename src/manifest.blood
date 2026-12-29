@@ -6,6 +6,10 @@ namespace bandage.manifest
 pub struct Dep {
     pub name: str
     pub line: u32
+    /// Its code comes with Blood, so it is known what a package of that name has.
+    pub of_blood: bool = false
+    /// Its code comes from Blood or Git.
+    pub is_fetched: bool = false
 }
 
 pub struct Package {
@@ -158,10 +162,11 @@ priv fn deps_of(v: Value, names: bandage.lex.Names) -> Vec<Dep> {
     let .List { items } = v else { return out }
     for item in items {
         let .Record { fields } = item else { continue }
-        let dep = Dep { name: "", line: 0 }
+        let dep = Dep { name: "", line: 0, is_fetched: is_from_outside(fields, names) }
         for f in fields {
             let key = names.text_of(f.name)
             if key == "name" { dep.name = text_of(f.value); dep.line = f.line }
+            else if key == "source" { dep.of_blood = f.value is .Word { name, .. } && names.text_of(name) == "Blood" }
         }
         if dep.name != "" { out.push(move dep) }
     }

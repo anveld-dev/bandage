@@ -1,0 +1,2 @@
+# tools/lexer calls this from its own generated main.
+entry = ["bandage.lex_reference.difference"]

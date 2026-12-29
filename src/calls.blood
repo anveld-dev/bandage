@@ -1,0 +1,237 @@
+/// How a function of a type is called, and which calls it takes. Both are a set of bits, eight for each way to call it: on a
+/// value, by the name of the type, and with the type left out, as in `let b: Box = .make(1)`. In each, bit `k` is for `k`
+/// arguments. A call can mean a function only if they share a bit.
+namespace bandage.calls
+
+pub const NONE: u16 = 0
+pub const ANY: u16 = 0xFFFF
+pub const ON_VALUE: u16 = 0x00FF
+/// The value counts as an argument here, so `Box.size(b)` has one.
+pub const BY_TYPE: u16 = 0xFF00
+/// Calls with this many arguments and those with more are not told apart.
+priv const MOST: u32 = 7
+
+/// Every way to call it. A call keeps only the first two, and has the bits of the last in place of those for a type.
+pub const EVERY: u32 = 0x00FF_FFFF
+
+/// What a function takes that also takes calls with its type left out, in the same numbers as by that type.
+pub fn with_left_out(takes: u16) -> u32 { takes.to_u32() | ((takes & BY_TYPE).to_u32() << 8) }
+
+/// The same call where the type is left out for certain, or for all that is known.
+pub fn left_out(calls: u16) -> u32 { (calls & ON_VALUE).to_u32() | ((calls & BY_TYPE).to_u32() << 8) }
+
+/// The same call where a type may be before the name, and not a value.
+pub fn of_name(calls: u16) -> u32 { (calls | ((calls & ON_VALUE) << 8)).to_u32() }
+
+/// The bit for `count` arguments.
+@inline(always)
+priv fn bit(count: u32) -> u16 { 1u16 << std.num.min(count, MOST).to_u16() }
+
+/// The bits for `least` to `most` arguments.
+priv fn bits(least: u32, most: u32) -> u16 {
+    let out = NONE
+    for k in std.num.min(least, MOST)..std.num.min(most, MOST) + 1 { out |= bit(k) }
+    out
+}
+
+/// The implicit calls on a tagged string's builder are `lit(piece)`, `val(value)` and `finish()`.
+pub fn interpolation(sym: u32) -> u16 { if sym == bandage.lex.FINISH { 1 } else { 1 << 1 } }
+
+/// The calls that the tokens after a dotted name make of its last word. The name is `from..to`, without a dot in front, which
+/// `leading` says it has. `partner` has the other bracket of each, and is empty where that is not known.
+pub fn made(tokens: [bandage.lex.Token], partner: [u32], from: u64, to: u64, leading: bool) -> u16 {
+    // What is in brackets on the next line is a statement of its own.
+    if to >= tokens.len() || tokens[to].newline() { return NONE }
+    let at = if tokens[to].sym == bandage.lex.LT { after_types(tokens, to) } else { to }
+    if at >= tokens.len() || tokens[at].newline() { return NONE }
+    let count = if tokens[at].sym == bandage.lex.LPAREN { arguments(tokens, partner, at) }
+        else if starts_closure(tokens, partner, at) && !is_matched(tokens, partner, from) { bit(1) }
+        else { return NONE }
+    if !leading { return count }
+    let is_apart = begins_apart(tokens, from - 1)
+    if !is_apart && follows_value(tokens, from - 1) { return count }
+    // A block may end a statement or be the value that the next line goes on from, and `.Red.code()` is called on `.Red`.
+    if to > from + 1 || (!is_apart && from > 1 && tokens[from - 2].sym == bandage.lex.RBRACE) { count | (count << 8) } else { count << 8 }
+}
+
+/// Whether the name at `from` is in what a `match` looks at, whose braces hold arms and no closure.
+priv fn is_matched(tokens: [bandage.lex.Token], partner: [u32], from: u64) -> bool {
+    let i = from
+    let least = from - std.num.min(from, LONGEST)
+    while i > least {
+        i -= 1
+        let t = tokens[i]
+        if t.sym == bandage.lex.MATCH && !t.raw() { return !(i > 0 && tokens[i - 1].sym == bandage.lex.DOT) }
+        if t.sym is bandage.lex.RPAREN | bandage.lex.RBRACKET {
+            if i >= partner.len() || partner[i].to_u64() >= i { return false }
+            i = partner[i].to_u64()
+        } else if t.newline() || t.sym is bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LBRACE | bandage.lex.RBRACE | bandage.lex.SEMI | bandage.lex.COMMA | bandage.lex.ASSIGN | bandage.lex.FAT_ARROW { return false }
+    }
+    false
+}
+
+@inline(always)
+priv fn sym(tokens: [bandage.lex.Token], i: u64) -> u32 { if i < tokens.len() { tokens[i].sym } else { bandage.lex.BLANK } }
+
+/// Whether the dot at `dot` begins a statement: a line that starts with `.Red` never goes on from the one before.
+@inline
+pub fn begins_apart(tokens: [bandage.lex.Token], dot: u64) -> bool { tokens[dot].newline() && dot + 1 < tokens.len() && tokens[dot + 1].is_upper() }
+
+/// Whether the dot at `dot` goes on from a value. Otherwise the type is left out, as in `let b: Box = .make(1)`.
+priv fn follows_value(tokens: [bandage.lex.Token], dot: u64) -> bool {
+    if dot == 0 { return false }
+    let before = tokens[dot - 1]
+    if before.kind() is .Str | .Number | .Char { return true }
+    before.sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.QUEST || (before.sym == bandage.lex.RBRACE && !tokens[dot].newline())
+}
+
+/// The index after the `<..>` that opens at `at`, or `at` if that is a comparison.
+pub fn after_types(tokens: [bandage.lex.Token], at: u64) -> u64 {
+    if at >= tokens.len() || tokens[at].sym != bandage.lex.LT { return at }
+    let depth: u32 = 0
+    let parens: u32 = 0
+    let brackets: u32 = 0
+    for i in at..std.num.min(tokens.len(), at + LONGEST) {
+        match tokens[i].sym {
+            bandage.lex.LT => { depth += 1 }
+            bandage.lex.GT => { depth -= 1 }
+            bandage.lex.SHR => { if depth < 2 { return at }; depth -= 2 }
+            bandage.lex.LPAREN => { parens += 1 }
+            bandage.lex.RPAREN => { if parens == 0 { return at }; parens -= 1 }
+            bandage.lex.LBRACKET => { brackets += 1 }
+            bandage.lex.RBRACKET => { if brackets == 0 { return at }; brackets -= 1 }
+            bandage.lex.SEMI => { if brackets == 0 { return at } }
+            _ => { if !is_in_type(tokens[i]) { return at } }
+        }
+        if depth == 0 { return if parens == 0 && brackets == 0 { i + 1 } else { at } }
+    }
+    at
+}
+
+/// More tokens than any list of types has.
+priv const LONGEST: u64 = 128
+
+@inline
+pub fn is_in_type(t: bandage.lex.Token) -> bool {
+    t.kind() is .Word | .Number || t.sym is bandage.lex.LT | bandage.lex.GT | bandage.lex.SHR | bandage.lex.COMMA | bandage.lex.DOT | bandage.lex.LPAREN | bandage.lex.RPAREN
+        | bandage.lex.LBRACKET | bandage.lex.RBRACKET | bandage.lex.SEMI | bandage.lex.ARROW | bandage.lex.QUEST | bandage.lex.COLON
+}
+
+/// Where the type begins whose `>` is right before the dot at `dot`, as `app.Box<u64>.make`: its first word and the index
+/// after its last.
+pub fn type_before(tokens: [bandage.lex.Token], dot: u64) -> Option<(u64, u64)> {
+    if dot == 0 || !(tokens[dot - 1].sym is bandage.lex.GT | bandage.lex.SHR) { return .None }
+    let depth: u32 = 0
+    let i = dot
+    let least = dot - std.num.min(dot, LONGEST)
+    while i > least {
+        i -= 1
+        match tokens[i].sym {
+            bandage.lex.GT => { depth += 1 }
+            bandage.lex.SHR => { depth += 2 }
+            bandage.lex.LT => { depth -= 1; if depth == 0 { break } }
+            _ => { if !is_in_type(tokens[i]) { return .None } }
+        }
+    }
+    if depth != 0 || i == 0 || !(tokens[i - 1].kind() is .Word) || !tokens[i - 1].is_upper() { return .None }
+    let first = i - 1
+    while first > 1 && tokens[first - 1].sym == bandage.lex.DOT && tokens[first - 2].kind() is .Word { first -= 2 }
+    .Some((first, i))
+}
+
+/// Whether the brace at `at`, right after a name, opens a closure. All such have an arrow, `{ => 1 }` too: what comes before it
+/// is names, patterns and types. `if on { (a, b) } else { c }` and `.Zoom { by: 2 }` have none.
+pub fn starts_closure(tokens: [bandage.lex.Token], partner: [u32], at: u64) -> bool {
+    if sym(tokens, at) != bandage.lex.LBRACE { return false }
+    let is_type = false
+    let i = at + 1
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.sym == bandage.lex.FAT_ARROW { return true }
+        if t.sym is bandage.lex.LPAREN | bandage.lex.LBRACKET {
+            // One that takes a pattern, and not a block that calls something.
+            if !is_type && tokens[i - 1].kind() is .Word && tokens[i - 1].sym != bandage.lex.MUT { return false }
+            // The rest of a file that ends in between is not known.
+            if i >= partner.len() || partner[i].to_u64() <= i { return true }
+            i = partner[i].to_u64() + 1
+            continue
+        }
+        if t.sym == bandage.lex.COLON { is_type = true }
+        else if !(t.kind() is .Word) && t.sym != bandage.lex.COMMA && !(is_type && (is_in_type(t) || t.sym == bandage.lex.PIPE)) { return false }
+        i += 1
+    }
+    false
+}
+
+/// The calls with as many arguments as the parenthesis at `open` has.
+priv fn arguments(tokens: [bandage.lex.Token], partner: [u32], open: u64) -> u16 {
+    if open >= partner.len() { return ON_VALUE }
+    let close = partner[open].to_u64()
+    let count: u32 = if close == open + 1 { 0 } else { 1 }
+    let i = open + 1
+    while i < close {
+        let t = tokens[i]
+        // A quoted `..$args` can supply any number of arguments.
+        if t.sym == bandage.lex.DOTDOT && (i == open + 1 || tokens[i - 1].sym == bandage.lex.COMMA) { return ON_VALUE }
+        // Arguments may be on lines of their own, several with a label are one, and `a < b, c > (d)` may be a call.
+        if t.sym is bandage.lex.COLON | bandage.lex.LT || (t.newline() && i > open + 1 && tokens[i - 1].sym != bandage.lex.COMMA) { return ON_VALUE }
+        if t.sym == bandage.lex.COMMA && i + 1 < close { count += 1 }
+        i = if bandage.lex.is_open(t.sym) { partner[i].to_u64() + 1 } else { i + 1 }
+    }
+    // A block behind them is one more, unless it is that of an `if` or the like.
+    if sym(tokens, close + 1) == bandage.lex.LBRACE && !tokens[close + 1].newline() { bits(count, count + 1) } else { bit(count) }
+}
+
+/// Which calls a function accepts. For a different first parameter, `first` is the last word
+/// of its type or the opening delimiter of a slice, tuple or function type.
+@derive(Copy)
+pub struct Taken { pub calls: u16, pub first: Option<u32> }
+
+/// The parameters open at `open`, and `of` is the last word of the type that the function is of.
+pub fn taken(tokens: [bandage.lex.Token], partner: [u32], open: u64, of: u32) -> Taken {
+    let unknown = Taken { calls: ANY, first: .None }
+    if sym(tokens, open) != bandage.lex.LPAREN { return unknown }
+    let close = partner[open].to_u64()
+    if close == open + 1 { return Taken { calls: bit(0) << 8, first: .None } }
+    let (count, optional, commas): (u32, u32, u32) = (0, 0, 0)
+    let depth: u32 = 0
+    let i = open + 1
+    let first: Option<u32> = .None
+    while i < close {
+        match tokens[i].sym {
+            bandage.lex.LT => { depth += 1 }
+            bandage.lex.GT => { depth -= std.num.min(depth, 1) }
+            // In `items: Vec<T>=[]`, the generic closer and default form a single token.
+            bandage.lex.GE => { if depth > 0 { depth -= 1; if depth == 0 { optional += 1 } } }
+            bandage.lex.SHR => { depth -= std.num.min(depth, 2) }
+            bandage.lex.AT | bandage.lex.DOTDOT => return unknown
+            bandage.lex.COLON => { count += 1; if count == 1 { first = type_at(tokens, partner, i + 1, of) } }
+            bandage.lex.ASSIGN => { optional += 1 }
+            bandage.lex.COMMA => { if depth == 0 && i + 1 < close { commas += 1 } }
+            _ => {}
+        }
+        i = if bandage.lex.is_open(tokens[i].sym) { partner[i].to_u64() + 1 } else { i + 1 }
+    }
+    // One without a type is there.
+    if count == 0 || commas >= count || optional > count { return unknown }
+    // The value itself is the first.
+    let least = std.num.max(count - optional, 1) - 1
+    Taken { calls: bits(least, count - 1) | (bits(count - optional, count) << 8), first }
+}
+
+/// A first parameter that cannot be the declaring type. Leave an alias for the graph to check.
+priv fn type_at(tokens: [bandage.lex.Token], partner: [u32], at: u64, of: u32) -> Option<u32> {
+    let i = at
+    while sym(tokens, i) is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.LINEAR || (sym(tokens, i + 1) != bandage.lex.DOT && i + 1 < tokens.len() && tokens[i].kind() is .Word && tokens[i + 1].kind() is .Word && !tokens[i + 1].newline()) { i += 1 }
+    if sym(tokens, i) is bandage.lex.LBRACKET | bandage.lex.PIPE { return .Some(tokens[i].sym) }
+    if sym(tokens, i) == bandage.lex.LPAREN {
+        let end = partner[i].to_u64()
+        if i + 1 == end || sym(tokens, end + 1) == bandage.lex.ARROW ||
+            bandage.tokens.param_end(tokens, partner, (i + 1).to_u32(), end.to_u32()) < end.to_u32() {
+            return .Some(bandage.lex.LPAREN)
+        }
+    }
+    if i >= tokens.len() || !(tokens[i].kind() is .Word) { return .None }
+    while sym(tokens, i + 1) == bandage.lex.DOT && i + 2 < tokens.len() && tokens[i + 2].kind() is .Word { i += 2 }
+    if tokens[i].sym == of || tokens[i].sym == bandage.lex.SELF_TYPE { .None } else { .Some(tokens[i].sym) }
+}

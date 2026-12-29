@@ -1,0 +1,198 @@
+/// What a file tells the others of its services, and what it leaves open about its own functions until they are known.
+/// It holds names only, so the tokens can go, and a change in one file is seen in what the unchanged ones left open.
+namespace bandage.lint.effects
+
+pub struct Links {
+    /// Whether the file was looked at. Nothing is known of the functions of one that was not, as of a generated one.
+    pub is_read: bool = false
+    /// By item, for those that have something to tell.
+    pub told: Vec<Told> = []
+    /// What the operations of impls need, whose callers only see the trait.
+    pub of_impls: Span = Span {}
+    pub open: Vec<Open> = []
+    /// Per-entry suppression lines, needs then fails, for each function in `open`.
+    pub entry_lines: Vec<u32> = []
+    pub asks: Vec<Ask> = []
+    pub groups: Vec<Group> = []
+    pub paths: Vec<Path> = []
+    pub words: Vec<u32> = []
+    /// Trait bounds `T: Trait` on the generic parameters of functions in `open`.
+    pub bounds: Vec<Bound> = []
+    /// The texts like `"fn {T}.load"` for what a derive writes, with effects that show nowhere.
+    pub writes: Vec<u32> = []
+    /// Cross-file facts and pending checks for `dead-provide-arena` and `unused-pure-result`.
+    pub late: Late = Late.new()
+}
+
+/// A trait bound on a function's type parameter.
+@derive(Copy)
+pub struct Bound { pub param: u32, pub trait_path: Path }
+
+/// A dotted name: `len` of `Links.words` from `at` on.
+@derive(Copy)
+pub struct Path { pub at: u32 = 0, pub len: u32 = 0 }
+
+/// `from..to` in `Links.paths`.
+@derive(Copy)
+pub struct Span { pub from: u32 = 0, pub to: u32 = 0 }
+
+/// What `Parsed` does not have of a declaration.
+@derive(Copy)
+pub struct Told {
+    pub item: u32
+    pub needs: Span = Span {}
+    /// Of a layer only. Functions have theirs in `Parsed.subject`.
+    pub fails: Span = Span {}
+    /// The services a layer stands in for, or the layers of a bundle.
+    pub gives: Span = Span {}
+    pub is_bundle: bool = false
+    /// A service whose operations are C functions.
+    pub is_extern: bool = false
+}
+
+/// A function that lists something which this file alone cannot tell to be used. The bits are those of its lists.
+@derive(Copy)
+pub struct Open {
+    pub item: u32
+    pub line: u32
+    pub lines_from: u32
+    pub needs: Span
+    pub fails: Span
+    pub open_needs: u64
+    pub open_fails: u64
+    pub asks_from: u32
+    pub asks_to: u32
+    pub bounds_from: u32
+    pub bounds_to: u32
+}
+
+@derive(Copy, Eq)
+pub enum Question {
+    /// What the function called this needs.
+    Calls
+    /// The same if it is one, for a name that is not called right there. It may be that of a service.
+    Names
+    /// How the function called this fails, with a `?` after the call.
+    Fails
+    /// The failure that this function returns, after a `fail`.
+    Returns
+    /// The type or variant after a `fail`.
+    Raises
+    /// The failure in the `Result` that the function called this returns, with `.value()?` after the call.
+    Unwraps
+    /// The variant in `fail .Missing`.
+    Variant
+    /// What the layers of `group` need and how they fail.
+    Provides
+    /// Structured concurrency (`scope`, `fork`, `all`, `race`, `race_ok`, `with_timeout`) needs `std.tasks.Tasks`.
+    Tasks
+    /// `with_timeout` raises `std.tasks.Timeout`.
+    Timeout
+}
+
+/// What a piece of code asks of a name.
+@derive(Copy)
+pub struct Ask {
+    pub about: Question
+    /// It is a method called on something of a type that is not known here. Its name is the last word, after those of
+    /// `World.trace` if that has any.
+    pub on_value: bool = false
+    /// It is given a function by name, with all that one does.
+    pub is_handed: bool = false
+    /// It may be the name of a local value, which has no use for a service.
+    pub may_be_value: bool = false
+    pub path: Path
+    /// The innermost `provide` around it in `Links.groups`, or `NONE`.
+    pub group: u32
+    /// The listed names it can be about: those that are still open and that no `catch` around it takes.
+    pub among: u64
+}
+
+/// The layers of a `provide`: for each the service before the `=`, if any, and its own name.
+@derive(Copy)
+pub struct Group { pub layers: Span, pub around: u32 }
+
+pub fn Links.new() -> Links { Links {} }
+
+pub fn Links.pending(l: Links) -> bool { l.open.len() > 0 || l.late.pending() }
+
+/// The words that have to be known in the whole project.
+pub fn Links.mark_used(l: Links, mut used: Vec<bool>) {
+    for w in l.words { used[w.to_u64()] = true }
+    for w in l.writes { used[w.to_u64()] = true }
+    for b in l.bounds { used[b.param.to_u64()] = true }
+    l.late.mark_used(mut used)
+}
+
+pub fn Links.of_item(l: Links, item: u32) -> Option<Told> {
+    let (lo, hi): (u64, u64) = (0, l.told.len())
+    while lo < hi { let mid = (lo + hi) / 2; if l.told[mid].item < item { lo = mid + 1 } else { hi = mid } }
+    if lo < l.told.len() && l.told[lo].item == item { .Some(l.told[lo]) } else { .None }
+}
+
+pub fn Links.paths_of(l: Links, s: Span) -> [Path] from { l } { l.paths.view_of()[s.from.to_u64()..s.to.to_u64()] }
+
+pub fn Links.words_of(l: Links, p: Path) -> [u32] from { l } { l.words.view_of()[p.at.to_u64()..(p.at + p.len).to_u64()] }
+
+/// Adds the path `first..=last`, which has a dot between any two words.
+fn Links.add_path(mut l: Links, c: bandage.lint.Code, first: u32, last: u32) {
+    let at = l.words.len().to_u32()
+    let i = first
+    while i <= last { l.words.push(c.t.sym(i)); i += 2 }
+    l.paths.push(Path { at, len: l.words.len().to_u32() - at })
+}
+
+/// Adds the names in the braces that open at `open`, or none if that is 0.
+fn Links.add_entries(mut l: Links, c: bandage.lint.Code, open: u32) -> Span {
+    let from = l.paths.len().to_u32()
+    for e in entries(c, open) { l.add_path(c, e.first, e.last) }
+    Span { from, to: l.paths.len().to_u32() }
+}
+
+/// Notes what others have to know of the declarations of the file.
+fn Links.tell(mut l: Links, c: bandage.lint.Code, w: World) {
+    l.is_read = true
+    for d in w.decls {
+        let item = c.parsed.items[d.item.to_u64()]
+        match item.kind {
+            .Fn => {
+                let d = if d.open != 0 { d } else { without_body(c, d) }
+                if d.needs != 0 { let needs = l.add_entries(c, d.needs); l.told.push(Told { item: d.item, needs }) }
+            }
+            .Service => { for i in item.from..item.name_at { if c.t.sym(i) == bandage.lex.EXTERN { l.told.push(Told { item: d.item, is_extern: true }); break } } }
+            .Layer | .Bundle => l.tell_layer(c, d, item)
+            .Trait => { for i in item.from..item.name_at { if c.t.kind(i) is .Str && c.t.text(i).starts_with(bandage.lex.OUTPUT) { l.writes.push(c.t.sym(i)) } } }
+            _ => {}
+        }
+    }
+    let from = l.paths.len().to_u32()
+    for f in c.parsed.funcs {
+        if !(c.parsed.items[f.item.to_u64()].kind is .Impl) { continue }
+        let i = f.name_to
+        while i < f.body { if c.t.sym(i) == bandage.lex.NEEDS && c.t.sym(i + 1) == bandage.lex.LBRACE { let _ = l.add_entries(c, i + 1) }; i = past(c, i) }
+    }
+    l.of_impls = Span { from, to: l.paths.len().to_u32() }
+}
+
+priv fn Links.tell_layer(mut l: Links, c: bandage.lint.Code, d: Decl, item: bandage.syntax.Item) {
+    let i = past_generics(c, item.name_at + (c.parsed.path(item).len() * 2 - 1).to_u32(), item.to)
+    if c.t.sym(i) == bandage.lex.LPAREN { i = c.t.after(i) }
+    if c.t.sym(i) == bandage.lex.ASSIGN {
+        let gives = l.add_entries(c, if c.t.sym(i + 1) == bandage.lex.LBRACE { i + 1 } else { 0 })
+        l.told.push(Told { item: d.item, gives, is_bundle: true })
+        return
+    }
+    if d.open == 0 { return }
+    let from = l.paths.len().to_u32()
+    while i < d.open && !(c.t.sym(i) is bandage.lex.NEEDS | bandage.lex.FAILS) {
+        if !c.t.is_word(i) || c.t.sym(i) == bandage.lex.FOR { i = past(c, i); continue }
+        let first = i
+        while c.t.sym(i + 1) == bandage.lex.DOT && c.t.is_word(i + 2) { i += 2 }
+        l.add_path(c, first, i)
+        i = past_generics(c, i + 1, d.open)
+    }
+    let gives = Span { from, to: l.paths.len().to_u32() }
+    let needs = l.add_entries(c, d.needs)
+    let fails = l.add_entries(c, d.fails)
+    l.told.push(Told { item: d.item, needs, fails, gives })
+}

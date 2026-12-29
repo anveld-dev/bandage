@@ -7,53 +7,68 @@ pub enum State { Dead, Live, Export, Test }
 
 pub struct Reach {
     pub state: Vec<State>
-    /// The node that made each live, or `ROOT`.
-    pub why: Vec<u32>
-    /// Used by something, the tests of its own package aside.
-    pub referenced: Vec<bool>
-    /// Per package: a library, whose items that are not `priv` are its API. Blood still treats an
-    /// unmarked item as public.
+    /// Reached by itself, and not only from something else.
+    pub is_root: Vec<bool>
+    /// Per package: protect the public API, including unmarked items. Set for explicit
+    /// `public_packages` in either mode and other libraries in an open workspace.
     pub library: Vec<bool>
-    /// Per package: another package uses it.
+    /// Per package: reachable code in another package uses it. Filled by `find_unused`.
     pub used: Vec<bool>
+    /// The exports that nothing uses, the tests of their own package aside. Empty unless `find_unused` was called.
+    pub unused: Vec<bool>
+    /// The same: reached from a program or a test, and not only from what a library exports.
+    priv needed: Vec<bool>
 }
 
-pub const ROOT: u32 = 0xFFFF_FFFF
+/// Whether nothing uses `i`, which only exports lead to, or nothing but others of which that is true.
+pub fn Reach.is_unused_export(r: Reach, i: u32) -> bool { r.needed.len() > 0 && r.state[i.to_u64()] is .Export && !r.needed[i.to_u64()] }
 
-pub struct Walk { priv reach: Reach, priv queue: Vec<u32>, priv seen: Vec<u64>, priv now: State }
-
-pub fn run(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Reach needs { std.tasks.Tasks } { without(p, g, config, [], []) }
-
-/// As if the definitions in `cut` were gone. What is dead anyway but stays there is in `kept`.
-pub fn without(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, cut: Vec<u32>, kept: Vec<u32>) -> Reach needs { std.tasks.Tasks } {
-    let w = start_without(p, g, config, cut)
-    finish_without(g, move w, kept)
+/// What definitions lead to. `seen` has the groups of methods that something live calls, one set for each row of
+/// `Graph.sight`, and `called` the methods that it may mean. All methods of a group in `settled` are in `called`.
+pub struct Walk {
+    priv state: Vec<State>
+    priv is_root: Vec<bool>
+    priv queue: Vec<u32>
+    priv seen: Vec<u64>
+    priv settled: Vec<u64>
+    priv called: Vec<u64>
+    priv now: State
+    priv library: Vec<bool>
+    priv claims: Claims
+    /// The walk may stop when these are reached, if there are any, and how many are left.
+    priv is_target: Vec<bool>
+    priv left: u64
+    /// Whether ambiguous edges, impls and method calls into test files are skipped (during `.Live` and `.Export`).
+    priv skip_tests: bool
+    /// Which files have only test users and should stay out of ambiguous production references.
+    priv test_only: Vec<bool>
 }
 
-/// The walks from what is live, exported and a test. They do not ask what is `kept`, so they can go on beside `run`.
+/// What some task has told of. The tasks of a walk share them, so that each thing comes up once.
+priv struct Claims { nodes: Vec<std.sync.Atomic<u64>>, seen: Vec<std.sync.Atomic<u64>>, settled: Vec<std.sync.Atomic<u64>> }
+
+pub fn run(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Reach needs { std.tasks.Tasks } { finish_without(g, start_without(p, g, config, []), []) }
+
+/// The walks from what is live, exported and a test, as if the definitions in `cut` were gone. They do not ask what stays
+/// though it is dead, so they can go on beside `run`.
 pub fn start_without(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, cut: Vec<u32>) -> Walk needs { std.tasks.Tasks } {
-    let n = g.nodes.len()
-    let w = Walk.new(p, g, libraries(p, g))
+    let w = Walk.new(p, g)
+    w.skip_tests = true
     // They look reached, so no walk goes on from them.
-    for i in cut { w.reach.state[i.to_u64()] = .Live }
-    let is_public_pkg = public_pkgs(p, w.reach.library, config)
-    let entry_at = match_entries(p, g, config)
-    for i in 0..n { if is_production_root(p, g, is_public_pkg, entry_at, i.to_u32()) { w.reached(g, i.to_u32(), ROOT) } }
-    for name in p.entries { reach_name(p, g, mut w, name) }
-    reach_faults(p, g, mut w)
-    interpolators(g, mut w)
+    for i in cut { w.state[i.to_u64()] = .Live }
+    let public = public_pkgs(p, config)
+    w.library = if config.closed_world { public.clone() } else { libraries(p, g, public) }
+    start_production(p, g, config, public, mut w)
     drain(g, mut w)
-    w.now = .Export
-    for i in 0..n {
-        let node = g.nodes[i]
-        if !(node.vis is .Priv) && node.at != bandage.graph.NONE && w.reach.library[node.pkg.to_u64()] && !p.files[node.file.to_u64()].in_tests { w.reached(g, i.to_u32(), ROOT) }
+    if !config.closed_world {
+        w.now = .Export
+        for i in 0..g.nodes.len() { if is_export(p, w.library, g.nodes[i]) { w.start(g, i.to_u32()) } }
+        drain(g, mut w)
     }
-    drain(g, mut w)
     w.now = .Test
-    for i in 0..n {
-        let node = g.nodes[i]
-        if node.kind is .Test || (p.files[node.file.to_u64()].in_tests && node.is_root) { w.reached(g, i.to_u32(), ROOT) }
-    }
+    w.skip_tests = false
+    w.reset_groups()
+    start_tests(p, g, mut w)
     drain(g, mut w)
     w
 }
@@ -62,59 +77,140 @@ pub fn start_without(p: bandage.project.Project, g: bandage.graph.Graph, config:
 pub fn finish_without(g: bandage.graph.Graph, move w: Walk, kept: Vec<u32>) -> Reach needs { std.tasks.Tasks } {
     if kept.len() > 0 {
         w.now = .Export
-        for i in kept { w.reached(g, i, ROOT) }
+        for i in kept { w.start(g, i) }
         drain(g, mut w)
     }
-    let Walk { reach: out, .. } = move w
-    out
+    let Walk { state, is_root, library, .. } = move w
+    Reach { state, is_root, library, used: [], unused: [], needed: [] }
 }
 
 /// Whether each node is one of `roots` or something they lead to.
-pub fn from(p: bandage.project.Project, g: bandage.graph.Graph, roots: Vec<u32>) -> Vec<bool> needs { std.tasks.Tasks } {
-    from_until(p, g, roots, [])
-}
+pub fn from(p: bandage.project.Project, g: bandage.graph.Graph, roots: Vec<u32>) -> Vec<bool> needs { std.tasks.Tasks } { from_until(p, g, roots, []) }
 
-/// Reachability from `roots` without `why` or `referenced`; stops early once every node in `targets` is reached.
+/// The same, but it stops early once every node in `targets` is reached.
 pub fn from_until(p: bandage.project.Project, g: bandage.graph.Graph, roots: Vec<u32>, targets: Vec<u32>) -> Vec<bool> needs { std.tasks.Tasks } {
-    let n = g.nodes.len()
-    let w = LeanWalk {
-        visited: Vec.filled(n, false), queue: Vec.with_capacity(n), seen: Vec.filled((p.names.len() + 63) / 64, 0)
-        is_target: if targets.len() > 0 { Vec.filled(n, false) } else { [] }, remaining: 0
-    }
-    for t in targets {
-        if !w.is_target[t.to_u64()] { w.is_target[t.to_u64()] = true; w.remaining += 1 }
-    }
-    let has_targets = targets.len() > 0
-    for i in roots { w.mark(i) }
-    reach_faults_lean(p, g, mut w)
-    for sym in [bandage.lex.BEGIN, bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { w.mention(g, sym) }
-    drain_lean(g, mut w, has_targets)
-    w.visited
+    let w = Walk.new(p, g)
+    if targets.len() > 0 { w.is_target = Vec.filled(g.nodes.len(), false) }
+    for t in targets { if !w.is_target[t.to_u64()] { w.is_target[t.to_u64()] = true; w.left += 1 } }
+    for i in roots { w.start(g, i) }
+    start_unknown(p, g, .None, mut w)
+    drain(g, mut w)
+    w.reached()
 }
 
-priv fn Walk.new(p: bandage.project.Project, g: bandage.graph.Graph, move library: Vec<bool>) -> Walk {
+priv fn Walk.new(p: bandage.project.Project, g: bandage.graph.Graph) -> Walk {
     let n = g.nodes.len()
-    let reach = Reach { state: Vec.filled(n, State.Dead), why: Vec.filled(n, ROOT), referenced: Vec.filled(n, false), library, used: g.used_pkgs.clone() }
-    Walk { reach, queue: Vec.with_capacity(n), seen: Vec.filled((p.names.len() + 63) / 64, 0), now: .Live }
+    Walk {
+        state: Vec.filled(n, State.Dead), is_root: Vec.filled(n, false), queue: Vec.with_capacity(n)
+        seen: Vec.filled(g.seen_words(), 0), settled: Vec.filled((g.groups.len() + 63) / 64, 0), called: Vec.filled((n + 63) / 64, 0)
+        now: .Live, library: [], claims: Claims { nodes: [], seen: [], settled: [] }, is_target: [], left: 0
+        skip_tests: false, test_only: [f.in_tests for f in p.files]
+    }
 }
 
-/// `Tag"..$x"` calls these on what the interpolator's `begin` returns.
-priv fn interpolators(g: bandage.graph.Graph, mut w: Walk) {
-    for sym in [bandage.lex.BEGIN, bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { mention(g, mut w, sym, ROOT) }
+@inline(always)
+priv fn Walk.skips(w: Walk, g: bandage.graph.Graph, node: u32) -> bool { w.skip_tests && w.test_only[g.nodes[node.to_u64()].file.to_u64()] }
+
+/// A change in which files may supply methods invalidates group lookups. Methods
+/// already reached stay reached, and `called` still keeps each one unique.
+priv fn Walk.reset_groups(mut w: Walk) {
+    for x in mut w.seen { x = 0 }
+    for x in mut w.settled { x = 0 }
+    w.claims = Claims { nodes: [], seen: [], settled: [] }
+}
+
+priv fn Walk.reached(w: Walk) -> Vec<bool> { [!(s is .Dead) for s in w.state] }
+
+priv fn start_production(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, is_public_pkg: Vec<bool>, mut w: Walk) {
+    let entry_at = match_entries(p, g, config)
+    for i in 0..g.nodes.len() { if is_production_root(p, g, is_public_pkg, entry_at, i.to_u32()) { w.start_any(i.to_u32()) } }
+    if !config.replace_entry { for name in p.entries { start_name(p, g, mut w, name) } }
+    if p.package("std") is .Some(_) {
+        for name in IMPLICIT { start_name(p, g, mut w, name) }
+    }
+    start_unknown(p, g, .Some(false), mut w)
+}
+
+priv fn start_tests(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Walk, owners: [State] = []) {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        let in_tests = p.files[n.file.to_u64()].in_tests
+        if n.kind is .Test || (in_tests && (g.is_root(n) || p.files[n.file.to_u64()].ignore_definitions)) { w.start(g, i.to_u32()) }
+        else if in_tests && n.kind is .Impl && n.owner != bandage.graph.NONE {
+            let state = if owners.len() == 0 { w.state[n.owner.to_u64()] } else { owners[n.owner.to_u64()] }
+            if !(state is .Dead) { w.start(g, i.to_u32()) }
+        }
+    }
+    start_unknown(p, g, .Some(true), mut w)
+}
+
+priv fn is_export(p: bandage.project.Project, library: Vec<bool>, n: bandage.graph.Node) -> bool {
+    !(n.vis is .Priv) && n.at != bandage.graph.NONE && library[n.pkg.to_u64()] && !p.files[n.file.to_u64()].in_tests
+}
+
+/// What no item says that it uses. `Tag"..$x"` calls `lit`, `val` and `finish` on what an `@interpolator`'s `begin`
+/// returns, and all files that did not parse have lost their references, so every word in them counts as one.
+priv fn start_unknown(p: bandage.project.Project, g: bandage.graph.Graph, fault_tests: Option<bool>, mut w: Walk) {
+    if faulty_word_bits(p, fault_tests) is .Some(bits) {
+        for i in 0..g.nodes.len() {
+            let n = g.nodes[i]
+            if n.at != bandage.graph.NONE && bandage.graph.bit_get(bits, g.trie.sym[n.at.to_u64()]) { w.start(g, i.to_u32()) }
+        }
+    }
+    // A tagged string has its own edges. Only builders callable from outside need extra roots.
+    if !p.config.closed_world { start_interpolators(p, g, mut w) }
+}
+
+priv fn start_interpolators(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Walk) {
+    let rows: Vec<u32> = []
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if !(n.kind is .Fn) || !g.is_root(n) || w.skips(g, i.to_u32()) { continue }
+        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+        let has = for a in parsed.attrs(parsed.items[n.item.to_u64()]) {
+            if a is bandage.lex.INTERPOLATOR { break true }
+        } else { false }
+        if has {
+            let row = g.sight.row(n.file)
+            if !rows.contains(row) { rows.push(row) }
+        }
+    }
+    if rows.len() == 0 { return }
+    for sym in [bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] {
+        let need = bandage.calls.interpolation(sym).to_u32()
+        let d = g.first_named[sym.to_u64()]
+        while d != bandage.graph.NONE {
+            let dn = g.nodes[d.to_u64()]
+            if (dn.takes & need) != 0 && (dn.foreign || interpolator_sees(g, rows.view_of(), dn)) { w.call(g, d) }
+            d = g.next_named[d.to_u64()]
+        }
+    }
+}
+
+priv fn interpolator_sees(g: bandage.graph.Graph, rows: [u32], dn: bandage.graph.Node) -> bool {
+    for row in rows {
+        if g.in_sight(row, dn) { return true }
+        if dn.owner != bandage.graph.NONE && g.in_sight(row, g.nodes[dn.owner.to_u64()]) { return true }
+    }
+    false
 }
 
 /// No entry and no `main`: something others build on.
-priv fn libraries(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<bool> {
+priv fn libraries(p: bandage.project.Project, g: bandage.graph.Graph, public: Vec<bool>) -> Vec<bool> {
     let out = [k.manifest.entry == "" for k in p.packages]
+    for name in p.entries {
+        each_named(p, g, name, { d => out[g.nodes[d.to_u64()].pkg.to_u64()] = false })
+    }
     for n in g.nodes {
         if g.is_main(p.names, n) && !p.files[n.file.to_u64()].in_tests { out[n.pkg.to_u64()] = false }
     }
+    for k in 0..out.len() { if public[k] { out[k] = true } }
     out
 }
 
-priv fn public_pkgs(p: bandage.project.Project, library: Vec<bool>, config: bandage.config.Config) -> Vec<bool> {
-    if config.public_packages.len() == 0 { return Vec.filled(p.packages.len(), false) }
-    [library[k] && config.public_packages.contains(p.packages[k].name) for k in 0..p.packages.len()]
+/// A package may also ship a command. The explicit public API still takes precedence.
+priv fn public_pkgs(p: bandage.project.Project, config: bandage.config.Config) -> Vec<bool> {
+    [config.public_packages.contains(pkg.name) for pkg in p.packages]
 }
 
 /// Matches `config.entry` directly against `g.trie` using one reused byte buffer (zero per-node allocations).
@@ -157,11 +253,14 @@ priv fn is_entry_bytes(config: bandage.config.Config, name: [u8]) -> bool {
 priv fn is_production_root(p: bandage.project.Project, g: bandage.graph.Graph, is_public_pkg: Vec<bool>, entry_at: Vec<bool>, i: u32) -> bool {
     let n = g.nodes[i.to_u64()]
     let file: view bandage.project.File = p.files[n.file.to_u64()]
-    if file.in_tests || n.kind is .Test { return false }
-    if file.ignored || n.is_root { return true }
-    if n.at == bandage.graph.NONE { return false }
-    if !(n.vis is .Priv) && is_public_pkg[n.pkg.to_u64()] { return true }
-    entry_at.len() > 0 && entry_at[n.at.to_u64()]
+    if n.kind is .Test { return false }
+    if n.at != bandage.graph.NONE && entry_at.len() > 0 && entry_at[n.at.to_u64()] { return true }
+    if file.in_tests {
+        // A test batch may include ordinary programs. Tests' own C callbacks stay test roots.
+        return n.kind is .Fn && !(n.vis is .Priv) && g.is_root(n) && !p.packages[n.pkg.to_u64()].test_path(file.path)
+    }
+    if file.ignore_definitions || g.is_root(n) { return true }
+    n.at != bandage.graph.NONE && !(n.vis is .Priv) && is_public_pkg[n.pkg.to_u64()]
 }
 
 /// Whether the config says that code outside the project calls it.
@@ -170,7 +269,7 @@ pub fn is_entry(config: bandage.config.Config, name: str) -> bool {
     false
 }
 
-priv fn reach_name(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Walk, name: str) {
+priv fn each_named(p: bandage.project.Project, g: bandage.graph.Graph, name: str, body: |u32| -> ()) {
     let at: u32 = 0
     for part in name.split(".") {
         let .Some(sym) = p.names.find(part) else { return }
@@ -179,18 +278,25 @@ priv fn reach_name(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Wa
     }
     let d = g.trie.first_def[at.to_u64()]
     while d != bandage.graph.NONE {
-        w.reached(g, d, ROOT)
+        body(d)
         d = g.trie.next_def[d.to_u64()]
     }
 }
 
-/// All files that did not parse have lost their references, so every word in them counts as one.
-priv fn faulty_word_bits(p: bandage.project.Project) -> Option<Vec<u64>> {
-    let any = for f in p.files { if f.fault is .Some(_) { break true } } else { false }
+priv fn start_name(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Walk, name: str) {
+    each_named(p, g, name, { d => w.start_any(d) })
+}
+
+/// Bitset of the words in files that did not parse, optionally filtered by `in_tests`.
+priv fn faulty_word_bits(p: bandage.project.Project, only_tests: Option<bool>) -> Option<Vec<u64>> {
+    let any = for f in p.files {
+        if f.fault is .Some(_) && match only_tests { .Some(want) => f.in_tests == want, .None => true } { break true }
+    } else { false }
     if !any { return .None }
     let bits: Vec<u64> = Vec.filled((p.names.len() + 63) / 64, 0)
     for f in p.files {
         if f.fault is .None { continue }
+        if only_tests is .Some(want) && f.in_tests != want { continue }
         each_raw_word(f.text, { word =>
             if p.names.find(word) is .Some(sym) {
                 let s = sym.to_u64()
@@ -199,28 +305,6 @@ priv fn faulty_word_bits(p: bandage.project.Project) -> Option<Vec<u64>> {
         })
     }
     .Some(bits)
-}
-
-priv fn reach_faults(p: bandage.project.Project, g: bandage.graph.Graph, mut w: Walk) {
-    let .Some(bits) = faulty_word_bits(p) else { return }
-    for i in 0..g.nodes.len() {
-        let n = g.nodes[i]
-        if n.at != bandage.graph.NONE {
-            let s = g.trie.sym[n.at.to_u64()].to_u64()
-            if (bits[s >> 6] & (1u64 << (s & 63))) != 0 { w.reached(g, i.to_u32(), ROOT) }
-        }
-    }
-}
-
-priv fn reach_faults_lean(p: bandage.project.Project, g: bandage.graph.Graph, mut w: LeanWalk) {
-    let .Some(bits) = faulty_word_bits(p) else { return }
-    for i in 0..g.nodes.len() {
-        let n = g.nodes[i]
-        if n.at != bandage.graph.NONE {
-            let s = g.trie.sym[n.at.to_u64()].to_u64()
-            if (bits[s >> 6] & (1u64 << (s & 63))) != 0 { w.mark(i.to_u32()) }
-        }
-    }
 }
 
 pub fn each_raw_word(text: view str, body: |view str| -> ()) {
@@ -247,38 +331,182 @@ pub fn has_raw_word(text: str, target: str) -> bool {
     false
 }
 
+/// Finds the exports that nothing uses, and transitively those that only such exports or same-package tests use.
+pub fn Reach.find_unused(mut r: Reach, p: bandage.project.Project, g: bandage.graph.Graph) needs { std.tasks.Tasks } {
+    // An unreachable reference does not make a standalone library an internal one.
+    r.used = Vec.filled(p.packages.len(), false)
+    for i in 0..g.nodes.len() {
+        if r.state[i] is .Dead { continue }
+        let n = g.nodes[i]
+        for u in g.uses_of(n) {
+            let to = g.nodes[u.node.to_u64()].pkg
+            if to != n.pkg { r.used[to.to_u64()] = true }
+        }
+    }
+    r.needed = needed_for_exports(p, g, r)
+    r.unused = [r.state[i] is .Export && r.is_root[i] && r.used[g.nodes[i].pkg.to_u64()] && !r.needed[i] for i in 0..g.nodes.len()]
+    let is_asked: Vec<bool> = Vec.filled(g.groups.len(), false)
+    for k in 0..is_asked.len() { for d in g.groups.members_of(k.to_u32()) { if r.unused[d.to_u64()] { is_asked[k] = true; break } } }
+    let some = std.num.max(PART, (g.nodes.len() + 63) / 64)
+    let starts = [i * some for i in 0..(g.nodes.len() + some - 1) / some]
+    for used in move std.tasks.par_map_dynamic(starts.view_of(), 1, { from => used_by(g, r, is_asked, from, std.num.min(from + some, g.nodes.len())) }) {
+        for d in used { r.unused[d.to_u64()] = false }
+    }
+}
+
+/// What production code or tests of another package reach, without counting a library's own tests as users of its exports.
+priv fn needed_for_exports(p: bandage.project.Project, g: bandage.graph.Graph, r: Reach) -> Vec<bool> needs { std.tasks.Tasks } {
+    // An exported helper can be called by its own tests and in turn consume another library.
+    let tests = Walk.new(p, g)
+    start_tests(p, g, mut tests, r.state.view_of())
+    drain(g, mut tests)
+    let w = Walk.new(p, g)
+    w.skip_tests = true
+    // Reuse the production reachability and only extend it from cross-package users.
+    for i in 0..r.state.len() {
+        if r.state[i] is .Live {
+            w.state[i] = .Live
+            w.test_only[g.nodes[i].file.to_u64()] = false
+        }
+    }
+    if !start_cross_package_tests(g, r, tests.state, mut w) { return [s is .Live for s in r.state] }
+    drain(g, mut w)
+    w.reached()
+}
+
+/// Seeds definitions reached directly from test-only code of a different package; returns whether any were seeded.
+priv fn start_cross_package_tests(g: bandage.graph.Graph, r: Reach, tests: Vec<State>, mut w: Walk) -> bool {
+    let seen_only: Vec<u64> = Vec.filled((g.groups.len() + 63) / 64, 0)
+    let seen_mixed: Set<u64> = Set.new()
+    let any = false
+    for i in 0..g.nodes.len() {
+        if !(r.state[i] is .Test || (r.state[i] is .Export && !(tests[i] is .Dead))) { continue }
+        let n = g.nodes[i]
+        let from_pkg = n.pkg
+        if n.owner != bandage.graph.NONE && g.nodes[n.owner.to_u64()].pkg != from_pkg {
+            any = true
+            w.reach(g, n.owner)
+        }
+        for u in g.uses_of(n) {
+            if g.nodes[u.node.to_u64()].pkg != from_pkg {
+                any = true
+                w.reach(g, u.node)
+            }
+        }
+        if cross_package_calls(g, n, mut seen_only, mut seen_mixed, mut w) { any = true }
+    }
+    any
+}
+
+/// Test code needs an export when it can call that method from a different package.
+/// Remember single-package groups once, and mixed groups once for each caller's scope.
+priv fn cross_package_calls(g: bandage.graph.Graph, n: bandage.graph.Node, mut seen_only: Vec<u64>, mut seen_mixed: Set<u64>, mut w: Walk) -> bool {
+    let row = g.sight.row(n.file)
+    let row_tag = (n.pkg << 1) | (if row == bandage.sight.ALL { 1u32 } else { 0u32 })
+    let any = false
+    for k in g.groups_called_by(n) {
+        if g.groups.only_pkg(k) is .Some(pkg) {
+            if pkg == n.pkg || (pkg != bandage.graph.NONE && !g.sight.sees(row, pkg)) { continue }
+            if pkg != bandage.graph.NONE && !mark(mut seen_only, k.to_u64()) { continue }
+        } else if !seen_mixed.insert(bandage.graph.key(row_tag, k)) { continue }
+        for d in g.groups.members_of(k) {
+            let dn = g.nodes[d.to_u64()]
+            if dn.pkg != n.pkg && g.in_sight(row, dn) { any = true; w.call(g, d) }
+        }
+    }
+    any
+}
+
+/// The exports in question that the nodes `from..to` use.
+priv fn used_by(g: bandage.graph.Graph, r: Reach, is_asked: Vec<bool>, from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Vec<u64> = Vec.filled((g.nodes.len() + 63) / 64, 0)
+    for i in from..to { if !(r.state[i] is .Dead) { note_used(g, r, is_asked, i.to_u32(), mut seen, mut out) } }
+    out
+}
+
+/// Whether it says something of `d` that `by` uses it.
 @inline
-priv fn Walk.is_seen(w: Walk, sym: u32) -> bool {
-    let s = sym.to_u64()
+priv fn Reach.counts(r: Reach, g: bandage.graph.Graph, by: u32, d: u32) -> bool {
+    r.unused[d.to_u64()] && d != by && !(r.state[by.to_u64()] is .Test && g.nodes[d.to_u64()].pkg == g.nodes[by.to_u64()].pkg)
+}
+
+/// Adds the exports in question that `by` uses, but for those in `seen`.
+priv fn note_used(g: bandage.graph.Graph, r: Reach, is_asked: Vec<bool>, by: u32, mut seen: Vec<u64>, mut out: Vec<u32>) {
+    let n = g.nodes[by.to_u64()]
+    if n.owner != bandage.graph.NONE && r.counts(g, by, n.owner) && mark(mut seen, n.owner.to_u64()) { out.push(n.owner) }
+    for u in g.uses_of(n) { if r.counts(g, by, u.node) && mark(mut seen, u.node.to_u64()) { out.push(u.node) } }
+    let row = g.sight.row(n.file)
+    for k in g.groups_called_by(n) {
+        if !is_asked[k.to_u64()] { continue }
+        for d in g.groups.members_of(k) { if r.counts(g, by, d) && g.in_sight(row, g.nodes[d.to_u64()]) && mark(mut seen, d.to_u64()) { out.push(d) } }
+    }
+}
+
+/// Whether code that sees `row` tells nothing by calling the group: it did before, or cannot mean any of it.
+@inline
+priv fn Walk.is_seen(w: Walk, g: bandage.graph.Graph, row: u32, group: u32) -> bool {
+    if bandage.graph.bit_get(w.settled, group) { return true }
+    if g.groups.only_pkg(group) is .Some(pkg) { return pkg != bandage.graph.NONE && !g.sight.sees(row, pkg) }
+    let s = g.seen_bit(row, group)
     (w.seen[s >> 6] & (1u64 << (s & 63))) != 0
 }
 
 @inline
-priv fn Walk.reached(mut w: Walk, g: bandage.graph.Graph, node: u32, by: u32) {
+priv fn Walk.reach(mut w: Walk, g: bandage.graph.Graph, node: u32) {
+    if w.skips(g, node) { return }
+    w.reach_any(node)
+}
+
+@inline
+priv fn Walk.reach_any(mut w: Walk, node: u32) {
     let i = node.to_u64()
-    if by != ROOT && w.is_news(g, node, by) { w.reach.referenced[i] = true }
-    if !(w.reach.state[i] is .Dead) { return }
-    w.reach.state[i] = w.now
-    w.reach.why[i] = by
+    if !(w.state[i] is .Dead) { return }
+    w.state[i] = w.now
+    if w.is_target.len() > 0 && w.is_target[i] { w.left -= 1 }
     w.queue.push(node)
 }
 
-/// Whether nothing is known to refer to `node` yet, and `by` does.
-@inline
-priv fn Walk.is_news(w: Walk, g: bandage.graph.Graph, node: u32, by: u32) -> bool {
-    // Most are known to be referenced by then.
-    !w.reach.referenced[node.to_u64()] && by != node && !(w.now is .Test && g.nodes[node.to_u64()].pkg == g.nodes[by.to_u64()].pkg)
+/// Reaches `node` by itself.
+priv fn Walk.start(mut w: Walk, g: bandage.graph.Graph, node: u32) {
+    if w.skips(g, node) { return }
+    w.start_any(node)
 }
 
-/// What a node leads to: another node, one of its own that counts only if live code mentions its name, or a name.
-@derive(Copy)
-priv enum Lead { Node, Owned, Name }
+priv fn Walk.start_any(mut w: Walk, node: u32) {
+    if w.state[node.to_u64()] is .Dead { w.is_root[node.to_u64()] = true }
+    w.reach_any(node)
+}
 
-@derive(Copy)
-priv struct Step { by: u32, to: u32, lead: Lead }
+/// Live code may mean the method `d`.
+@inline
+priv fn Walk.call(mut w: Walk, g: bandage.graph.Graph, d: u32) {
+    if w.skips(g, d) { return }
+    if !mark(mut w.called, d.to_u64()) { return }
+    let n = g.nodes[d.to_u64()]
+    if n.foreign || !(w.state[n.owner.to_u64()] is .Dead) { w.reach(g, d) }
+}
+
+/// Code that sees `row` calls the group.
+priv fn Walk.mention(mut w: Walk, g: bandage.graph.Graph, row: u32, group: u32) {
+    if w.is_seen(g, row, group) { return }
+    if g.groups.only_pkg(group) is .Some(_) {
+        bandage.graph.bit_set(mut w.settled, group)
+        for d in g.groups.members_of(group) { w.call(g, d) }
+        return
+    }
+    let _ = mark(mut w.seen, g.seen_bit(row, group))
+    let is_settled = true
+    for d in g.groups.members_of(group) {
+        if bandage.graph.bit_get(w.called, d) { continue }
+        if g.in_sight(row, g.nodes[d.to_u64()]) { w.call(g, d) }
+        else { is_settled = false }
+    }
+    if is_settled { bandage.graph.bit_set(mut w.settled, group) }
+}
 
 /// Enough nodes to be worth a task.
-priv const PART: u64 = 1024
+priv const PART: u64 = 256
 
 @inline(always)
 priv fn claim(bits: [std.sync.Atomic<u64>], idx: u64) -> bool {
@@ -288,198 +516,112 @@ priv fn claim(bits: [std.sync.Atomic<u64>], idx: u64) -> bool {
     (bits[w].fetch_or(bit, .Relaxed) & bit) == 0
 }
 
-/// First in, first out, so `why` gives a shortest chain. All that are in the queue at a time are one step from it. Tasks
-/// look at what those lead to and leave out what is known already, which is nearly all. That is never unknown again, so
-/// what is left can be taken one after the other as if they had not.
-priv fn drain(g: bandage.graph.Graph, mut w: Walk) needs { std.tasks.Tasks } {
-    let from: u64 = 0
-    while from < w.queue.len() {
-        let to = w.queue.len()
-        if to - from <= PART * 2 {
-            drain_seq(g, mut w, from, to)
-        } else {
-            drain_par(g, mut w, from, to)
-        }
-        from = to
-    }
-    w.queue.clear()
-}
-
-priv fn drain_seq(g: bandage.graph.Graph, mut w: Walk, from: u64, to: u64) {
-    for k in from..to {
-        let i = w.queue[k]
-        let n = g.nodes[i.to_u64()]
-        if n.owner != bandage.graph.NONE { w.reached(g, n.owner, i) }
-        for u in g.uses_of(n) { w.reached(g, u.node, i) }
-        for m in g.methods_named_by(n) { if !w.is_seen(m) { mention(g, mut w, m, i) } }
-        let o = g.first_owned[i.to_u64()]
-        while o != bandage.graph.NONE {
-            let owned = g.nodes[o.to_u64()]
-            if owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()]) { w.reached(g, o, i) }
-            o = g.next_owned[o.to_u64()]
-        }
-    }
-}
-
-priv fn drain_par(g: bandage.graph.Graph, mut w: Walk, from: u64, to: u64) needs { std.tasks.Tasks } {
-    let starts = [from + i * PART for i in 0..(to - from + PART - 1) / PART]
-    for some in move std.tasks.par_map_dynamic(starts.view_of(), 1, { at =>
-        steps(g, w, w.queue.view_of()[at..std.num.min(at + PART, to)])
-    }) {
-        for s in some { take(g, mut w, s) }
-    }
-}
-
-@inline
-priv fn Walk.may_tell(w: Walk, g: bandage.graph.Graph, node: u32, by: u32) -> bool {
-    w.reach.state[node.to_u64()] is .Dead || w.is_news(g, node, by)
-}
-
-/// What `nodes` lead to that may tell something new.
-priv fn steps(g: bandage.graph.Graph, w: Walk, nodes: [u32]) -> Vec<Step> {
-    let out: Vec<Step> = []
-    for i in nodes {
-        let n = g.nodes[i.to_u64()]
-        if n.owner != bandage.graph.NONE && w.may_tell(g, n.owner, i) { out.push(Step { by: i, to: n.owner, lead: .Node }) }
-        for u in g.uses_of(n) { if w.may_tell(g, u.node, i) { out.push(Step { by: i, to: u.node, lead: .Node }) } }
-        for m in g.methods_named_by(n) { if !w.is_seen(m) { out.push(Step { by: i, to: m, lead: .Name }) } }
-        // A type brings its impls, and those of its methods whose name live code mentions.
-        let o = g.first_owned[i.to_u64()]
-        while o != bandage.graph.NONE {
-            if w.may_tell(g, o, i) { out.push(Step { by: i, to: o, lead: .Owned }) }
-            o = g.next_owned[o.to_u64()]
-        }
-    }
-    out
-}
-
-@inline
-priv fn take(g: bandage.graph.Graph, mut w: Walk, s: Step) {
-    match s.lead {
-        .Node => w.reached(g, s.to, s.by)
-        .Name => mention(g, mut w, s.to, s.by)
-        .Owned => {
-            let owned = g.nodes[s.to.to_u64()]
-            if owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()]) { w.reached(g, s.to, s.by) }
-        }
-    }
-}
-
 @inline(always)
-priv fn mark_seen_sym(mut seen: Vec<u64>, sym: u32) -> bool {
-    let s = sym.to_u64()
+priv fn mark(mut seen: Vec<u64>, s: u64) -> bool {
     let bit = 1u64 << (s & 63)
     if (seen[s >> 6] & bit) != 0 { return false }
     seen[s >> 6] |= bit
     true
 }
 
-priv fn mention(g: bandage.graph.Graph, mut w: Walk, sym: u32, by: u32) {
-    if !mark_seen_sym(mut w.seen, sym) { return }
-    let d = g.first_named[sym.to_u64()]
-    while d != bandage.graph.NONE {
-        let n = g.nodes[d.to_u64()]
-        if n.foreign || (n.owner != bandage.graph.NONE && !(w.reach.state[n.owner.to_u64()] is .Dead)) { w.reached(g, d, by) }
-        d = g.next_named[d.to_u64()]
-    }
-}
-
-/// Reachability-only BFS state for `from` / `from_until`.
-priv struct LeanWalk {
-    visited: Vec<bool>
-    queue: Vec<u32>
-    seen: Vec<u64>
-    is_target: Vec<bool>
-    remaining: u64
-}
-
+/// Whether a live type brings `o`, which is one of its own: an impl always, and a method when live code may call it.
 @inline
-priv fn LeanWalk.is_seen(w: LeanWalk, sym: u32) -> bool {
-    let s = sym.to_u64()
-    (w.seen[s >> 6] & (1u64 << (s & 63))) != 0
-}
+priv fn is_brought(called: Vec<u64>, o: u32, owned: bandage.graph.Node) -> bool { owned.kind is .Impl || bandage.graph.bit_get(called, o) }
 
-@inline
-priv fn LeanWalk.mark(mut w: LeanWalk, node: u32) {
-    let i = node.to_u64()
-    if w.visited[i] { return }
-    w.visited[i] = true
-    if w.is_target.len() > 0 && w.is_target[i] { w.remaining -= 1 }
-    w.queue.push(node)
-}
-
-priv fn LeanWalk.mention(mut w: LeanWalk, g: bandage.graph.Graph, sym: u32) {
-    if !mark_seen_sym(mut w.seen, sym) { return }
-    let d = g.first_named[sym.to_u64()]
-    while d != bandage.graph.NONE {
-        let n = g.nodes[d.to_u64()]
-        if n.foreign || (n.owner != bandage.graph.NONE && w.visited[n.owner.to_u64()]) { w.mark(d) }
-        d = g.next_named[d.to_u64()]
-    }
-}
-
-priv fn drain_lean(g: bandage.graph.Graph, mut w: LeanWalk, has_targets: bool) needs { std.tasks.Tasks } {
+/// All that are in the queue at a time are one step from it. If they are many, tasks look at what those lead to and leave
+/// out what is known already, which is nearly all.
+priv fn drain(g: bandage.graph.Graph, mut w: Walk) needs { std.tasks.Tasks } {
     let from: u64 = 0
-    while from < w.queue.len() && (!has_targets || w.remaining > 0) {
+    let retry = false
+    while from < w.queue.len() && !w.is_done() {
         let to = w.queue.len()
-        if to - from <= PART * 2 {
-            drain_lean_seq(g, mut w, from, to, has_targets)
-        } else {
-            drain_lean_par(g, mut w, from, to)
+        // An explicit root or a resolved call from reachable code can pull a test file
+        // into the program. Earlier calls and impls can then have new candidates.
+        if w.skip_tests {
+            for k in from..to {
+                let f = g.nodes[w.queue[k].to_u64()].file.to_u64()
+                if w.test_only[f] { w.test_only[f] = false; retry = retry || from > 0 }
+            }
         }
+        if to - from <= PART * 2 { drain_seq(g, mut w, from, to) } else { drain_par(g, mut w, from, to) }
         from = to
+        if retry && from == w.queue.len() {
+            w.reset_groups()
+            retry = false
+            from = 0
+        }
     }
+    w.queue.clear()
 }
 
-priv fn drain_lean_seq(g: bandage.graph.Graph, mut w: LeanWalk, from: u64, to: u64, has_targets: bool) {
+@inline
+priv fn Walk.is_done(w: Walk) -> bool { w.is_target.len() > 0 && w.left == 0 }
+
+priv fn drain_seq(g: bandage.graph.Graph, mut w: Walk, from: u64, to: u64) {
     for k in from..to {
-        if has_targets && w.remaining == 0 { return }
+        if w.is_done() { return }
         let i = w.queue[k]
         let n = g.nodes[i.to_u64()]
-        if n.owner != bandage.graph.NONE { w.mark(n.owner) }
-        for u in g.uses_of(n) { w.mark(u.node) }
-        for m in g.methods_named_by(n) { if !w.is_seen(m) { w.mention(g, m) } }
-        let o = g.first_owned[i.to_u64()]
-        while o != bandage.graph.NONE {
-            let owned = g.nodes[o.to_u64()]
-            if owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()]) { w.mark(o) }
-            o = g.next_owned[o.to_u64()]
-        }
-    }
-}
-
-priv fn drain_lean_par(g: bandage.graph.Graph, mut w: LeanWalk, from: u64, to: u64) needs { std.tasks.Tasks } {
-    let claimed_node = Vec.zeroed_atomic_u64((g.nodes.len() + 63) / 64)
-    let claimed_name = Vec.zeroed_atomic_u64(w.seen.len())
-    let starts = [from + i * PART for i in 0..(to - from + PART - 1) / PART]
-    for (nodes, names) in move std.tasks.par_map_dynamic(starts.view_of(), 1, { at =>
-        lean_steps(g, w, w.queue.view_of()[at..std.num.min(at + PART, to)], claimed_node.view_of(), claimed_name.view_of())
-    }) {
-        for node in nodes { w.mark(node) }
-        for sym in names { w.mention(g, sym) }
-    }
-}
-
-priv fn lean_steps(g: bandage.graph.Graph, w: LeanWalk, nodes: [u32], claimed_node: [std.sync.Atomic<u64>], claimed_name: [std.sync.Atomic<u64>]) -> (Vec<u32>, Vec<u32>) {
-    let out_nodes: Vec<u32> = []
-    let out_names: Vec<u32> = []
-    for i in nodes {
-        let n = g.nodes[i.to_u64()]
-        if n.owner != bandage.graph.NONE && !w.visited[n.owner.to_u64()] && claim(claimed_node, n.owner.to_u64()) { out_nodes.push(n.owner) }
+        if g.uses_owner(n) { w.reach_any(n.owner) }
         for u in g.uses_of(n) {
-            if !w.visited[u.node.to_u64()] && claim(claimed_node, u.node.to_u64()) { out_nodes.push(u.node) }
+            if u.resolved(g) { w.reach_any(u.node) } else { w.reach(g, u.node) }
         }
-        for m in g.methods_named_by(n) {
-            if !w.is_seen(m) && claim(claimed_name, m.to_u64()) { out_names.push(m) }
-        }
+        let row = g.sight.row(n.file)
+        for m in g.groups_called_by(n) { w.mention(g, row, m) }
+        for d in g.locals_of(n) { w.call(g, d) }
         let o = g.first_owned[i.to_u64()]
         while o != bandage.graph.NONE {
             let owned = g.nodes[o.to_u64()]
-            if !w.visited[o.to_u64()] && (owned.kind is .Impl || w.is_seen(g.trie.sym[owned.at.to_u64()])) && claim(claimed_node, o.to_u64()) {
-                out_nodes.push(o)
+            if is_brought(w.called, o, owned) {
+                w.reach(g, o)
             }
             o = g.next_owned[o.to_u64()]
         }
     }
-    (out_nodes, out_names)
 }
+
+priv fn drain_par(g: bandage.graph.Graph, mut w: Walk, from: u64, to: u64) needs { std.tasks.Tasks } {
+    if w.claims.nodes.len() == 0 {
+        w.claims = Claims { nodes: Vec.zeroed_atomic_u64(w.called.len()), seen: Vec.zeroed_atomic_u64(w.seen.len()), settled: Vec.zeroed_atomic_u64(w.settled.len()) }
+    }
+    let starts = [from + i * PART for i in 0..(to - from + PART - 1) / PART]
+    for (nodes, names, locals) in move std.tasks.par_map_dynamic(starts.view_of(), 1, { at => steps(g, w, w.queue.view_of()[at..std.num.min(at + PART, to)]) }) {
+        for node in nodes { w.reach_any(node) }
+        for (row, group) in names { w.mention(g, row, group) }
+        for d in locals { w.call(g, d) }
+    }
+}
+
+/// What `nodes` lead to that nothing told of before: nodes, groups that code with some row calls, and `priv` methods.
+priv fn steps(g: bandage.graph.Graph, w: Walk, nodes: [u32]) -> (Vec<u32>, Vec<(u32, u32)>, Vec<u32>) {
+    let to_nodes: Vec<u32> = []
+    let to_names: Vec<(u32, u32)> = []
+    let to_locals: Vec<u32> = []
+    for i in nodes {
+        let n = g.nodes[i.to_u64()]
+        if g.uses_owner(n) && w.is_news_any(n.owner) { to_nodes.push(n.owner) }
+        for u in g.uses_of(n) {
+            if if u.resolved(g) { w.is_news_any(u.node) } else { w.is_news(g, u.node) } { to_nodes.push(u.node) }
+        }
+        let row = g.sight.row(n.file)
+        for m in g.groups_called_by(n) {
+            if w.is_seen(g, row, m) { continue }
+            if if g.groups.only_pkg(m) is .Some(_) { claim(w.claims.settled.view_of(), m.to_u64()) } else { claim(w.claims.seen.view_of(), g.seen_bit(row, m)) } { to_names.push((row, m)) }
+        }
+        for d in g.locals_of(n) { if !w.skips(g, d) && !bandage.graph.bit_get(w.called, d) { to_locals.push(d) } }
+        // A type brings its impls, and those of its methods that live code may call.
+        let o = g.first_owned[i.to_u64()]
+        while o != bandage.graph.NONE {
+            let owned = g.nodes[o.to_u64()]
+            if is_brought(w.called, o, owned) && w.is_news(g, o) { to_nodes.push(o) }
+            o = g.next_owned[o.to_u64()]
+        }
+    }
+    (to_nodes, to_names, to_locals)
+}
+
+@inline
+priv fn Walk.is_news(w: Walk, g: bandage.graph.Graph, node: u32) -> bool { !w.skips(g, node) && w.is_news_any(node) }
+
+@inline
+priv fn Walk.is_news_any(w: Walk, node: u32) -> bool { w.state[node.to_u64()] is .Dead && claim(w.claims.nodes.view_of(), node.to_u64()) }

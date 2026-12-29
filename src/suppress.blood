@@ -39,13 +39,14 @@ pub fn apply(p: bandage.project.Project, mut sink: bandage.finding.Sink) -> u32 
         if is_dropped(files, mut marks, mut f) { dropped += 1 } else { kept.push(move f) }
     }
     sink.out = move kept
-    for m in marks { judge(p, m, mut sink) }
+    // Generated code may suppress a definition, but the comments themselves are not checked.
+    for m in marks { if !p.files[m.file.to_u64()].ignored { judge(p, m, mut sink) } }
     dropped
 }
 
 /// A clone loses the copies that are suppressed, and is dropped when fewer than two are left.
 priv fn is_dropped(files: Map<str, (u64, u64)>, mut marks: Vec<Mark>, mut f: bandage.finding.Finding) -> bool {
-    if !f.rule.is_about_copies() { return covers(files, mut marks, f.rule, f.path, f.line) }
+    if !f.rule.is_about_copies() { return covers(files, mut marks, f.rule, f.path, f.line, f.subject_line) }
     let first_hit = f.related.len()
     for i in 0..f.related.len() {
         let c: view bandage.finding.Place = f.related[i]
@@ -70,11 +71,12 @@ priv fn is_dropped(files: Map<str, (u64, u64)>, mut marks: Vec<Mark>, mut f: ban
 }
 
 /// Every mark that covers the place counts as used, not only the first.
-priv fn covers(files: Map<str, (u64, u64)>, mut marks: Vec<Mark>, rule: bandage.rules.Rule, path: str, line: u32) -> bool {
+priv fn covers(files: Map<str, (u64, u64)>, mut marks: Vec<Mark>, rule: bandage.rules.Rule, path: str, line: u32, subject: u32 = 0) -> bool {
     let .Some((from, to)) = files.lookup(path) else { return false }
     let found = false
     for i in from..to {
-        if line < marks[i].from || line > marks[i].to || (rule is .NewAccess && marks[i].is_old) { continue }
+        if rule is .NewAccess && marks[i].is_old { continue }
+        if (line < marks[i].from || line > marks[i].to) && (subject == 0 || subject < marks[i].from || subject > marks[i].to) { continue }
         if marks[i].all { marks[i].hit = true; found = true }
         for k in 0..marks[i].rules.len() {
             if marks[i].rules[k].rule == rule { marks[i].rules[k].hit = true; found = true }
@@ -85,7 +87,7 @@ priv fn covers(files: Map<str, (u64, u64)>, mut marks: Vec<Mark>, rule: bandage.
 
 priv fn read(p: bandage.project.Project, file: u32, mut marks: Vec<Mark>) {
     let f: view bandage.project.File = p.files[file.to_u64()]
-    if f.ignored { return }
+    if f.ignore_definitions { return }
     for o in f.orders {
         let words = o.body.replace(",", " ").split_whitespace()
         let head = words[0]
@@ -114,7 +116,7 @@ priv fn judge(p: bandage.project.Project, m: Mark, mut sink: bandage.finding.Sin
         let message = if word.starts_with(bandage.orders.WORD) { "`$word` is not a comment bandage knows; use `${bandage.orders.WORD}-next-line` or `${bandage.orders.WORD}-file`" } else { "no rule is called `$word`" }
         sink.add(.StaleSuppression, file.path, m.line, m.line, word, message)
     }
-    if m.all && !m.hit && p.groups.len() == 4 && !p.incomplete && p.config.severity_of(if file.role is .Code { .UntestedChange } else { .NewAccess }) is .Off { sink.add(.StaleSuppression, file.path, m.line, m.line, "all rules", "nothing here needs suppressing") }
+    if m.all && !m.hit && p.groups.len() == bandage.rules.EVERYTHING.len() && !p.incomplete && p.config.severity_of(if file.role is .Code { .UntestedChange } else { .NewAccess }) is .Off { sink.add(.StaleSuppression, file.path, m.line, m.line, "all rules", "nothing here needs suppressing") }
     for n in m.rules {
         if n.hit { continue }
         let code = n.rule.code()

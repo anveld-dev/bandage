@@ -1,0 +1,169 @@
+namespace bandage.live
+
+/// The methods called `go` that a report says nothing uses.
+fn idle_of(mut l: Live) -> str needs { std.tasks.Tasks } { std.text.join([f.name.clone() for f in l.report().findings if f.rule is .UnusedFunction && f.name.ends_with(".go")], " ") }
+
+test "a type that changes in one file changes what a call in another means" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+            ("main.blood", "namespace app\npub fn main() { let _ = app.made().it.go() + A { n: 1 }.n + B { n: 1 }.n }")
+            ("types.blood", "namespace app\nstruct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }")
+            ("held.blood", "namespace app\nstruct Held { it: A }\nstruct Other { it: B }")
+            ("made.blood", "namespace app\nfn made() -> Held { outside() }")
+        ]
+        let config = bandage.config.Config.new()
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), config, [.Dead])? }
+        std.test.assert_eq_str("first", idle_of(mut l), "app.B.go")
+        for (path, text, expected) in [
+            ("held.blood", "struct Held { it: B }\nstruct Other { it: B }", "app.A.go")
+            ("held.blood", "struct Held { it: A }\nstruct Other { it: B }", "app.B.go")
+            ("made.blood", "fn made() -> Other { outside() }", "app.A.go")
+            ("made.blood", "fn made<T>() -> T { outside() }", "")
+            ("made.blood", "fn made() -> Held { outside() }", "app.B.go")
+            ("held.blood", "type Held = Other\nstruct Other { it: B }", "app.A.go")
+            ("held.blood", "type Held = Third\ntype Third = Other\nstruct Other { it: A }", "app.B.go")
+            // A type of which nothing is known.
+            ("held.blood", "type Held = Held\nstruct Other { it: B }", "")
+            ("held.blood", "enum Held { It(A) }\nstruct Other { it: B }", "")
+            ("held.blood", "struct Held { it: A }\nstruct Other { it: B }", "app.B.go")
+            // One that takes no value of its type is no method.
+            ("types.blood", "struct A { n: u64 }\nfn A.go(n: u64) -> u64 { n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }", "app.A.go")
+        ] {
+            for f in mut files { if f.0 == path { f.1 = "namespace app\n$text" } }
+            l.named.insert(path.clone())
+            provide { bandage.source.Held(files.clone()) } {
+                let _ = l.follow(bandage.source.of(files), config)?
+                let fresh = Live.open(bandage.source.of(files), config, [.Dead])?
+                std.test.assert_eq_str("fresh: $text", idle_of(mut fresh), expected)
+            }
+            std.test.assert_eq_str(text, idle_of(mut l), expected)
+        }
+    }
+}
+
+test "an operation that an impl gains or loses in one file changes what a call in another means" {
+    provide { std.tasks.PoolTasks } {
+        let impls = "namespace app\ntrait Goes { fn go(x: Self) -> u64; fn stop(x: Self) -> u64 }\nimpl Goes for Car { fn NAME(x: Car) -> u64 { 1 } }"
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+            ("main.blood", "namespace app\npub fn main() { let _ = A { n: 1 }.n; let c = Car {}\nc.go() }")
+            ("types.blood", "namespace app\nstruct Car {}\nstruct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }")
+            ("impls.blood", impls.replace("NAME", "go"))
+        ]
+        let config = bandage.config.Config.new()
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), config, [.Dead])? }
+        std.test.assert_eq_str("first", idle_of(mut l), "app.A.go")
+        for (name, expected) in [("stop", ""), ("go", "app.A.go")] {
+            files[3].1 = impls.replace("NAME", name)
+            l.named.insert("impls.blood")
+            provide { bandage.source.Held(files.clone()) } { let _ = l.follow(bandage.source.of(files), config)? }
+            std.test.assert_eq_str(name, idle_of(mut l), expected)
+        }
+    }
+}
+
+test "a declared failure type change updates live dead code findings" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+            ("main.blood", "namespace app\npub fn main() { let _ = try { app.Svc.run()? } catch { C { .. } => 0, err => err.go() } + A { n: 1 }.n + B { n: 1 }.n + C { n: 1 }.n }")
+            ("types.blood", "namespace app\nstruct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }\nstruct C { n: u64 }")
+            ("svc.blood", "namespace app\nservice Svc { fn run() -> u64 fails { A, C } }")
+        ]
+        let config = bandage.config.Config.new()
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), config, [.Dead])? }
+        std.test.assert_eq_str("initial", idle_of(mut l), "app.B.go")
+        for (text, expected) in [
+            ("service Svc { fn run() -> u64 fails { B, C } }", "app.A.go")
+            ("service Svc { fn run() -> u64 fails { A, B, C } }", "")
+            ("service Svc { fn run() -> u64 fails { A } }", "app.B.go")
+        ] {
+            files[3].1 = "namespace app\n$text"
+            l.named.insert("svc.blood")
+            provide { bandage.source.Held(files.clone()) } {
+                let _ = l.follow(bandage.source.of(files), config)?
+                let fresh = Live.open(bandage.source.of(files), config, [.Dead])?
+                std.test.assert_eq_str("fresh: $text", idle_of(mut fresh), expected)
+            }
+            std.test.assert_eq_str(text, idle_of(mut l), expected)
+        }
+    }
+}
+
+/// A file of a random program whose calls depend on the types that the others declare.
+fn draw_typed(mut t: std.Tape, path: str) -> str {
+    let types = ["A", "B", "C", "Vec<A>", "Option<B>", "A.C", "T"]
+    let out = "namespace app\n${match path {
+        "main.blood" => "pub fn main() { let _ = one().go() + two().it.go() }\n"
+        "one.blood" => "struct A { it: B }\nfn A.go(x: A) -> B { x.it }\nstruct B { it: C }\nfn B.go(x: B) -> C { x.it }\nstruct C { n: u64 }\nfn C.go(x: C) -> u64 { x.n }\n"
+        _ => "fn one() -> ${types[t.pick(7)]} { outside() }\nfn two() -> ${types[t.pick(3)]} { outside() }\n"
+    }}"
+    for _ in 0..t.pick(4) {
+        let a = types[t.pick(3)]
+        let b = types[t.pick(7)]
+        let f = ["one", "two"][t.pick(2)]
+        out.push(match t.pick(14) {
+            0 => "struct $a { it: $b }\n"
+            1 => "enum $a { It($b), No }\n"
+            2 => "type $a = $b\n"
+            3 => "fn $a.go(x: $b) -> $b { x }\n"
+            4 => "fn $f() -> $b { outside() }\n"
+            5 => "fn $f<T>(x: T) -> $b fails { $a } { outside() }\n"
+            6 => "trait $a { fn go(x: Self) -> $b }\n"
+            7 => "fn all$f(x: $b, y: $a) { for z in x { z.go() }\nif x is .Some(z) { z.go() }\ny.it.go() }\n"
+            8 => "impl $a for $b { fn ${["go", "it"][t.pick(2)]}(x: $b) -> u64 { 1 } }\n"
+            9 => "fn some$f(n: bool) { let x = if n { $f() } else { $f() }\nx.go()\nfor (y, z) in [($f(), x)] { y.go(); z.it.go() } }\n"
+            10 => "fn err$f() { let x = $f() catch { e => return e.go() }\nlet y = [x]\ny[0].go(); (x, 1).0.it.go() }\n"
+            11 => "enum $a { @at(\"$b\") It { @at it: $b }, No }\nfn as$f(x: $a) { assert x is .It { it } && it.go() > 0 }\n"
+            12 => "fn try$f() { let _ = try { $f()? } catch { C { .. } => 0, e => e.go() } }\n"
+            _ => "const X: $a = $f()\nfn use$f() { X.go(); let x = $f()?\nx.it.go() }\n"
+        })
+    }
+    // Now and then a file breaks off, and nothing it says is sure.
+    if t.pick(6) == 0 { out[0..t.pick(out.len())].clone() } else { out }
+}
+
+/// The file with another type at one kind of place, one brace less, or drawn anew.
+fn change_typed(mut t: std.Tape, path: str, text: str) -> str {
+    let before = ["-> ", "it: ", "It(", "x: "][t.pick(4)]
+    match t.pick(5) {
+        0 => draw_typed(mut t, path)
+        1 => text[0..text.rfind("}") ?? text.len()].clone()
+        2 => "$text}\n"
+        _ => text.replace("$before${["A", "B"][t.pick(2)]}", "$before${["A", "B", "C"][t.pick(3)]}")
+    }
+}
+
+test "a project whose types change says what a fresh run does" {
+    bandage.world.assert_holds(verify.check(.{ name: "typed", trials: 1000, shrink_replays: 2000 }) { mut t =>
+        let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\", entry: \"app.main\" }")]
+        for path in ["main.blood", "one.blood", "two.blood"] { files.push((path.clone(), draw_typed(mut t, path))) }
+        let ok = true
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let config = bandage.config.Config.new()
+            let opened: Option<Live> = try { provide { bandage.source.Held(files.clone()) } { .Some(Live.open(bandage.source.of(files), config, bandage.rules.EVERYTHING.to_vec())?) } } catch {
+                bandage.project.Bad { .. } => .None
+            }
+            if move opened is .Some(l) {
+                for _ in 0..1 + t.pick(6) {
+                    let k = 1 + t.pick(3)
+                    let text = change_typed(mut t, files[k].0, files[k].1)
+                    files[k].1 = text
+                    l.named.insert(files[k].0.clone())
+                    let (got, want) = provide { bandage.source.Held(files.clone()) } {
+                        try {
+                            let _ = l.follow(bandage.source.of(files), config)?
+                            (bandage.world.told(l.report()), bandage.world.told(bandage.check.run(bandage.project.build(bandage.source.of(files), config, bandage.rules.EVERYTHING.to_vec())?)))
+                        } catch { bandage.project.Bad { message } => ("bad", message) }
+                    }
+                    t.show("files", ["$path: $text" for (path, text) in files])
+                    t.show("got", got)
+                    t.show("want", want)
+                    if got != want { ok = false; break }
+                }
+            } else { t.reject() }
+        }
+        ok
+    })
+}

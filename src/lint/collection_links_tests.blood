@@ -1,0 +1,87 @@
+namespace bandage.check
+
+/// The same calls with the collection types declared in a second file.
+test "collections: follow destructured fields, fallible results and nested map fields across files" {
+    let use = """
+namespace app
+fn drain(move batch: Batch) {
+    let Batch { items: rows, .. } = move batch
+    rows.reverse()
+    loop { let _ = rows.pop() ?? break }
+}
+fn load(n: u64) fails { Empty } {
+    let r = fetch()?
+    r.items.reverse()
+    for _ in 0..n { let _ = r.items.pop() ?? break }
+}
+fn lookup(s: Store, key: u64) -> u64 {
+    if s.data.ids.contains(key) {
+        let v = match s.data.ids.get_view(key) { .Some(x) => x, .None => 0 }
+        return v
+    }
+    0
+}
+"""
+    let lib = """
+namespace app
+struct Batch { items: Vec<u64> }
+struct Empty {}
+fn fetch() -> Batch fails { Empty } { fail Empty {} }
+struct Store { data: Index }
+struct Index { ids: Map<u64, u64> }
+"""
+    let groups: Vec<bandage.rules.Group> = [.Lint, .Dead]
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", use), ("types.blood", lib)]
+    let report = check(files, bandage.config.Config.new(), groups)?
+    let drains = [f.line for f in report.findings if f.rule is .ReversePopDrain]
+    let probes = [f.line for f in report.findings if f.rule is .MapDoubleProbe]
+    assert drains == [4, 9]
+    assert probes == [14]
+}
+
+test "collections: do not guess a collection type by its method names" {
+    let use = """
+namespace app
+fn drain(move batch: Batch) {
+    let Batch { items: rows } = move batch
+    rows.reverse()
+    loop { let _ = rows.pop() ?? break }
+}
+fn lookup(s: Store, key: u64) -> u64 {
+    if s.data.contains(key) { return s.data.get(key) ?? 0 }
+    0
+}
+"""
+    let lib = """
+namespace app
+struct Batch { items: Queue }
+struct Queue {}
+fn Queue.reverse(mut q: Queue) {}
+fn Queue.pop(mut q: Queue) -> Option<u64> { .None }
+struct Store { data: Index }
+struct Index {}
+fn Index.contains(s: Index, key: u64) -> bool { false }
+fn Index.get(s: Index, key: u64) -> Option<u64> { .None }
+"""
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", use), ("types.blood", lib)]
+    let report = check(files, bandage.config.Config.new(), [.Lint, .Dead])?
+    for f in report.findings { assert !(f.rule is .MapDoubleProbe | .ReversePopDrain) }
+}
+
+test "collections: distinguish receivers on the same line and keep repeated calls" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", "namespace app\nstruct Queue {}\nstruct Boxed { items: Vec<u64>, custom: Queue }")
+        ("main.blood", """
+namespace app
+fn read(move b: Boxed) {
+    let Boxed { items: v, custom: q } = move b
+    q.reverse(); loop { let _ = q.pop() ?? break }; v.reverse(); loop { let _ = v.pop() ?? break }
+    v.reverse()
+    loop { let _ = v.pop() ?? break }
+}
+""")
+    ]
+    let report = check(files, bandage.config.Config.new(), [.Lint])?
+    assert [f.line for f in report.findings if f.rule is .ReversePopDrain] == [4, 5]
+}

@@ -75,3 +75,19 @@ test "no report lets a file name or a name in the code command the terminal" {
         assert !text.contains("\u{1b}") && !text.contains("\u{7f}") && !text.contains("\u{9b}") && !text.contains("\u{202e}") && !text.contains("\n::warning::x")
     }
 }
+
+test "advice stays visible without counting as a warning in every report format" {
+    let r = sample()
+    r.report.findings.clear()
+    r.report.findings.push(bandage.finding.Finding {
+        rule: .MapDoubleProbe, severity: .Advice, path: "main.blood", line: 2, end_line: 2
+        name: "app.lookup", message: "Look up the key once.", weight: 1, was: 0, related: []
+    })
+    let text = render(r, .Human, 20, false)
+    assert text.contains("1 suggestion") && !text.contains("no findings") && text.contains("Look up the key once.")
+    assert render(r, .Compact, 20, false).contains("advice map-double-probe")
+    assert render(r, .Github, 20, false).starts_with("::notice file=")
+    assert render(r, .Sarif, 20, false).contains("\"level\":\"note\"")
+    let js = render(r, .Json, 20, false)
+    assert js.contains("\"advice\":1") && js.contains("\"warnings\":0") && js.contains("\"severity\":\"advice\"")
+}

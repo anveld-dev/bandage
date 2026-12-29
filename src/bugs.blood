@@ -1,0 +1,329 @@
+/// Code that stops the program on input its author did not think of: text cut inside a character, and a NULL from C that is
+/// looked for too late.
+namespace bandage.bugs
+
+/// A cut of a text, at a byte that nothing in the function shows to be the start of a character.
+pub struct Slice { pub line: u32, pub name: str, pub cut: str }
+
+/// The function `of` of a service from C, which returns a pointer, or a place that looks whether what it returned is NULL.
+pub struct Pointer { pub of: str, pub line: u32, pub name: str }
+
+/// What one file has of either.
+pub struct Found {
+    pub slices: Vec<Slice>
+    pub declared: Vec<Pointer>
+    pub checked: Vec<Pointer>
+    /// The last name of each service, since two of one name cannot be told apart.
+    pub services: Vec<str>
+}
+
+pub fn Found.empty() -> Found { Found { slices: [], declared: [], checked: [], services: [] } }
+
+@derive(Copy)
+priv struct Code { t: bandage.tokens.Tokens, parsed: view bandage.syntax.Parsed }
+
+/// `is_code` is false for a test and for a file in which nothing is reported. Of those only the services count.
+pub fn find(lexed: bandage.lex.Lexed, parsed: bandage.syntax.Parsed, names: bandage.lex.Names, config: bandage.config.Config, is_code: bool) -> Found {
+    let c = Code { t: bandage.tokens.Tokens.of(lexed, names), parsed }
+    let out = Found.empty()
+    let want_nulls = !(config.severity_of(.FfiNullCheck) is .Off)
+    if want_nulls { for item in parsed.items { if item.kind is .Service { service(c, item, is_code, mut out) } } }
+    if !is_code { return out }
+    let want_slices = !(config.severity_of(.Utf8Slice) is .Off)
+    for f in parsed.funcs {
+        let from = out.slices.len()
+        for i in f.body + 1..f.to - 1 {
+            let sym = c.t.sym(i)
+            if sym == bandage.lex.LBRACKET && want_slices { slice(c, f, i, from, mut out.slices) }
+            else if sym == bandage.lex.IS_NULL && want_nulls { null_check(c, i, mut out.checked) }
+        }
+    }
+    out
+}
+
+/// Notes the functions of a service from C that return a bare pointer.
+priv fn service(c: Code, item: bandage.syntax.Item, is_code: bool, mut out: Found) {
+    let path = c.parsed.path(item)
+    let last = c.t.names.text_of(path[path.len() - 1])
+    out.services.push(last.to_owned())
+    let is_from_c = for i in item.from..item.name_at { if c.t.sym(i) == bandage.lex.EXTERN { break true } } else { false }
+    if !is_from_c || !is_code { return }
+    let full = c.parsed.full_name(c.t.names, item)
+    for i in item.name_at..item.to {
+        if c.t.sym(i) != bandage.lex.FN || !c.t.is_word(i + 1) || c.t.sym(i + 2) != bandage.lex.LPAREN { continue }
+        let arrow = c.t.partner(i + 2) + 1
+        if c.t.sym(arrow) != bandage.lex.ARROW || !c.is_pointer(arrow + 1) { continue }
+        let name = c.t.text(i + 1)
+        out.declared.push(Pointer { of: "$last.$name", line: c.t.line(i + 1), name: "$full.$name" })
+    }
+}
+
+/// Whether the type at `at` is `std.ffi.Ptr<..>` or `std.ffi.MutPtr<..>`.
+priv fn Code.is_pointer(c: Code, at: u32) -> bool {
+    c.t.sym(at) == bandage.lex.STD && c.t.text(at + 2) == "ffi" && c.t.text(at + 4) is "Ptr" | "MutPtr" && c.t.sym(at + 5) == bandage.lex.LT
+}
+
+/// Notes the call that the `is_null` at `i` is about: `S.f(..).is_null()`, or `let p = S.f(..)` right before `if p.is_null()`.
+priv fn null_check(c: Code, i: u32, mut out: Vec<Pointer>) {
+    if c.t.sym(i - 1) != bandage.lex.DOT || c.t.sym(i + 1) != bandage.lex.LPAREN { return }
+    let close = i - 2
+    if c.t.is_word(close) {
+        let k = close - 1
+        if c.t.sym(k) == bandage.lex.BANG { k -= 1 }
+        if c.t.sym(k) != bandage.lex.IF || c.t.sym(k - 1) != bandage.lex.RPAREN { return }
+        let start = c.call_start(k - 1)
+        if c.t.sym(start - 1) != bandage.lex.ASSIGN || c.t.sym(start - 2) != c.t.sym(close) || c.t.sym(start - 3) != bandage.lex.LET { return }
+        close = k - 1
+    }
+    if c.t.sym(close) != bandage.lex.RPAREN { return }
+    let open = c.t.partner(close)
+    if !c.t.is_word(open - 1) || c.t.sym(open - 2) != bandage.lex.DOT || !c.t.is_word(open - 3) { return }
+    let start = c.call_start(close)
+    if c.t.text(start - 1) == "assert" || (c.t.sym(start - 1) == bandage.lex.BANG && c.t.text(start - 2) == "assert") { return }
+    out.push(Pointer { of: "${c.t.text(open - 3)}.${c.t.text(open - 1)}", line: c.t.line(open - 1), name: "" })
+}
+
+/// Where the dotted name that is called by the `)` at `close` begins.
+priv fn Code.call_start(c: Code, close: u32) -> u32 {
+    let i = c.t.partner(close) - 1
+    while i > 1 && c.t.sym(i - 1) == bandage.lex.DOT && c.t.is_word(i - 2) { i -= 2 }
+    i
+}
+
+/// Notes `text[a..b]`, where the `[` is at `open`, if it may cut a character. Those from `first` on are of the same function.
+priv fn slice(c: Code, f: bandage.syntax.Func, open: u32, first: u64, mut out: Vec<Slice>) {
+    let at = open - 1
+    if !c.t.is_word(at) || c.t.sym(at - 1) == bandage.lex.DOT || c.t.starts_line(open) { return }
+    let .Some(dots) = c.range_in(open) else { return }
+    let close = c.t.partner(open)
+    if !c.is_text(f, at) { return }
+    let (a, b) = (c.written(open + 1, dots), c.written(dots + 1, close))
+    let s = Cut { c, f, at, close, a: if a == "" { "0" } else { a }, b }
+    if c.knows_characters(f, close) || c.is_checked(f, at, close) { return }
+    if !(if s.is_compared() { s.is_fixed() } else { s.is_shortened() }) { return }
+    let text = "${c.t.text(at)}[$a..$b]"
+    for i in first..out.len() { if out[i].cut == text { return } }
+    out.push(Slice { line: c.t.line(at), name: "${bandage.complexity.function_name(c.parsed, c.t.names, f, c.t.sym(f.name_to - 1))}.${c.t.text(at)}", cut: text })
+}
+
+/// The `..` between the brackets that open at `open`, unless something else in brackets is there.
+priv fn Code.range_in(c: Code, open: u32) -> Option<u32> {
+    let found: Option<u32> = .None
+    let close = c.t.partner(open)
+    let i = open + 1
+    while i < close {
+        if c.t.sym(i) == bandage.lex.LBRACKET || c.t.sym(i) == bandage.lex.LBRACE { return .None }
+        if c.t.sym(i) == bandage.lex.DOTDOT { found = .Some(i) }
+        i = if c.t.sym(i) == bandage.lex.LPAREN { c.t.partner(i) + 1 } else { i + 1 }
+    }
+    found
+}
+
+/// The code in `from..to` without blanks, types of numbers, and brackets around all of it.
+priv fn Code.written(c: Code, from: u32, to: u32) -> str {
+    if from + 1 < to && c.t.sym(from) == bandage.lex.LPAREN && c.t.partner(from) == to - 1 { return c.written(from + 1, to - 1) }
+    let out = std.text.Builder.new()
+    for i in from..to {
+        let t = c.t.text(i)
+        let end = if !(c.t.kind(i) is .Number) || !t.ends_with("u64") { t.len() } else if t.ends_with("_u64") { t.len() - 4 } else { t.len() - 3 }
+        out.push_str(t[0..end])
+    }
+    out.finish()
+}
+
+/// Whether the word at `at` is a parameter or a local that is declared as a `str`, and bound only once before that.
+priv fn Code.is_text(c: Code, f: bandage.syntax.Func, at: u32) -> bool {
+    let sym = c.t.sym(at)
+    let found = false
+    for i in f.from..at {
+        if c.t.sym(i) != sym || !c.t.is_word(i) { continue }
+        let before = c.t.sym(i - 1)
+        if before is bandage.lex.LET | bandage.lex.FOR && c.t.sym(i + 1) != bandage.lex.COLON { return false }
+        if c.t.sym(i + 1) != bandage.lex.COLON || (i > f.body && before != bandage.lex.LET) { continue }
+        let k = if c.t.text(i + 2) == "view" { i + 3 } else { i + 2 }
+        if found || c.t.text(k) != "str" { return false }
+        found = !c.is_ascii_made(i)
+        if !found { return false }
+    }
+    found
+}
+
+/// Whether the local declared at `at` gets its value from something that writes only ASCII.
+priv fn Code.is_ascii_made(c: Code, at: u32) -> bool {
+    let i = at + 1
+    while !c.t.starts_line(i) {
+        if c.t.is_word(i) && says_ascii(c.t.text(i)) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn says_ascii(word: view str) -> bool {
+    let w = std.text.lower(word)
+    for part in ["hex", "rfc3339", "blake3", "sha256", "md5", "uuid", "base64", "base32", "drive"] { if w.contains(part) { return true } }
+    false
+}
+
+/// Whether the function deals with bytes above 127, or with where characters start, anywhere before the end of the line of `at`.
+priv fn Code.knows_characters(c: Code, f: bandage.syntax.Func, at: u32) -> bool {
+    let line = c.t.line(at)
+    let i = f.from
+    while i < f.to && c.t.line(i) <= line {
+        let t = c.t.text(i)
+        match c.t.kind(i) {
+            .Word => { if t.contains("boundary") || t.contains("utf8") || t.starts_with("is_ascii") || t is "ascii_only" | "is_continuation" | "decode_char" | "char_indices" | "scalar_len" | "safe_slice" { return true } }
+            .Number => { if t is "0x80" | "0xC0" | "0xc0" | "128" | "128u8" | "127" | "127u8" | "0x7F" | "0x7f" { return true } }
+            .Char => { if t == "'~'" { return true } }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether the function asks before the end of the line of `close` if all of the text at `at` is of some kind, as in `is_hex(text)`.
+priv fn Code.is_checked(c: Code, f: bandage.syntax.Func, at: u32, close: u32) -> bool {
+    let (sym, line) = (c.t.sym(at), c.t.line(close))
+    let i = f.body
+    while i < f.to && c.t.line(i) <= line {
+        if c.t.sym(i) == sym && c.t.sym(i - 1) == bandage.lex.LPAREN && c.t.is_word(i - 2) {
+            let w = std.text.lower(c.t.text(i - 2))
+            for part in ["hex", "sha", "hash", "plain", "valid"] { if w.contains(part) { return true } }
+        }
+        i += 1
+    }
+    false
+}
+
+/// `text[a..b]` with the name of the text at `at`, and the `]` at `close`.
+priv struct Cut { c: Code, f: bandage.syntax.Func, at: u32, close: u32, a: view str, b: view str }
+
+/// Whether it is compared with a text, or looked for.
+priv fn Cut.is_compared(s: Cut) -> bool {
+    let c = s.c
+    let after = c.t.sym(s.close + 1) is bandage.lex.EQUAL | bandage.lex.UNEQUAL && c.t.kind(s.close + 2) is .Str
+    let before = c.t.sym(s.at - 1) is bandage.lex.EQUAL | bandage.lex.UNEQUAL && c.t.kind(s.at - 2) is .Str
+    after || before || (c.t.sym(s.at - 1) == bandage.lex.LPAREN && c.t.text(s.at - 2) is "eq_ignore_ascii_case" | "contains" | "find")
+}
+
+/// Whether it is as long as the text it is compared with, wherever that leaves its ends.
+priv fn Cut.is_fixed(s: Cut) -> bool {
+    let c = s.c
+    let var = c.t.text(s.at)
+    if s.says(c.first_of_line(s.at), "byte") { return false }
+    let is_unit = s.b == "${s.a}+1" || s.a == "${s.b}-1"
+    if is_unit { return !s.is_letter_near() }
+    if s.a == "0" { return is_number(s.b) || is_length(s.b) || (s.measured() is .Some(_) && !s.says(s.f.body, "byte")) }
+    if s.b == "" || s.b == "$var.len()" || s.is_own_length() {
+        // `text[text.len() - 4..]`.
+        let .Some(minus) = std.bytes.rfind_byte(s.a, '-') else { return false }
+        let less: view str = s.a[minus + 1..s.a.len()]
+        return is_number(less) || is_length(less)
+    }
+    if s.b.starts_with("${s.a}+") {
+        let more: view str = s.b[s.a.len() + 1..s.b.len()]
+        return is_number(more) || is_length(more)
+    }
+    is_number(s.a) && is_number(s.b)
+}
+
+/// Whether it takes the first so many bytes of a text that may be longer, as for a column or a message.
+priv fn Cut.is_shortened(s: Cut) -> bool {
+    let c = s.c
+    if s.a != "0" || is_ascii_name(c.t.text(s.at)) || s.says(s.f.body, "byte") { return false }
+    let most = s.b
+    // Fewer than 8 bytes are a part that means something, as the year of a date.
+    let is_most = (is_number(most) && (most.len() > 1 || most.byte(0) >= '8')) || is_limit(most) || most.contains("min(")
+    is_most && s.is_length_asked() && !s.is_found(most)
+}
+
+/// Whether the function has `text.method(` from the token `from` on and before the end of the cut.
+priv fn Cut.says(s: Cut, from: u32, method: str) -> bool {
+    let c = s.c
+    let sym = c.t.sym(s.at)
+    for i in from..s.at { if c.t.sym(i) == sym && c.t.sym(i + 1) == bandage.lex.DOT && c.t.text(i + 2) == method { return true } }
+    false
+}
+
+priv fn Code.first_of_line(c: Code, at: u32) -> u32 {
+    let i = at
+    while i > 0 && !c.t.starts_line(i) { i -= 1 }
+    i
+}
+
+/// Whether a letter or a digit is asked for right before, so that a single byte is a character.
+priv fn Cut.is_letter_near(s: Cut) -> bool {
+    let c = s.c
+    let line = c.t.line(s.at)
+    let i = s.at
+    while i > s.f.body && c.t.line(i) + 3 >= line {
+        if c.t.sym(i) == bandage.lex.GE && c.t.text(i + 1) is "'a'" | "'A'" | "'0'" | "' '" { return true }
+        i -= 1
+    }
+    false
+}
+
+/// The text whose length the local `b` has, as `prefix` for `let n = prefix.len()`.
+priv fn Cut.measured(s: Cut) -> Option<u32> {
+    let c = s.c
+    for i in s.f.body..s.at {
+        if c.t.sym(i) != bandage.lex.LET || c.t.text(i + 1) != s.b { continue }
+        let k = if c.t.sym(i + 2) == bandage.lex.COLON { i + 4 } else { i + 2 }
+        let is_length = c.t.sym(k) == bandage.lex.ASSIGN && c.t.is_word(k + 1) && c.t.sym(k + 2) == bandage.lex.DOT && c.t.text(k + 3) == "len"
+        return if is_length { .Some(c.t.sym(k + 1)) } else { .None }
+    }
+    .None
+}
+
+priv fn Cut.is_own_length(s: Cut) -> bool { if s.measured() is .Some(of) { of == s.c.t.sym(s.at) } else { false } }
+
+/// Whether the function compares the length of the text with something that is no single length.
+priv fn Cut.is_length_asked(s: Cut) -> bool {
+    let c = s.c
+    let sym = c.t.sym(s.at)
+    let found = false
+    for i in s.f.body..s.close {
+        if c.t.sym(i) != sym || c.t.sym(i + 1) != bandage.lex.DOT || c.t.text(i + 2) != "len" { continue }
+        let next = if c.t.sym(i + 3) == bandage.lex.LPAREN { i + 5 } else { i + 3 }
+        if c.t.sym(next) is bandage.lex.EQUAL | bandage.lex.UNEQUAL { return false }
+        if c.t.sym(next) is bandage.lex.GT | bandage.lex.GE | bandage.lex.LT | bandage.lex.LE || c.t.sym(i - 1) is bandage.lex.LPAREN | bandage.lex.COMMA { found = true }
+    }
+    found
+}
+
+/// Whether the local `most` was looked for in the text, and so may be where a character starts.
+priv fn Cut.is_found(s: Cut, most: view str) -> bool {
+    let c = s.c
+    for i in s.f.body..s.at {
+        if c.t.sym(i) != bandage.lex.LET || c.t.text(i + 1) != most { continue }
+        let k = i + 2
+        while k < s.at && !c.t.starts_line(k) {
+            let t = c.t.text(k)
+            if c.t.is_word(k) && (t.contains("find") || t.contains("fit") || t == "byte") { return true }
+            k += 1
+        }
+    }
+    false
+}
+
+priv fn is_number(t: view str) -> bool { t.len() > 0 && t.byte(0) >= '0' && t.byte(0) <= '9' && !t.contains("+") && !t.contains("-") && !t.contains("*") }
+
+/// Whether it is `word.len()` or `"text".len()`.
+priv fn is_length(t: view str) -> bool { t.ends_with(".len()") && !t.contains("+") && !t.contains("-") && !t.contains("*") }
+
+/// Whether it is called like the most that fits somewhere, with a number added or taken off maybe.
+priv fn is_limit(t: view str) -> bool {
+    let w = std.text.lower(t)
+    for start in ["max", "limit", "cap", "width", "cols", "budget", "keep", "take", "preview", "trunc", "nchars", "shown", "avail", "room"] {
+        if w.starts_with(start) { return !w.contains(".") && !w.contains("(") }
+    }
+    false
+}
+
+/// Whether what is called this is ASCII by its nature.
+priv fn is_ascii_name(t: view str) -> bool {
+    let w = std.text.lower(t)
+    if w is "now" | "id" | "key_id" | "captured_at" | "scalar" { return true }
+    for start in ["hex", "hash", "sha", "digest", "iso", "stamp", "date", "uuid", "blake", "oid"] { if w.starts_with(start) { return true } }
+    false
+}

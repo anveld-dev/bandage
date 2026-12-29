@@ -1,0 +1,280 @@
+/// Regression tests for clone and borrow lint hot-path optimizations:
+/// slot/binding chains, reassignment tracking, lazy witness indexing, per-function buffer reuse,
+/// signature/type classification fast paths, interpolation hole skipping, and group-depth boundaries.
+namespace bandage.check
+
+priv fn opt_is_clone_rule(rule: bandage.rules.Rule) -> bool {
+    rule is .NeedlessClone | .CloneInLoop | .NeedlessGetCloned | .CloneThenClear | .RedundantSelfCopy
+}
+
+priv fn opt_report_lines(files: Vec<(str, str)>, rule: bandage.rules.Rule) -> Vec<u32> {
+    let report = check(files, bandage.config.Config.new(), [.Lint]) ?? return []
+    let out: Vec<u32> = []
+    for f in report.findings {
+        if f.rule == rule && f.path == "main.blood" { out.push(f.line) }
+    }
+    out
+}
+
+priv fn opt_report_codes(files: Vec<(str, str)>) -> Vec<str> {
+    let report = check(files, bandage.config.Config.new(), [.Lint]) ?? return []
+    let out: Vec<str> = []
+    for f in report.findings {
+        if f.path != "main.blood" || !opt_is_clone_rule(f.rule) { continue }
+        let kind = if f.severity is .Advice { "advice" } else if f.repair != 0 { "fix" } else { "warn" }
+        out.push("${f.line}:${f.rule.code()}:$kind")
+    }
+    out
+}
+
+test "cloning opt: lazy sibling-call witness index matches direct scan across repeated calls and test witnesses" {
+    let lib = """
+namespace ext
+pub fn borrowed_pair(a: str, b: str) -> u64 { a.len() + b.len() }
+pub fn borrowed_in_test(a: str) -> u64 { a.len() }
+pub fn maybe_moves(move a: str) -> u64 { a.len() }
+"""
+    let main = """
+namespace app
+fn peek_two(a: str, b: u64) -> u64 { a.len() + b }
+fn caller() -> u64 {
+    let s1: str = "one"
+    let r1 = peek_two(s1.clone(), ext.borrowed_pair(s1, "a"))
+    let s2: str = "two"
+    let r2 = peek_two(s2.clone(), ext.borrowed_pair(s2, "b"))
+    let s3: str = "three"
+    let r3 = peek_two(s3.clone(), ext.borrowed_pair(s3, "c"))
+    let s4: str = "four"
+    let r4 = peek_two(s4.clone(), ext.borrowed_in_test(s4))
+    let s5: str = "five"
+    let r5 = peek_two(s5.clone(), ext.maybe_moves(s5))
+    r1 + r2 + r3 + r4 + r5
+}
+fn witness_later() -> u64 {
+    let w: str = "keep"
+    let v = ext.borrowed_pair(w, "z")
+    v + w.len()
+}
+test "witness inside test item" {
+    let t: str = "keep"
+    let v = ext.borrowed_in_test(t)
+    assert v + t.len() > 0
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", lib)
+        ("main.blood", main)
+    ]
+    assert opt_report_lines(files, .NeedlessClone) == [5, 7, 9, 11]
+}
+
+test "cloning opt: reassignment and unreachable branches gate used_after_call precisely" {
+    let main = """
+namespace app
+fn peek_two(a: str, b: u64) -> u64 { a.len() + b }
+fn cases(flag: bool) -> u64 {
+    let a: str = "a"
+    let r1 = peek_two(a.clone(), ext.u1(a))
+    let _ = a.len()
+    let b: str = "b"
+    let r2 = peek_two(b.clone(), ext.u2(b))
+    b = "replaced"
+    let _ = b.len()
+    let c: str = "c"
+    let r3 = if flag { peek_two(c.clone(), ext.u3(c)) } else { c.len() }
+    let d: str = "d"
+    let r4 = if flag { peek_two(d.clone(), ext.u4(d)) } else { 0 }
+    let _ = d.len()
+    r1 + r2 + r3 + r4
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("main.blood", main)
+    ]
+    // Distinct external callees isolate each case: `a` and `d` have reachable post-call reads without reassignment;
+    // `b` is reassigned before its read; `c` is only read in the sibling `else` branch.
+    assert opt_report_lines(files, .NeedlessClone) == [5, 14]
+}
+
+test "cloning opt: per-function buffer reuse does not leak loops, defers, marks, or owner names" {
+    let main = """
+namespace app
+fn peek(s: str) -> u64 { s.len() }
+fn first_big(items: Vec<str>, mut xs: Vec<str>, m: Map<str, str>, n: u64) -> u64 {
+    let acc: u64 = 0
+    let keep = items.clone()
+    defer { let _ = keep.len() }
+    for i in 0..n {
+        let local = "x"
+        acc += peek(local.clone())
+        acc += peek(items[0].clone())
+        if i == 1 { continue }
+    }
+    if m.get_cloned("k") is .Some(v) { acc += v.len() }
+    let tmp = xs.clone(); xs.clear()
+    acc + tmp.len()
+}
+fn second_small(s: str) -> u64 {
+    let fresh = "ok"
+    let a = peek(fresh.clone())
+    let b = s.clone()
+    a + b.len()
+}
+fn third_medium(s: str, m: Map<str, str>, n: u64) -> u64 {
+    let sum: u64 = 0
+    let x = "hi"
+    sum += peek(x.clone())
+    if m.get_cloned("a") is .Some(val) { sum += val.len() }
+    for _ in 0..n { sum += peek(s.clone()) }
+    sum
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("main.blood", main)
+    ]
+    let report = check(files, bandage.config.Config.new(), [.Lint])?
+    let entries: Vec<str> = []
+    for f in report.findings {
+        if f.path != "main.blood" || !opt_is_clone_rule(f.rule) { continue }
+        entries.push("${f.line}:${f.rule.code()}:${f.name}")
+    }
+    assert entries == [
+        "10:clone-in-loop:app.first_big",
+        "28:clone-in-loop:app.third_medium",
+        "9:needless-clone:app.first_big",
+        "19:needless-clone:app.second_small",
+        "26:needless-clone:app.third_medium",
+        "14:clone-then-clear:app.first_big",
+        "13:needless-get-cloned:app.first_big",
+        "27:needless-get-cloned:app.third_medium",
+    ]
+}
+
+test "cloning opt: cross-file signature fast paths respect shadowed Option, transitive views, and Copy structs" {
+    let lib = """
+namespace defs
+@derive(Copy)
+pub struct CopyTag { pub id: u64 }
+pub struct Option<T> { pub label: str }
+pub struct InnerView { pub slice: view str }
+pub struct OuterView { pub inner: InnerView }
+pub struct InnerOwns { pub text: str }
+pub struct OuterOwns { pub inner: InnerOwns }
+
+pub fn take_copy_opt(x: std.Option<CopyTag>) -> u64 { let _ = x; 1 }
+pub fn take_shadow_opt(x: Option<u64>) -> u64 { x.label.len() }
+pub fn returns_view(s: str) -> OuterView { OuterView { inner: InnerView { slice: s } } }
+pub fn read_multi(a: str, mut b: Vec<str>, c: view str, move d: str, e: Vec<u64>, f: OuterOwns) -> u64 {
+    let _ = b; let _ = d; a.len() + c.len() + e.len() + f.inner.text.len()
+}
+"""
+    let main = """
+namespace app
+fn run(s: str, mut v: Vec<str>, nums: Vec<u64>, o: defs.OuterOwns, sh: defs.Option<u64>, ct: std.Option<defs.CopyTag>, n: u64) -> u64 {
+    let r0 = defs.take_copy_opt(ct.clone())
+    let r1 = defs.take_shadow_opt(sh.clone())
+    let _ = defs.returns_view(s.clone())
+    let r2 = defs.read_multi(s.clone(), mut v, s.clone(), move s.clone(), nums.clone(), o.clone())
+    let loop_sum: u64 = 0
+    for _ in 0..n {
+        let copy_o = o.clone()
+        loop_sum += defs.read_multi(s, mut v, s, move s.clone(), nums, copy_o)
+    }
+    r0 + r1 + r2 + loop_sum
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("lib.blood", lib)
+        ("main.blood", main)
+    ]
+    assert opt_report_codes(files) == [
+        "9:clone-in-loop:warn",
+        "4:needless-clone:advice",
+        "6:needless-clone:advice",
+        "6:needless-clone:advice",
+        "6:needless-clone:advice",
+        "6:needless-clone:advice",
+        "3:redundant-self-copy:fix",
+    ]
+}
+
+test "cloning opt: interpolation hole scanner catches hole-only files and multi-hole strings" {
+    let main = """
+namespace app
+const TOP: str = "lit".clone()
+fn peek(s: str) -> u64 { s.len() }
+fn hole_only(s: str, n: u64) -> str {
+    let a = "first=$$n second=$${peek(s.clone())}"
+    for _ in 0..n {
+        let _ = "loop=$${peek(s.clone())}"
+    }
+    a
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("main.blood", main)
+    ]
+    assert opt_report_codes(files) == [
+        "7:clone-in-loop:warn",
+        "2:needless-clone:fix",
+        "5:needless-clone:advice",
+    ]
+}
+
+test "cloning opt: shadowing in nested scopes resolves innermost binding for binder and binding_at" {
+    let main = """
+namespace app
+fn peek(s: str) -> u64 { s.len() }
+fn shadowed(x: u64, text: str) -> u64 {
+    let sum = x.clone()
+    {
+        let x: str = text.clone()
+        sum += peek(x.clone())
+        {
+            let x: u64 = 7
+            sum += x.clone()
+        }
+    }
+    sum
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("main.blood", main)
+    ]
+    assert opt_report_codes(files) == [
+        "7:needless-clone:advice",
+        "4:redundant-self-copy:fix",
+        "10:redundant-self-copy:fix",
+    ]
+}
+
+test "cloning opt: alias owner mutation blocks clone-in-loop and needless-clone" {
+    let main = """
+namespace app
+struct Row { name: str }
+fn peek(s: str) -> u64 { s.len() }
+fn mutate_rows(mut rows: Vec<Row>) { rows.clear() }
+fn alias_check(mut rows: Vec<Row>, n: u64) -> u64 {
+    let acc: u64 = 0
+    for _ in 0..n {
+        let row = rows[0]
+        let copy = row.name.clone()
+        mutate_rows(mut rows)
+        acc += peek(copy)
+    }
+    acc
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("main.blood", main)
+    ]
+    // Mutating `rows` between cloning `row.name` and reading `copy` keeps the clone necessary.
+    assert opt_report_codes(files) == []
+}

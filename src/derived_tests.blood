@@ -1,0 +1,286 @@
+namespace bandage.check
+
+/// What a derive of the project writes, whose code is `body`: the function `load` of whoever has it.
+fn idle_built(uses: str, body: str, more: str = "") -> str {
+    let derive = "@deriver(write, outputs: [\"fn {T}.load\"], uses: [app.A, app.B, std.Vec])\npub trait Loads {}\nfn used(s: std.meta.Schema, name: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$name\")? }"
+    idle(uses, "$derive\nfn write(s: std.meta.Schema) -> std.meta.Items {\nlet b = std.meta.builder()\nlet info = s.info\nlet name = info.name\n$body\n}\n@derive(Eq, app.Loads)\nstruct Row { it: B }\n@derive(app.Loads)\nservice Rows { fn all() -> u64 }\nstruct Other { n: u64 }\n$more")
+}
+
+const LOADS_B: str = "let ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, \"app.B\")?, args: [] })\nstd.meta.items(b, [std.meta.Item.Fn { name: \"$${info.name}.load\", params: [], return_type: ty, needs: [], body: quote { 1 } }])"
+
+test "a function that a derive writes gives what the derive says" {
+    for body in [
+        LOADS_B.clone()
+        "let def = std.meta.declared_use(s, \"app.B\")?\nlet ty = std.meta.push_ty(mut b, .Named { def, args: [] })\nlet one: std.meta.Item = .Fn {\nname: \"$$name.load\"\nreturn_type: ty\nbody: quote { 1 }\n}"
+        "let def = used(s, \"B\")\nlet items = [.Fn { name: \"$$name.load\", return_type: std.meta.push_ty(mut b, .Named { def: def, args: [] }) }]"
+    ] {
+        for uses in ["Row.load().go()", "Rows.load().go()", "let row: Row = outside()\nrow.load().go()", "let x = app.Row.load()\nx.go()"] {
+            std.test.assert_eq_str("$uses\n$body", idle_built(uses, body), "A")
+        }
+    }
+    let list = "let vec = std.meta.declared_use(s, \"std.Vec\")?\nlet one = std.meta.push_ty(mut b, .Named { def: used(s, \"B\")?, args: [] })\nlet ty = std.meta.push_ty(mut b, .Named { def: vec, args: [one] })\nlet items = [.Fn { name: \"$$name.load\", return_type: ty }]"
+    std.test.assert_eq_str("list", idle_built("for x in Row.load() { x.go() }", list), "A")
+    let itself = "let ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })\nlet items = [.Fn { name: \"$$name.load\", return_type: ty }]"
+    std.test.assert_eq_str("itself", idle_built("Row.load().it.go()", itself), "A")
+    let text = "let ty = std.meta.push_ty(mut b, .Str)\nlet items = [.Fn { name: \"$$name.load\", return_type: ty }]"
+    std.test.assert_eq_str("text", idle_built("Row.load().go()", text), "AB")
+}
+
+test "a question mark after what a derive writes may be about the call or about its result" {
+    let maybe = "let one = std.meta.push_ty(mut b, .Named { def: used(s, \"B\")?, args: [] })\nlet ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, \"std.Option\")?, args: [one] })\nlet items = [.Fn { name: \"$$name.load\", return_type: ty }]"
+    std.test.assert_eq_str("matched", idle_built("if Row.load() is .Some(x) { x.go() }", maybe), "A")
+    std.test.assert_eq_str("asked", idle_built("let x = Row.load()?\nx.go()", maybe), "")
+    std.test.assert_eq_str("default", idle_built("let x = Row.load() ?? outside()\nx.go()", maybe), "")
+    std.test.assert_eq_str("no option", idle_built("let x = Row.load()?\nx.go()", LOADS_B), "A")
+}
+
+test "what a derive writes is unknown where it does not say it plainly" {
+    let item = "let items = [.Fn { name: \"$$name.load\", return_type: ty }]"
+    let named = "std.meta.push_ty(mut b, .Named { def, args: [] })"
+    for body in [
+        "let def = std.meta.declared_use(s, if yes { \"app.A\" } else { \"app.B\" })?\nlet ty = $named\n$item"
+        "let def = std.meta.declared_use(s, \"app.B\")?\nif yes { def = std.meta.declared_use(s, \"app.A\")? }\nlet ty = $named\n$item"
+        "let def = std.meta.declared_use(s, \"app.B\")?\nlet ty = if yes { $named } else { other }\n$item"
+        // Of another block.
+        "if yes { let def = std.meta.declared_use(s, \"app.B\")? }\nlet ty = $named\n$item"
+        "let def = missing(s, \"B\")\nlet ty = $named\n$item"
+        "let def = std.meta.declared_use(s, \"app.Nowhere\")?\nlet ty = $named\n$item"
+        // Each other.
+        "let ty = more\nlet more = ty\n$item"
+        // Any function of the package may be the one with the unknown name, and two disagree.
+        "$LOADS_B\nlet more = [.Fn { name: called, return_type: other }]"
+        "$LOADS_B\nlet def = used(s, \"A\")\nlet ty2 = $named\nlet more = [.Fn { name: \"$$name.load\", return_type: ty2 }]"
+        "$LOADS_B\nlet more = [.Fn { name: \"$$name.load\", return_type: other }]"
+    ] { std.test.assert_eq_str(body, idle_built("Row.load().go()", body), "") }
+    std.test.assert_eq_str("not derived", idle_built("Other.load().go()", LOADS_B), "")
+    std.test.assert_eq_str("another name", idle_built("Row.unload().go()", LOADS_B), "")
+    // A derive from elsewhere.
+    std.test.assert_eq_str("foreign", idle_built("Far.load().go()", LOADS_B, "@derive(far.Loads)\nstruct Far { n: u64 }"), "")
+    // Its own function goes first.
+    std.test.assert_eq_str("own", idle_built("Row.load().go()", LOADS_B, "fn Row.load() -> A { outside() }"), "B")
+}
+
+/// Code of a derive called `name`, which writes the function `writes` of whoever has it, and returns `gives` there.
+fn writer(name: str, gives: str, writes: str = "$$name.load") -> str {
+    "fn $name(s: std.meta.Schema) -> std.meta.DerivePlan {\nlet b = std.meta.builder(s)\nlet name = info(s).name\nlet ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, \"app.$gives\")?, args: [] })\nstd.meta.items(b, [.Fn { name: \"$writes\", params: [], return_type: ty, body: quote { 1 } }])\n}\n"
+}
+
+/// The trait `Loads`, whose derive writes `load` with a `B`, and `Keeps` in the same package, whose derive is the function `keep_it`.
+const LOADS: str = "@deriver(load_it, outputs: [\"fn {T}.load\"])\npub trait Loads {}\n@deriver(keep_it, outputs: [\"fn {T}.load\"])\npub trait Keeps {}\n"
+
+test "a full scan follows generated methods just as a dead-code scan does" {
+    let code = "$TWO$LOADS${writer("load_it", "B")}\n@derive(app.Loads)\nstruct Row { it: A }"
+    let files = app("keep()\nRow.load().go()", code)
+    for groups in [[bandage.rules.Group.Dead].to_vec(), bandage.rules.EVERYTHING.to_vec()] {
+        let ids = "${found(files, groups)}\n"
+        assert ids.contains(".A.go\n") && !ids.contains(".B.go\n")
+    }
+}
+
+/// Which of the two methods nothing uses where `Row` derives `traits`, for the code `keep` of the derive of `Keeps`.
+fn idle_with(traits: str, keep: str, kind: str = "struct Row { it: B }") -> str {
+    idle("Row.load().go()", "$LOADS${writer("load_it", "B")}$keep\n@derive($traits)\n$kind\n")
+}
+
+/// Its type is known, but not where the string is that says so.
+const HIDDEN: str = "fn made(move name: str, return_type: std.meta.Ty) -> std.meta.Item { .Fn { name, params: [], return_type, body: quote { 1 } } }"
+
+test "what a function is that a derive writes is told by the derive that the item has" {
+    let keep = writer("keep_it", "A")
+    for kind in ["struct Row { it: B }", "service Row { fn all() -> u64 }", "enum Row { One, Two }"] {
+        std.test.assert_eq_str("one $kind", idle_with("app.Loads", keep, kind), "A")
+        std.test.assert_eq_str("other $kind", idle_with("app.Keeps", keep, kind), "B")
+    }
+    std.test.assert_eq_str("with others", idle_with("Eq, app.Keeps, far.Loads", keep), "B")
+    // Blood takes no two derives that write the same function.
+    std.test.assert_eq_str("both", idle_with("app.Loads, app.Keeps", keep), "")
+    std.test.assert_eq_str("neither", idle_with("Eq", keep), "")
+    let more = "@deriver(expand_derives: [app.Keeps])\npub trait All {}\n@deriver(expand_derives: [app.All, far.Loads])\npub trait More {}\n"
+    std.test.assert_eq_str("bundle", idle_with("app.All", "$keep$more"), "B")
+    std.test.assert_eq_str("bundle of bundles", idle_with("app.More", "$keep$more"), "B")
+    std.test.assert_eq_str("circle", idle_with("app.Round", "$keep\n@deriver(expand_derives: [app.Round, app.Keeps])\npub trait Round {}"), "B")
+}
+
+test "a derive does not write what another one of its package does" {
+    let begin = "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan {\nlet b = std.meta.builder(s)\nlet name = info(s).name\nlet return_type = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, \"app.A\")?, args: [] })\n"
+    let helper = "$HIDDEN\n${begin}std.meta.items(b, [made(\"$$name.load\", return_type)])\n}"
+    std.test.assert_eq_str("helper", idle_with("app.Keeps", helper), "B")
+    std.test.assert_eq_str("other trait", idle_with("app.Loads", helper), "A")
+    for keep in [
+        "${begin}std.meta.items(b, [.Fn { name: titles[0], params: [], return_type: types[0], body: quote { 1 } }])\n}"
+        "${begin}std.meta.items(b, [.Fn { name: \"$$name.load\", params: [], return_type, body: f(s.return_type) }, made(titles[0], ty)])\n}\n$HIDDEN"
+        "${begin}for op in [\"load\"] { items.push(.Fn { name: \"$$name.$$op\", params: [], return_type: other }) }\n}"
+        "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan { far.plan(s) }"
+        "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan { missing }"
+        ""
+    ] {
+        std.test.assert_eq_str(keep, idle_with("app.Keeps", keep), "")
+        std.test.assert_eq_str("beside $keep", idle_with("app.Loads", keep), "A")
+    }
+    // The type is told where it is short for `return_type: return_type`, and by all that may be the function.
+    for name in ["\"$$name.load\"", "titles[0]"] {
+        std.test.assert_eq_str(name, idle_with("app.Keeps", "${begin}std.meta.items(b, [.Fn { name: $name, params: [], return_type, body: quote { 1 } }])\n}"), "B")
+    }
+}
+
+test "a derive may write a function in any way that its code leads to" {
+    // For an enum it does what the other derive does, and for others something else.
+    let begin = "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan {\nif info(s).shape is .Enum { .. } { return load_it(s) }\nlet ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, \"app.A\")?, args: [] })\n"
+    std.test.assert_eq_str("the same", idle_with("app.Keeps", "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan { load_it(s) }"), "A")
+    for more in [
+        "made(\"$$name.load\", ty)\n}\n$HIDDEN"
+        "let p = Plan { s }\np.add(ty)\n}\nstruct Plan { s: std.meta.Schema }\nfn Plan.add(mut p: Plan, ty: std.meta.Ty) { p.made(ty) }\nfn Plan.made(mut p: Plan, ty: std.meta.Ty) { p.items.push(made(p.name, ty)) }\n$HIDDEN"
+        "let p = One { n: 1 }\np.item(ty)\n}\nstruct One { n: u64 }\ntrait Makes { fn item(m: Self, ty: std.meta.Ty) -> std.meta.Item }\nimpl Makes for One { fn item(m: Self, ty: std.meta.Ty) -> std.meta.Item { made(names[0], ty) } }\n$HIDDEN"
+        "7.item(ty)\n}\ntrait Makes { fn item(m: Self, ty: std.meta.Ty) -> std.meta.Item }\nimpl Makes for u64 { fn item(m: Self, ty: std.meta.Ty) -> std.meta.Item { made(names[0], ty) } }\n$HIDDEN"
+        "ways.each({ way => way(ty) })\n}\nconst WAYS: [2] = [made, made]\nfn ways() { WAYS }\n$HIDDEN".replace("ways.each", "ways().each")
+        "far.more(s, ty)\n}"
+        "sql.derive_table(s)\n}"
+        "std.derive_soa(s)\n}"
+    ] { std.test.assert_eq_str(more, idle_with("app.Keeps", "$begin$more"), "") }
+    // `std` has nothing that builds one but its own derives.
+    std.test.assert_eq_str("std", idle_with("app.Keeps", "fn keep_it(s: std.meta.Schema) -> std.meta.DerivePlan {\nlet _ = std.meta.sorted(s)\nload_it(s)\n}"), "A")
+}
+
+test "a function counts as written only if the derive says so" {
+    for (outputs, want) in [
+        ("outputs: [\"fn {T}.load\"]", "A"), ("attrs: app.A, outputs: [\n\"struct {T}.Part\"\n\"fn {T}.load\",\n], uses: [app.B]", "A")
+        ("uses: [app.B]", ""), ("outputs: [\"fn {T}.loads\"]", ""), ("outputs: [\"fn {T}.Part.load\"]", ""), ("outputs: [\"struct {T}.load\"]", "")
+        ("outputs: [\"fn {T}_load\"]", ""), ("uses: [\"fn {T}.load\"]", ""), ("outputs: [\"fn {T}.{op}\"]", "")
+    ] { std.test.assert_eq_str(outputs, idle_with("app.Says", "@deriver(load_it, $outputs)\npub trait Says {}\n"), want) }
+    // Of two whose names end alike, the other is no function of `Row`.
+    for (more, want) in [("load_it(s)", "A"), ("", "")] {
+        let code = writer("both", "A", "$$name.Part.load").replace("std.meta.items(", "$more\nstd.meta.items(")
+        std.test.assert_eq_str("part $more", idle_with("app.Both", "@deriver(both, outputs: [\"fn {T}.Part.load\", \"fn {T}.load\"])\npub trait Both {}\n$code"), want)
+    }
+}
+
+test "strings that a derive names its functions with" {
+    for (text, can) in [
+        ("$$name.load", true), ("$${info.name}.load", true), ("$$name.$$op", true), ("$$name.lo$$rest", true), ("$${full}", true), ("$$name$$op", true), ("Row.load", true)
+        ("$$name.Part.load", false), ("$$name.loads", false), ("$$name.reload", false), ("$$name.un$$op", false), ("$${info.name}_load", false), ("load", false), ("Other.load", false), ("$$name.load$$rest.", false)
+    ] { std.test.assert_eq_str(text, "${bandage.derived.can_be("\"$text\"", "Row.load")}", "$can") }
+    assert bandage.derived.can_be("\"$${name}.load\"", "Fish.Part.load") && bandage.derived.can_be("\"$$name.Part.load\"", "Fish.Part.load") && !bandage.derived.can_be("\"$$a.load.load\"", "Row.load")
+}
+
+fn manifest(name: str, deps: str) -> str { "Package { name: \"$name\", deps: [$deps] }" }
+
+fn needs_path(name: str) -> str { "Dep { name: \"$name\", source: .Path { path: \"../$name\" } }" }
+
+/// The same for a derive that several packages share: the trait is in `kit`, its code in `tool`, and a part of that in `help`.
+fn idle_across(without: str, more: str = "") -> str {
+    let tool = "pub ${writer("keep_it", "A")}".replace("std.meta.items(", "$more\nstd.meta.items(").concat("fn begun() -> help.Plan { help.start() }")
+    let files: Vec<(str, str)> = [
+        ("workspace.blood", "Workspace { members: [\"app\", \"kit\", \"tool\", \"help\"] }")
+        ("app/package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [${needs_path("kit")}] }")
+        ("app/main.blood", "namespace app\npub fn main() { Row.load().go() }\n@derive(kit.Keeps)\nstruct Row { n: u64 }\npub struct A { n: u64 }\npub fn A.go(a: A) -> u64 { a.n }\npub struct B { n: u64 }\npub fn B.go(b: B) -> u64 { b.n }")
+        ("kit/package.blood", manifest("kit", needs_path("tool")))
+        ("kit/kit.blood", "namespace kit\n@deriver(tool.keep_it, outputs: [\"fn {T}.load\"], uses: [app.A, app.B])\npub trait Keeps {}\n@deriver(load_it, outputs: [\"fn {T}.load\"], uses: [app.B])\npub trait Loads {}\n${writer("load_it", "B")}")
+        ("tool/package.blood", manifest("tool", "${needs_path("help")}, Dep { name: \"json5\", source: .Blood }"))
+        ("tool/tool.blood", "namespace tool\n$tool")
+        ("help/package.blood", manifest("help", ""))
+        ("help/help.blood", "namespace help\npub fn made(move name: str, return_type: std.meta.Ty) -> std.meta.Item { .Fn { name, return_type } }\npub struct Plan { n: u64 }\npub fn start() -> Plan { Plan { n: 1 } }\npub fn Plan.end(p: Plan) -> std.meta.Item { made(names[0], p.ty) }")
+    ]
+    let ids = "${found([(path.clone(), text.replace(", \"$without\"", "")) for (path, text) in files if without == "" || !path.starts_with(without)], [.Dead])}\n"
+    "${if ids.contains(".A.go\n") { "A" } else { "" }}${if ids.contains(".B.go\n") { "B" } else { "" }}"
+}
+
+test "the code of a derive may be in other packages, and some of them not here" {
+    std.test.assert_eq_str("all here", idle_across(""), "B")
+    std.test.assert_eq_str("needless", idle_across("help"), "B")
+    std.test.assert_eq_str("no code", idle_across("tool"), "")
+    let call = "help.made(names[0], ty)"
+    std.test.assert_eq_str("known type", idle_across("", call), "B")
+    std.test.assert_eq_str("missing helper", idle_across("help", call), "")
+    for call in ["let p = help.start()\np.end()", "let p = begun()\np.end()"] {
+        for without in ["", "help"] { std.test.assert_eq_str("$call $without", idle_across(without, call), "") }
+    }
+    // A package of Blood builds nothing for others but in what it calls so.
+    std.test.assert_eq_str("of Blood", idle_across("", "json5.parse(s)"), "B")
+    std.test.assert_eq_str("derive of Blood", idle_across("", "json5.derive_all(s)"), "")
+    std.test.assert_eq_str("quoted", idle_across("", "let body = quote { far.more($$ty) }"), "B")
+}
+
+/// Which of the two is unused where the code of the derive has `body` and beside it `more`.
+fn idle_written(body: str, more: str = "") -> str {
+    idle("Row.load().go()", "$LOADS$more\nfn keep_it(s: std.meta.Schema, extra: Extra) -> std.meta.DerivePlan {\nlet b = std.meta.builder(s)\nlet name = info(s).name\nlet (items, all, some, fields, kind, maybe) = lists(s)\n$body\nstd.meta.items(b, items)\n}\n@derive(app.Keeps)\nstruct Row { it: B }\nfn Row.go(r: Row) -> u64 { r.it.n }\n")
+}
+
+fn makes(of: str) -> str { "std.meta.push_ty(mut b, .Named { def: $of, args: [] })" }
+
+/// Code that writes a function which returns the definition that `of` finds.
+fn one(of: str) -> str { "let ty = ${makes(of)}\nstd.meta.items(b, [$WRITES])" }
+
+const WRITES: str = ".Fn { name: \"$$name.load\", params: [], return_type: ty }"
+
+test "a local that a derive gives a type to may not be the one that it uses" {
+    let ty = "let ty = ${makes("std.meta.declared_use(s, \"app.B\")?")}"
+    for body in [
+        "$ty\nstd.meta.items(b, [$WRITES])"
+        "$ty\nif info(s).is_linear { return .Refuse { field: \"\", reason: \"\" } }\nlet items = [other(ty), $WRITES]\nstd.meta.items(b, items)"
+        "$ty\nfor f in fields { let _ = f.ty }\nmatch kind { .Struct => {}, _ => {} }\nlet field = Field { ty: other, n: ty }\nlet all = [ty, field]\nstd.meta.items(b, [$WRITES])"
+        "$ty\nif maybe is .Some(x) { items.push($WRITES) }\nitems.each({ x => x.ty })"
+    ] { std.test.assert_eq_str(body, idle_written(body), "A") }
+    for body in [
+        "$ty\nfor ty in all { items.push($WRITES) }"
+        "$ty\nfor (n, ty) in all { items.push($WRITES) }"
+        "$ty\nif some is .Some(ty) { items.push($WRITES) }"
+        "$ty\nif some is Option.Some(ty) { items.push($WRITES) }"
+        "$ty\nif some is .Two { n, ty } { items.push($WRITES) }"
+        "$ty\nif some is .Two { n: ty, .. } { items.push($WRITES) }"
+        "$ty\nif some is .Two((n, ty)) { items.push($WRITES) }"
+        "$ty\nmatch some { .Some(ty) => items.push($WRITES), .None => {} }"
+        "$ty\nmatch some { .One(ty) | .Two(ty) => items.push($WRITES) }"
+        "$ty\nmatch some { .Some(ty) if yes => items.push($WRITES), _ => {} }"
+        "$ty\nif yes { let .Some(ty) = some else { return no }\nitems.push($WRITES) }"
+        "$ty\nif yes { let (n, ty) = some\nitems.push($WRITES) }"
+        "$ty\nif yes { let ty: std.meta.Ty = some\nitems.push($WRITES) }"
+        "$ty\nall.each({ ty => items.push($WRITES) })"
+        "$ty\nall.each({ ty, n => items.push($WRITES) })"
+        "$ty\nall.each({ n: u64, ty: std.meta.Ty => items.push($WRITES) })"
+        "$ty\nchange(mut ty)\nitems.push($WRITES)"
+        "$ty\nty.id = 7\nitems.push($WRITES)"
+        "$ty\nif yes { ty = other }\nitems.push($WRITES)"
+    ] { std.test.assert_eq_str(body, idle_written(body), "") }
+}
+
+test "only what the functions of std.meta find is told" {
+    std.test.assert_eq_str("direct", idle_written(one("std.meta.declared_use(s, \"app.B\")?")), "A")
+    std.test.assert_eq_str("another", idle_written(one("declared_use(s, \"app.B\")?"), "fn declared_use(s: std.meta.Schema, _: str) -> std.meta.Def { s.uses[0] }"), "")
+    std.test.assert_eq_str("another push", idle_written("let ty = push_ty(mut b, .Named { def: std.meta.declared_use(s, \"app.B\")?, args: [] })\nstd.meta.items(b, [$WRITES])", "fn push_ty(mut b: std.meta.Builder, n: std.meta.TyNode) -> std.meta.Ty { b.types[0] }"), "")
+    for (body, want) in [
+        ("{ std.meta.declared_use(s, \"app.$$name\")? }", "A"), ("{ std.meta.declared_use(s, \"app.$$name\") }", "A")
+        ("{ let other = \"A\"\nstd.meta.declared_use(s, \"app.$$other\")? }", "B"), ("{ std.meta.declared_use(s, \"app.$$other\")? }", "")
+        ("{ if name == \"B\" { return s.uses[0] }\nstd.meta.declared_use(s, \"app.$$name\")? }", ""), ("{ twice(std.meta.declared_use(s, \"app.$$name\")?) }", "")
+        ("{ std.meta.declared_use(s, \"app.$$name\") ?? s.uses[0] }", ""), ("{ let name = \"A\"\nstd.meta.declared_use(s, \"app.$$name\")? }", "B")
+    ] { std.test.assert_eq_str(body, idle_written(one("used(s, \"B\")?"), "fn used(s: std.meta.Schema, name: str) -> std.meta.Def $body"), want) }
+    // `Row` has a `go` of its own.
+    std.test.assert_eq_str("itself", idle_written(one("s.target")), "AB")
+    for of in ["extra.target", "extra.s.target", "s.target.other"] { std.test.assert_eq_str(of, idle_written(one(of)), "") }
+    std.test.assert_eq_str("another s", idle_written("for s in extra.all { ${one("s.target")} }"), "")
+}
+
+test "derive plans keep parameters in string holes and helpers sharing a line" {
+    // A parameter that is referenced only inside a string.
+    let hole_helper = "fn used_hole(s: std.meta.Schema, unique_hole_param: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$unique_hole_param\")? }"
+    std.test.assert_eq_str("hole param", idle_written(one("used_hole(s, \"B\")?"), "$hole_helper\n"), "A")
+
+    // Multi-line string right before a helper on the same line, and two helpers on one line.
+    let same_line = "const PREFIX: str = \"line1\nline2\"; fn first_h(s: std.meta.Schema) -> std.meta.Def { std.meta.declared_use(s, \"app.A\")? } fn second_h(s: std.meta.Schema) -> std.meta.Def { std.meta.declared_use(s, \"app.B\")? }\n"
+    std.test.assert_eq_str("same line second", idle_written(one("second_h(s)?"), same_line), "A")
+    std.test.assert_eq_str("same line first", idle_written(one("first_h(s)?"), same_line), "B")
+}
+
+test "a test-only helper can supply the result of a derive" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+        ("main.blood", "namespace app\npub fn main() { let _ = A { n: 1 }.n + B { n: 1 }.n }\nstruct A { n: u64 }\nfn A.go(a: A) -> u64 { a.n }\nstruct B { n: u64 }\nfn B.go(b: B) -> u64 { b.n }")
+        ("kit_tests.blood", "namespace app\n@deriver(keep_test, outputs: [\"fn {T}.load\"], uses: [app.A, app.B])\ntrait TestLoads {}\nfn keep_test(s: std.meta.Schema) -> std.meta.DerivePlan {\nlet b = std.meta.builder(s)\nlet name = std.meta.def_info(s, s.target).name\nlet ty = std.meta.push_ty(mut b, .Named { def: test_helper(s, \"B\")?, args: [] })\nstd.meta.items(b, [.Fn { name: \"$$name.load\", params: [], return_type: ty }])\n}\n@derive(app.TestLoads)\nstruct Row { n: u64 }\ntest \"uses derived\" { let _ = Row.load().go() }")
+        ("help_tests.blood", "namespace app\nfn test_helper(s: std.meta.Schema, which: str) -> std.meta.Def { std.meta.declared_use(s, \"app.$$which\")? }")
+    ]
+    for groups in [[bandage.rules.Group.Dead].to_vec(), bandage.rules.EVERYTHING.to_vec()] {
+        let ids = "${found(files, groups)}\n"
+        assert ids.contains("unused-function:main.blood:app.A.go\n")
+        assert ids.contains("test-only-definition:main.blood:app.B.go\n")
+        assert !ids.contains("unused-function:main.blood:app.B.go\n")
+    }
+}

@@ -1,0 +1,168 @@
+namespace bandage.check
+
+/// Full-workspace std stub with services, layers, Option, Result, Tasks and Timeout.
+priv fn with_std_effects(files: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [
+        ("std/package.blood", "Package { name: \"std\" }")
+        ("std/core.blood", "namespace std\npub enum Option<T> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub struct Vec<T> { at: u64 }\npub fn Vec.push(v: Vec<u8>) {}\npub fn Vec.remove(v: Vec<u8>, i: u64) {}\n")
+        ("std/sys.blood", "namespace std.sys\npub struct IoError {}\npub service Fs { fn exists(p: str) -> bool; }\npub service Process { fn run_status(c: str) -> u64; }\npub service Env { fn var(k: str) -> str; }\npub service Clock { fn now() -> u64; }\npub service Net { fn dial(a: str); }\npub service Poll { fn wait(); }\npub service Signals { fn watch(); }\npub layer SystemFs for Fs { fn exists(p: str) -> bool { false } }\npub layer SystemProcess for Process { fn run_status(c: str) -> u64 { 0 } }\npub layer SystemEnv for Env { fn var(k: str) -> str { \"\" } }\npub layer Clock.Live for Clock { fn now() -> u64 { 0 } }\npub layer Env.Overlay for Env needs { Env } { fn var(k: str) -> str { Env.var(k) } }\npub layer Signals.Live for Signals needs { Process } { fn watch() { let _ = Process.run_status(\"\") } }\n")
+        ("std/tasks.blood", "namespace std.tasks\npub struct Timeout {}\npub service Tasks { fn width() -> u64; }\npub layer PoolTasks for Tasks { fn width() -> u64 { 1 } }\n")
+        ("workspace.blood", "Workspace { members: [\"*\"] }")
+    ]
+    for (path, text) in files { all.push((path.clone(), text.clone())) }
+    all
+}
+
+priv fn app_in_std(main_src: str, other_src: str = "") -> str needs { std.tasks.Tasks } {
+    let files: Vec<(str, str)> = [
+        ("app/package.blood", "Package { name: \"app\" }")
+        ("app/main.blood", "namespace app\n$main_src")
+    ]
+    if other_src != "" { files.push(("app/other.blood", "namespace app\n$other_src")) }
+    std.text.join([line.clone() for line in unused(with_std_effects(files)).split("\n") if line.starts_with("app/main:")], "\n")
+}
+
+test "effects parity: header anchoring across attributes, visibility, and suppressions" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}fn plain() {}\n"
+        // Single-file (no cross-file calls) and cross-file both anchor on the fn header, never @attr or clause line.
+        let attr_single = "@inline\npub fn f()\n    needs {\n        Disk,\n    } fails {\n        Bad,\n    } {}\n"
+        assert of_two(attr_single, other) == "main:3 app.f needs Disk\nmain:3 app.f fails Bad"
+        let multi_attr = "/// docs\n@cold\n@overflow(wrap)\npriv fn f()\n    needs {\n        Disk,\n        Net,\n    } fails {\n        Bad,\n    } {\n    plain()\n}\n"
+        assert of_two(multi_attr, other) == "main:5 app.f needs Disk\nmain:5 app.f needs Net\nmain:5 app.f fails Bad"
+        // Suppressions above the attribute or directly above the header work for the targeted rule only.
+        let ignore_fails = "// bandage-ignore-next-line unused-fails -- intentional\n@inline\npub fn f()\n    needs {\n        Disk,\n    } fails {\n        Bad,\n    } {\n    plain()\n}\n"
+        assert of_two(ignore_fails, other) == "main:4 app.f needs Disk"
+        let ignore_file = "// bandage-ignore-file unused-needs\n@inline\nfn f()\n    needs {\n        Disk,\n    } fails {\n        Bad,\n    } {\n    plain()\n}\n"
+        assert of_two(ignore_file, other) == "main:4 app.f fails Bad"
+    }
+}
+
+test "effects parity: provide only uses a layer's own declared needs, never machine gives" {
+    provide { std.tasks.PoolTasks } {
+        // Machine layers in std declare no needs, so providing them does not use caller's own needs.
+        assert app_in_std("fn f() needs { std.sys.Process } { provide { std.sys.SystemProcess } { let _ = std.sys.Process.run_status(\"x\") } }") == "app/main:2 app.f needs Process"
+        assert app_in_std("fn f() needs { std.sys.Env } { provide { std.sys.SystemEnv } { let _ = std.sys.Env.var(\"X\") } }") == "app/main:2 app.f needs Env"
+        assert app_in_std("fn f() needs { std.sys.Env } { if provide { std.sys.SystemEnv } { std.sys.Env.var(\"X\") } != \"\" { () } }") == "app/main:2 app.f needs Env"
+        assert app_in_std("fn f() needs { std.sys.Fs } { provide { std.sys.SystemFs } { let _ = std.sys.Fs.exists(\"a\") } }") == "app/main:2 app.f needs Fs"
+        assert app_in_std("fn f() needs { std.sys.Clock } { provide { std.sys.Clock.Live } { let _ = std.sys.Clock.now() } }") == "app/main:2 app.f needs Clock"
+        // Dependent/wrapping layers DO use their own declared needs from the caller.
+        assert app_in_std("fn f() needs { std.sys.Env } { provide { std.sys.Env.Overlay } { let _ = std.sys.Env.var(\"X\") } }") == ""
+        assert app_in_std("fn f() needs { std.sys.Process } { provide { std.sys.Signals.Live } { std.sys.Signals.watch() } }") == ""
+        // When an outer provide satisfies the wrapping layer's need, the caller's own need is unused.
+        assert app_in_std("fn f() needs { std.sys.Env } { provide { std.sys.SystemEnv } { provide { std.sys.Env.Overlay } { let _ = std.sys.Env.var(\"X\") } } }") == "app/main:2 app.f needs Env"
+        // A failing layer inside try or fork does not raise in the enclosing function.
+        let lay = "${SERVICES}service Log { fn say(); }\nlayer BadLog for Log fails { Bad } { fn say() {} }\n"
+        assert of_two("fn f() fails { Bad } { try { provide { BadLog } { Log.say() } } catch { _ => () } }", lay) == "main:2 app.f fails Bad"
+        assert app_in_std("fn f() needs { std.tasks.Tasks } fails { Bad } { scope { let _ = fork { provide { BadLog } { Log.say() } } } }", lay) == "app/main:2 app.f fails Bad"
+    }
+}
+
+test "effects parity: structured concurrency uses Tasks only and isolates fork failures" {
+    provide { std.tasks.PoolTasks } {
+        let helpers = "${SERVICES}fn plain() {}\nfn fail_bad() fails { Bad } { fail Bad {} }\nfn use_disk() needs { Disk } { let _ = Disk.read(\"\") }\n"
+        // scope and scope(n) need Tasks only (not Clock) and introduce no failure.
+        assert app_in_std("fn f() needs { std.tasks.Tasks, std.sys.Clock } fails { Bad } { scope { plain() } }", helpers) == "app/main:2 app.f needs Clock\napp/main:2 app.f fails Bad"
+        assert app_in_std("fn f() needs { std.tasks.Tasks, std.sys.Clock } fails { Bad } { scope(4) { plain() } }", helpers) == "app/main:2 app.f needs Clock\napp/main:2 app.f fails Bad"
+        // fork isolates failures into its Task, while still using enclosing needs.
+        assert app_in_std("fn f() needs { std.tasks.Tasks, Disk, Net } fails { Bad } { scope { let _ = fork { use_disk(); fail_bad()? } } }", helpers) == "app/main:2 app.f needs Net\napp/main:2 app.f fails Bad"
+        // all / race / race_ok only propagate failures from their arms and need Tasks only.
+        assert app_in_std("fn f() needs { std.tasks.Tasks, std.sys.Clock } fails { Bad, Worse } { let _ = all { fail_bad()?, plain() } }", helpers) == "app/main:2 app.f needs Clock\napp/main:2 app.f fails Worse"
+        assert app_in_std("fn f() needs { std.tasks.Tasks, std.sys.Clock } fails { Bad } { let _ = race { plain(), plain() } }", helpers) == "app/main:2 app.f needs Clock\napp/main:2 app.f fails Bad"
+        assert app_in_std("fn f() needs { std.tasks.Tasks, std.sys.Clock } fails { Bad } { let _ = race_ok { plain(), plain() } }", helpers) == "app/main:2 app.f needs Clock\napp/main:2 app.f fails Bad"
+        // with_timeout needs Tasks (not Clock) and raises std.tasks.Timeout only (not unrelated errors).
+        assert app_in_std("fn f() needs { std.tasks.Tasks, std.sys.Clock } fails { std.tasks.Timeout, Bad } { with_timeout(1) { plain() } }", helpers) == "app/main:2 app.f needs Clock\napp/main:2 app.f fails Bad"
+        // provide { PoolTasks } shadows enclosing Tasks even for scope.
+        assert app_in_std("fn f() needs { std.tasks.Tasks } { provide { std.tasks.PoolTasks } { scope { plain() } } }", helpers) == "app/main:2 app.f needs Tasks"
+        // Negative: local variable `all` does not count as concurrency.
+        assert app_in_std("fn f(all: bool) needs { std.tasks.Tasks } { if all { plain() } }", helpers) == "app/main:2 app.f needs Tasks"
+        assert app_in_std("fn f(all: std.Vec<u8>) needs { std.tasks.Tasks } { for _ in all { plain() } }", helpers) == "app/main:2 app.f needs Tasks"
+        // Negative: normal function named `scope` called without `{` resolves as a call, not concurrency.
+        let fn_scope = "${helpers}fn scope(n: u64) needs { Disk } fails { Bad } { use_disk(); fail_bad()? }\n"
+        assert app_in_std("fn f() needs { std.tasks.Tasks, Disk } fails { Bad } { scope(1)? }", fn_scope) == "app/main:2 app.f needs Tasks"
+        // Negative: user-defined Tasks or Timeout in app is distinct from std.tasks.Tasks / std.tasks.Timeout.
+        let shadow = "${helpers}service Tasks { fn run(); }\nstruct Timeout {}\n"
+        assert app_in_std("fn f() needs { std.tasks.Tasks, Tasks } fails { std.tasks.Timeout, Timeout } { with_timeout(1) { plain() } }", shadow) == "app/main:2 app.f needs Tasks\napp/main:2 app.f fails Timeout"
+    }
+}
+
+test "effects parity: repeated identical-origin bindings preserve receiver type while differing ones stay conservative" {
+    provide { std.tasks.PoolTasks } {
+        let defs = "${SERVICES}struct Memo { items: std.Vec<u8> }\nstruct Lane { memo: Memo }\nstruct Frontier { lanes: std.Vec<Lane> }\nstruct TempFile {}\nfn TempFile.remove(t: TempFile, i: u64) needs { std.sys.Fs } { let _ = std.sys.Fs.exists(\"\") }\nfn Memo.clear(m: Memo) {}\nfn TempFile.clear(t: TempFile) needs { std.sys.Fs } { let _ = std.sys.Fs.exists(\"\") }\n"
+        // Two identical `for lane in mut f.lanes` loops keep lane's element origin; Vec.remove does not collide with TempFile.remove.
+        let same_loops = "fn f(mut fr: Frontier) needs { std.sys.Fs } {\n    for lane in mut fr.lanes { lane.memo.items.remove(0) }\n    for lane in fr.lanes { lane.memo.clear() }\n}\n"
+        assert app_in_std(same_loops, defs) == "app/main:2 app.f needs Fs"
+        // Negative: two loops with different element types must wipe origin and stay conservative.
+        let diff_loops = "fn f(fr: Frontier, temps: std.Vec<TempFile>) needs { std.sys.Fs } {\n    for x in fr.lanes { x.memo.clear() }\n    for x in temps { x.clear() }\n}\n"
+        assert app_in_std(diff_loops, defs) == ""
+        // Negative: re-binding with a different written type stays conservative.
+        let diff_lets = "fn f(m: Memo, t: TempFile) needs { std.sys.Fs } {\n    let x: Memo = m\n    x.clear()\n    let x: TempFile = t\n    x.clear()\n}\n"
+        assert app_in_std(diff_lets, defs) == ""
+    }
+}
+
+test "effects parity: unwrapping let patterns and match expressions resolve inner receiver type" {
+    provide { std.tasks.PoolTasks } {
+        let defs = "${SERVICES}struct Call {}\nstruct Closing {}\nstruct Conn {}\nfn Call.finish(c: Call) {}\nfn Closing.finish(c: Closing) needs { std.sys.Net } { std.sys.Net.dial(\"\") }\nfn Conn.take_call(c: Conn) -> std.Option<Call> { .None }\nfn Conn.take_res(c: Conn) -> std.Result<Call, Bad> { .Err(Bad {}) }\nfn Conn.try_take(c: Conn) -> std.Option<Call> fails { Bad } { .None }\nfn make_closing() -> Closing { Closing {} }\nfn make_opt_err() -> std.Option<Bad> { .None }\n"
+        // let .Some(x) = ... else { return } (single-line, multi-line, qualified, mut/move, .Ok, and fallible ?).
+        assert app_in_std("fn f(c: Conn) needs { std.sys.Net } { let .Some(call) = c.take_call() else { return }; call.finish() }", defs) == "app/main:2 app.f needs Net"
+        assert app_in_std("fn f(c: Conn) needs { std.sys.Net } {\n    let std.Option.Some(mut call) = c.take_call()\n        else { return }\n    call.finish()\n}", defs) == "app/main:2 app.f needs Net"
+        assert app_in_std("fn f(c: Conn) needs { std.sys.Net } { let std.Result.Ok(move call) = c.take_res() else { return }; call.finish() }", defs) == "app/main:2 app.f needs Net"
+        assert app_in_std("fn f(c: Conn) needs { std.sys.Net } fails { Bad, Worse } { let .Some(call) = c.try_take()? else { return }; call.finish() }", defs) == "app/main:2 app.f needs Net\napp/main:2 app.f fails Worse"
+        // Unwrapping match with diverging fallback arms (continue, return, break, fail, block).
+        let match_unwrap = "fn f(c: Conn) needs { std.sys.Net } {\n    loop {\n        let taken = c.take_call()\n        let call = match move taken {\n            .Some(found) => found,\n            .None => continue,\n        }\n        call.finish()\n        break\n    }\n}\n"
+        assert app_in_std(match_unwrap, defs) == "app/main:2 app.f needs Net"
+        let match_block = "fn f(c: Conn) needs { std.sys.Net } fails { Bad } {\n    let call = match c.take_res() {\n        .Err(_) => { let _ = 1; fail Bad {} }\n        .Ok(v) => { move v }\n    }\n    call.finish()\n}\n"
+        assert app_in_std(match_block, defs) == "app/main:2 app.f needs Net"
+        // Negative: non-diverging fallback arm stays conservative.
+        let non_div = "fn f(c: Conn) needs { std.sys.Net } {\n    let call = match c.take_call() {\n        .Some(v) => v,\n        .None => make_closing(),\n    }\n    call.finish()\n}\n"
+        assert app_in_std(non_div, defs) == ""
+        // Negative: guarded unwrap arm stays conservative.
+        let guarded = "fn f(c: Conn, flag: bool) needs { std.sys.Net } {\n    let call = match c.take_call() {\n        .Some(v) if flag => v,\n        _ => return,\n    }\n    call.finish()\n}\n"
+        assert app_in_std(guarded, defs) == ""
+        // Negative: user-defined Option in app is not unwrapped as std.Option.
+        let custom_opt = "${defs}enum Option<T> { Some(Closing), None }\nfn Conn.take_custom(c: Conn) -> Option<Call> { .None }\n"
+        assert app_in_std("fn f(c: Conn) needs { std.sys.Net } { let .Some(call) = c.take_custom() else { return }; call.finish() }", custom_opt) == ""
+        // Negative: fail on unwrapped binding does not misread Option<Bad> return type as Bad.
+        assert app_in_std("fn f() fails { Bad } { let .Some(e) = make_opt_err() else { return }; fail e }", defs) == ""
+    }
+}
+
+test "effects parity: generic trait-bounded receivers resolve to their trait op without inherent-method collisions" {
+    provide { std.tasks.PoolTasks } {
+        let defs = "${SERVICES}trait Handler { fn half_close(mut h: Self) fails { Bad }; }\ntrait Other { fn half_close(mut o: Self) fails { Worse }; }\ntrait Boxed<T> { fn poke(b: Self); }\nstruct Conn<H> { handler: H }\nstruct Pair<A, B> { first: A, second: B }\nstruct Wire {}\nfn Wire.half_close(w: Wire) needs { std.sys.Net, std.sys.Poll } fails { Worse } { std.sys.Net.dial(\"\"); std.sys.Poll.wait() }\nfn Wire.poke(w: Wire) needs { std.sys.Net } { std.sys.Net.dial(\"\") }\nfn make_any<H>() -> H { make_any() }\n"
+        // Field of type param H on Conn<H>: uses Handler.half_close (fails Bad, needs nothing), does not collide with Wire.half_close.
+        assert app_in_std("fn Conn.on_headers<H: Handler>(mut c: Conn<H>) needs { std.sys.Net, std.sys.Poll } fails { Bad, Worse } { c.handler.half_close()? }", defs) == "app/main:2 app.Conn.on_headers needs Net\napp/main:2 app.Conn.on_headers needs Poll\napp/main:2 app.Conn.on_headers fails Worse"
+        // Direct parameter of type H with ?Discard relaxation.
+        assert app_in_std("fn run<H: ?Discard + Handler>(mut h: H) needs { std.sys.Net } fails { Bad, Worse } { h.half_close()? }", defs) == "app/main:2 app.run needs Net\napp/main:2 app.run fails Worse"
+        // Multi-parameter struct Pair<A, B>: verifies second type parameter resolves to Y (Other), not X (Handler).
+        assert app_in_std("fn use_pair<X: Handler, Y: Other>(mut p: Pair<X, Y>) needs { std.sys.Net } fails { Bad, Worse } { p.second.half_close()? }", defs) == "app/main:2 app.use_pair needs Net\napp/main:2 app.use_pair fails Bad"
+        // Generic trait bound ending in `>>` (SHR token).
+        assert app_in_std("fn use_boxed<H: Boxed<u64>>(h: H) needs { std.sys.Net } { h.poke() }", defs) == "app/main:2 app.use_boxed needs Net"
+        // Negative: unbounded type param stays conservative.
+        assert app_in_std("fn raw<T>(x: T) needs { std.sys.Net } { x.half_close() }", defs) == ""
+        // Negative: fail on value of type param stays conservative.
+        assert app_in_std("fn rethrow<E>(e: E) fails { Bad } { fail e }", defs) == ""
+        // Negative: type param named `Vec` is not treated as plain std.Vec.
+        assert app_in_std("fn shadow_vec<Vec>(v: Vec) needs { std.sys.Net } { v.half_close() }", defs) == ""
+        // Negative: type param from another function's return type does not confuse with caller's param of same name.
+        assert app_in_std("fn foreign<H: Handler>() needs { std.sys.Net } { make_any().half_close() }", defs) == ""
+    }
+}
+
+test "effects parity: malformed or truncated syntax never panics" {
+    provide { std.tasks.PoolTasks } {
+        let broken: Vec<str> = [
+            "@\nfn f() needs { Disk } {}"
+            "@foo(\nfn f() needs { Disk } {}"
+            "fn f<T: (>(x: T) needs { Disk } { x.go() }"
+            "fn f() needs { Disk } { let .Some(x) = ; x.go() }"
+            "fn f() needs { Disk } { let x = match a { .Some(y) => ; x.go() }"
+            "fn f() needs { Disk } { scope( }"
+        ]
+        for src in broken {
+            let found = of_two(src, SERVICES)
+            assert found == "" || found.ends_with(" app.f needs Disk")
+        }
+    }
+}

@@ -1,0 +1,287 @@
+namespace bandage.check
+
+test "a closed workspace distinguishes unused library code from code only tests need" {
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.run() }", """
+        namespace lib
+        pub fn run() { shared() }
+        pub fn spare() { shared(); hidden() }
+        priv fn hidden() { spare() }
+        priv fn shared() {}
+        pub fn fixture() { shared() }
+        """)
+    files.push(("lib/lib_tests.blood", "namespace lib\ntest \"setup\" { fixture() }"))
+    files.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("library", found(files, [.Dead]), "")
+    files[files.len() - 1] = ("bandage.toml", "[rules]\nunused-export = \"warn\"")
+    std.test.assert_eq_str("workspace", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.spare\nunused-function:lib/lib.blood:lib.hidden\ntest-only-definition:lib/lib.blood:lib.fixture")
+    files[files.len() - 1] = ("bandage.toml", "public_packages = [\"lib\"]")
+    std.test.assert_eq_str("published", found(files, [.Dead]), "")
+}
+
+test "an application can keep an API or a callback in a library with no users here" {
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"lib\" }"), ("lib.blood", """
+        namespace lib
+        @export("init") pub fn init() { shared() }
+        pub fn plugin_run() { shared() }
+        priv fn shared() {}
+        pub fn spare() {}
+        """), ("bandage.toml", "entry = [\"lib.plugin_*\"]")]
+    std.test.assert_eq_str("external", found(files, [.Dead]), "unused-function:lib.blood:lib.spare")
+}
+
+test "a closed workspace checks generated definitions and their uses, respecting explicit exclusions" {
+    let files = app("wire()", "fn called() {}\nfn only_spare_needs_this() {}")
+    files.push(("gen.blood", "// @generated\nnamespace app\nfn wire() { called() }\nfn spare() { only_spare_needs_this() }"))
+    std.test.assert_eq_str("generated", found(files, [.Dead]), "unused-function:gen.blood:app.spare\nunused-function:main.blood:app.only_spare_needs_this")
+    files.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("open", found(files, [.Dead]), "")
+    files[files.len() - 1] = ("bandage.toml", "ignore = [\"gen.blood\"]")
+    std.test.assert_eq_str("ignored", found(files, [.Dead]), "")
+}
+
+test "generated files honor suppression comments without running unrelated checks" {
+    let files = app("let _ = T { x: 0 }", "")
+    files.push(("gen.blood", "// DO NOT EDIT\nnamespace app\nstruct T { x: u32 }\n// bandage-ignore-next-line unused-function -- invoked by FFI\nfn spare() {}"))
+    std.test.assert_eq_str("suppressed", found(files, [.Dead]), "")
+}
+
+test "when checking std even a closed workspace has implicit compiler callers" {
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"std\" }"), ("std.blood", """
+        namespace std
+        pub fn std.iter.inclusive_bound() {}
+        pub fn std.rt.str_equal() { support() }
+        pub fn std.rt.task_box_open() { support() }
+        pub fn std.rt.task_box_handoff() {}
+        pub fn std.rt.task_box_finish() {}
+        pub fn std.rt.task_box_release() {}
+        pub fn std.rt.box_alloc_cell() {}
+        priv fn support() {}
+        pub fn std.meta.quote_site() {}
+        pub struct std.meta.ProvideItem {}
+        pub fn std.test.expect_at() {}
+        pub fn other() {}
+        """)]
+    std.test.assert_eq_str("implicit", found(files, [.Dead]), "unused-function:std.blood:std.other")
+}
+
+test "individual definition reports include methods of a dead type" {
+    let files = app("", "struct Old {}\nfn Old.work(x: Old) { let _ = x }")
+    std.test.assert_eq_str("each", found(files, [.Dead]), "unused-function:main.blood:app.Old.work\nunused-type:main.blood:app.Old")
+    files.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("group", found(files, [.Dead]), "unused-type:main.blood:app.Old")
+}
+
+test "a main under a test path needs an entry, including runnable test drivers" {
+    let files = app("", "")
+    files.push(("shop_tests.blood", "namespace shop\npub fn main() { seed() }\nfn seed() {}"))
+    files.push(("tests/demo.blood", "namespace demo\npub fn main() { example() }\nfn example() {}"))
+    std.test.assert_eq_str("driver", found(files, [.Dead]), "unused-function:shop_tests.blood:shop.main\nunused-function:shop_tests.blood:shop.seed\nunused-function:tests/demo.blood:demo.main\nunused-function:tests/demo.blood:demo.example")
+    files.push(("bandage.toml", "entry = [\"shop.main\", \"demo.main\"]"))
+    std.test.assert_eq_str("requested", found(files, [.Dead]), "")
+}
+
+test "the language cannot call a string builder's finish with a second required argument" {
+    let text = "struct Job {}\nfn Job.finish(j: Job, code: u64) { let _ = j; let _ = code }"
+    std.test.assert_eq_str("unrelated", found(app("let _ = Job {}", text), [.Dead]), "unused-function:main.blood:app.Job.finish")
+    std.test.assert_eq_str("explicit", found(app("Job {}.finish(1)", text), [.Dead]), "")
+    let builder = """
+        namespace lib
+        pub struct Out {}
+        @interpolator pub fn begin(holes: u64, bytes: u64) -> Out { Out {} }
+        pub fn Out.lit(mut o: Out, text: str) {}
+        pub fn Out.val(mut o: Out, v: u64) {}
+        pub fn Out.finish(move o: Out) -> str { "" }
+        pub fn Out.finish_with(move o: Out, code: u64) {}
+        """
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { let n = 7; let _ = lib\"n=$$n\" }", builder)
+    std.test.assert_eq_str("implicit", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.Out.finish_with")
+}
+
+test "a closed workspace follows benchmarks and derivers from programs, tests or explicit entries" {
+    let files = app("", """
+        pub fn bench_render() { measure() }
+        priv fn measure() {}
+        @deriver(gen) pub trait Render {}
+        priv fn gen() {}
+        @c_fn("on_frame") pub fn on_frame() { callback() }
+        priv fn callback() {}
+        """)
+    std.test.assert_eq_str("unused", found(files, [.Dead]), "unused-function:main.blood:app.bench_render\nunused-function:main.blood:app.measure\nunused-function:main.blood:app.gen\nunused-type:main.blood:app.Render")
+    files.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("implicit", found(files, [.Dead]), "")
+    files[files.len() - 1] = ("bandage.toml", "entry = [\"app.bench_*\", \"app.Render\"]")
+    std.test.assert_eq_str("tools", found(files, [.Dead]), "")
+}
+
+test "service derives can supply a layer and callers absent from the source" {
+    let files = app("", """
+        @derive(api.Client)
+        pub shareable service Remote { fn send(body: Body) }
+        struct Body {}
+        pub service Idle { fn send() }
+        """)
+    std.test.assert_eq_str("layer", found(files, [.Dead]), "unused-service:main.blood:app.Idle")
+}
+
+test "test files can add a method directly called on a production type" {
+    let files = app("let page = Page {}\npage.show()", "struct Page {}")
+    files.push(("helpers_tests.blood", "namespace app\nfn Page.show(p: Page) { let _ = p; step() }\npriv fn step() {}"))
+    std.test.assert_eq_str("direct", found(files, [.Dead]), "")
+}
+
+test "a closed workspace reports every definition unless unused-file is explicitly enabled" {
+    let files = app("", "")
+    files.push(("old.blood", "namespace app\nstruct Old {}\nfn Old.show(o: Old) { let _ = o }"))
+    std.test.assert_eq_str("each", found(files, [.Dead]), "unused-function:old.blood:app.Old.show\nunused-type:old.blood:app.Old")
+    files.push(("bandage.toml", "[rules]\nunused-file = \"warn\""))
+    std.test.assert_eq_str("file", found(files, [.Dead]), "unused-file:old.blood:old.blood")
+}
+
+test "a static function needs no struct of that name, unless its code uses the type" {
+    let files = app("let _ = Form.parse(\"a\")", "struct Form {}\nfn Form.parse(body: str) -> u64 { body.len() }")
+    std.test.assert_eq_str("static", found(files, [.Dead]), "unused-type:main.blood:app.Form")
+    files.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("open", found(files, [.Dead]), "")
+    std.test.assert_eq_str("type", found(app("let _ = Form.new()", "struct Form {}\nfn Form.new() -> Form { Form {} }"), [.Dead]), "")
+}
+
+test "a published package can also ship a command" {
+    let files = app("", "pub fn external_api() { helper() }\npriv fn helper() {}")
+    files.push(("bandage.toml", "public_packages = [\"app\"]"))
+    std.test.assert_eq_str("protected", found(files, [.Dead]), "")
+    files[files.len() - 1] = ("bandage.toml", "closed_world = false\npublic_packages = [\"app\"]")
+    std.test.assert_eq_str("open", found(files, [.Dead]), "")
+}
+
+test "a public field in a closed workspace is checked unless its API is protected" {
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { let _ = lib.Item { n: 0 } }", "namespace lib\npub struct Item { pub n: u32 }")
+    std.test.assert_eq_str("internal", found(files, [.Dead]), "unused-field:lib/lib.blood:lib.Item.n")
+    files.push(("bandage.toml", "public_packages = [\"lib\"]"))
+    std.test.assert_eq_str("protected", found(files, [.Dead]), "")
+}
+
+test "an interpolator with no tagged strings is not a program root in a closed workspace" {
+    let files = app("let _ = Job {}", """
+        struct Job {}
+        fn Job.finish(j: Job) { let _ = j }
+        @interpolator pub fn begin(holes: u64, bytes: u64) -> Job { Job {} }
+        """)
+    std.test.assert_eq_str("unused", found(files, [.Dead]), "unused-function:main.blood:app.Job.finish\nunused-function:main.blood:app.begin")
+}
+
+test "the builder returned by a tag selects its own methods" {
+    let files = pair(APP_WITH_LIB, """
+        namespace app
+        struct Unrelated {}
+        fn Unrelated.finish(x: Unrelated) {}
+        pub fn main() { let _ = Unrelated {}; let _ = lib"hello" }
+        """, """
+        namespace lib
+        pub struct Output {}
+        @interpolator pub fn begin(holes: u64, bytes: u64) -> Output { Output {} }
+        pub fn Output.lit(mut out: Output, text: str) {}
+        pub fn Output.val(mut out: Output, n: u64) {}
+        pub fn Output.finish(move out: Output) -> str { "" }
+        """)
+    std.test.assert_eq_str("tag", found(files, [.Dead]), "unused-function:app/main.blood:app.Unrelated.finish")
+}
+
+test "a private native callback needs an explicit entry in a closed workspace" {
+    let code = """
+        @export("p") pub fn p() -> u32 { 1 }
+        @c_fn("bare") fn bare() -> u32 { 1 }
+        @c_fn("callback") priv fn callback() -> u32 { 1 }
+        @export("internal") priv fn internal() -> u32 { 1 }
+        """
+    std.test.assert_eq_str("open", severities("", code, "closed_world = false"), "")
+    std.test.assert_eq_str("check native code", severities("", code, ""), "warn warn")
+    std.test.assert_eq_str("explicit", severities("", code, "entry = [\"app.callback\", \"app.internal\"]"), "")
+    std.test.assert_eq_str("severity", severities("", code, "[rules]\nunused-function = \"error\""), "error error")
+}
+
+test "a quote can call into the receiving package without widening the scope of other callers" {
+    let files = two_programs("", "fn made() -> std.meta.Expr { quote { given().size() } }")
+    std.test.assert_eq_str("unreached quote", found_of("Box.size", files), "unused-function:far/far.blood:far.Box.size")
+    files[2] = ("app/main.blood", "namespace app\npub fn main() { let _ = quote { given().size() } }")
+    std.test.assert_eq_str("expanded", found_of("Box.size", files), "")
+    files[2] = ("app/main.blood", "namespace app\npub fn main() { let _ = quote { 1 }\nlet _ = given().size() }")
+    std.test.assert_eq_str("same function", found_of("Box.size", files), "unused-function:far/far.blood:far.Box.size")
+    files[2] = ("app/main.blood", "namespace app\npub fn main() { let _ = quote { $$(given().size()) } }")
+    std.test.assert_eq_str("splice", found_of("Box.size", files), "unused-function:far/far.blood:far.Box.size")
+    files[2] = ("app/main.blood", "namespace app\npub fn main() { let _ = quote { $$(given()).size() } }")
+    std.test.assert_eq_str("outside splice", found_of("Box.size", files), "")
+}
+
+test "a static function taking a slice or tuple does not construct its owner" {
+    let files = app("let _ = Frame.read([])\nlet _ = Frame.pack((1, 2))", """
+        struct Frame {}
+        fn Frame.read(bytes: [u8]) -> u64 { bytes.len() }
+        fn Frame.pack(move pair: (u64, u64)) -> u64 { 1 }
+        """)
+    std.test.assert_eq_str("static", found(files, [.Dead]), "unused-type:main.blood:app.Frame")
+}
+
+test "a static function can outlive an unused enum" {
+    let files = app("let _ = Mode.level(2)", "enum Mode { Low, High }\nfn Mode.level(x: u64) -> u64 { x }")
+    std.test.assert_eq_str("static", found_of("app.Mode", files), "unused-type:main.blood:app.Mode")
+}
+
+test "a quote preserves the argument count unless the generator supplies a list" {
+    for (args, expected) in [
+        ("1", "unused-function:main.blood:app.Panel.read")
+        ("1, 2", "")
+        ("..$$args", "")
+        ("1, ..$$args", "")
+    ] {
+        let files = app("let _ = Panel {}\nlet _ = generate()", """
+            struct Panel {}
+            fn Panel.read(p: Panel, x: u64, y: u64) -> u64 { x + y }
+            fn generate() -> std.meta.Expr { quote { $$reader.read($args) } }
+            """)
+        std.test.assert_eq_str(args, found_of("Panel.read", files), expected)
+    }
+}
+
+test "exported constants can be read only by tests or by a native caller" {
+    let code = "@export(\"FLAG\") pub const FLAG: u32 = 1"
+    std.test.assert_eq_str("open", severities("", code, "closed_world = false"), "")
+    std.test.assert_eq_str("check the ABI", severities("", code, ""), "warn")
+    std.test.assert_eq_str("kept", severities("", code, "entry = [\"app.FLAG\"]"), "")
+    let files = app("", "$code\ntest \"flag\" { assert FLAG == 1 }")
+    std.test.assert_eq_str("tests", found_of("app.FLAG", files), "test-only-definition:main.blood:app.FLAG")
+}
+
+test "lang items are rooted in open world but not unconditionally rooted in closed world" {
+    let code = """
+        @lang("c_long")
+        pub struct CLong { bits: i64 }
+        pub fn CLong.to_i64(c: CLong) -> i64 { c.bits }
+        test "t" { assert CLong { bits: 1 }.to_i64() == 1 }
+        """
+    let closed = app("", code)
+    std.test.assert_eq_str("closed struct", found_of("app.CLong", closed), "test-only-definition:main.blood:app.CLong")
+    let open = app("", code)
+    open.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("open keeps lang", found_of("app.CLong", open), "")
+}
+
+test "test-only definitions in non-test-path test batches are reported in closed world" {
+    let manifest = """
+        Package {
+            name: "app"
+            entry: "app.main"
+            batches: [
+                Batch { name: "app", include: ["main.blood"] }
+                Batch { name: "examples", include: ["docs/**"], marks: [.Test] }
+            ]
+        }
+        """
+    let files: Vec<(str, str)> = [
+        ("package.blood", manifest)
+        ("main.blood", "namespace app\npub fn main() {}")
+        ("docs/examples.blood", "namespace docs\npub fn helper() -> u64 { 1 }\ntest \"ex\" { assert helper() == 1 }")
+    ]
+    std.test.assert_eq_str("closed reports non-test path", found_of("docs.helper", files), "test-only-definition:docs/examples.blood:docs.helper")
+    files.push(("bandage.toml", "closed_world = false"))
+    std.test.assert_eq_str("open suppresses test batch", found_of("docs.helper", files), "")
+}

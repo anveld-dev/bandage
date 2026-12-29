@@ -1,0 +1,212 @@
+/// Standalone lint uses the same scanner as watch, audit and the combined command.
+namespace bandage
+
+@derive(cli.Command)
+struct LintArgs {
+    @cli.Command(positional: true, value_name: "TARGET", help: "Files, directories, symbols or FILE:NAME selectors") targets: Vec<str>
+    @cli.Command(help: "Include the dead-code and dependency checks") dead: bool
+    @cli.Command(value_name: "NAME", help: "Set --dead roots by name, package or namespace (repeatable)") entry: Vec<str>
+    @cli.Command(help: "Apply eligible fixes after validating them with blood check") fix: bool
+    @cli.Command(help: "Preview --fix edits in memory, without touching your files") dry_run: bool
+    @cli.Command(help: "Alias for --format json") json: bool
+}
+
+@derive(Copy)
+enum EditMode { None, Preview, Apply }
+
+struct Selection { paths: Vec<str>, queries: Vec<str> }
+struct Selected { paths: Vec<str>, symbols: Vec<(str, str)> }
+
+/// Split after the source extension, leaving drive letters and colons in file names alone.
+priv fn file_symbol(raw: str) -> Option<(str, str)> {
+    for ending in bandage.source.ENDINGS {
+        if (try std.text.split_once(raw, "${ending}:")).ok() is .Some(pair) {
+            return .Some(("${pair.before}$ending", pair.after.clone()))
+        }
+    }
+    .None
+}
+
+/// Accept a source outside the current directory as the anchor for a symbol query.
+priv fn select(targets: Vec<str>) -> (str, str, Selection) needs { std.sys.Fs } fails { Stop } {
+    let selected = Selection { paths: [], queries: [] }
+    let root = ""
+    let prefix = ""
+    for target in targets {
+        if target == "" { fail Stop { message: "empty lint target" } }
+        let qualified = file_symbol(target)
+        let path = if qualified is .Some((file, _)) { file.clone() } else { target.clone() }
+        if qualified is .Some(_) { selected.queries.push(target.clone()) }
+        if !(try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) {
+            // A printed file:name selector is workspace-relative even in a subdirectory.
+            if qualified is .Some(_) { continue }
+            if bandage.source.stem(target) is .Some(_) || target.contains("/") || target.contains("\\") {
+                fail Stop { message: "$target: no such file or directory" }
+            }
+            selected.queries.push(target.clone())
+            continue
+        }
+        let (found, part, before) = locate(.Some(path))?
+        if root != "" && root != found { fail Stop { message: "all lint targets must belong to one workspace" } }
+        root = move found
+        prefix = move before
+        if qualified is .None { selected.paths.push(move part) }
+    }
+    if root == "" {
+        let (here, part, before) = locate(.None)?
+        if targets.len() == 0 { selected.paths.push(move part) }
+        return (here, before, selected)
+    }
+    (root, prefix, selected)
+}
+
+fn Selected.keep(s: Selected, mut report: bandage.check.Report) {
+    if s.paths.contains("") { return }
+    let prefixes = ["$p/" for p in s.paths]
+    let kept: Vec<bandage.finding.Finding> = []
+    for f in move std.mem.replace(mut report.findings, []) {
+        let named = for (file, name) in s.symbols { if f.path == file && f.name == name { break true } } else { false }
+        if named || for i in 0..prefixes.len() { if is_under(f.path, s.paths[i], prefixes[i]) { break true } } else { false } {
+            kept.push(move f)
+        }
+    }
+    report.findings = move kept
+}
+
+/// Raw identifiers have the ordinary spelling in the graph and in findings.
+priv fn plain_name(name: str) -> str {
+    if !name.contains("r#") { return name.clone() }
+    let parts: Vec<str> = []
+    for word in name.split(".") {
+        parts.push(if word.len() > 2 && word.starts_with("r#") { word[2..word.len()].clone() } else { word.clone() })
+    }
+    std.text.join(parts, ".")
+}
+
+priv struct Requested {
+    name: str
+    suffix: str
+    workspace: str
+    relative: str
+}
+
+/// Prefer a path printed in an ambiguity diagnostic, then a path relative to the
+/// caller. A shorter suffix is usable when it uniquely identifies a declaration.
+priv fn Requested.file_rank(q: Requested, path: str) -> u8 {
+    if q.workspace == "" { return 0 }
+    if path == q.workspace { return 1 }
+    if path == q.relative { return 2 }
+    if path.ends_with("/${q.workspace}") || (q.relative != "" && path.ends_with("/${q.relative}")) { return 3 }
+    255
+}
+
+priv fn Requested.rank(q: Requested, file_rank: u8, name: str, vis: bandage.syntax.Vis) -> u8 {
+    let exact = name == q.name
+    if !exact && !name.ends_with(q.suffix) { return 255 }
+    if file_rank == 0 {
+        // An exact private name still outranks a public suffix.
+        let base: u8 = if exact { 0 } else { 2 }
+        return if vis is .Priv { base + 1 } else { base }
+    }
+    if file_rank == 3 { return if exact { 4 } else { 5 } }
+    if exact { file_rank } else { 3 }
+}
+
+priv fn resolve_symbol(p: bandage.project.Project, root: str, raw: str) -> (str, str) needs { std.sys.Fs } fails { Stop } {
+    let (path, asked) = file_symbol(raw) ?? ("", raw.clone())
+    let name = plain_name(asked)
+    if name == "" { fail Stop { message: "empty symbol name in `$raw`" } }
+    let relative = if path != "" && (try std.sys.Fs.resolve(path)).ok() is .Some(full) { std.path.relative(root, full) } else { "" }
+    let q = Requested { name: name.clone(), suffix: ".$name", workspace: if path == "" { "" } else { std.path.normalize(path) }, relative }
+    let parts = name.split(".")
+    let leaf = p.names.find(parts.pop() ?? "") ?? 0xFFFF_FFFF
+    let best: u8 = 255
+    let rows: Vec<(str, str)> = []
+    for file in p.files {
+        if file.ignore_definitions { continue }
+        let rank = q.file_rank(file.path)
+        if rank == 255 { continue }
+        for item in file.parsed.items {
+            if item.kind is .Test | .Impl { continue }
+            let words = file.parsed.path(item)
+            if words.len() == 0 || words[words.len() - 1] != leaf { continue }
+            let full = file.parsed.full_name(p.names, item)
+            let score = q.rank(rank, full, item.vis)
+            if score == 255 || score > best { continue }
+            if score < best { rows.clear(); best = score }
+            rows.push((file.path.clone(), full))
+        }
+    }
+    if rows.len() == 0 { fail Stop { message: "no definition named `$raw` in this workspace" } }
+    if rows.len() > 1 {
+        let candidates = ["$file:$full" for (file, full) in rows]
+        candidates.sort()
+        fail Stop { message: "ambiguous lint target `$raw`. Use one of ${std.text.join(candidates, ", ")}", candidates }
+    }
+    rows[0].clone()
+}
+
+/// Resolve selectors before filtering, including on a clean project. Use the very
+/// same files and names for the follow-up report after repairs.
+fn Selection.resolve(s: Selection, p: bandage.project.Project, root: str) -> Selected needs { std.sys.Fs } fails { Stop } {
+    let symbols: Vec<(str, str)> = []
+    for raw in s.queries { symbols.push(resolve_symbol(p, root, raw)?) }
+    Selected { paths: s.paths.clone(), symbols }
+}
+
+/// A package takes priority over an exact definition, then a namespace. Scope
+/// operands name public exports, never all the declarations under the prefix.
+fn explicit_entries(p: bandage.project.Project) -> Vec<str> fails { Stop } {
+    let roots: Vec<str> = []
+    for raw in p.config.entry {
+        let name = plain_name(raw)
+        let prefix = "$name."
+        let pkg = p.package(name)
+        let exact = false
+        let scope = pkg is .Some(_)
+        let exports: Vec<str> = []
+        for file in p.files {
+            if file.ignore_definitions || (pkg is .Some(index) && file.pkg != index) { continue }
+            for item in file.parsed.items {
+                if item.kind is .Test | .Impl { continue }
+                let full = file.parsed.full_name(p.names, item)
+                if pkg is .None {
+                    if full == name { exact = true; break }
+                    if !full.starts_with(prefix) { continue }
+                    scope = true
+                }
+                if !(item.kind is .Fn) || item.vis is .Priv || file.in_tests { continue }
+                for a in file.parsed.attrs(item) {
+                    if a == bandage.lex.EXPORT { exports.push(full); break }
+                }
+            }
+            if exact { break }
+        }
+        if exact { roots.push(name) }
+        else if exports.len() > 0 { roots.append_move(move exports) }
+        else if scope { fail Stop { message: "no public @export functions in `$raw`" } }
+        else { fail Stop { message: "no entry point named `$raw` in this workspace" } }
+    }
+    roots
+}
+
+fn lint_command(args: LintArgs, output: Output, accepted: Accepted, closed_world: Option<bool>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    if args.entry.len() > 0 && !args.dead { fail Stop { message: "--entry requires --dead" } }
+    if args.dry_run && !args.fix { fail Stop { message: "--dry-run requires --fix" } }
+    if args.fix && accepted.save_baseline is .Some(_) { fail Stop { message: "--save-baseline cannot accompany --fix" } }
+    let (root, prefix, selection) = select(args.targets)?
+    let project = match move load_opened(root, "", prefix, output.config, closed_world) {
+        .Ok(p) => p
+        .Err(message) => fail Stop { message }
+    }
+    project.config.repairs = args.fix
+    project.config.lint_only = !args.dead
+    project.config.replace_entry = args.entry.len() > 0
+    if project.config.replace_entry { project.config.entry = args.entry.clone() }
+    let groups: Vec<bandage.rules.Group> = [.Lint, .Dead]
+    let options = output.clone()
+    if args.json { options.format = .Json }
+    let edits = if !args.fix { EditMode.None } else if args.dry_run { EditMode.Preview } else { EditMode.Apply }
+    scan_project("lint", groups, project, options, accepted, .Some(move selection), edits)?
+}

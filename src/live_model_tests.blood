@@ -193,7 +193,7 @@ priv fn open_at(d: Disk) -> Option<Live> { provide { std.tasks.Tasks = std.tasks
 priv fn opened(d: Disk) -> Option<Live> needs { std.tasks.Tasks } {
     provide { bandage.source.Held(files_of(d)) } {
         let source = source_of(d)
-        try { .Some(Live.open(source, bandage.config.parse(source.config ?? "")?, bandage.check.EVERYTHING.to_vec())?) } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => .None }
+        try { .Some(Live.open(source, bandage.config.parse(source.config ?? "")?, bandage.rules.EVERYTHING.to_vec())?) } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => .None }
     }
 }
 

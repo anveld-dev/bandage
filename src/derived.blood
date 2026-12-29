@@ -1,0 +1,407 @@
+/// What the derives of a project write. A derive builds a function as `.Fn { name: "${info.name}.tools", return_type: ty, .. }`,
+/// where `ty` was made with `std.meta.push_ty` of definitions that `std.meta.declared_use` found.
+namespace bandage.derived
+
+/// The function `from..to` that builds something. `items` are those of its file.
+@derive(Copy)
+priv struct Builder { t: bandage.tokens.Tokens, items: view [bandage.syntax.Item], from: u32, to: u32 }
+
+priv fn keep(t: bandage.tokens.Tokens, f: bandage.syntax.Func, meta: u32, result: u32) -> bool {
+    for i in f.from..f.to {
+        if (result != bandage.lex.NO_ID && t.sym(i) == result && t.sym(i - 1) != bandage.lex.DOT) || (meta != bandage.lex.NO_ID && t.sym(i) == meta && i >= 2 && t.sym(i - 2) == bandage.lex.STD && t.sym(i - 1) == bandage.lex.DOT) { return true }
+    }
+    false
+}
+
+/// Forwarding a mutable builder to another function can cross a file that
+/// has no meta types. Keep these single-call wrappers with the direct helpers.
+priv fn forwards(t: bandage.tokens.Tokens, f: bandage.syntax.Func) -> bool {
+    if t.sym(f.name_to) != bandage.lex.LPAREN || t.sym(f.name_to + 1) != bandage.lex.MUT { return false }
+    let first = f.body + 1
+    if !t.is_word(first) { return false }
+    let call = t.path_end(first) + 1
+    t.sym(call) == bandage.lex.LPAREN && t.after(call) == t.partner(f.body)
+}
+
+/// A reference to `sig.return_type` alone makes no item.
+priv fn writes_item(t: bandage.tokens.Tokens, items: [bandage.syntax.Item], f: bandage.syntax.Func, result: u32) -> bool {
+    for i in f.body + 1..f.to {
+        if t.sym(i) != result || t.sym(i - 1) == bandage.lex.DOT { continue }
+        let b = Builder { t, items, from: f.from, to: f.to }
+        if b.around(i) is .Some(open) && t.text(open - 1) == "Fn" && b.field(open, "return_type") is .Some(_) { return true }
+    }
+    false
+}
+
+pub fn read(t: bandage.tokens.Tokens, items: [bandage.syntax.Item], funcs: [bandage.syntax.Func], mut out: bandage.syntax.Builders) {
+    for i in 0..items.len() { if items[i].kind is .Trait { read_deriver(t, items[i], i.to_u32(), mut out.derivers) } }
+    // A helper can steer a branch or forward a generated item without
+    // mentioning std.meta itself. Keep those in the deriver's own file.
+    let local = out.derivers.any({ d => d.outputs.len() > 0 })
+    let meta = t.names.find("meta") ?? bandage.lex.NO_ID
+    let result = t.names.find("return_type") ?? bandage.lex.NO_ID
+    let candidate = meta != bandage.lex.NO_ID || result != bandage.lex.NO_ID
+    for f in funcs {
+        if !local && !forwards(t, f) && !(candidate && keep(t, f, meta, result)) { continue }
+        let (a, b) = (f.from.to_u64(), f.to.to_u64())
+        let writes = result != bandage.lex.NO_ID && writes_item(t, items, f, result)
+        out.bodies.push(bandage.syntax.BuilderText { writes, item: f.item, params: f.name_to - f.from, open: f.body - f.from, text: bandage.lex.Fragment.of(t.tokens[a..b]) })
+    }
+}
+
+/// Adds what the attribute `@deriver(app.write, outputs: ["fn {T}.load"])` of the trait `item` says.
+priv fn read_deriver(t: bandage.tokens.Tokens, item: bandage.syntax.Item, index: u32, mut out: Vec<bandage.syntax.Deriver>) {
+    let at = item.from
+    while !(t.sym(at) == bandage.lex.AT && t.sym(at + 1) == bandage.lex.DERIVER && t.sym(at + 2) == bandage.lex.LPAREN) {
+        if at >= item.name_at { return }
+        at += 1
+    }
+    let k = at + 3
+    if !t.is_word(k) || t.sym(k + 1) == bandage.lex.COLON { return }
+    let path: Vec<u32> = [t.sym(k)]
+    while t.sym(k + 1) == bandage.lex.DOT && t.is_word(k + 2) { k += 2; path.push(t.sym(k)) }
+    let outputs: Vec<u32> = []
+    let writes_items = false
+    let uses: Vec<Vec<u32>> = []
+    for i in item.from..item.name_at {
+        if t.sym(i) == bandage.lex.AT && t.text(i + 1) == "uses" && t.sym(i + 2) == bandage.lex.LPAREN { uses = use_paths(t, i + 2) }
+    }
+    while k < t.partner(at + 2) {
+        if t.text(k) == "uses" && t.sym(k + 1) == bandage.lex.COLON && t.sym(k + 2) == bandage.lex.LBRACKET { uses = use_paths(t, k + 2) }
+        if t.text(k) == "outputs" && t.sym(k + 1) == bandage.lex.COLON && t.sym(k + 2) == bandage.lex.LBRACKET {
+            for i in k + 3..t.partner(k + 2) {
+                if !(t.kind(i) is .Str) || !bandage.lex.item_output(t.text(i)) { continue }
+                writes_items = true
+                if t.text(i).starts_with(bandage.lex.OUTPUT) { outputs.push(t.sym(i)) }
+            }
+        }
+        k = if bandage.lex.is_open(t.sym(k)) { t.after(k) } else { k + 1 }
+    }
+    if writes_items { out.push(bandage.syntax.Deriver { item: index, path: move path, outputs: move outputs, uses: move uses }) }
+}
+
+/// `schema.uses[n]` refers to the nth path as written on the trait. Keep the dots
+/// as well, so the path can be read as a type in the trait's namespace.
+priv fn use_paths(t: bandage.tokens.Tokens, open: u32) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let i = open + 1
+    while i < t.partner(open) {
+        if !t.is_word(i) { return [] }
+        let first = i
+        i += 1
+        while t.sym(i) == bandage.lex.DOT && t.is_word(i + 1) { i += 2 }
+        out.push([t.sym(k) for k in first..i])
+        if t.sym(i) == bandage.lex.COMMA { i += 1 }
+        else if i < t.partner(open) && !t.starts_line(i) { return [] }
+    }
+    out
+}
+
+/// The bracket of any kind that opens around `at`.
+priv fn Builder.outside(b: Builder, at: u32) -> Option<u32> {
+    let i = at
+    while i > b.from + 1 {
+        i -= 1
+        if bandage.lex.is_open(b.t.sym(i)) { return .Some(i) }
+        if bandage.lex.is_close(b.t.sym(i)) { i = b.t.partner(i) }
+    }
+    .None
+}
+
+/// The brace that opens around `at`.
+priv fn Builder.around(b: Builder, at: u32) -> Option<u32> {
+    let i = b.outside(at)
+    while i is .Some(open) && b.t.sym(open) != bandage.lex.LBRACE { i = b.outside(open) }
+    i
+}
+
+/// The index past the token at `i`, or past the group that opens there.
+priv fn Builder.past(b: Builder, i: u32) -> u32 { if bandage.lex.is_open(b.t.sym(i)) { b.t.after(i) } else { i + 1 } }
+
+/// Where the value of the field `name` begins in the literal whose brace is at `open`. `{ def }` is short for `{ def: def }`.
+priv fn Builder.field(b: Builder, open: u32, name: str) -> Option<u32> {
+    let i = open + 1
+    while i < b.t.partner(open) {
+        if b.t.text(i) == name && (b.t.sym(i - 1) is bandage.lex.LBRACE | bandage.lex.COMMA || b.t.starts_line(i)) { return .Some(if b.t.sym(i + 1) == bandage.lex.COLON { i + 2 } else { i }) }
+        i = b.past(i)
+    }
+    .None
+}
+
+/// Where the value of the local at `at` begins, if its name is only given one, and that around here. Nothing if the function
+/// may have another local of that name.
+priv fn Builder.local(b: Builder, at: u32) -> Option<u32> {
+    let sym = b.t.sym(at)
+    let found: Option<u32> = .None
+    for i in b.from + 1..b.to {
+        if b.t.sym(i) != sym || b.t.sym(i - 1) == bandage.lex.DOT { continue }
+        let (before, next) = (b.t.sym(i - 1), b.t.sym(i + 1))
+        if (before == bandage.lex.LET) != (next == bandage.lex.ASSIGN) || before == bandage.lex.MUT || (next == bandage.lex.DOT && b.t.sym(i + 3) == bandage.lex.ASSIGN) { return .None }
+        if next == bandage.lex.ASSIGN { if found is .Some(_) { return .None }; found = .Some(i + 2) }
+        else if b.binds(i) { return .None }
+    }
+    if found is .Some(i) && i < at && b.around(i) is .Some(open) && b.t.partner(open) > at { found } else { .None }
+}
+
+/// Whether the word at `at` may be given a value by a closure, a loop or a pattern, as in `{ ty, n => .. }`,
+/// `for (a, ty) in all` and `x is .Some(ty)`.
+priv fn Builder.binds(b: Builder, at: u32) -> bool {
+    let i = at + 1
+    while b.t.is_word(i) || b.t.sym(i) is bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.DOT | bandage.lex.LT | bandage.lex.GT { i += 1 }
+    if b.t.sym(at + 1) == bandage.lex.IN || b.t.sym(i) == bandage.lex.FAT_ARROW { return true }
+    // A pattern may be in others, each in a group by itself or after the name of a type or variant.
+    let around = b.outside(at)
+    while around is .Some(open) {
+        let k = open - 1
+        if b.t.is_word(k) && !(b.t.sym(k) is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR) {
+            if !b.t.tokens[k.to_u64()].is_upper() { return false }
+            while b.t.sym(k - 1) == bandage.lex.DOT && b.t.is_word(k - 2) && !(b.t.sym(k - 2) is bandage.lex.IS | bandage.lex.LET) { k -= 2 }
+            k -= if b.t.sym(k - 1) == bandage.lex.DOT { 2 } else { 1 }
+        } else if b.t.sym(open) == bandage.lex.LBRACE { return false }
+        if b.t.sym(k) is bandage.lex.IS | bandage.lex.LET | bandage.lex.FOR || b.t.sym(b.t.after(open)) is bandage.lex.FAT_ARROW | bandage.lex.IN | bandage.lex.IF | bandage.lex.PIPE { return true }
+        around = b.outside(open)
+    }
+    false
+}
+
+/// The last word of the path at `at`.
+priv fn Builder.last(b: Builder, at: u32) -> u32 {
+    let i = at
+    while b.t.sym(i + 1) == bandage.lex.DOT && b.t.is_word(i + 2) { i += 2 }
+    i
+}
+
+/// Whether the path at `at` is `std.meta.push_ty`, for that `name`. A project can have a function that is called the same.
+priv fn Builder.is_meta(b: Builder, at: u32, name: str) -> bool {
+    b.t.sym(at) == bandage.lex.STD && b.last(at) == at + 4 && b.t.text(at + 2) == "meta" && b.t.text(at + 4) == name
+}
+
+/// Where the second argument begins in the call at `at`, as `std.meta.push_ty(mut b, .Str)`.
+priv fn Builder.second(b: Builder, at: u32) -> Option<u32> {
+    let i = b.last(at)
+    if b.t.sym(i + 1) != bandage.lex.LPAREN { return .None }
+    let end = bandage.tokens.param_end(b.t.tokens.view_of(), b.t.pairs.view_of(), i + 2, b.t.partner(i + 1))
+    if b.t.sym(end) == bandage.lex.COMMA { .Some(end + 1) } else { .None }
+}
+
+/// Whether the string `text`, with its quotes, can be `name` for some values of what it puts in: `"${info.name}.load"` and
+/// `"$name.$op"` can be `Row.load`, and `"$name.Part.load"` can not.
+pub fn can_be(text: view str, name: view str) -> bool {
+    let bytes: [u8] = text
+    let end = bytes.len() - 1
+    let (from, at): (u64, u64) = (1, 0)
+    let is_first = true
+    loop {
+        let i = from
+        while i < end && bytes[i] != '$' { i += 1 }
+        let part: view str = text[from..i]
+        if i == end { return if is_first { name == part } else { name.len() - at >= part.len() && name.ends_with(part) } }
+        if is_first { if !name.starts_with(part) { return false }; at = part.len() }
+        else if (try name[at..name.len()].find(part)) is .Ok(k) { at += k + part.len() }
+        else { return false }
+        is_first = false
+        from = i + 1
+        if bytes[from] == '{' { while from < end && bytes[from] != '}' { from += 1 }; from = std.num.min(from + 1, end) }
+        else { while from < end && bandage.lex.is_word_byte(bytes[from]) { from += 1 } }
+    }
+}
+
+/// A quoted path from `declared_use` must name a concrete type. An unresolved
+/// interpolation or an unfamiliar name leaves the receiver unknown.
+pub fn type_path(names: bandage.lex.Names, text: view str) -> Option<Vec<u32>> {
+    if text.len() <= 2 || !text.starts_with("\"") || !text.ends_with("\"") || text.contains("$$") { return .None }
+    let out: Vec<u32> = []
+    let inner = text[1..text.len() - 1].clone()
+    for part in inner.split(".") {
+        let .Some(word) = names.find(part) else { return .None }
+        if out.len() > 0 { out.push(bandage.lex.DOT) }
+        out.push(word)
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Called while the tokens are still available. Files without a service, deriver or meta plan have nothing to keep.
+pub fn read_services(t: bandage.tokens.Tokens, items: [bandage.syntax.Item], mut out: bandage.syntax.Entries) {
+    let plan = t.names.find("DerivePlan") ?? bandage.lex.NO_ID
+    for i in 0..items.len() {
+        let item = items[i]
+        let b = Builder { t, items, from: item.from, to: item.to }
+        if item.kind is .Trait {
+            for k in item.from..item.name_at {
+                if t.sym(k) == bandage.lex.DERIVER && t.sym(k + 1) == bandage.lex.LPAREN { b.enum_outputs(i.to_u32(), k + 1, mut out) }
+            }
+        } else if item.kind is .Service {
+            for k in item.from..item.name_at {
+                if t.sym(k) == bandage.lex.DERIVE { b.operation_fields(i.to_u32(), item.name_at, mut out); break }
+            }
+        } else if item.kind is .Fn && plan != bandage.lex.NO_ID {
+            let k = item.name_at
+            while k < item.to && !(t.sym(k) is bandage.lex.LBRACE) && t.sym(k) != plan { k = b.past(k) }
+            if k < item.to && t.sym(k) == plan { b.plans(i.to_u32(), mut out) }
+        }
+    }
+}
+
+/// Whether `text`, a string with its quotes, is `"$name.op"` or `"${info.name}.op"`.
+pub fn names_output(text: view str, op: view str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() < op.len() + 5 || !text.ends_with("$op\"") { return false }
+    let end = bytes.len() - op.len() - 2
+    if bytes[end] != '.' || bytes[1] != '$' { return false }
+    let is_braced = bytes[2] == '{'
+    for i in 2..end { if (bytes[i] is '{' | '}' | '.' | '$') && !(is_braced && (i == 2 || i + 1 == end || bytes[i] == '.')) { return false } }
+    !is_braced || bytes[end - 1] == '}'
+}
+
+/// The template and the path to the deriver that writes it.
+priv fn Builder.enum_outputs(b: Builder, item: u32, open: u32, mut out: bandage.syntax.Entries) {
+    let t = b.t
+    if !t.is_word(open + 1) { return }
+    let end = b.last(open + 1)
+    for k in end + 1..t.partner(open) {
+        if t.sym(k + 1) != bandage.lex.COLON || t.sym(k + 2) != bandage.lex.LBRACKET || t.text(k) != "outputs" { continue }
+        for j in k + 3..t.partner(k + 2) {
+            if !(t.kind(j) is .Str) || !t.text(j).starts_with("\"enum {T}.") { continue }
+            let words: Vec<u32> = [t.sym(j)]
+            for at in open + 1..end + 1 { if t.is_word(at) { words.push(t.sym(at)) } }
+            out.add(item, words)
+        }
+    }
+}
+
+/// In an enum made from a service, the field name matters as well as the operation's signature.
+priv fn Builder.operation_fields(b: Builder, item: u32, from: u32, mut out: bandage.syntax.Entries) {
+    let t = b.t
+    // A type parameter would be taken for a type of that name.
+    if t.sym(b.last(from) + 1) == bandage.lex.LT { return }
+    let c = bandage.values.Code { tokens: t.tokens.view_of(), partner: t.pairs.view_of(), names: t.names, to: b.to }
+    for k in from..b.to {
+        if t.sym(k) != bandage.lex.FN || !t.is_word(k + 1) || t.sym(k + 2) != bandage.lex.LPAREN { continue }
+        let p = k + 3
+        let close = t.partner(k + 2)
+        while p < close {
+            let end = bandage.tokens.param_end(c.tokens, c.partner, p, close)
+            if p + 2 < end && t.sym(p + 1) == bandage.lex.COLON {
+                let words: Vec<u32> = [t.sym(k + 1), t.sym(p)]
+                bandage.values.push_type(c, p + 2, end, mut words)
+                out.add(item, words)
+            }
+            p = bandage.tokens.next_param(c.tokens, end)
+        }
+    }
+}
+
+/// Where the value of the local at `at` begins, which may be one of several in a tuple binding.
+priv fn Builder.assigned(b: Builder, at: u32) -> Option<u32> {
+    let bnd = b.local(at)
+    if bnd is .Some(_) { return bnd }
+    let t = b.t
+    let found: Option<u32> = .None
+    for i in b.from + 1..b.to {
+        if t.sym(i) == t.sym(at) && t.sym(i + 1) == bandage.lex.ASSIGN && t.sym(i - 1) != bandage.lex.DOT { return .None }
+        if t.sym(i) != bandage.lex.LET || t.sym(i + 1) != bandage.lex.LPAREN { continue }
+        let end = t.partner(i + 1)
+        let is_tuple = t.sym(end + 1) == bandage.lex.ASSIGN && t.sym(end + 2) == bandage.lex.LPAREN
+        let limit = if is_tuple { t.partner(end + 2) } else { 0 }
+        let arg = end + 3
+        let k = i + 2
+        while k < end {
+            if t.sym(k) == t.sym(at) {
+                if found is .Some(_) || arg >= limit { return .None }
+                found = .Some(arg)
+            }
+            if t.sym(k) == bandage.lex.COMMA && arg < limit { arg = bandage.tokens.param_end(t.tokens.view_of(), t.pairs.view_of(), arg, limit) + 1 }
+            k = b.past(k)
+        }
+    }
+    found
+}
+
+/// The head of a named type, even where some type arguments depend on the operation.
+priv fn Builder.named_field(b: Builder, at: u32) -> Option<u32> {
+    let t = b.t
+    let .Some(ty) = b.local(at) else { return .None }
+    if !b.is_meta(ty, "push_ty") { return .None }
+    let .Some(start) = b.second(ty) else { return .None }
+    let last = b.last(start)
+    if t.text(last) != "Named" || t.sym(last + 1) != bandage.lex.LBRACE { return .None }
+    let .Some(def) = b.field(last + 1, "def") else { return .None }
+    let .Some(use) = b.assigned(def) else { return .None }
+    if !b.is_meta(use, "declared_use") { return .None }
+    let .Some(path) = b.second(use) else { return .None }
+    if t.kind(path) is .Str && t.sym(path) != bandage.lex.NO_ID { .Some(t.sym(path)) } else { .None }
+}
+
+/// Adds the enums of a deriver's plan. It may only catch what the function of the same file refuses that makes the plan.
+priv fn Builder.plans(b: Builder, item: u32, mut out: bandage.syntax.Entries) {
+    let t = b.t
+    b.plan_enums(item, mut out)
+    for at in b.items[item.to_u64()].name_at + 1..b.to {
+        if !t.is_word(at) || t.sym(at + 1) != bandage.lex.LPAREN || t.sym(at - 1) == bandage.lex.DOT { continue }
+        for x in b.items { if x.kind is .Fn && x.from != b.from && t.sym(x.name_at) == t.sym(at) { Builder { from: x.from, to: x.to, ..b }.plan_enums(item, mut out) } }
+    }
+}
+
+/// Adds the fields of each enum that a plan writes. An entry is the name of the enum, and nothing more for the parameters of
+/// the operation as they are. For any other field its name and type follow, each blank if it is not known.
+priv fn Builder.plan_enums(b: Builder, item: u32, mut out: bandage.syntax.Entries) {
+    let t = b.t
+    let is_of_service = false
+    for k in b.from + 2..b.to {
+        if t.sym(k + 1) != bandage.lex.LBRACE { continue }
+        if t.text(k) == "Service" && t.text(k - 2) == "DefShape" { is_of_service = true }
+        if t.text(k) != "Type" || t.text(k - 2) != "Item" { continue }
+        let name = b.text_field(k + 1, "name")
+        if !is_of_service || name == bandage.lex.BLANK || !b.enum_fields(item, name, k + 1, mut out) { out.add(item, [name, bandage.lex.BLANK, bandage.lex.BLANK]) }
+    }
+}
+
+/// Adds the fields of the enum whose literal opens at `open`, or returns false if it may have others.
+priv fn Builder.enum_fields(b: Builder, item: u32, name: u32, open: u32, mut out: bandage.syntax.Entries) -> bool {
+    let t = b.t
+    let .Some(variants) = b.field(open, "variants") else { return false }
+    let .Some(made) = b.pushed(variants, "Variant") else { return false }
+    for v in made {
+        let (Option.Some(called), Option.Some(fields)) = (b.field(v, "name"), b.field(v, "fields")) else { return false }
+        if t.sym(fields) == bandage.lex.LBRACKET && t.partner(fields) == fields + 1 { continue }
+        // Named after its operation, as in `camel(op.sig.name)`.
+        let call = b.last(called) + 1
+        if !t.is_word(called) || t.sym(call) != bandage.lex.LPAREN || t.text(t.partner(call) - 1) != "name" { return false }
+        let .Some(parts) = b.pushed(fields, "Field") else { return false }
+        for f in parts {
+            let (Option.Some(of), Option.Some(ty)) = (b.field(f, "name"), b.field(f, "ty")) else { return false }
+            if t.is_word(of) && t.sym(of) == t.sym(ty) && t.sym(of + 1) == bandage.lex.DOT && t.sym(ty + 1) == bandage.lex.DOT &&
+                t.text(of + 2) == "name" && t.text(ty + 2) == "ty" { out.add(item, [name]) }
+            else { out.add(item, [name, b.text_field(f, "name"), b.named_field(ty) ?? bandage.lex.BLANK]) }
+        }
+    }
+    true
+}
+
+/// The string that the field `name` is in the literal at `open`, or blank.
+priv fn Builder.text_field(b: Builder, open: u32, name: str) -> u32 {
+    if b.field(open, name) is .Some(i) && b.t.kind(i) is .Str && b.t.sym(i) != bandage.lex.NO_ID { b.t.sym(i) } else { bandage.lex.BLANK }
+}
+
+/// The brace of each literal `name { .. }` pushed to the list at `at`. Nothing if that could hold or be anything else.
+priv fn Builder.pushed(b: Builder, at: u32, name: str) -> Option<Vec<u32>> {
+    let t = b.t
+    let (from, to): (u32, u32) = (0, 0)
+    for k in b.from + 1..at {
+        if t.sym(k) == t.sym(at) && t.sym(k - 1) == bandage.lex.LET && b.around(k) is .Some(open) && t.partner(open) > at { from = k; to = t.partner(open) }
+    }
+    if from == 0 { return .None }
+    let i = from + 1
+    while i < at && t.sym(i) != bandage.lex.ASSIGN { i = b.past(i) }
+    if t.sym(i + 1) != bandage.lex.LBRACKET || t.partner(i + 1) != i + 2 { return .None }
+    let out: Vec<u32> = []
+    for k in i + 3..to {
+        // The name of a field is no use of the list.
+        if k == at || t.sym(k) != t.sym(at) || t.sym(k - 1) == bandage.lex.DOT || t.sym(k + 1) == bandage.lex.COLON { continue }
+        if t.sym(k + 1) != bandage.lex.DOT || t.text(k + 2) != "push" || t.sym(k + 3) != bandage.lex.LPAREN { return .None }
+        let open = b.last(k + 4) + 1
+        if t.text(open - 1) != name || t.sym(open) != bandage.lex.LBRACE || t.after(open) != t.partner(k + 3) { return .None }
+        out.push(open)
+    }
+    .Some(out)
+}

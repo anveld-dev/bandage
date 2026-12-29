@@ -39,7 +39,7 @@ priv fn draw_item(mut t: std.Tape) -> str {
     let field = FIELDS[t.pick(4)]
     let name = NAMES[t.pick(4)]
     let used = NAMES[t.pick(6)]
-    match t.pick(10) {
+    match t.pick(18) {
         0 => "pub fn main() { $used() }\n"
         1 => "fn $name() { $used(\"$$$used\") }\n"
         2 => "pub fn $name(x: $used) -> u32 { if x > 1 { if x > 2 { x.$field } } }\n"
@@ -49,12 +49,20 @@ priv fn draw_item(mut t: std.Tape) -> str {
         6 => "// bandage-ignore-next-line ${["unused-function", "", "nope", "unused-type -- why"][t.pick(4)]}\n"
         7 => "const $name: u32 = $used\n"
         8 => "fn main() { f(\"$field\") }\n"
+        9 => "priv fn Four.$name(f: Four, b: u32) -> u32 { f.$field + f.$field }\n"
+        10 => "fn $name(x: Four) { x.${NAMES[t.pick(3)]}()\nx.$field.push(1) }\n"
+        11 => "pub struct Four { $field: Vec<str> }\n"
+        12 => "priv fn $name(a: u32, b: u32) -> u32 { let c = a + 1; c * 2 }\n"
+        13 => "fn $name(s: str) { let out: Vec<u32> = []\nout.push(1)\nif s.len() > 5 && s[0..5] == \"ab\" { $used() } }\n"
+        14 => "priv extern service Lib { fn $name(n: i32) -> std.ffi.MutPtr<u8> }\n"
+        15 => "fn $name() { if Lib.${NAMES[t.pick(3)]}(1).is_null() { $used() } }\n"
+        16 => "fn $name(x: Four) { let a = quote { x.${NAMES[t.pick(3)]}() } }\n"
         _ => "fn $name() {\n    let a = [1, 2, 3, 4]\n    a.push(5 + $used)\n    f(a, a, a)\n}\n"
     }
 }
 
 pub fn draw_config(mut t: std.Tape) -> str {
-    ["", "[duplication]\nmin_tokens = 10\nmin_lines = 2\n", "ignore = [\"lib/**\"]\n[complexity]\nmax = 1\n", "layers = [\"app.x\", \"app.y\"]\n", "[duplication]\nmin_tokens = 12\nmin_lines = 1\ninclude_tests = true\n"][t.pick(5)].clone()
+    ["", "closed_world = false\n", "[duplication]\nmin_tokens = 10\nmin_lines = 2\n", "ignore = [\"lib/**\"]\n[complexity]\nmax = 1\n", "layers = [\"app.x\", \"app.y\"]\n", "[duplication]\nmin_tokens = 12\nmin_lines = 1\ninclude_tests = true\n"][t.pick(6)].clone()
 }
 
 /// All there is to say about a project, in one text.

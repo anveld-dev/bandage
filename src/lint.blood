@@ -1,0 +1,172 @@
+/// Source lints run while a file's tokens, bracket pairs and declarations are still available.
+/// A watch update can replace one file's results without parsing its neighbors.
+namespace bandage.lint
+
+/// The text and path are needed only by a few rules. Keep the common
+/// context small as it passes through the expression walkers.
+@derive(Copy)
+pub struct Input {
+    pub source: view str
+    pub path: view str
+    pub calls: [(u32, u32)] = []
+}
+
+/// The receiver chain for this exact call, even if two calls share a line.
+pub fn Input.call_at(input: Input, method: u32) -> Option<u32> {
+    let (lo, hi) = (0u64, input.calls.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if input.calls[mid].0 < method { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < input.calls.len() && input.calls[lo].0 == method { .Some(input.calls[lo].1) } else { .None }
+}
+
+@derive(Copy)
+pub struct Code {
+    pub t: bandage.tokens.Tokens
+    pub parsed: view bandage.syntax.Parsed
+    pub lexed: view bandage.lex.Lexed
+    pub input: view Input
+    pub in_tests: bool
+    pub config: view bandage.config.Config
+}
+
+/// A replacement for the half-open token range `from..to`.
+pub struct Edit {
+    pub from: u32
+    pub to: u32
+    pub replacement: str
+}
+
+pub struct Hit {
+    pub rule: bandage.rules.Rule
+    pub line: u32
+    /// A parameter, clause entry or arm may be suppressed more narrowly than its reported line.
+    pub subject_line: u32 = 0
+    pub name: str
+    pub message: str
+    pub edit: Option<Edit>
+    pub advisory: bool
+    /// The workspace pass selects a diagnosis once the named type has resolved.
+    pub deferred: bool = false
+}
+
+/// A test of the value a method is called on. Chain indices survive Parsed.pack.
+@derive(Copy)
+pub enum Expected { Vector, Map, Blake3, Snapshot, ChunkHasher }
+
+@derive(Copy)
+pub struct Receiver { pub item: u32, pub chain: u32, pub expect: Expected }
+
+pub fn Code.receiver(c: Code, method: u32, expect: Expected) -> Option<Receiver> {
+    let .Some(chain) = c.input.call_at(method) else { return .None }
+    let item = c.item_index(method)
+    if item >= c.parsed.items.len() || c.parsed.chains[chain.to_u64()].quoted { return .None }
+    .Some(Receiver { item: item.to_u32(), chain, expect })
+}
+
+/// Only the syntactically matching calls need a second look after linking.
+pub struct Conditional { pub hit: Hit, pub on: Receiver }
+
+pub struct Queries {
+    pub direct: Vec<Conditional> = []
+    pub hashes: bandage.lint.keys.HashChecks = bandage.lint.keys.HashChecks.new()
+}
+
+pub fn Queries.pending(q: Queries) -> bool { q.direct.len() > 0 || q.hashes.tests.len() > 0 }
+
+/// The compiler's repository policies apply to specific directories. Opting into its naming
+/// conventions extends those conventions to public APIs elsewhere in a project.
+pub fn Code.enabled(c: Code, rule: bandage.rules.Rule) -> bool {
+    if c.config.severity_of(rule) is .Off { return false }
+    match rule {
+        .CacheKeySortInHash | .CacheKeyDomainLiteral | .CacheKeyDuplicateDomain | .CacheKeyRawBlake3
+        | .CacheKeyPushStrInHash | .CacheKeyZeroHashInHash | .CacheKeyTruncatedDigest | .CacheKeySilentSomePack =>
+            c.config.cache_keys && !c.in_tests && (c.input.path.starts_with("compiler/") || c.input.path.starts_with("pkg/core/"))
+        .FeatureOther | .WildcardEnumMatch => c.input.path.starts_with("compiler/")
+        .AmbientLibc => c.input.path.starts_with("pkg/http/") || c.input.path.starts_with("pkg/ui/")
+        .MultiLetterGeneric => !c.in_tests && c.input.path.starts_with("std/")
+        .BannedKnobName | .ErrorOtherVariant | .EndianSuffixMissing | .RetiredStdAlias
+        | .LexStutterError | .LexStutterType | .LexBannedSuffix | .LexOfPrefix | .LexMakeConstructor | .DeriveOutputConcat =>
+            !c.in_tests && (c.config.lexicon || c.input.path.starts_with("std/") || c.input.path.starts_with("pkg/"))
+        _ => true
+    }
+}
+
+/// First item ending past this token, or the end of the declaration list.
+pub fn Code.item_index(c: Code, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = c.parsed.items.len()
+    while lo < hi {
+        let mid = (hi + lo) / 2
+        if c.parsed.items[mid].to <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Code.item_at(c: Code, at: u32) -> Option<bandage.syntax.Item> {
+    let lo = c.item_index(at)
+    if lo >= c.parsed.items.len() || c.parsed.items[lo].from > at { .None } else { .Some(c.parsed.items[lo]) }
+}
+
+/// Locate the enclosing item by token position. Its name survives line shifts in a baseline.
+pub fn Code.owner(c: Code, at: u32) -> str {
+    let lo = c.item_index(at)
+    if lo == c.parsed.items.len() { return c.input.path.to_owned() }
+    let item = c.parsed.items[lo]
+    if item.kind is .Test { return c.t.text(item.name_at).to_owned() }
+    if item.kind is .Impl {
+        for f in c.parsed.funcs {
+            if f.item.to_u64() == lo && f.from <= at && at < f.to {
+                return bandage.complexity.function_name(c.parsed, c.t.names, f, c.t.sym(f.name_to - 1))
+            }
+        }
+        return c.input.path.to_owned()
+    }
+    c.parsed.full_name(c.t.names, item)
+}
+
+/// A diagnostic that can also be held for a cross-file check.
+pub fn Code.hit(c: Code, rule: bandage.rules.Rule, at: u32, message: str) -> Option<Hit> {
+    if !c.enabled(rule) || at.to_u64() >= c.t.tokens.len() { return .None }
+    .Some(Hit { rule, line: c.t.line(at), name: c.owner(at), message: message.clone(), advisory: false, edit: .None })
+}
+
+priv fn Code.emit(c: Code, rule: bandage.rules.Rule, at: u32, message: str, advisory: bool, move edit: Option<Edit>, mut out: Vec<Hit>) {
+    if c.hit(rule, at, message) is .Some(h) {
+        h.advisory = advisory
+        h.edit = move edit
+        out.push(move h)
+    }
+}
+
+pub fn Code.flag(c: Code, rule: bandage.rules.Rule, at: u32, message: str, mut out: Vec<Hit>) {
+    c.emit(rule, at, message, false, .None, mut out)
+}
+
+/// Report at the compiler's location while keeping a comment on the subject effective.
+pub fn Code.flag_at(c: Code, rule: bandage.rules.Rule, at: u32, subject: u32, message: str, mut out: Vec<Hit>) {
+    if c.hit(rule, at, message) is .Some(h) {
+        h.subject_line = c.t.line(subject)
+        out.push(move h)
+    }
+}
+
+pub fn Code.advice(c: Code, rule: bandage.rules.Rule, at: u32, message: str, mut out: Vec<Hit>) {
+    c.emit(rule, at, message, true, .None, mut out)
+}
+
+pub fn Code.fix(c: Code, rule: bandage.rules.Rule, at: u32, message: str, from: u32, to: u32, replacement: str, mut out: Vec<Hit>) {
+    // A line comment between the first and last token would be lost in the replacement.
+    // Keep the finding, but omit the edit from both the preview and the JSON metadata.
+    if from >= to || to.to_u64() > c.t.tokens.len() { c.flag(rule, at, message, mut out); return }
+    let first = c.t.line(from)
+    let last = c.t.line(to - 1)
+    if last > first {
+        for note in c.lexed.comments {
+            if note.line >= last { break }
+            if note.line >= first { c.flag(rule, at, message, mut out); return }
+        }
+    }
+    c.emit(rule, at, message, false, .Some(Edit { from, to, replacement: replacement.clone() }), mut out)
+}

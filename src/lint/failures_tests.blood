@@ -1,0 +1,632 @@
+namespace bandage.lint.failures
+
+priv fn run(src: str, path: str = "main.blood") -> Vec<bandage.lint.Hit> {
+    bandage.lint.sample(src, { c, mut found => scan(c, mut found) }, path)
+}
+
+priv fn count_rule(hits: Vec<bandage.lint.Hit>, rule: bandage.rules.Rule) -> u64 {
+    let n: u64 = 0
+    for h in hits { if h.rule == rule { n += 1 } }
+    n
+}
+
+priv fn run_with_config(src: str, config: bandage.config.Config, path: str = "main.blood") -> Vec<bandage.lint.Hit> {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let out: Vec<bandage.lint.Hit> = []
+    let input = bandage.lint.Input { source: src, path }
+    scan(
+        bandage.lint.Code {
+            t: bandage.tokens.Tokens.of(lexed, names)
+            parsed
+            lexed
+            input
+            in_tests: path.ends_with("_tests.blood")
+            config
+        },
+        mut out,
+    )
+    out
+}
+
+priv const BASE: str = "namespace app\n@derive(Copy)\nstruct Boom {}\nfn load() -> u64 fails { Boom } { fail Boom {} }\nfn save() fails { Boom } { fail Boom {} }\n"
+
+// ---------------------------------------------------------------------------
+// EmptyCatchSwallow
+// ---------------------------------------------------------------------------
+
+test "EmptyCatchSwallow flags empty unit, empty string, empty block, and inert catch bodies" {
+    let unit_hits = run("${BASE}pub fn main() { try { save()? } catch { _ => () } }")
+    assert count_rule(unit_hits, .EmptyCatchSwallow) == 1 && count_rule(unit_hits, .SilentCatch) == 0
+    assert unit_hits[0].message.contains("()")
+
+    let str_hits = run("${BASE}fn load_s() -> str fails { Boom } { fail Boom {} }\npub fn main() -> str { try { load_s()? } catch { _ => \"\" } }")
+    assert count_rule(str_hits, .EmptyCatchSwallow) == 1 && count_rule(str_hits, .SilentCatch) == 0
+    assert str_hits[0].message.contains("\"\"")
+
+    let empty_blk = run("${BASE}pub fn main() { try { save()? } catch { _ => {} } }")
+    assert count_rule(empty_blk, .EmptyCatchSwallow) == 1
+
+    let inert_blk = run("${BASE}pub fn main() { try { save()? } catch { e => { let x = 1 + 2; let _e = e; () } } }")
+    assert count_rule(inert_blk, .EmptyCatchSwallow) == 1 && count_rule(inert_blk, .SilentCatch) == 0
+
+    let typed_plain_let = run("${BASE}pub fn main() { try { save()? } catch { e => { let _e: Boom = e; () } } }")
+    assert count_rule(typed_plain_let, .EmptyCatchSwallow) == 1 && count_rule(typed_plain_let, .SilentCatch) == 0
+
+    let plain_let_only = run("${BASE}pub fn main() { try { save()? } catch { e => { let _e = e } } }")
+    assert count_rule(plain_let_only, .EmptyCatchSwallow) == 1 && count_rule(plain_let_only, .SilentCatch) == 0
+
+    let inert_let_only = run("${BASE}pub fn main() { try { save()? } catch { _ => { let x = 1 } } }")
+    assert count_rule(inert_let_only, .EmptyCatchSwallow) == 1
+
+    let escaped_dollar = run("${BASE}pub fn main() { try { save()? } catch { _ => { let _s = \"cost $$$$n\"; () } } }")
+    assert count_rule(escaped_dollar, .EmptyCatchSwallow) == 1 && count_rule(escaped_dollar, .SilentCatch) == 0
+
+    let raw_dollar = run("${BASE}pub fn main() { try { save()? } catch { _ => { let _s = r\"$$n\"; () } } }")
+    assert count_rule(raw_dollar, .EmptyCatchSwallow) == 1 && count_rule(raw_dollar, .SilentCatch) == 0
+
+    let named_swallow = run("${BASE}pub fn main() { try { save()? } catch { Boom { .. } => () } }")
+    assert count_rule(named_swallow, .EmptyCatchSwallow) == 1
+
+    let postfix_swallow = run("${BASE}pub fn main() { save() catch { _ => () } }")
+    assert count_rule(postfix_swallow, .EmptyCatchSwallow) == 1
+
+    let multiline_swallow = run("${BASE}pub fn main() {\n    try { save()? }\n    catch {\n        _ => ()\n    }\n}")
+    assert count_rule(multiline_swallow, .EmptyCatchSwallow) == 1
+
+    let raw_empty = run("${BASE}fn load_s() -> str fails { Boom } { fail Boom {} }\npub fn main() -> str { try { load_s()? } catch { _ => r\"\" } }")
+    assert count_rule(raw_empty, .EmptyCatchSwallow) == 1
+
+    let in_test_item = run("${BASE}test \"swallow\" { try { save()? } catch { _ => () } }")
+    assert count_rule(in_test_item, .EmptyCatchSwallow) == 1
+}
+
+test "EmptyCatchSwallow ignores side effects, propagation, fallbacks, coalesce, and pass-on arms" {
+    let called = run("${BASE}fn note() {}\npub fn main() { try { save()? } catch { _ => { note(); () } } }")
+    assert count_rule(called, .EmptyCatchSwallow) == 0
+
+    let assigned = run("${BASE}pub fn main() { let x = 0u64; try { save()? } catch { Boom {} => { x = 1u64 } }; let _ = x }")
+    assert count_rule(assigned, .EmptyCatchSwallow) == 0 && count_rule(assigned, .SilentCatch) == 0
+
+    let refail = run("${BASE}pub fn main() fails { Boom } { try { save()? } catch { e => fail e } }")
+    assert count_rule(refail, .EmptyCatchSwallow) == 0 && count_rule(refail, .SilentCatch) == 0
+
+    let pass_on = run("${BASE}pub fn main() fails { Boom } { try { save()? } catch { _ => ? } }")
+    assert count_rule(pass_on, .EmptyCatchSwallow) == 0 && count_rule(pass_on, .SilentCatch) == 0
+
+    let fallback = run("${BASE}fn load_s() -> str fails { Boom } { fail Boom {} }\npub fn main() -> str { try { load_s()? } catch { _ => \"default\" } }")
+    assert count_rule(fallback, .EmptyCatchSwallow) == 0 && count_rule(fallback, .SilentCatch) == 1
+
+    let coalesce = run("${BASE}fn load_s() -> str fails { Boom } { fail Boom {} }\npub fn main() -> str { load_s() ?? \"\" }")
+    assert count_rule(coalesce, .EmptyCatchSwallow) == 0 && count_rule(coalesce, .SilentCatch) == 0
+
+    // In Blood `{ 7; }` still has tail `7`, not `()`.
+    let semi_tail = run("${BASE}pub fn main() -> u64 { try { load()? } catch { Boom { .. } => { 7; } } }")
+    assert count_rule(semi_tail, .EmptyCatchSwallow) == 0 && count_rule(semi_tail, .SilentCatch) == 0
+
+    let returns = run("${BASE}pub fn main() { try { save()? } catch { Boom { .. } => return } }")
+    assert count_rule(returns, .EmptyCatchSwallow) == 0 && count_rule(returns, .SilentCatch) == 0
+}
+
+test "EmptyCatchSwallow rejects pattern destructuring and non-inert string forms as negative controls" {
+    // Explicit `let _ = <err>` lowers to `ExprNode.Destructure` (not inert) and reads the binder.
+    let wild_err_inline = run("${BASE}pub fn main() { try { save()? } catch { e => { let _ = e; () } } }")
+    assert count_rule(wild_err_inline, .EmptyCatchSwallow) == 0 && count_rule(wild_err_inline, .SilentCatch) == 0
+
+    let wild_err_multiline = run("${BASE}pub fn main() {\n    try { save()? } catch {\n        err => {\n            let _ = err\n        }\n    }\n}")
+    assert count_rule(wild_err_multiline, .EmptyCatchSwallow) == 0 && count_rule(wild_err_multiline, .SilentCatch) == 0
+
+    let wild_after_plain = run("${BASE}pub fn main() { try { save()? } catch { e => { let _x = 1 + 2; let _ = e; () } } }")
+    assert count_rule(wild_after_plain, .EmptyCatchSwallow) == 0 && count_rule(wild_after_plain, .SilentCatch) == 0
+
+    let wild_typed = run("${BASE}pub fn main() { try { save()? } catch { e => { let _: Boom = e; () } } }")
+    assert count_rule(wild_typed, .EmptyCatchSwallow) == 0 && count_rule(wild_typed, .SilentCatch) == 0
+
+    let struct_destr = run("${BASE}pub fn main() { try { save()? } catch { e => { let Boom {} = e; () } } }")
+    assert count_rule(struct_destr, .EmptyCatchSwallow) == 0 && count_rule(struct_destr, .SilentCatch) == 0
+
+    // Catch-all arms with `LetPat`/`Destructure` fall through to `SilentCatch` anchored at `let`.
+    let wild_lit = run("${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            let _ = 1u64\n            ()\n        }\n    }\n}")
+    assert count_rule(wild_lit, .EmptyCatchSwallow) == 0 && count_rule(wild_lit, .SilentCatch) == 1 && wild_lit[0].line == 9
+
+    let tuple_destr = run("${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            let (_a, _b) = (1u64, 2u64)\n            ()\n        }\n    }\n}")
+    assert count_rule(tuple_destr, .EmptyCatchSwallow) == 0 && count_rule(tuple_destr, .SilentCatch) == 1 && tuple_destr[0].line == 9
+
+    let slice_destr = run("${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            let [_a] = [1u64]\n            ()\n        }\n    }\n}")
+    assert count_rule(slice_destr, .EmptyCatchSwallow) == 0 && count_rule(slice_destr, .SilentCatch) == 1 && slice_destr[0].line == 9
+
+    let nested_destr = run("${BASE}pub fn main() { try { save()? } catch { _ => { let _x = { let _ = 1u64; 2u64 }; () } } }")
+    assert count_rule(nested_destr, .EmptyCatchSwallow) == 0 && count_rule(nested_destr, .SilentCatch) == 1
+
+    // Interpolated, byte, and C strings lower to calls/lists, so they are non-inert (`SilentCatch`).
+    let escaped_lit = run("${BASE}pub fn main(n: u64) {\n    try { save()? } catch {\n        _ => {\n            let _s = \"n=$$$$n\"\n            ()\n        }\n    }\n}")
+    assert count_rule(escaped_lit, .EmptyCatchSwallow) == 1 && count_rule(escaped_lit, .SilentCatch) == 0 && escaped_lit[0].line == 9
+
+    let interp_var = run("${BASE}pub fn main(n: u64) {\n    try { save()? } catch {\n        _ => {\n            let _s = \"n=$$n\"\n            ()\n        }\n    }\n}")
+    assert count_rule(interp_var, .EmptyCatchSwallow) == 0 && count_rule(interp_var, .SilentCatch) == 1 && interp_var[0].line == 9
+
+    let interp_braced = run("${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            let _s = \"$${1u64}\"\n            ()\n        }\n    }\n}")
+    assert count_rule(interp_braced, .EmptyCatchSwallow) == 0 && count_rule(interp_braced, .SilentCatch) == 1 && interp_braced[0].line == 9
+
+    let interp_reads_err = run("${BASE}pub fn main() { try { save()? } catch { e => { let _s = \"err=$$e\"; () } } }")
+    assert count_rule(interp_reads_err, .EmptyCatchSwallow) == 0 && count_rule(interp_reads_err, .SilentCatch) == 0
+
+    let bytes_lit = run("${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            let _b = b\"hi\"\n            ()\n        }\n    }\n}")
+    assert count_rule(bytes_lit, .EmptyCatchSwallow) == 0 && count_rule(bytes_lit, .SilentCatch) == 1 && bytes_lit[0].line == 9
+
+    let cstr_lit = run("${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            let _c = c\"hi\"\n            ()\n        }\n    }\n}")
+    assert count_rule(cstr_lit, .EmptyCatchSwallow) == 0 && count_rule(cstr_lit, .SilentCatch) == 1 && cstr_lit[0].line == 9
+}
+
+test "SilentCatch takes over `_ => ()` when EmptyCatchSwallow is disabled" {
+    let src = "${BASE}pub fn main() { try { save()? } catch { _ => () } }"
+    let cfg = bandage.config.Config.new()
+    cfg.severity[bandage.rules.Rule.EmptyCatchSwallow.index()] = .Off
+    let hits = run_with_config(src, cfg)
+    assert count_rule(hits, .EmptyCatchSwallow) == 0 && count_rule(hits, .SilentCatch) == 1
+}
+
+// ---------------------------------------------------------------------------
+// SilentCatch
+// ---------------------------------------------------------------------------
+
+test "SilentCatch flags unguarded catch-alls and leaves named or guarded arms clean" {
+    let wild = run("${BASE}pub fn main() -> u64 { try { load()? } catch { _ => 7 } }")
+    assert count_rule(wild, .SilentCatch) == 1
+
+    let unread = run("${BASE}pub fn main() -> u64 { try { load()? } catch { e => 7 } }")
+    assert count_rule(unread, .SilentCatch) == 1
+
+    let postfix = run("${BASE}pub fn main() -> u64 { load() catch { _ => 7 } }")
+    assert count_rule(postfix, .SilentCatch) == 1
+
+    let named = run("${BASE}pub fn main() -> u64 { try { load()? } catch { Boom { .. } => 7 } }")
+    assert count_rule(named, .SilentCatch) == 0
+
+    let named_unit = run("${BASE}pub fn main() -> u64 { try { load()? } catch { Boom => 7 } }")
+    assert count_rule(named_unit, .SilentCatch) == 0
+
+    let named_or = run("${BASE}struct Other {}\npub fn main() -> u64 { try { load()? } catch { Boom { .. } | Other { .. } => 7 } }")
+    assert count_rule(named_or, .SilentCatch) == 0
+
+    let guarded = run("${BASE}fn ok() -> bool { true }\npub fn main() -> u64 { try { load()? } catch { _ if ok() => 7, _ => ? } }")
+    assert count_rule(guarded, .SilentCatch) == 0
+
+    let multi_arm = run("${BASE}struct Other {}\npub fn main() -> u64 {\n    try { load()? } catch {\n        Boom { .. } => 1\n        _ => 2\n    }\n}")
+    assert count_rule(multi_arm, .SilentCatch) == 1
+}
+
+test "SilentCatch tracks binder reads, interpolation, shadowing, defer, and errdefer" {
+    let read_call = run("${BASE}fn handle(e: Boom) -> u64 { let _ = e; 7 }\npub fn main() -> u64 { try { load()? } catch { e => handle(e) } }")
+    assert count_rule(read_call, .SilentCatch) == 0
+
+    let read_interp = run("${BASE}pub fn main() -> str { try { let _ = load()?; \"ok\" } catch { e => \"err: $$e\" } }")
+    assert count_rule(read_interp, .SilentCatch) == 0
+
+    let plain_str = run("${BASE}pub fn main() -> str { try { let _ = load()?; \"ok\" } catch { e => \"err: e\" } }")
+    assert count_rule(plain_str, .SilentCatch) == 1
+
+    let field_only = run("${BASE}struct Holder { e: u64 }\npub fn main(h: Holder) -> u64 { try { load()? } catch { e => h.e } }")
+    assert count_rule(field_only, .SilentCatch) == 1
+
+    let struct_label = run("${BASE}struct Holder { e: u64 }\npub fn main() -> Holder { try { let _ = load()?; Holder { e: 0 } } catch { e => Holder { e: 1 } } }")
+    assert count_rule(struct_label, .SilentCatch) == 1
+
+    let shadowed_let = run("${BASE}pub fn main() -> u64 { try { load()? } catch { e => { let e = 1; e } } }")
+    assert count_rule(shadowed_let, .SilentCatch) == 1
+
+    let read_before_shadow = run("${BASE}fn keep(e: Boom) -> u64 { let _ = e; 1 }\npub fn main() -> u64 { try { load()? } catch { e => { let e = keep(e); e } } }")
+    assert count_rule(read_before_shadow, .SilentCatch) == 0
+
+    let loop_init_reads = run("${BASE}pub fn main() -> u64 { try { load()? } catch { e => loop (e: u64 = 0u64, b: u64 = { let _ = e; 1u64 }) { break e + b } } }")
+    assert count_rule(loop_init_reads, .SilentCatch) == 0
+
+    let loop_body_shadowed = run("${BASE}pub fn main() -> u64 { try { load()? } catch { e => loop (e: u64 = 0u64) { break e } } }")
+    assert count_rule(loop_body_shadowed, .SilentCatch) == 1
+
+    let errdefer_read = run("${BASE}fn log_err(e: Boom) { let _ = e }\npub fn main() -> u64 { try { load()? } catch { e => { errdefer { log_err(e) }; 7 } } }")
+    assert count_rule(errdefer_read, .SilentCatch) == 1
+
+    let defer_log = run("${BASE}fn log_drop() {}\npub fn main() -> u64 { try { load()? } catch { _ => { defer { log_drop() }; 7 } } }")
+    assert count_rule(defer_log, .SilentCatch) == 0
+
+    let errdefer_log = run("${BASE}fn log_drop() {}\npub fn main() -> u64 { try { load()? } catch { _ => { errdefer { log_drop() }; 7 } } }")
+    assert count_rule(errdefer_log, .SilentCatch) == 1
+
+    let closure_shadow = run("${BASE}pub fn main() -> u64 { try { load()? } catch { e => { let _ = |e| e + 1; 7 } } }")
+    assert count_rule(closure_shadow, .SilentCatch) == 1
+
+    let match_shadow = run("${BASE}pub fn main(o: Option<u64>) -> u64 { try { load()? } catch { e => match o { .Some(e) => e, .None => 0 } } }")
+    assert count_rule(match_shadow, .SilentCatch) == 1
+}
+
+test "SilentCatch accepts propagation, assertions, reporting helpers, and canonical std logging" {
+    let ok_cases: [str; 16] = [
+        "${BASE}pub fn main() -> u64 fails { Boom } { try { load()? } catch { _ => fail Boom {} } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { assert false; 7 } } }",
+        "${BASE}pub fn main(o: Option<u64>) -> u64 { try { load()? } catch { _ => { let assert .Some(v) = o; v } } }",
+        "${BASE}fn dbg(_x: u64) {}\npub fn main() -> u64 { try { load()? } catch { _ => { dbg(1); 7 } } }",
+        "${BASE}fn log_drop() {}\npub fn main() -> u64 { try { load()? } catch { _ => { log_drop(); 7 } } }",
+        "${BASE}fn warn_user() {}\npub fn main() -> u64 { try { load()? } catch { _ => { warn_user(); 7 } } }",
+        "${BASE}fn report_bad() {}\npub fn main() -> u64 { try { load()? } catch { _ => { report_bad(); 7 } } }",
+        "${BASE}fn record_fail() {}\npub fn main() -> u64 { try { load()? } catch { _ => { record_fail(); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.Log.error(\"boom\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.Log.emit(1u8, \"app\", \"boom\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.sys.Stdio.eprintln(\"boom\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.sys.Stdio.write_err_bytes(\"err\") ?? (); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { defer { std.sys.Stdio.eprintln(\"boom\") }; 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.os.write_stderr(\"boom\"); 7 } } }",
+        "namespace std\nstruct Boom {}\nfn load() -> u64 fails { Boom } { fail Boom {} }\npub fn main() -> u64 { try { load()? } catch { _ => { Log.error(\"boom\"); 7 } } }",
+        "namespace std.os\nstruct Boom {}\nfn load() -> u64 fails { Boom } { fail Boom {} }\npub fn main() -> u64 { try { load()? } catch { _ => { eprint(\"boom\"); 7 } } }",
+    ]
+    for src in ok_cases {
+        assert count_rule(run(src), .SilentCatch) == 0
+    }
+
+    let bad_cases: [str; 17] = [
+        "${BASE}fn note() {}\npub fn main() -> u64 { try { load()? } catch { _ => { note(); 7 } } }",
+        "${BASE}fn error(_s: str) {}\npub fn main() -> u64 { try { load()? } catch { _ => { error(\"x\"); 7 } } }",
+        "${BASE}fn eprintln(_s: str) {}\npub fn main() -> u64 { try { load()? } catch { _ => { eprintln(\"x\"); 7 } } }",
+        "${BASE}service Stdio { fn eprintln(s: str) }\npub fn main() -> u64 needs { Stdio } { try { load()? } catch { _ => { Stdio.eprintln(\"x\"); 7 } } }",
+        "${BASE}struct Sink {}\nfn Sink.error(_s: Sink, _m: str) {}\npub fn main(s: Sink) -> u64 { try { load()? } catch { _ => { s.error(\"x\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.Log.enabled(1u8, \"app\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { let _ = std.Log.span(\"op\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.sys.Stdio.write_out(\"hi\") ?? (); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { let _ = std.sys.Stdio.is_tty(2i32); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.os.print(\"hi\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { my.std.Log.error(\"x\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { my.std.sys.Stdio.eprintln(\"x\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.error(\"x\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { std.Log.error_code(\"x\"); 7 } } }",
+        "${BASE}pub fn main() -> u64 { try { load()? } catch { _ => { errdefer { std.Log.error(\"x\") }; 7 } } }",
+        "${BASE}fn run_cb(cb: || -> ()) { cb() }\npub fn main() -> u64 { try { load()? } catch { _ => { run_cb(|| { std.Log.error(\"x\") }); 7 } } }",
+        "${BASE}fn run_cb(cb: || -> ()) { cb() }\npub fn main() -> u64 { try { load()? } catch { _ => { run_cb({ => std.sys.Stdio.eprintln(\"x\") }); 7 } } }",
+    ]
+    for src in bad_cases {
+        assert count_rule(run(src), .SilentCatch) == 1
+    }
+}
+
+test "SilentCatch distinguishes real error constructors from non-error values, companions, and patterns" {
+    let ok_cases: [str; 11] = [
+        "${BASE}pub fn main() -> Result<u64, str> { try { load()?; .Ok(1) } catch { _ => .Err(\"x\") } }",
+        "${BASE}pub fn main() -> Result<u64, str> { try { load()?; .Ok(1) } catch { _ => return .Err(\"x\") } }",
+        "${BASE}pub fn main() -> Result<u64, str> { try { load()?; .Ok(1) } catch { _ => std.Result<u64, str>.Err(\"x\") } }",
+        "${BASE}pub fn main() -> Result<u64, str> { try { load()?; .Ok(1) } catch { _ => std.Result.Err { error: \"x\" } } }",
+        "${BASE}enum LoadFault { Missing, Other }\npub fn main() -> LoadFault { try { load()?; LoadFault.Other } catch { _ => LoadFault.Missing } }",
+        "${BASE}enum LoadFault { Missing(u64), Other }\npub fn main() -> LoadFault { try { load()?; LoadFault.Other } catch { _ => LoadFault.Missing(1u64) } }",
+        "${BASE}struct LoadError { msg: str }\npub fn main() -> LoadError { try { load()?; LoadError { msg: \"ok\" } } catch { _ => LoadError { msg: \"bad\" } } }",
+        "${BASE}type LoadErr = u64 where self > 0\npub fn main(ok: LoadErr) -> LoadErr { try { let _ = load()?; ok } catch { _ => LoadErr(2u64) } }",
+        "${BASE}pub fn main() -> Result<u64, u64> { try { load()?; .Ok(1) } catch { _ => race { .Err(1u64), .Err(2u64) } } }",
+        "${BASE}pub fn main(d: u64) -> Result<u64, u64> { try { load()?; .Ok(1) } catch { _ => with_timeout(d) { .Err(1u64) } } }",
+        "${BASE}struct Obj {}\nfn Obj.Err(_x: u64) -> Obj { Obj {} }\nfn run_inline<R>(f: || -> R) -> R { f() }\npub fn main() -> u64 { let _ = run_inline(|| -> std.Result<u64, u64> { try { load()?; .Ok(1) } catch { _ => .Err(1u64) } }); 0 }",
+    ]
+    for src in ok_cases {
+        assert count_rule(run(src), .SilentCatch) == 0
+    }
+
+    let bad_cases: [str; 12] = [
+        "${BASE}pub fn main() -> Result<u64, str> { try { load()?; .Ok(1) } catch { _ => .Ok(7u64) } }",
+        "${BASE}pub fn main() -> Option<u64> { try { .Some(load()?) } catch { _ => .None } }",
+        "${BASE}enum LoadFault { Missing, Other }\nfn LoadFault.from_ok(_n: u64) -> u64 { 7 }\npub fn main() -> u64 { try { load()? } catch { _ => LoadFault.from_ok(1) } }",
+        "${BASE}struct Obj {}\nfn Obj.Err(_o: Obj) -> u64 { 0 }\npub fn main(o: Obj) -> u64 { try { load()? } catch { _ => o.Err() } }",
+        "${BASE}struct Obj {}\nfn Obj.Err() -> Obj { Obj {} }\npub fn main() -> Obj { try { let _ = load()?; Obj {} } catch { _ => .Err() } }",
+        "${BASE}struct Obj {}\nfn Obj.Err(_x: u64) -> Obj { Obj {} }\npub fn main() -> Obj { try { let _ = load()?; Obj {} } catch { _ => .Err(1u64) } }",
+        "${BASE}struct Obj {}\nfn Obj.Err(_x: u64) -> Obj { Obj {} }\nfn run_inline<R>(f: || -> R) -> R { f() }\npub fn main() -> u64 { let _ = run_inline(|| -> Obj { try { let _ = load()?; Obj {} } catch { _ => .Err(1u64) } }); 0 }",
+        "${BASE}enum E { Other }\nfn E.Err(_x: u64) -> E { E.Other }\npub fn main() -> E { try { let _ = load()?; E.Other } catch { _ => .Err(1u64) } }",
+        "${BASE}enum LoadFault { Missing(u64), Other }\npub fn main() -> LoadFault { try { load()?; LoadFault.Other } catch { _ => LoadFault.Empty(1u64) } }",
+        "${BASE}type Count = u64 where self > 0\npub fn main(ok: Count) -> Count { try { let _ = load()?; ok } catch { _ => Count(2u64) } }",
+        "${BASE}pub fn main(r: Result<u64, str>) -> u64 { try { load()? } catch { _ => match r { .Err(_) => 7, .Ok(v) => v } } }",
+        "${BASE}pub fn main(r: Result<u64, str>) -> u64 { try { load()? } catch { _ => if r is .Err(_) { 7 } else { 8 } } }",
+    ]
+    for src in bad_cases {
+        assert count_rule(run(src), .SilentCatch) == 1
+    }
+}
+
+test "nested catches, contextual catch word, and quoted syntax are handled accurately" {
+    let nested = "${BASE}pub fn main() -> u64 {\n    try {\n        try { load()? } catch { _ => 1 }\n    } catch {\n        Boom { .. } => {\n            try { save()? } catch { _ => () }\n            2\n        }\n    }\n}"
+    let hits = run(nested)
+    assert count_rule(hits, .SilentCatch) == 1 && count_rule(hits, .EmptyCatchSwallow) == 1
+
+    let ctx_word = "${BASE}struct S { catch: bool }\npub fn main(catch: bool, s: S) -> u64 {\n    if catch { return 1 }\n    if s.catch { return 2 }\n    match catch { true => 1, false => 0 }\n}"
+    assert run(ctx_word).len() == 0
+
+    let quoted = "${BASE}pub fn gen() { let _ = quote { try { load()? } catch { _ => 7 }; try { save()? } catch { _ => () } } }"
+    assert run(quoted).len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// SilentTryDiscard
+// ---------------------------------------------------------------------------
+
+test "SilentTryDiscard flags discarded try expressions and propagates discard across control flow" {
+    let flagged_one: [str; 16] = [
+        "${BASE}pub fn main() -> u64 { let _ = try load(); 1 }",
+        "${BASE}pub fn main() { let _ = try save() }",
+        "${BASE}pub fn main() { let _: Result<u64, Boom> = try load() }",
+        "${BASE}pub fn main() -> u64 { try { load()? }; 1 }",
+        "${BASE}pub fn main() { let _ = (try save()) }",
+        "${BASE}pub fn main() { let _ = move try save() }",
+        "${BASE}pub fn main(opt: Option<Result<u64, Boom>>) { let _ = opt ?? try load() }",
+        "${BASE}pub fn main() { let _ = try { load()?; Result.Ok(1u64) } catch { Boom => try load() } }",
+        "${BASE}pub fn main(cond: bool) { while cond { try load() } }",
+        "${BASE}const C: u64 = { let _ = try load(); 1 }",
+        "${BASE}pub fn main() { loop (i: u64 = 0u64) { if i >= 1u64 { break try load() }; continue(i + 1u64) }; () }",
+        "${BASE}pub fn main(xs: [u64], x: u64) { for a in xs { if a == x { break try load() } } else { Result.Ok(0u64) }; () }",
+        "${BASE}pub fn main(xs: [u64]) { for _a in xs { try load() } }",
+        "${BASE}pub fn main() -> u64 { loop { loop { break try load() }; break 1u64 } }",
+        "${BASE}pub fn main(xs: [u64]) { loop { let _n = for a in xs { if a == 0u64 { break 1u64 } } else { break try load() }; break Result.Ok(0u64) }; () }",
+        "${BASE}service S { fn get() -> u64 }\nlayer L: S {\n    let _ = try load()\n    fn get() -> u64 { 0 }\n}",
+    ]
+    for src in flagged_one {
+        assert count_rule(run(src), .SilentTryDiscard) == 1
+    }
+
+    let race_all = run("${BASE}pub fn main() { race { try load(), try load() }; all { try load(), try load() }; () }")
+    assert count_rule(race_all, .SilentTryDiscard) == 4
+
+    let if_both = run("${BASE}pub fn main(c: bool) { let _ = if c { try load() } else { try load() } }")
+    assert count_rule(if_both, .SilentTryDiscard) == 2
+
+    let if_coalesce_cond = run("${BASE}pub fn main(c: Option<bool>) { let _ = if c ?? false { try load() } else { try load() } }")
+    assert count_rule(if_coalesce_cond, .SilentTryDiscard) == 2
+
+    let match_coalesce = run("${BASE}pub fn main(o: Option<u64>) { let _ = match o ?? 0u64 { 0 => try load(), _ => Result.Ok(0u64) } }")
+    assert count_rule(match_coalesce, .SilentTryDiscard) == 1
+
+    let break_coalesce = run("${BASE}pub fn main(o: Option<Result<u64, Boom>>) { loop { break o ?? try load() }; () }")
+    assert count_rule(break_coalesce, .SilentTryDiscard) == 1
+
+    let provide_disc = run("${BASE}service S { fn get() -> u64 }\nlayer L: S { fn get() -> u64 { 0 } }\npub fn main() { provide { L } { try load() }; () }")
+    assert count_rule(provide_disc, .SilentTryDiscard) == 1
+}
+
+test "official example fixtures report exact rule, line, and owner" {
+    let sc = run("namespace app\n@derive(Copy)\nstruct LoadError {}\nfn load() -> u8 fails { LoadError } { fail LoadError {} }\npub fn main() -> u8 { try { load()? } catch { _ => 7 } }")
+    assert sc.len() == 1 && sc[0].rule is .SilentCatch && sc[0].line == 5 && sc[0].name == "app.main"
+
+    let ecs = run("namespace app\n@derive(Copy)\nstruct SaveError {}\nfn save() fails { SaveError } { fail SaveError {} }\npub fn main() { try { save()? } catch { _ => () } }")
+    assert ecs.len() == 1 && ecs[0].rule is .EmptyCatchSwallow && ecs[0].line == 5 && ecs[0].name == "app.main"
+
+    let std_try = run("namespace app\n@derive(Copy)\nstruct SaveError {}\nfn save() fails { SaveError } { fail SaveError {} }\npub fn main() { let _ = try save() }")
+    assert std_try.len() == 1 && std_try[0].rule is .SilentTryDiscard && std_try[0].line == 5 && std_try[0].name == "app.main"
+
+    let todo = run("namespace app\n@todo(\"b1234\") fn wip(x: u64) -> u64 { x }\npub fn main() { assert wip(3) == 3 }")
+    assert todo.len() == 1 && todo[0].rule is .TodoLeftInProd && todo[0].line == 2 && todo[0].name == "app.wip"
+}
+
+test "SilentTryDiscard skips cleanup blocks, used results, loop-exit resets, tests, and quotes" {
+    let clean_cases: [str; 17] = [
+        "${BASE}pub fn main() { defer { let _ = try save() } }",
+        "${BASE}pub fn main() { defer try save(); () }",
+        "${BASE}pub fn main() fails { Boom } { errdefer { let _ = try save() }; let _ = load()? }",
+        "${BASE}pub fn main() fails { Boom } { errdefer try save(); let _ = load()? }",
+        "${BASE}pub fn main() -> u64 { let _ = load() ?? 0; 1 }",
+        "${BASE}pub fn main() -> bool { (try load()) is .Ok(_) }",
+        "${BASE}pub fn main() { let _ = try { load()? }.is_ok() }",
+        "${BASE}pub fn main() { let r = try load(); let _ = r }",
+        "${BASE}pub fn main() -> Result<u64, Boom> { try load(); }",
+        "${BASE}pub fn main() -> Result<u64, Boom> { loop (i: u64 = 0u64) { if i == 0u64 { continue(1u64) } else { try load() } } }",
+        "${BASE}pub fn main() -> Result<u64, Boom> { loop (i: u64 = 0u64) { if i >= 1u64 { break try load() }; continue(i + 1u64) } }",
+        "${BASE}pub fn main() { loop { let r = loop { break try load() }; let _ok = r is .Ok(_); break () }; () }",
+        "${BASE}pub fn main(xs: [u64]) -> Result<u64, Boom> { loop { for a in xs { if a == 0u64 { break 1u64 } } else { break try load() }; break Result.Ok(0u64) } }",
+        "${BASE}pub fn main(d: u64) { loop { let _g = || { break try load() }; race { break try load(), 0u64 }; with_timeout(d) { break try load() }; break () }; () }",
+        "${BASE}struct Pair { a: Result<u64, Boom>, b: Result<u64, Boom> }\npub fn main() -> Pair { Pair { a: try load(), b: try load() } }",
+        "${BASE}service S { fn get() -> u64 }\nlayer L: S {\n    let r = try load()\n    defer { let _ = try save() }\n    errdefer { let _ = try save() }\n    fn get() -> u64 { let _ = r; 0 }\n}",
+        "${BASE}test \"t\" { let _ = try load(); }\npub fn gen() { let _ = quote { let _ = try load() } }",
+    ]
+    for src in clean_cases {
+        assert count_rule(run(src), .SilentTryDiscard) == 0
+    }
+
+    let in_test_file = run("${BASE}pub fn helper() { let _ = try save() }", "demo_tests.blood")
+    assert count_rule(in_test_file, .SilentTryDiscard) == 0
+}
+
+// ---------------------------------------------------------------------------
+// TodoLeftInProd
+// ---------------------------------------------------------------------------
+
+test "TodoLeftInProd flags @todo attributes on production functions and impl/layer methods" {
+    let fn_hit = run("namespace app\n@todo(\"b1234\")\nfn wip(x: u64) -> u64 { x }\npub fn main() { assert wip(3) == 3 }")
+    assert count_rule(fn_hit, .TodoLeftInProd) == 1 && fn_hit[0].line == 3 && fn_hit[0].name == "app.wip"
+    assert fn_hit[0].message.contains("b1234")
+
+    let stacked_attr = run("namespace app\n@inline\n@todo(\"b99\")\npub fn wip() {}")
+    assert count_rule(stacked_attr, .TodoLeftInProd) == 1 && stacked_attr[0].line == 4 && stacked_attr[0].name == "app.wip"
+    assert stacked_attr[0].message.contains("b99")
+
+    let impl_hit = run("namespace app\nstruct Foo {}\ntrait Show { fn show(f: Foo) -> str }\n@doc(\"x\")\nimpl Show for Foo {\n    @todo(\"b7\")\n    fn show(f: Foo) -> str { let _ = f; \"\" }\n}")
+    assert count_rule(impl_hit, .TodoLeftInProd) == 1 && impl_hit[0].line == 5
+
+    let layer_hit = run("namespace app\nservice Store { fn get() -> u64 }\n@doc(\"x\")\nlayer Live: Store {\n    let n = 1\n    defer { () }\n    @todo(\"b8\")\n    fn get() -> u64 { n }\n}")
+    assert count_rule(layer_hit, .TodoLeftInProd) == 1 && layer_hit[0].line == 4 && layer_hit[0].name == "app.Live"
+
+    // `bandage-ignore-next-line todo-left-in-prod` before `@todo` suppresses the header-anchored hit cleanly.
+    let sup_src = "namespace app\n// bandage-ignore-next-line todo-left-in-prod -- tracked in b1234\n@todo(\"b1234\")\npub fn wip(x: u64) -> u64 { x }\n"
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", sup_src)]
+    let report = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let project = provide { bandage.source.Held(files.clone()) } {
+            bandage.project.build(bandage.source.of(files), bandage.config.Config.new(), [.Lint])?
+        }
+        bandage.check.run(project)
+    }
+    assert report.suppressed == 1
+    for f in report.findings {
+        assert !(f.rule is .TodoLeftInProd | .StaleSuppression)
+    }
+}
+
+test "SilentTryDiscard anchors grouped try expressions and ignores try inside tuples" {
+    let paren_try = run("${BASE}pub fn main() {\n    let _ = (\n        try save()\n    )\n}\n")
+    assert count_rule(paren_try, .SilentTryDiscard) == 1 && paren_try[0].line == 7
+
+    let nested_paren = run("${BASE}pub fn main() {\n    let _ = (\n        (\n            try save()\n        )\n    )\n}\n")
+    assert count_rule(nested_paren, .SilentTryDiscard) == 1 && nested_paren[0].line == 7
+
+    let paren_try_blk = run("${BASE}pub fn main() {\n    let _ = (\n        try {\n            save()?\n        }\n    )\n}\n")
+    assert count_rule(paren_try_blk, .SilentTryDiscard) == 1 && paren_try_blk[0].line == 7
+
+    let move_outside = run("${BASE}pub fn main() {\n    let _ = move\n        (\n            try save()\n        )\n}\n")
+    assert count_rule(move_outside, .SilentTryDiscard) == 1 && move_outside[0].line == 8
+
+    // `move` inside grouping parens creates its own Move node, so outer `(` stays on Move, not `try`.
+    let move_inside = run("${BASE}pub fn main() {\n    let _ = (\n        move\n        try save()\n    )\n}\n")
+    assert count_rule(move_inside, .SilentTryDiscard) == 1 && move_inside[0].line == 9
+
+    let block_inside = run("${BASE}pub fn main() {\n    let _ = (\n        {\n            try save()\n        }\n    )\n}\n")
+    assert count_rule(block_inside, .SilentTryDiscard) == 1 && block_inside[0].line == 9
+
+    // Negative control: tuple elements are in used context, never unwrapped as grouping parens.
+    let tuple_try = run("${BASE}pub fn main() {\n    let _ = (\n        try save(),\n        1u64\n    )\n}\n")
+    assert count_rule(tuple_try, .SilentTryDiscard) == 0
+
+    // Suppression comment above the anchored `(` line suppresses cleanly without staleness.
+    let sup_src = "${BASE}pub fn main() {\n    // bandage-ignore-next-line silent-try-discard -- intentional\n    let _ = (\n        try save()\n    )\n}\n"
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", sup_src)]
+    let report = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let project = provide { bandage.source.Held(files.clone()) } {
+            bandage.project.build(bandage.source.of(files), bandage.config.Config.new(), [.Lint])?
+        }
+        bandage.check.run(project)
+    }
+    assert report.suppressed == 1
+    for f in report.findings {
+        assert !(f.rule is .SilentTryDiscard | .StaleSuppression)
+    }
+}
+
+test "TodoLeftInProd ignores comments, doc comments, strings, quotes, services, and tests" {
+    let clean = "namespace app\n// @todo(\"b1234\")\n/// `@todo(\"b5678\")` mentioned in docs\npub fn ready() -> str { \"@todo(\\\"b999\\\")\" }\nfn todo() {}\n@my.todo(\"b1\")\nfn other_attr() {}\nservice S { fn req(x: u64) -> u64; fn inc(x: u64) -> u64 { x + 1 } }\npub fn gen() { let _ = quote { @todo(\"b12\") fn inside_quote() {} } }\n@todo(\"b34\")\ntest \"wip\" { assert true }"
+    assert count_rule(run(clean), .TodoLeftInProd) == 0
+
+    let in_test_file = run("namespace app\n@todo(\"b1234\")\nfn wip_helper() -> u64 { 1 }", "app_tests.blood")
+    assert count_rule(in_test_file, .TodoLeftInProd) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Malformed & deeply nested inputs (never panic or hang)
+// ---------------------------------------------------------------------------
+
+test "malformed and deeply nested inputs never panic or loop" {
+    let cfg = bandage.config.Config.new()
+    let malformed: [str; 9] = [
+        "",
+        "namespace app\nfn f() { try {",
+        "namespace app\nfn f() { try { a()? } catch {",
+        "namespace app\nfn f() { try { a()? } catch { _ =>",
+        "namespace app\nfn f() { try { a()? } catch { _ => () } } }",
+        "namespace app\n@todo(",
+        "namespace app\nfn f() { let _ = try }",
+        "namespace app\nfn f() { catch { => } }",
+        "namespace app\nfn f() { try { a()? } catch { e => loop ( = ) { break e } } }",
+    ]
+    for src in malformed {
+        let hits = run_with_config(src, cfg)
+        assert hits.len() >= 0
+    }
+
+    // Deeply nested catch blocks stay bounded and finish quickly.
+    let b = std.text.Builder.new()
+    b.push_str("namespace app\nfn f() -> u64 { ")
+    for _ in 0..80 { b.push_str("try { load()? } catch { _ => ") }
+    b.push_str("7")
+    for _ in 0..80 { b.push_str(" }") }
+    b.push_str(" }")
+    let deep_hits = run(b.finish())
+    assert count_rule(deep_hits, .SilentCatch) == 1
+}
+
+test "a matched result of a provider block has a consumer" {
+    let src = """
+        namespace demo
+        fn read() -> Result<u64, str> {
+            match provide { Host } { try load() } {
+                .Ok(value) => .Ok(value),
+                .Err => .Err("read failed")
+            }
+        }
+        fn open() -> bool {
+            let ok = match provide { Host } { try load() } {
+                .Ok => true,
+                .Err => false
+            }
+            ok
+        }
+        """
+    assert count_rule(run(src), .SilentTryDiscard) == 0
+}
+
+test "SilentCatch and EmptyCatchSwallow anchor catch arm bodies to match compiler block unwrapping" {
+    // Block starting with `let`: resolver peels the outer Block onto the `let` node (line 10).
+    let let_blk = "${BASE}fn bump() {}\npub fn main() -> u64 {\n    try { load()? } catch {\n        _ => {\n            let _ = 1u64\n            bump()\n            return 0u64\n        }\n    }\n}\n"
+    let h1 = run(let_blk)
+    assert count_rule(h1, .SilentCatch) == 1 && h1[0].line == 10
+
+    // Multi-statement block starting with a plain expression keeps the `{` line (line 9).
+    let stmt_blk = "${BASE}fn bump() {}\npub fn main() -> u64 {\n    try { load()? } catch {\n        _ => {\n            bump()\n            return 0u64\n        }\n    }\n}\n"
+    let h2 = run(stmt_blk)
+    assert count_rule(h2, .SilentCatch) == 1 && h2[0].line == 9
+
+    // Plain statement followed by `let` still has non-empty leading `stmts`, keeping `{` (line 9).
+    let stmt_then_let = "${BASE}fn bump() {}\npub fn main() -> u64 {\n    try { load()? } catch {\n        _ => {\n            bump()\n            let x = 1u64\n            x\n        }\n    }\n}\n"
+    let h3 = run(stmt_then_let)
+    assert count_rule(h3, .SilentCatch) == 1 && h3[0].line == 9
+
+    // Single-expression block (with or without trailing `;`) unwraps onto the expression (line 9).
+    let single_blk = "${BASE}pub fn main() -> u64 {\n    try { load()? } catch {\n        _ => {\n            7u64;\n        }\n    }\n}\n"
+    let h4 = run(single_blk)
+    assert count_rule(h4, .SilentCatch) == 1 && h4[0].line == 9
+
+    // Grouping parens around a plain expr keep `(` (line 8), but around an unwrapping block peel to `let` (line 10).
+    let paren_expr = "${BASE}pub fn main() -> u64 {\n    try { load()? } catch {\n        _ => (\n            7u64\n        )\n    }\n}\n"
+    let h5 = run(paren_expr)
+    assert count_rule(h5, .SilentCatch) == 1 && h5[0].line == 8
+
+    let paren_let_blk = "${BASE}pub fn main() -> u64 {\n    try { load()? } catch {\n        _ => (\n            {\n                let _ = 1u64\n                7u64\n            }\n        )\n    }\n}\n"
+    let h6 = run(paren_let_blk)
+    assert count_rule(h6, .SilentCatch) == 1 && h6[0].line == 10
+
+    let paren_stmt_blk = "${BASE}fn bump() {}\npub fn main() -> u64 {\n    try { load()? } catch {\n        _ => (\n            {\n                bump()\n                7u64\n            }\n        )\n    }\n}\n"
+    let h7 = run(paren_stmt_blk)
+    assert count_rule(h7, .SilentCatch) == 1 && h7[0].line == 9
+
+    // Leading `errdefer` peels outer Block onto `errdefer` (line 10).
+    let errdefer_blk = "${BASE}fn bump() {}\npub fn main() -> u64 {\n    try { load()? } catch {\n        _ => {\n            errdefer { bump() }\n            7u64\n        }\n    }\n}\n"
+    let h8 = run(errdefer_blk)
+    assert count_rule(h8, .SilentCatch) == 1 && h8[0].line == 10
+
+    // Nested single-expression block unwraps recursively to `let` (line 10).
+    let nested_blk = "${BASE}pub fn main() -> u64 {\n    try { load()? } catch {\n        _ => {\n            {\n                let _ = 1u64\n                7u64\n            }\n        }\n    }\n}\n"
+    let h9 = run(nested_blk)
+    assert count_rule(h9, .SilentCatch) == 1 && h9[0].line == 10
+
+    // EmptyCatchSwallow follows the exact same arm-body anchor rules (`let`, `()`, empty `{}`).
+    let sw_let = "${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            let x = 1u64\n            ()\n        }\n    }\n}\n"
+    let s1 = run(sw_let)
+    assert count_rule(s1, .EmptyCatchSwallow) == 1 && s1[0].line == 9
+
+    let sw_unit = "${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n            ()\n        }\n    }\n}\n"
+    let s2 = run(sw_unit)
+    assert count_rule(s2, .EmptyCatchSwallow) == 1 && s2[0].line == 9
+
+    let sw_empty = "${BASE}pub fn main() {\n    try { save()? } catch {\n        _ => {\n        }\n    }\n}\n"
+    let s3 = run(sw_empty)
+    assert count_rule(s3, .EmptyCatchSwallow) == 1 && s3[0].line == 8
+
+    // `bandage-ignore-next-line silent-catch` above the anchored `let` suppresses without staleness.
+    let sup_src = "${BASE}fn bump() {}\npub fn main() -> u64 {\n    try { load()? } catch {\n        _ => {\n            // bandage-ignore-next-line silent-catch -- test fixture\n            let _ = 1u64\n            bump()\n            return 0u64\n        }\n    }\n}\n"
+    let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("main.blood", sup_src)]
+    let report = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let project = provide { bandage.source.Held(files.clone()) } {
+            bandage.project.build(bandage.source.of(files), bandage.config.Config.new(), [.Lint])?
+        }
+        bandage.check.run(project)
+    }
+    assert report.suppressed == 1
+    for f in report.findings {
+        assert !(f.rule is .SilentCatch | .StaleSuppression)
+    }
+}

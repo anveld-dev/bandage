@@ -1,10 +1,12 @@
 namespace bandage.syntax_tests
 
-/// One line per item: kind, name, members and references.
-fn shape(src: str) -> str {
-    let names = bandage.lex.Names.new()
+/// One line per item: kind, name, members and references. The types of the language are none where only a type can stand.
+fn shape(src: str) -> str { shape_after(src, mut bandage.lex.Names.new(), mut bandage.syntax.Said.new(.All)) }
+
+/// The same where `names` and `said` may have been used for other files.
+fn shape_after(src: str, mut names: bandage.lex.Names, mut said: bandage.syntax.Said) -> str {
     let lexed = bandage.lex.lex(src, mut names)
-    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let parsed = bandage.syntax.parse(lexed, names, mut said)
     parsed.pack()
     let same = [i.to_u32() for i in 0..names.len()]
     let out = std.text.Builder.new()
@@ -37,23 +39,83 @@ fn words(names: bandage.lex.Names, syms: [u32]) -> str {
 
 test "functions keep dotted paths and skip labels" {
     std.test.assert_eq_str("shape", shape("namespace a\npub fn Line.total(l: Line) -> u32 { l.qty * a.rate(x: 1).cents }\n"),
-        "function Line.total: Line u32 l.qty a.rate .cents\n")
+        "function Line.total: Line .qty a.rate .cents\n")
+}
+
+test "copy checks stop at a repeated path at the end of a constant" {
+    let src = "namespace app\nconst LIMIT: u64 = 3\nconst N: u64 = app.LIMIT + app.LIMIT\npub fn main() -> u64 { N }"
+    let said = bandage.syntax.Said.new(.All)
+    said.keep_lint_calls = true
+    let result = shape_after(src, mut bandage.lex.Names.new(), mut said)
+    std.test.assert_eq_str("same references", result, shape(src))
 }
 
 test "a struct has fields and an enum has variants" {
     std.test.assert_eq_str("shape", shape("@derive(Copy, std.json.Encode)\nstruct P { pub x: u32, at: Vec<a.Q> }\nenum E { A, B(u32), C { n: u8 }\n D = 4 }\n"),
-        "struct P {x.at}: derive Copy std.json.Encode u32 Vec a.Q\nenum E {A.B.C.D}: u32 u8\n")
+        "struct P {x.at}: derive std.Copy std.json.Encode Vec a.Q\nenum E {A.B.C.D}\n")
 }
 
 test "an impl names its subject" {
     std.test.assert_eq_str("shape", shape("impl<T: Show> std.fmt.Show for Tree<T> { fn show(t: Tree<T>) -> str { t.text() } }\n"),
-        "impl  {show} for Tree: impl Show std.fmt.Show Tree T str t.text\n")
+        "impl  {show} for Tree: impl Show std.fmt.Show Tree T .text\n")
 }
 
 test "declarations without a body end where the next begins" {
     let src = "const A: u32 = b.c(\n  1)\ntype M = Map<str, u32>\nextern fn puts(s: Ptr<u8>) -> i32 = \"puts\"\nfn f() -> u8 = @intrinsic(\"f\")\ntrait T { fn go(x: Self) -> u8\n fn stop(x: Self) }\nfn last() {}\n"
     std.test.assert_eq_str("shape", shape(src),
-        "const A: u32 b.c\ntype M: type Map str u32\nfunction puts: extern Ptr u8 i32\nfunction f: u8 intrinsic\ntrait T {go.stop}: trait Self u8\nfunction last\n")
+        "const A: u32 b.c\ntype M: type Map u32\nfunction puts: extern Ptr\nfunction f: intrinsic\ntrait T {go.stop}: trait Self\nfunction last\n")
+}
+
+test "a type of the language is one by its spelling alone, and only where a type stands" {
+    for (src, expected) in [
+        // Any that begins like `u8` counts as one, but not with a capital letter.
+        ("fn f(a: bool, b: f32x4, c: i18n) -> (u64, [str]) {}", "function f\n")
+        ("fn f(a: Bool, b: U8, c: F32, d: b8, e: bools, g: u) {}", "function f: Bool U8 F32 b8 bools u\n")
+        // An escaped name is the same type.
+        ("fn f(a: r#u8) -> r#bool {}", "function f\n")
+        ("fn f() { bool; u8.max; app.u8(); g(ok: bool); g(bool, u64) }", "function f: bool u8.max app.u8 g u64\n")
+        ("fn f() { let a: bool = str; let u8 = u16; u8 }", "function f: str u16\n")
+        ("fn bool() -> bool { bool() }\nstruct u8 { u8: u8 }", "function bool: bool\nstruct u8 {u8}\n")
+    ] { std.test.assert_eq_str(src, shape(src), expected) }
+}
+
+test "a local is no use of what else has its name, and what is outside of its scope is one" {
+    for (uses, expected) in [
+        ("for x in y { g(x) }", "in y g")
+        ("if y is .One { x } { g(x) }", "y is.One g")
+        ("match y { .One(x) => x, x => g(x) }", "y .One g")
+        ("g({ x => x })", "g")
+        ("let (x, y) = z\ng(x, y)", "z g")
+        ("let r#x = b()\nx.go()", "b .go")
+        ("{ let x = b() }\nx.go()", "b x.go")
+        ("x.go()\ng(x)\nlet x = b()\nx.go()\ng(x)", "x.go g x b .go")
+    ] { std.test.assert_eq_str(uses, shape("fn f() {\n$uses\n}"), "function f: $expected\n") }
+}
+
+test "what a file says does not depend on those that were read before it" {
+    let files = [
+        "fn f(a: bool, b: Box) -> u8 { g(.fill(), { x => x.go() }) }"
+        "namespace n\nstruct Tone { on: Tone, off: Vec<Tone> }\nfn Tone.f(t: Tone, u: bool) -> Box { t.on(.of(1)) }"
+        "enum E { A(str), B(Tone), C { x: Tone, y: f32x4 } }\ntest \"t\" { let a: Other = b; let c: i128 = d }"
+        "fn f(a: One, b: Two, c: Three, d: u16, e: Four) -> Five { \"$${e.go(.a(), |x| x)}\"; h() }"
+        "fn f( {"
+    ]
+    let alone = [shape(src) for src in files]
+    // One table of names for all of them or a new one for each, and less asked of those in between.
+    for (is_shared, between) in [(true, bandage.syntax.Wanted.All), (true, .Uses), (true, .Nothing), (false, .All), (false, .Nothing)] {
+        let names = bandage.lex.Names.new()
+        let said = bandage.syntax.Said.new(.All)
+        for first in 0..files.len() {
+            for next in 0..files.len() {
+                if !is_shared { names = bandage.lex.Names.new() }
+                said.wanted = between
+                let _ = shape_after(files[first], mut names, mut said)
+                if !is_shared { names = bandage.lex.Names.new() }
+                said.wanted = .All
+                std.test.assert_eq_str("${files[next]}\nafter\n${files[first]}", shape_after(files[next], mut names, mut said), alone[next])
+            }
+        }
+    }
 }
 
 test "a variant after a keyword stands alone" {
@@ -74,7 +136,7 @@ test "a stray token is a fault and reading goes on" {
 
 test "raw identifiers are names" {
     std.test.assert_eq_str("shape", shape("fn r#match() {}\nfn main() { r#match(); r#fn() }\nstruct R { r#type: u8 }\n"),
-        "function match\nfunction main: match fn\nstruct R {type}: u8\n")
+        "function match\nfunction main: match fn\nstruct R {type}\n")
 }
 
 test "spaces do not break a path" {
@@ -110,12 +172,12 @@ test "contextual words are names and generics have defaults" {
 
 test "braces in a contract are not the body" {
     std.test.assert_eq_str("shape", shape("fn w(x: u32) -> u32 requires if x > 0 { true } else { false } { g(x) }\nimpl T for S {\n fn a(x: u8)\n requires x > 0\n && x < 9 { h() }\n}\n"),
-        "function w: u32 requires x true false g\nimpl  {a} for S: impl T S u8 requires x h\n")
+        "function w: requires true false g\nimpl  {a} for S: impl T S requires h\n")
     for (clause, said) in [
-        ("w is .A { v } | .B { v } ", "w is.A v .B"),
-        ("w is .A { v }\n | .B { v }\n", "w is.A v .B"),
-        ("w is .A { v: _ }\n", "w is.A _"),
-        ("w is .A { .. }\n && ok() ", "w is.A ok"),
+        ("w is .A { v } | .B { v } ", "is.A v .B"),
+        ("w is .A { v }\n | .B { v }\n", "is.A v .B"),
+        ("w is .A { v: _ }\n", "is.A _"),
+        ("w is .A { .. }\n && ok() ", "is.A ok"),
     ] {
         std.test.assert_eq_str(clause, shape("fn f(w: W) requires $clause{ g() }\nfn h() {}\n"), "function f: W requires $said g\nfunction h\n")
     }

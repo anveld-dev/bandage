@@ -32,9 +32,9 @@ priv const RUN_SHIFT: u32 = 12
 /// The same `len` tokens at every place.
 struct Group { len: u32, places: Vec<u32> }
 
-pub fn check(p: bandage.project.Project, mut sink: bandage.finding.Sink) -> Stats needs { std.tasks.Tasks } {
+pub fn check(p: bandage.project.Project, mut sink: bandage.finding.Sink, mut cache: SeedCache) -> Stats needs { std.tasks.Tasks } {
     let c = read(p)
-    let groups = settle(c, search(c))
+    let groups = settle(c, search(c, mut cache))
     if groups.len() == 0 { return Stats { lines: c.lines, duplicated: 0 } }
     if p.config.severity_of(.CodeDuplication) is .Off {
         let copies: Vec<Copy> = []
@@ -168,17 +168,64 @@ priv fn smallest(recent: [u64; 16], i: u64, count: u64) -> (u64, u64) {
     best
 }
 
-/// Minimal seeds recorded in `note` for one part: each `u64` packs a 3-hash word-local Bloom entry
-/// `(word: 23b) | (s1: 5b) | (s2: 5b) | (s3: 5b) | ((delta - 1): 4b)`.
-priv struct Noted { seeds: Vec<u64>, ends: Vec<u32> }
+/// The minimal seeds of one part, in six bytes each. The low 32 bits of each packed seed go into its share
+/// (three 5-bit slots and a 17-bit word index). To replay them in token order, `order` stores the distance
+/// from the previous seed minus one in bits 0..3, the share in bits 4..9 and the repeat flag in bit 10.
+priv struct Noted {
+    order: Vec<u16>, ends: Vec<u32>, shares: Vec<Vec<u32>>
+    /// Path and batch identify a file revision. The offset and length identify the part outside tests.
+    runs: Vec<(str, u32, u32, u32)> = []
+    /// Windows split by hash. Each position includes the part's start when it was last checked.
+    positions: Vec<Vec<u64>> = []
+    base: u32 = 0
+}
 
-/// Caps `seen` at 2^23 words (64 MB) so every word index fits in 23 bits.
-priv const MAX_WORDS: u64 = 1 << 23
+/// Seeds for repeated checks of a single project. Each save gets a fresh batch of symbols.
+/// Rebuilding the project starts a new cache, even if the paths and batch numbers are the same.
+pub struct SeedCache {
+    priv keep: bool
+    priv window: u64 = 0
+    priv noted: Vec<Noted> = []
+}
+
+pub fn SeedCache.new(keep: bool) -> SeedCache { SeedCache { keep } }
+
+/// Places can move between edits. Only the tokens in a run determine its seeds.
+priv fn Noted.fits(n: Noted, c: Code, part: (u64, u64, u32)) -> bool {
+    if n.runs.len() != part.1 - part.0 { return false }
+    for i in 0..n.runs.len() {
+        let r = c.runs[part.0 + i]
+        let f: view bandage.project.File = c.files[r.file.to_u64()]
+        let (path, batch, token, len) = n.runs[i]
+        if f.batch != batch || token != r.token || len != r.len || f.path != path { return false }
+    }
+    true
+}
+
+/// Reuse the seed lists of unchanged parts. Rebuild the shared counts even on deletion of a single run.
+priv fn SeedCache.collect(mut cache: SeedCache, c: Code, parts: Vec<(u64, u64, u32)>) -> Vec<Noted> needs { std.tasks.Tasks } {
+    let out = std.mem.take(mut cache.noted)
+    if cache.window != c.window || out.len() != parts.len() {
+        out.clear()
+        cache.window = c.window
+        return std.tasks.par_map_dynamic(parts.view_of(), 1, { part => note(c, part, true) })
+    }
+    std.tasks.par_for_chunks_mut(mut out, 1, { i, mut some =>
+        if !some[0].fits(c, parts[i]) { some[0] = note(c, parts[i], true) }
+    })
+    out
+}
+
+/// The table has at most 2^23 words, so every word index fits in 23 bits, and at least one for each share.
+priv const MAX_WORD_BITS: u32 = 23
+
+/// The table is split so that each share has one writer and fits the cache of one core.
+priv const SHARE_BITS: u32 = 6
 
 @inline(always)
 @overflow(wrap)
-priv fn pack_seed(mixed: u64, word_mask: u64, delta_m1: u64) -> u64 {
-    let w = (mixed >> 5) & word_mask
+priv fn pack_seed(mixed: u64, delta_m1: u64) -> u64 {
+    let w = (mixed >> 5) & 0x7F_FFFF
     let s1 = mixed & 31
     let r2 = (mixed >> 28) & 31
     let s2 = if r2 == s1 { (r2 + 1) & 31 } else { r2 }
@@ -187,39 +234,44 @@ priv fn pack_seed(mixed: u64, word_mask: u64, delta_m1: u64) -> u64 {
         let t = (r3 + 1) & 31
         if t == s1 || t == s2 { (t + 1) & 31 } else { t }
     } else { r3 }
-    w | (s1 << 23) | (s2 << 28) | (s3 << 33) | (delta_m1 << 38)
+    s1 | (s2 << 5) | (s3 << 10) | (w << 15) | (delta_m1 << 38)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn seed_once(packed: u64) -> u64 {
-    (1u64 << (((packed >> 23) & 31) * 2)) | (1u64 << (((packed >> 28) & 31) * 2)) | (1u64 << (((packed >> 33) & 31) * 2))
+priv fn seed_once(packed: u32) -> u64 {
+    (1u64 << ((packed & 31) * 2)) | (1u64 << (((packed >> 5) & 31) * 2)) | (1u64 << (((packed >> 10) & 31) * 2))
 }
 
-@inline(always)
+/// Count each seed up to two in a counting Bloom filter. Each worker discards its share of the table
+/// as soon as it has written one bit per seed. The final comparison rules out false matches.
 @overflow(wrap)
-priv fn mark_seen(seen: [std.sync.Atomic<u64>], packed: u64) {
-    let w = packed & 0x7F_FFFF
-    let once = seed_once(packed)
-    let twice = once << 1
-    let old = seen[w].load(.Relaxed)
-    if (old & twice) != twice {
-        let prev = seen[w].fetch_or(once, .Relaxed)
-        let both = prev & once
-        if both != 0 && (prev & (both << 1)) != (both << 1) { let _ = seen[w].fetch_or(both << 1, .Relaxed) }
+priv fn repeated_in(noted: Vec<Noted>, share: u64, words: u64) -> Vec<Vec<u64>> {
+    let seen: Vec<u64> = Vec.filled(words, 0)
+    for part in noted {
+        for packed in part.shares[share] {
+            let w = (packed >> 15).to_u64() & (words - 1)
+            let once = seed_once(packed)
+            let old = seen[w]
+            seen[w] = old | once | ((old & once) << 1)
+        }
     }
+    [marks_of(part.shares[share].view_of(), seen.view_of()) for part in noted]
 }
 
-@inline(always)
 @overflow(wrap)
-priv fn is_seed_repeated(seen: [std.sync.Atomic<u64>], packed: u64) -> bool {
-    let twice = seed_once(packed) << 1
-    (seen[packed & 0x7F_FFFF].load(.Relaxed) & twice) == twice
+priv fn marks_of(seeds: [u32], seen: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled((seeds.len() + 63) / 64, 0)
+    for i in 0..seeds.len() {
+        let twice = seed_once(seeds[i]) << 1
+        if (seen[(seeds[i] >> 15).to_u64() & (seen.len() - 1)] & twice) == twice { out[i / 64] |= 1u64 << (i % 64) }
+    }
+    out
 }
 
-/// Records the minimal seeds of one run into `seen` and appends their packed 3-hash Bloom entries.
+/// Appends the minimal seeds of one run.
 @overflow(wrap)
-priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, word_mask: u64, seen: [std.sync.Atomic<u64>], mut out: Vec<u64>) {
+priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, mut out: Noted) {
     let g: u64 = 0
     for i in 0..seed - 1 { g = g * BASE + (rv[i].to_u64() + 1) }
     let recent: [u64; 16] = [0; 16]
@@ -231,9 +283,7 @@ priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, 
         recent[i & 15] = mixed
         if mixed <= low.0 { low = (mixed, i) }
     }
-    let first_packed = pack_seed(low.0, word_mask, 0)
-    mark_seen(seen, first_packed)
-    out.push(first_packed)
+    out.push(pack_seed(low.0, 0))
     let prev = window - 1
     for i in window..rv.len() {
         g = g * BASE + (rv[i].to_u64() + 1)
@@ -244,50 +294,57 @@ priv fn note_run(rv: [u32], window: u64, seeds: u64, seed: u64, seed_lead: u64, 
         if mixed <= low.0 { low = (mixed, i); fresh = true }
         else if low.1 + seeds <= i { low = smallest(recent, i, seeds); fresh = true }
         if fresh {
-            let packed = pack_seed(low.0, word_mask, i - prev - 1)
-            mark_seen(seen, packed)
-            out.push(packed)
+            out.push(pack_seed(low.0, i - prev - 1))
             prev = i
         }
     }
 }
 
-/// Notes which seeds come up and which come up again, with a 3-hash word-local 2-bit Bloom filter.
+@inline(always)
+priv fn Noted.push(mut out: Noted, packed: u64) {
+    let share = (packed >> 32) & (SHARES - 1)
+    out.order.push(((packed >> 38) | (share << 4)).to_u16())
+    out.shares[share].push((packed & 0xFFFF_FFFF).to_u32())
+}
+
+/// Lists the seeds of one part.
 @overflow(wrap)
-priv fn note(c: Code, part: (u64, u64, u32), seen: [std.sync.Atomic<u64>]) -> Noted {
-    let word_mask = seen.len() - 1
+priv fn note(c: Code, part: (u64, u64, u32), remember: bool = false) -> Noted {
     let seeds = std.num.min(c.window / 2, SEEDS)
     let seed = c.window + 1 - seeds
     let seed_lead = power(seed - 1)
     let run: Vec<u32> = []
-    let out = Noted { seeds: Vec.with_capacity(part.2.to_u64() / 7 + 16), ends: Vec.with_capacity(part.1 - part.0) }
+    let some = part.2.to_u64() / 7 + 16
+    let out = Noted { order: Vec.with_capacity(some), ends: Vec.with_capacity(part.1 - part.0), shares: [Vec.with_capacity(some / SHARES + 16) for _ in 0..SHARES] }
     for r in c.runs.view_of()[part.0..part.1] {
         if r.len.to_u64() >= c.window {
             c.tokens(r, 0).copy_to(mut run)
-            note_run(run.view_of(), c.window, seeds, seed, seed_lead, word_mask, seen, mut out.seeds)
+            note_run(run.view_of(), c.window, seeds, seed, seed_lead, mut out)
         }
-        out.ends.push(out.seeds.len().to_u32())
+        if remember {
+            let f: view bandage.project.File = c.files[r.file.to_u64()]
+            out.runs.push((f.path.clone(), f.batch, r.token, r.len))
+        }
+        out.ends.push(out.order.len().to_u32())
     }
     out
 }
 
-priv fn has_repeated(seeds: [u64], seen: [std.sync.Atomic<u64>]) -> bool {
-    for e in seeds {
-        if is_seed_repeated(seen, e) { return true }
-    }
+priv fn has_repeated(order: [u16]) -> bool {
+    for x in order { if (x & REPEATED) != 0 { return true } }
     false
 }
 
 /// Emits hashed windows for stretches of one run whose recorded minimal seed appeared more than once.
 @overflow(wrap)
-priv fn repeat_run(rv: [u32], r_start: u32, window: u64, lead: u64, seeds: [u64], seen: [std.sync.Atomic<u64>], mut out: Vec<Vec<u64>>) {
+priv fn repeat_run(rv: [u32], r_start: u32, window: u64, lead: u64, order: [u16], mut out: Vec<Vec<u64>>) {
     let h: u64 = 0
     let h_valid = false
     let pos = window - 1
-    for k in 0..seeds.len() {
-        if k > 0 { pos += ((seeds[k] >> 38) & 15) + 1 }
-        let next_pos = if k + 1 < seeds.len() { pos + ((seeds[k + 1] >> 38) & 15) + 1 } else { rv.len() }
-        if !is_seed_repeated(seen, seeds[k]) { h_valid = false; continue }
+    for k in 0..order.len() {
+        if k > 0 { pos += (order[k] & 15).to_u64() + 1 }
+        let next_pos = if k + 1 < order.len() { pos + (order[k + 1] & 15).to_u64() + 1 } else { rv.len() }
+        if (order[k] & REPEATED) == 0 { h_valid = false; continue }
         for i in pos..next_pos {
             let from = i + 1 - window
             if h_valid { h = h * BASE + (rv[i].to_u64() + 1) } else { h = window_hash(rv, from, i + 1); h_valid = true }
@@ -300,9 +357,9 @@ priv fn repeat_run(rv: [u32], r_start: u32, window: u64, lead: u64, seeds: [u64]
 
 /// The windows whose smallest seed came up again: the window's hash's upper half over the place, so that
 /// sorting brings equal windows together, in place order. They come split by the first bits of the hash.
-/// Reuses the packed seeds from `note`, so runs with no repeated seed are never copied or scanned again.
+/// Runs with no repeated seed are never copied or scanned again.
 @overflow(wrap)
-priv fn repeated(c: Code, part: (u64, u64, u32), noted: Noted, seen: [std.sync.Atomic<u64>]) -> Vec<Vec<u64>> {
+priv fn repeated(c: Code, part: (u64, u64, u32), noted: Noted) -> Vec<Vec<u64>> {
     let lead = power(c.window - 1)
     let run: Vec<u32> = []
     let out: Vec<Vec<u64>> = [[] for _ in 0..SHARES]
@@ -310,11 +367,11 @@ priv fn repeated(c: Code, part: (u64, u64, u32), noted: Noted, seen: [std.sync.A
     for idx in 0..part.1 - part.0 {
         let to_s = noted.ends[idx].to_u64()
         if to_s > from_s {
-            let slice: [u64] = noted.seeds.view_of()[from_s..to_s]
-            if has_repeated(slice, seen) {
+            let slice: [u16] = noted.order.view_of()[from_s..to_s]
+            if has_repeated(slice) {
                 let r = c.runs[part.0 + idx]
                 c.tokens(r, 0).copy_to(mut run)
-                repeat_run(run.view_of(), r.start, c.window, lead, slice, seen, mut out)
+                repeat_run(run.view_of(), r.start, c.window, lead, slice, mut out)
             }
         }
         from_s = to_s
@@ -330,26 +387,71 @@ priv fn window_hash(run: [u32], from: u64, to: u64) -> u64 {
     h
 }
 
+/// Set when the last scan included the seed's windows in `positions`.
+priv const REPEATED: u16 = 1u16 << 10
+
+/// When a seed gains or loses its last match, compute this part's candidate windows again.
+/// A change outside a part can shift its places but never the distances between them.
+/// Each share's seeds are still in token order. Consume their marks in that order for part `i`.
+priv fn Noted.refresh(mut n: Noted, c: Code, part: (u64, u64, u32), marks: [Vec<Vec<u64>>], i: u64) {
+    let changed = n.positions.len() == 0
+    let next: [u64; 64] = [0; 64]
+    for x in mut n.order {
+        let share = (x.to_u64() >> 4) & (SHARES - 1)
+        let at = next[share]
+        next[share] = at + 1
+        let repeated = (marks[share][i][at / 64] >> (at % 64)) & 1 != 0
+        if repeated != ((x & REPEATED) != 0) {
+            changed = true
+            x ^= REPEATED
+        }
+    }
+    let base = c.runs[part.0].start
+    if changed { n.positions = repeated(c, part, n) }
+    else if base != n.base {
+        for share in mut n.positions {
+            for x in mut share {
+                let place = (x & 0xFFFF_FFFF).to_u32() - n.base + base
+                x = ((x >> 32) << 32) | place.to_u64()
+            }
+        }
+    }
+    n.base = base
+}
+
 /// Every set of places sharing at least `window` tokens that no token before all of them extends, trimmed
 /// to complete code.
-fn search(c: Code) -> Vec<Group> needs { std.tasks.Tasks } {
-    if c.len.to_u64() < c.window { return [] }
+fn search(c: Code, mut cache: SeedCache) -> Vec<Group> needs { std.tasks.Tasks } {
+    if c.len.to_u64() < c.window { cache.noted.clear(); return [] }
     let width = std.tasks.Tasks.width()
     let parts = c.parts(width)
-    // 2x slots for the 3-hash word-local Bloom filter keeps per-seed false positives under ~0.3%.
-    let words: u64 = 1024
-    while words * 16 < c.len.to_u64() && words < MAX_WORDS { words *= 2 }
-    let seen = Vec.zeroed_atomic_u64(words)
-    let noted = std.tasks.par_map_dynamic(parts.view_of(), 1, { part => note(c, part, seen.view_of()) })
-    let idxs = [i for i in 0..parts.len()]
-    let found = std.tasks.par_map_dynamic(idxs.view_of(), 1, { i => repeated(c, parts[i], noted[i], seen.view_of()) })
-    noted.clear()
-    seen.clear()
+    // Twice the slots three hashes need keep false positives under some 0.3%.
+    let bits: u32 = 10
+    while (16u64 << bits) < c.len.to_u64() && bits < MAX_WORD_BITS { bits += 1 }
+    // With one part, any edit to compared code would invalidate the whole list.
+    let keep = cache.keep && parts.len() > 1
+    let noted = if keep { cache.collect(c, parts) }
+        else { std.tasks.par_map_dynamic(parts.view_of(), 1, { part => note(c, part) }) }
+    let shares = [s for s in 0..SHARES]
+    // A small project is not worth waking every core.
+    let some_shares = std.num.clamp(SHARES / parts.len(), 1, SHARES)
+    let marks = std.tasks.par_map_dynamic(shares.view_of(), some_shares, { s => repeated_in(noted, s, 1u64 << (bits - SHARE_BITS)) })
+    std.tasks.par_for_chunks_mut(mut noted, 1, { i, mut some =>
+        some[0].refresh(c, parts[i], marks.view_of(), i)
+        // A one-off scan can drop the seeds before comparing the candidate windows.
+        if !keep { some[0] = Noted { order: [], ends: [], shares: [], positions: std.mem.take(mut some[0].positions) } }
+    })
+    let groups = group_windows(c, noted)
+    if keep { cache.noted = move noted } else { cache.noted.clear() }
+    groups
+}
+
+priv fn group_windows(c: Code, found: Vec<Noted>) -> Vec<Group> needs { std.tasks.Tasks } {
     let total: u64 = 0
     let active: Vec<(u64, u64)> = []
     for s in 0..SHARES {
         let count: u64 = 0
-        for part in found { count += part[s].len() }
+        for part in found { count += part.positions[s].len() }
         if count >= 2 { active.push((s, count)); total += count }
     }
     if active.len() == 0 { return [] }
@@ -365,6 +467,7 @@ fn search(c: Code) -> Vec<Group> needs { std.tasks.Tasks } {
 /// Enough windows that came up again to be worth a task.
 priv const WINDOWS: u64 = 4096
 
+/// 2 to the power of `SHARE_BITS`.
 priv const SHARES: u64 = 64
 
 /// Ranges of runs with about as many tokens in each, cut before exceeding `step` and ordered heaviest first.
@@ -413,11 +516,11 @@ priv fn BucketScratch.new() -> BucketScratch {
     BucketScratch { places: [], entries: [], qstack: [], stack: [], starts: Vec.with_capacity(16), work: [], prev_lines: [], cur_lines: [] }
 }
 
-priv fn compare_share(c: Code, found: Vec<Vec<Vec<u64>>>, share: u64) -> Vec<Group> {
+priv fn compare_share(c: Code, found: Vec<Noted>, share: u64) -> Vec<Group> {
     let total: u64 = 0
-    for part in found { total += part[share].len() }
+    for part in found { total += part.positions[share].len() }
     let mine: Vec<u64> = Vec.with_capacity(total)
-    for part in found { mine.append_copy(part[share]) }
+    for part in found { mine.append_copy(part.positions[share]) }
     mine.sort_u64()
     let out: Vec<Group> = []
     let scratch = BucketScratch.new()

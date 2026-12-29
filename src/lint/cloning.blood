@@ -1,0 +1,2791 @@
+/// Copies nobody needs: of a value that copies itself, of one that is not read again, of one that is only looked at, of the
+/// same one on every turn of a loop, and of one that is emptied right after. A function is read once into the names it
+/// binds and uses. What this cannot tell apart is never reported.
+namespace bandage.lint.cloning
+
+const NONE: u32 = 0xFFFF_FFFF
+/// An answer for what is nested deeper than anybody looks.
+const DEEP: u32 = 0xFFFF_FFFE
+const DEEPEST: u32 = 128
+/// Past this many places a name is taken to be used in every way, which keeps a long function linear.
+const MOST_USES: u32 = 2048
+
+/// What happens to a value of some type when it is read.
+@derive(Copy, Eq)
+pub enum Class { Unknown, Copies, Owns }
+
+/// Where a type is written, or what a literal shows of it.
+@derive(Copy)
+enum Type { Unknown, At(u32), Text, Number, List }
+
+/// `Shown` is a use in the hole of a string. `Taken` and `Changed` are parameters with `move` and `mut`. `Other` is bound by
+/// a pattern or a closure.
+@derive(Copy, Eq)
+enum Role { Use, Shown, Param, Taken, Changed, Let, Each, Other }
+
+fn Role.binds(r: Role) -> bool { !(r is .Use | .Shown) }
+
+/// High bit of `SlotHead.meta` marks that at least one `.Use` in this slot is followed by `=`.
+const SLOT_ASSIGN: u32 = 0x8000_0000
+const SLOT_COUNT_MASK: u32 = 0x7FFF_FFFF
+
+@inline(always)
+@overflow(wrap)
+fn bloom_bit1(sym: u32) -> u64 { 1u64 << (sym.to_u64() & 63) }
+
+@inline(always)
+@overflow(wrap)
+fn bloom_bit2(sym: u32) -> u64 { 1u64 << (((sym * 0x9E37_79B1u32) >> 26).to_u64()) }
+
+/// Bucket header for `Scan.slots`: `head` chains all words, `bind` chains only bindings,
+/// and `meta` holds the capped entry count plus `SLOT_ASSIGN`.
+@derive(Copy)
+struct SlotHead { head: u32 = NONE, bind: u32 = NONE, meta: u32 = 0 }
+
+/// Indexed call site for lazy `sibling_call_witnessed` lookups.
+@derive(Copy)
+struct CallSite { k: u32, body: u32, ns: u32, next: u32 }
+
+/// Mutable per-file lazy caches used during `judge` so `Scan` stays immutably borrowed.
+struct JudgeCache {
+    cached_owner_from: u32 = NONE
+    cached_owner: str = ""
+    witness_calls: u32 = 0
+    call_index_ready: bool = false
+    call_index_heads: Map<u32, u32> = Map.new()
+    call_index_entries: Vec<CallSite> = []
+}
+
+fn JudgeCache.owner(mut cache: JudgeCache, s: Scan, at: u32) -> str {
+    if at >= s.from && at < s.to {
+        if cache.cached_owner_from != s.from {
+            cache.cached_owner = s.c.owner(at)
+            cache.cached_owner_from = s.from
+        }
+        return cache.cached_owner.clone()
+    }
+    s.c.owner(at)
+}
+
+/// A name in a function. One that is bound can be seen in `from..to`, and `value..value_to` is what a `let` or a `for`
+/// gives it. `next` is another name in the same slot; `bind_next` chains bindings in the same slot.
+@derive(Copy)
+struct Word { at: u32, sym: u32, group: u32, role: Role, next: u32 = NONE, bind_next: u32 = NONE, from: u32 = 0, to: u32 = 0, value: u32 = 0, value_to: u32 = 0 }
+
+@derive(Copy, Eq)
+enum Shape { Plain, Loop, Closure, Task }
+
+/// Brackets, or a closure between bars, which ends before `close`. Only what is before `each` is done on every turn.
+@derive(Copy)
+struct Group {
+    open: u32
+    close: u32
+    up: u32
+    shape: Shape = Shape.Plain
+    each: u32 = NONE
+    depth: u32 = 0
+    in_fork: bool = false
+    closure: u32 = NONE
+    closure_hops: u32 = 1
+    escape: u32 = NONE
+    escape_hops: u32 = 1
+}
+
+/// A method call to look at, by the dot before its name.
+@derive(Copy)
+struct Site { dot: u32, group: u32 }
+
+/// `a.b.0`, which ends before `end`.
+@derive(Copy)
+struct Place { at: u32, end: u32 }
+
+/// A function of this file that a call means. `shift` is 1 when the value before the dot is its first argument.
+@derive(Copy)
+struct Callee { item: u32, params: u32, shift: u32 }
+
+/// A parameter, or an argument by its place or label.
+@derive(Copy)
+struct Slot { role: Role, type_at: u32 }
+
+@derive(Copy)
+struct Argument { index: u32, label: u32, moves: bool }
+
+/// Notes about a token of the function.
+const DONE: u8 = 1
+const TURNS: u8 = 2
+const ARMS: u8 = 4
+const COMPARED_CLONE: u8 = 8
+
+struct Scan {
+    c: bandage.lint.Code
+    /// What `get_cloned` is called here, if it is looked for.
+    lookup: u32
+    /// The types and functions of the file by their last word. Those with the same one follow in `alike`.
+    types: Map<u32, u32> = Map.new()
+    fns: Map<u32, u32> = Map.new()
+    type_bloom1: u64 = 0
+    type_bloom2: u64 = 0
+    fn_bloom1: u64 = 0
+    fn_bloom2: u64 = 0
+    lend_bloom: u64 = 0
+    copy_bloom: u64 = 0
+    learned_types: bool = false
+    learned_fns: bool = false
+    any_owns: bool = false
+    any_clone_hole: bool = false
+    alike: Vec<u32> = []
+    /// By item.
+    classes: Vec<Class> = []
+    lends: Vec<bool> = []
+    /// Cached symbol IDs initialized lazily once a function body is entered.
+    sym_all: u32 = NONE
+    sym_race: u32 = NONE
+    sym_race_ok: u32 = NONE
+    sym_with_timeout: u32 = NONE
+    sym_get_view: u32 = NONE
+    sym_true: u32 = NONE
+    sym_false: u32 = NONE
+    /// Last-known item range to avoid binary search in `Code.item_at`/`Code.item_index`.
+    hint_item: u32 = NONE
+    hint_from: u32 = 0
+    hint_to: u32 = 0
+    /// The function that is read, whose tokens are `from..to`.
+    from: u32 = 0
+    open: u32 = 0
+    to: u32 = 0
+    in_test: bool = false
+    has_loop: bool = false
+    has_defer: bool = false
+    words: Vec<Word> = []
+    other_words: Vec<u32> = []
+    slots: Vec<SlotHead> = []
+    slot_mask: u64 = 0
+    groups: Vec<Group> = []
+    marks: Vec<u8> = []
+    marks_len: u64 = 0
+    sites: Vec<Site> = []
+    /// String tokens whose interpolation holes contain `.clone(`: `(owner_tok, hole_index, owner_group)`.
+    hole_sites: Vec<(u32, u32, u32)> = []
+    /// Each real `continue` and the loop it targets, in source order.
+    continues: Vec<(u32, u32)> = []
+}
+
+@inline
+fn Scan.item_index_fast(s: Scan, at: u32) -> u64 {
+    if at >= s.hint_from && at < s.hint_to { return s.hint_item.to_u64() }
+    s.c.item_index(at)
+}
+
+@inline
+fn Scan.item_at_fast(s: Scan, at: u32) -> Option<bandage.syntax.Item> {
+    if at >= s.hint_from && at < s.hint_to { return .Some(s.c.parsed.items[s.hint_item.to_u64()]) }
+    s.c.item_at(at)
+}
+
+pub fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let copies = c.enabled(.RedundantSelfCopy) || c.enabled(.NeedlessClone) || c.enabled(.CloneInLoop) || c.enabled(.CloneThenClear)
+    let lookup = if c.enabled(.NeedlessGetCloned) && !c.in_tests { c.t.names.find("get_cloned") ?? NONE } else { NONE }
+    if !copies && lookup == NONE { return }
+    let tokens = c.t.tokens.view_of()
+    let s = Scan { c, lookup }
+    let cache = JudgeCache {}
+    let did_sigs = c.enabled(.NeedlessClone) || c.enabled(.CloneInLoop)
+    if did_sigs { s.learn_types(c); s.signatures(mut b) }
+    let n: u64 = if tokens.len() > 1 { tokens.len() - 1 } else { 0 }
+    let holes = c.lexed.holes.view_of()
+    let htoks = c.lexed.hole_tokens.view_of()
+    let hole_cursor: u64 = 0
+    let next_hole: u64 = if copies && holes.len() > 0 { next_clone_hole(holes, htoks, mut hole_cursor, 1, n) } else { n }
+    s.any_clone_hole = next_hole < n
+    let (func, item): (u64, u64) = (0, 0)
+    let i: u64 = 1
+    while i < n {
+        let limit = next_hole
+        if lookup == NONE {
+            for tok in tokens[i..limit] {
+                if tok.sym == bandage.lex.CLONE { break }
+                i += 1
+            }
+        } else if copies {
+            for tok in tokens[i..limit] {
+                let sym = tok.sym
+                if sym == bandage.lex.CLONE || sym == lookup { break }
+                i += 1
+            }
+        } else {
+            for tok in tokens[i..limit] {
+                if tok.sym == lookup { break }
+                i += 1
+            }
+        }
+        if i >= n { break }
+        let sym = tokens[i].sym
+        let is_site = i < limit && tokens[i - 1].sym == bandage.lex.DOT && tokens[i + 1].sym == bandage.lex.LPAREN
+        let is_hole = i == next_hole && tokens[i].kind() is .Str
+        if !is_site && !is_hole {
+            i += 1
+            if i > next_hole && next_hole < n { next_hole = next_clone_hole(holes, htoks, mut hole_cursor, i, n) }
+            continue
+        }
+        let pos = i.to_u32()
+        let open = s.enter_body(c, pos, mut func, mut item)
+        if open >= pos {
+            if is_site && sym == bandage.lex.CLONE { let _ = literal(c, pos - 1, mut out) }
+            i += 1
+            if i > next_hole && next_hole < n { next_hole = next_clone_hole(holes, htoks, mut hole_cursor, i, n) }
+            continue
+        }
+        s.read(c)
+        for at in 0..s.sites.len() { s.judge(s.sites[at], mut cache, mut out, mut b) }
+        for hs in s.hole_sites { s.judge_hole(hs.0, hs.1, hs.2, mut cache, mut out, mut b) }
+        i = std.num.max(s.to.to_u64(), i + 1)
+        if i > next_hole && next_hole < n { next_hole = next_clone_hole(holes, htoks, mut hole_cursor, i, n) }
+    }
+    if did_sigs && s.any_owns { b.classes = std.mem.take(mut s.classes) }
+}
+
+/// Starts with the function or the test that has the token at `at` in its body, and answers where that body opens. `func`
+/// and `item` are where to look on from.
+priv fn Scan.enter_body(mut s: Scan, c: bandage.lint.Code, at: u32, mut func: u64, mut item: u64) -> u32 {
+    let (funcs, items) = (c.parsed.funcs.view_of(), c.parsed.items.view_of())
+    while func < funcs.len() && funcs[func].to <= at { func += 1 }
+    while item < items.len() && items[item].to <= at { item += 1 }
+    if func < funcs.len() && funcs[func].body < at {
+        let f = funcs[func]
+        if !s.learned_types { s.learn_types(c) }
+        if !s.learned_fns { s.learn_fns(c) }
+        let owner_item = items[f.item.to_u64()]
+        s.hint_item = f.item
+        s.hint_from = owner_item.from
+        s.hint_to = owner_item.to
+        s.begin(c, f.from, f.name_to, f.body, f.to)
+        s.in_test = false
+        return f.body
+    }
+    if item >= items.len() || !(items[item].kind is .Test) { return NONE }
+    let open = items[item].name_at
+    while open < at && c.t.sym(open) != bandage.lex.LBRACE { open += 1 }
+    if open >= at { return NONE }
+    if !s.learned_types { s.learn_types(c) }
+    if !s.learned_fns { s.learn_fns(c) }
+    s.hint_item = item.to_u32()
+    s.hint_from = items[item].from
+    s.hint_to = items[item].to
+    s.begin(c, items[item].from, NONE, open, c.t.after(open))
+    s.in_test = true
+    open
+}
+
+/// Whether the string token at `tok` contains any `$name` or `${...}` interpolation hole.
+priv fn has_hole(lexed: view bandage.lex.Lexed, tok: u32) -> bool {
+    let h = bandage.syntax.first_hole(lexed.holes, tok)
+    h < lexed.holes.len() && lexed.holes[h].owner == tok
+}
+
+/// Whether `tok` is a plain `str` literal (not byte/C/tagged, and without interpolation).
+priv fn is_plain_str(c: bandage.lint.Code, tok: u32) -> bool {
+    if tok.to_u64() >= c.t.tokens.len() || !(c.t.kind(tok) is .Str) || c.t.tokens[tok.to_u64()].is_tagged() { return false }
+    let text = c.t.text(tok)
+    if !(text.starts_with("\"") || text.starts_with("r\"") || text.starts_with("r#")) { return false }
+    !has_hole(c.lexed, tok)
+}
+
+/// Whether it is the text of a literal that is copied at `dot`.
+priv fn literal(c: bandage.lint.Code, dot: u32, mut out: Vec<bandage.lint.Hit>) -> bool {
+    if dot == 0 || !(c.t.kind(dot - 1) is .Str) { return false }
+    if is_plain_str(c, dot - 1) && c.t.partner(dot + 2) == dot + 3 {
+        c.fix(.NeedlessClone, dot - 1, "A string literal is already owned, so this copy is not needed.", dot, dot + 4, "", mut out)
+    }
+    true
+}
+
+// What the file declares.
+
+/// Finds the types of the file, and which types own memory or hold a view.
+priv fn Scan.learn_types(mut s: Scan, c: bandage.lint.Code) {
+    s.learned_types = true
+    let parsed = c.parsed
+    let items = parsed.items.view_of()
+    let n = items.len()
+    if n == 0 { return }
+    let has_types = for item in items { if item.kind is .Struct | .Enum | .Alias { break true } } else { false }
+    if !has_types { return }
+    if s.alike.len() == 0 { s.alike = Vec.filled(n, NONE) }
+    s.classes = Vec.filled(n, Class.Unknown)
+    s.lends = Vec.filled(n, false)
+    let open: Vec<u32> = []
+    for k in 0..n {
+        let item = items[k]
+        if !(item.kind is .Struct | .Enum | .Alias) { continue }
+        let path = parsed.path(item)
+        if path.len() == 0 { continue }
+        let last = path[path.len() - 1]
+        let b1 = bloom_bit1(last)
+        let b2 = bloom_bit2(last)
+        if (s.type_bloom1 & b1) != 0 && (s.type_bloom2 & b2) != 0 {
+            s.alike[k] = s.types.lookup(last) ?? NONE
+        }
+        s.types.insert(last, k.to_u32())
+        s.type_bloom1 |= b1
+        s.type_bloom2 |= b2
+        let is_generic = c.t.sym(c.t.path_end(item.name_at) + 1) == bandage.lex.LT
+        if !is_generic && (for d in parsed.derives(item) { if d == bandage.lex.D_COPY { break true } } else { false }) {
+            s.classes[k] = .Copies
+            s.copy_bloom |= b1
+        }
+        if !(item.kind is .Alias) { open.push(k.to_u32()) }
+    }
+    if open.len() == 0 { return }
+    // A type may be declared after one that has it.
+    let try_owns = true
+    let try_lends = true
+    for _ in 0..4 {
+        let grew_owns = false
+        let grew_lends = false
+        let has_unknown = false
+        for k in open {
+            let ku = k.to_u64()
+            let item = items[ku]
+            s.hint_item = k
+            s.hint_from = item.from
+            s.hint_to = item.to
+            if try_owns && s.classes[ku] is .Unknown {
+                if s.has_owner(item) { s.classes[ku] = .Owns; s.any_owns = true; grew_owns = true }
+                else { has_unknown = true }
+            }
+            if try_lends && !s.lends[ku] {
+                if s.lends_field(item) {
+                    s.lends[ku] = true
+                    let path = parsed.path(item)
+                    if path.len() > 0 { s.lend_bloom |= bloom_bit1(path[path.len() - 1]) }
+                    grew_lends = true
+                }
+            }
+        }
+        try_owns = grew_owns && has_unknown
+        try_lends = grew_lends
+        if !try_owns && !try_lends { break }
+    }
+}
+
+/// Lazily indexes functions of the file and hot symbol IDs once a body with a site is entered.
+priv fn Scan.learn_fns(mut s: Scan, c: bandage.lint.Code) {
+    s.learned_fns = true
+    let names = c.t.names
+    s.sym_all = names.find("all") ?? NONE
+    s.sym_race = names.find("race") ?? NONE
+    s.sym_race_ok = names.find("race_ok") ?? NONE
+    s.sym_with_timeout = names.find("with_timeout") ?? NONE
+    s.sym_get_view = names.find("get_view") ?? NONE
+    s.sym_true = names.find("true") ?? NONE
+    s.sym_false = names.find("false") ?? NONE
+    let parsed = c.parsed
+    let items = parsed.items.view_of()
+    let n = items.len()
+    if n == 0 { return }
+    if s.alike.len() == 0 { s.alike = Vec.filled(n, NONE) }
+    for k in 0..n {
+        let item = items[k]
+        if !(item.kind is .Fn) { continue }
+        let path = parsed.path(item)
+        if path.len() == 0 { continue }
+        let last = path[path.len() - 1]
+        let b1 = bloom_bit1(last)
+        let b2 = bloom_bit2(last)
+        if (s.fn_bloom1 & b1) != 0 && (s.fn_bloom2 & b2) != 0 {
+            s.alike[k] = s.fns.lookup(last) ?? NONE
+        }
+        s.fns.insert(last, k.to_u32())
+        s.fn_bloom1 |= b1
+        s.fn_bloom2 |= b2
+    }
+}
+
+/// Past the parameter, argument or type at `at` in a list that closes at `close`.
+fn part_end(t: bandage.tokens.Tokens, at: u32, close: u32) -> u32 { bandage.tokens.param_end(t.tokens.view_of(), t.pairs.view_of(), at, close) }
+
+fn after_part(t: bandage.tokens.Tokens, end: u32) -> u32 { bandage.tokens.next_param(t.tokens.view_of(), end) }
+
+fn next_part(t: bandage.tokens.Tokens, at: u32, close: u32) -> u32 { after_part(t, part_end(t, at, close)) }
+
+priv fn is_closure(t: bandage.tokens.Tokens, brace: u32) -> bool { bandage.calls.starts_closure(t.tokens.view_of(), t.pairs.view_of(), brace.to_u64()) }
+
+priv fn Scan.has_owner(s: Scan, item: bandage.syntax.Item) -> bool {
+    let t = s.c.t
+    for m in s.c.parsed.members_of(item) {
+        if item.kind is .Struct { if t.sym(m.at + 1) == bandage.lex.COLON && s.class_at(m.at + 2, 0) is .Owns { return true }; continue }
+        let open = m.at + 1
+        if !bandage.lex.is_open(t.sym(open)) || t.starts_line(open) { continue }
+        let i = open + 1
+        while i < t.partner(open) {
+            let from = if t.is_word(i) && t.sym(i + 1) == bandage.lex.COLON { i + 2 } else { i }
+            if s.class_at(from, 0) is .Owns { return true }
+            i = next_part(t, i, t.partner(open))
+        }
+    }
+    false
+}
+
+/// Inspect the declared fields and enum variants. A default such as `items: Vec<u8> = []` contains a
+/// list expression, not a borrowed slice type. Another field can still be a view.
+priv fn Scan.lends_field(s: Scan, item: bandage.syntax.Item) -> bool {
+    let fields = s.c.parsed.members_of(item)
+    let t = s.c.t
+    if item.kind is .Struct && fields.len() > 0 {
+        for k in 0..fields.len() {
+            let from = fields[k].at + 2
+            let to = if k + 1 < fields.len() { fields[k + 1].at } else { item.to }
+            let end = from
+            while end < to && !(t.sym(end) is bandage.lex.ASSIGN | bandage.lex.GE) { end = t.past(end) }
+            if s.may_lend(from, end) { return true }
+        }
+        return false
+    }
+    if item.kind is .Enum && fields.len() > 0 {
+        for m in fields {
+            let open = m.at + 1
+            if !bandage.lex.is_open(t.sym(open)) || t.starts_line(open) { continue }
+            let close = t.partner(open)
+            let i = open + 1
+            while i < close {
+                let part = part_end(t, i, close)
+                let cur = i
+                while cur < part {
+                    if t.sym(cur) == bandage.lex.AT {
+                        cur += 1
+                        while cur < part && (t.is_word(cur) || t.sym(cur) == bandage.lex.DOT) { cur += 1 }
+                        if cur < part && t.sym(cur) == bandage.lex.LPAREN { cur = t.after(cur) }
+                    } else if t.sym(cur) is bandage.lex.PUB | bandage.lex.PRIV { cur += 1 }
+                    else { break }
+                }
+                let from = if cur + 1 < part && t.is_word(cur) && t.sym(cur + 1) == bandage.lex.COLON { cur + 2 } else { cur }
+                let end = from
+                while end < part && !(t.sym(end) is bandage.lex.ASSIGN | bandage.lex.GE) { end = t.past(end) }
+                if s.may_lend(from, end) { return true }
+                i = after_part(t, part)
+            }
+        }
+        return false
+    }
+    s.may_lend(item.name_at + 1, item.to)
+}
+
+/// Whether the types in `from..to` hold a view of something else, as far as this file tells.
+priv fn Scan.may_lend(s: Scan, from: u32, to: u32) -> bool {
+    let t = s.c.t
+    let toks = t.tokens.view_of()
+    let end_u = std.num.min(to.to_u64(), toks.len())
+    let i = from.to_u64()
+    if s.lend_bloom == 0 {
+        while i < end_u {
+            let sym = toks[i].sym
+            if sym == bandage.lex.VIEW || (sym == bandage.lex.LBRACKET && !s.is_array(i.to_u32())) { return true }
+            i += 1
+        }
+        return false
+    }
+    while i < end_u {
+        let tok = toks[i]
+        let sym = tok.sym
+        if sym == bandage.lex.VIEW || (sym == bandage.lex.LBRACKET && !s.is_array(i.to_u32())) { return true }
+        if tok.is_upper() && (i == 0 || toks[i - 1].sym != bandage.lex.DOT) {
+            let pos = i.to_u32()
+            let end = t.path_end(pos)
+            if (s.lend_bloom & bloom_bit1(t.sym(end))) != 0 && s.own_type_end(pos, end) is .Some(own) && s.lends[own.to_u64()] { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_container(name: view str) -> bool {
+    name is "Vec" | "Map" | "Set" | "OrderedMap" | "SecureMap" | "BTreeMap" | "VecDeque" | "Bytes" | "Builder"
+}
+
+/// Whether the bracket at `open` holds `T; n`, and is not a slice, which borrows.
+priv fn Scan.is_array(s: Scan, open: u32) -> bool {
+    let t = s.c.t
+    let i = open + 1
+    while i < t.partner(open) {
+        if t.sym(i) == bandage.lex.SEMI { return true }
+        i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+    }
+    false
+}
+
+/// Whether the item, when it is generic, calls one of its type parameters `sym`.
+fn Scan.is_type_param(s: Scan, item: bandage.syntax.Item, sym: u32) -> bool {
+    let t = s.c.t
+    let i = t.path_end(item.name_at) + 1
+    if t.sym(i) != bandage.lex.LT { return false }
+    while i < item.to && !(t.sym(i) is bandage.lex.LPAREN | bandage.lex.LBRACE | bandage.lex.ASSIGN) { if t.sym(i) == sym { return true }; i += 1 }
+    false
+}
+
+/// The type of this file that the path `at..=end` names.
+fn Scan.own_type_end(s: Scan, at: u32, end: u32) -> Option<u32> {
+    if s.type_bloom1 == 0 { return .None }
+    let sym = s.c.t.sym(end)
+    if (s.type_bloom1 & bloom_bit1(sym)) == 0 || (s.type_bloom2 & bloom_bit2(sym)) == 0 { return .None }
+    let k = s.types.lookup(sym) ?? NONE
+    if k == NONE { return .None }
+    let .Some(here) = s.item_at_fast(at) else { return .None }
+    if at == end && s.is_type_param(here, s.c.t.sym(at)) { return .None }
+    while k != NONE {
+        if s.is_named(s.c.parsed.items[k.to_u64()], at, end, here.ns) { return .Some(k) }
+        k = s.alike[k.to_u64()]
+    }
+    .None
+}
+
+/// The type of this file that the path at `at` names.
+fn Scan.own_type(s: Scan, at: u32) -> Option<u32> {
+    if s.type_bloom1 == 0 { return .None }
+    s.own_type_end(at, s.c.t.path_end(at))
+}
+
+/// Whether the words from `at` to `end` mean `item` in the namespace `ns`, with or without its own namespace before them.
+priv fn Scan.is_named(s: Scan, item: bandage.syntax.Item, at: u32, end: u32, ns: u32) -> bool {
+    let path = s.c.parsed.path(item)
+    let words = ((end - at) / 2 + 1).to_u64()
+    if words == path.len() {
+        if item.ns != ns { return false }
+        for k in 0..path.len() { if s.c.t.sym(end - 2 * k.to_u32()) != path[path.len() - 1 - k] { return false } }
+        return true
+    }
+    let space = s.c.parsed.namespaces[item.ns.to_u64()].view_of()
+    if words != path.len() + space.len() { return false }
+    for k in 0..path.len() { if s.c.t.sym(end - 2 * k.to_u32()) != path[path.len() - 1 - k] { return false } }
+    for k in 0..space.len() { if s.c.t.sym(at + 2 * k.to_u32()) != space[k] { return false } }
+    true
+}
+
+fn Scan.class_at(s: Scan, at: u32, depth: u32) -> Class {
+    let t = s.c.t
+    let sym = t.sym(at)
+    if depth > DEEPEST { return .Unknown }
+    if sym == bandage.lex.LPAREN {
+        let all = Class.Copies
+        let close = t.partner(at)
+        let i = at + 1
+        while i < close {
+            match s.class_at(i, depth + 1) { .Owns => return .Owns, .Unknown => { all = .Unknown }, .Copies => {} }
+            i = next_part(t, i, close)
+        }
+        return all
+    }
+    if sym == bandage.lex.LBRACKET { return if s.is_array(at) { s.class_at(at + 1, depth + 1) } else { .Unknown } }
+    if !t.is_word(at) || sym is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.FN { return .Unknown }
+    let end = t.path_end(at)
+    if end == at && t.names.is_basic(sym) { return if sym == bandage.lex.STR { .Owns } else { .Copies } }
+    if s.own_type_end(at, end) is .Some(own) { return s.classes[own.to_u64()] }
+    if end != at && sym != bandage.lex.STD { return .Unknown }
+    let end_sym = t.sym(end)
+    if end_sym == bandage.lex.VEC { return .Owns }
+    if end_sym == bandage.lex.OPTION && t.sym(end + 1) == bandage.lex.LT { return s.class_at(end + 2, depth + 1) }
+    if !t.tokens[end.to_u64()].is_upper() { return .Unknown }
+    let name = t.text(end)
+    // Standard ABI wrappers explicitly derive Copy even when std is outside the workspace.
+    if end == at + 4 && t.text(at + 2) == "ffi" && name is "CStr" | "CLong" | "CULong" | "CSize" | "CSsize" | "CNfds" | "COff" | "Ptr" | "MutPtr" { return .Copies }
+    if is_container(name) { .Owns } else { .Unknown }
+}
+
+/// Fast check equivalent to `s.class_at(at, depth) is .Copies` for a word type whose path ends at `end`.
+fn Scan.is_copy_word(s: Scan, at: u32, end: u32, depth: u32) -> bool {
+    if depth > DEEPEST { return false }
+    let t = s.c.t
+    let sym = t.sym(at)
+    if sym is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.FN { return false }
+    if end == at {
+        if sym == bandage.lex.STR { return false }
+        if t.names.is_basic(sym) { return true }
+    }
+    let end_sym = t.sym(end)
+    if end_sym == bandage.lex.OPTION && (end == at || sym == bandage.lex.STD) && t.sym(end + 1) == bandage.lex.LT {
+        if s.own_type_end(at, end) is .Some(own) { return s.classes[own.to_u64()] is .Copies }
+        return s.is_copy_type(end + 2, depth + 1)
+    }
+    if end == at + 4 && sym == bandage.lex.STD {
+        if s.own_type_end(at, end) is .Some(own) { return s.classes[own.to_u64()] is .Copies }
+        if t.tokens[end.to_u64()].is_upper() && t.text(at + 2) == "ffi"
+            && t.text(end) is "CStr" | "CLong" | "CULong" | "CSize" | "CSsize" | "CNfds" | "COff" | "Ptr" | "MutPtr" {
+            return true
+        }
+        return false
+    }
+    if s.copy_bloom != 0 && (s.copy_bloom & bloom_bit1(end_sym)) != 0 {
+        if s.own_type_end(at, end) is .Some(own) { return s.classes[own.to_u64()] is .Copies }
+    }
+    false
+}
+
+/// Fast check equivalent to `s.class_at(at, depth) is .Copies`.
+fn Scan.is_copy_type(s: Scan, at: u32, depth: u32) -> bool {
+    if depth > DEEPEST { return false }
+    let t = s.c.t
+    let sym = t.sym(at)
+    if sym == bandage.lex.LPAREN {
+        let close = t.partner(at)
+        let i = at + 1
+        while i < close {
+            if !s.is_copy_type(i, depth + 1) { return false }
+            i = next_part(t, i, close)
+        }
+        return true
+    }
+    if sym == bandage.lex.LBRACKET { return s.is_array(at) && s.is_copy_type(at + 1, depth + 1) }
+    if !t.is_word(at) { return false }
+    s.is_copy_word(at, t.path_end(at), depth)
+}
+
+fn Scan.class_of(s: Scan, ty: Type) -> Class {
+    match ty {
+        .Unknown => .Unknown
+        .Number => .Copies
+        .Text | .List => .Owns
+        .At(at) => s.class_at(at, 0)
+    }
+}
+
+// Reading a function.
+
+priv fn Scan.begin(mut s: Scan, c: bandage.lint.Code, from: u32, name_to: u32, open: u32, to: u32) {
+    s.from = from
+    s.open = open
+    s.to = to
+    s.has_loop = false
+    s.has_defer = false
+    s.words.clear()
+    s.other_words.clear()
+    s.groups.clear()
+    s.continues.clear()
+    s.sites.clear()
+    s.hole_sites.clear()
+    let size = (to - from).to_u64()
+    s.words.reserve(size / 4)
+    s.groups.reserve(size / 16)
+    s.marks_len = size
+    if s.marks.len() < size {
+        let old = s.marks.len()
+        for k in 0..old { s.marks[k] = 0 }
+        s.marks.reserve(size - old)
+        for _ in old..size { s.marks.push(0) }
+    } else {
+        for k in 0..size { s.marks[k] = 0 }
+    }
+    let slots: u64 = 16
+    while slots < size / 4 { slots *= 2 }
+    s.slot_mask = slots - 1
+    if s.slots.len() < slots {
+        let old = s.slots.len()
+        for k in 0..old { s.slots[k] = SlotHead {} }
+        s.slots.reserve(slots - old)
+        for _ in old..slots { s.slots.push(SlotHead {}) }
+    } else {
+        for k in 0..slots { s.slots[k] = SlotHead {} }
+    }
+    let t = c.t
+    let root_in_fork = open > 0 && t.sym(open - 1) == bandage.lex.FORK
+    let root_esc = s.is_escape_open(open)
+    s.groups.push(Group {
+        open, close: t.partner(open), up: NONE, depth: 0, in_fork: root_in_fork
+        closure: NONE, closure_hops: 1
+        escape: if root_esc { 0u32 } else { NONE }
+        escape_hops: if root_esc { 0u32 } else { 1u32 }
+    })
+    if name_to == NONE { return }
+    let params = name_to
+    while params < open && t.sym(params) != bandage.lex.LPAREN { params += 1 }
+    if params == open { return }
+    let close = t.partner(params)
+    let i = params + 1
+    while i < close {
+        let end = part_end(t, i, close)
+        let role = if t.sym(i) == bandage.lex.MOVE { Role.Taken } else if t.sym(i) == bandage.lex.MUT { Role.Changed } else { Role.Param }
+        let at = if role is .Param { i } else { i + 1 }
+        if t.is_word(at) && t.sym(at + 1) == bandage.lex.COLON { s.add(Word { at, sym: t.sym(at), group: 0, role, from: open, to }) }
+        i = after_part(t, end)
+    }
+}
+
+@inline
+priv fn Scan.add(mut s: Scan, word: Word) {
+    let slot = word.sym.to_u64() & s.slot_mask
+    let idx = s.words.len().to_u32()
+    let sh = s.slots[slot]
+    let kept = word
+    kept.next = sh.head
+    sh.head = idx
+    if kept.role.binds() {
+        kept.bind_next = sh.bind
+        sh.bind = idx
+        if kept.role is .Other { s.other_words.push(idx) }
+    } else if kept.role is .Use && s.c.t.sym(kept.at + 1) == bandage.lex.ASSIGN {
+        sh.meta |= SLOT_ASSIGN
+    }
+    if (sh.meta & SLOT_COUNT_MASK) <= MOST_USES { sh.meta += 1 }
+    s.slots[slot] = sh
+    s.words.push(kept)
+}
+
+@inline(always)
+priv fn Scan.add_use(mut s: Scan, at: u32, sym: u32, group: u32, is_assign: bool) {
+    let slot = sym.to_u64() & s.slot_mask
+    let idx = s.words.len().to_u32()
+    let sh = s.slots[slot]
+    let prev = sh.head
+    sh.head = idx
+    if is_assign { sh.meta |= SLOT_ASSIGN }
+    if (sh.meta & SLOT_COUNT_MASK) <= MOST_USES { sh.meta += 1 }
+    s.slots[slot] = sh
+    s.words.push(Word { at, sym, group, role: .Use, next: prev })
+}
+
+@inline
+priv fn Scan.mark(mut s: Scan, at: u32, bit: u8) {
+    let k = (at - s.from).to_u64()
+    if k < s.marks_len { s.marks[k] |= bit }
+}
+
+@inline
+fn Scan.is_marked(s: Scan, at: u32, bit: u8) -> bool { s.marks[(at - s.from).to_u64()] & bit != 0 }
+
+/// Whether a word that means something to the language stands at `at`, and not a field or a label of that name.
+@inline
+fn is_keyword(t: bandage.tokens.Tokens, at: u32) -> bool {
+    !t.tokens[at.to_u64()].raw() && t.sym(at - 1) != bandage.lex.DOT && t.sym(at + 1) != bandage.lex.COLON
+}
+
+@inline
+fn is_name(t: bandage.tokens.Tokens, at: u32) -> bool {
+    t.is_word(at) && t.sym(at) != bandage.lex.BLANK && !t.tokens[at.to_u64()].is_upper() && (at == 0 || t.sym(at - 1) != bandage.lex.DOT)
+}
+
+priv fn Scan.read(mut s: Scan, c: bandage.lint.Code) {
+    let t = c.t
+    let toks = t.tokens.view_of()
+    let holes = c.lexed.holes.view_of()
+    let hole = if holes.len() > 0 { bandage.syntax.first_hole(c.lexed.holes, s.open) } else { 0u64 }
+    let g: u32 = 0
+    let bar_close = NONE
+    let i = s.open + 1
+    let end = std.num.min(t.partner(s.open), toks.len().to_u32())
+    while i < end {
+        if i >= bar_close {
+            while s.groups[g.to_u64()].shape is .Closure && i >= s.groups[g.to_u64()].close && t.sym(s.groups[g.to_u64()].open) != bandage.lex.LBRACE {
+                g = s.groups[g.to_u64()].up
+            }
+            let cg = s.groups[g.to_u64()]
+            bar_close = if cg.shape is .Closure && t.sym(cg.open) != bandage.lex.LBRACE { cg.close } else { NONE }
+        }
+        let tok = toks[i.to_u64()]
+        let sym = tok.sym
+        match tok.kind() {
+            .Word => {
+                if toks[(i - 1).to_u64()].sym == bandage.lex.DOT {
+                    if (sym == bandage.lex.CLONE || sym == s.lookup) && t.sym(i + 1) == bandage.lex.LPAREN { s.sites.push(Site { dot: i - 1, group: g }) }
+                } else if !tok.is_upper() && !s.is_marked(i, DONE) {
+                    let next_sym = if i + 1 < end { toks[(i + 1).to_u64()].sym } else { t.sym(i + 1) }
+                    if sym >= bandage.lex.LET && sym <= bandage.lex.CATCH && !tok.raw() && next_sym != bandage.lex.COLON {
+                        if sym is bandage.lex.LET | bandage.lex.FOR | bandage.lex.WHILE | bandage.lex.LOOP | bandage.lex.MATCH | bandage.lex.CATCH | bandage.lex.IS {
+                            s.keyword(c, i, g)
+                        }
+                    } else if sym == bandage.lex.CONTINUE && !tok.raw() && next_sym != bandage.lex.COLON {
+                        let turn = s.around(g, i, .Loop)
+                        s.continues.push((i, turn))
+                    } else if sym != bandage.lex.BLANK && next_sym != bandage.lex.COLON {
+                        if sym is bandage.lex.DEFER | bandage.lex.ERRDEFER { s.has_defer = true }
+                        if sym == bandage.lex.ASSERT && s.in_test && !tok.raw() && toks[(i - 1).to_u64()].sym != bandage.lex.LET {
+                            let dot = s.compared_clone(i, s.groups[g.to_u64()].close)
+                            if dot != NONE { s.mark(dot, COMPARED_CLONE) }
+                        }
+                        s.add_use(i, sym, g, next_sym == bandage.lex.ASSIGN)
+                    }
+                }
+                i += 1
+            }
+            .Punct => {
+                if bandage.lex.is_open(sym) {
+                    if sym == bandage.lex.LBRACE && toks[(i - 1).to_u64()].sym == bandage.lex.QUOTE && is_keyword(t, i - 1) { s.quoted(c, i, g); i = t.after(i); continue }
+                    g = s.enter(c, i, g)
+                    bar_close = NONE
+                    i += 1
+                } else if bandage.lex.is_close(sym) {
+                    g = std.num.min(s.groups[g.to_u64()].up, g)
+                    let cg = s.groups[g.to_u64()]
+                    bar_close = if cg.shape is .Closure && t.sym(cg.open) != bandage.lex.LBRACE { cg.close } else { NONE }
+                    i += 1
+                } else if sym is bandage.lex.PIPE | bandage.lex.OR && starts_value(t, i) {
+                    let (to, next) = s.bars(c, i, g)
+                    g = to
+                    let cg = s.groups[g.to_u64()]
+                    bar_close = if cg.shape is .Closure && t.sym(cg.open) != bandage.lex.LBRACE { cg.close } else { NONE }
+                    i = next
+                } else { i += 1 }
+            }
+            .Str => {
+                if hole < holes.len() && holes[hole].owner <= i { hole = s.show(c, i, g, hole) }
+                i += 1
+            }
+            .Number | .Char => { i += 1 }
+        }
+    }
+}
+
+
+/// Adds the names in the holes of the string at `at`, and answers with the first hole after it.
+priv fn Scan.show(mut s: Scan, c: bandage.lint.Code, at: u32, g: u32, from: u64) -> u64 {
+    let lexed = c.lexed
+    let h = from
+    while h < lexed.holes.len() && lexed.holes[h].owner <= at {
+        let hole_idx = h
+        let hole = lexed.holes[h]
+        h += 1
+        if hole.owner < at { continue }
+        if s.any_clone_hole && !hole.nested && hole_has_clone(lexed.hole_tokens.view_of(), hole.from.to_u64(), hole.to.to_u64()) {
+            s.hole_sites.push((at, hole_idx.to_u32(), g))
+        }
+        for k in hole.from.to_u64()..hole.to.to_u64() {
+            let word = lexed.hole_tokens[k]
+            if word.kind() is .Word && !word.is_upper() && (k == hole.from.to_u64() || lexed.hole_tokens[k - 1].sym != bandage.lex.DOT) {
+                s.add(Word { at, sym: word.sym, group: g, role: .Shown })
+            }
+        }
+    }
+    h
+}
+
+/// Code in a quote can splice what is outside of it.
+priv fn Scan.quoted(mut s: Scan, c: bandage.lint.Code, open: u32, g: u32) {
+    for i in open + 1..c.t.partner(open) { if is_name(c.t, i) { s.add(Word { at: i, sym: c.t.sym(i), group: g, role: .Use }) } }
+}
+
+/// Task bodies capture outer values like closures. A plain `scope` block
+/// still runs on the caller and does not introduce a capture.
+priv fn Scan.starts_task(s: Scan, open: u32) -> bool {
+    let t = s.c.t
+    if open == 0 || t.sym(open) != bandage.lex.LBRACE { return false }
+    let word = open - 1
+    let timed = t.sym(word) == bandage.lex.RPAREN
+    if timed {
+        let args = t.partner(word)
+        if args == 0 || args >= word { return false }
+        word = args - 1
+    }
+    if !t.is_word(word) || t.tokens[word.to_u64()].raw() || (word != 0 && t.sym(word - 1) == bandage.lex.DOT) { return false }
+    let wsym = t.sym(word)
+    if timed { wsym != NONE && wsym == s.sym_with_timeout }
+    else { wsym == bandage.lex.FORK || (wsym != NONE && (wsym == s.sym_all || wsym == s.sym_race || wsym == s.sym_race_ok)) }
+}
+
+@inline
+priv fn Scan.is_escape_open(s: Scan, open: u32) -> bool {
+    let t = s.c.t
+    if open == 0 || t.sym(open) != bandage.lex.LBRACE { return false }
+    let prev = open - 1
+    let psym = t.sym(prev)
+    if psym is bandage.lex.FORK | bandage.lex.DEFER | bandage.lex.ERRDEFER { return is_keyword(t, prev) }
+    psym != NONE && (psym == s.sym_all || psym == s.sym_race) && t.is_word(prev) && is_keyword(t, prev)
+}
+
+/// Goes into the brackets at `open`.
+priv fn Scan.enter(mut s: Scan, c: bandage.lint.Code, open: u32, up: u32) -> u32 {
+    let t = c.t
+    let g = s.groups.len().to_u32()
+    let close = t.partner(open)
+    let parent = s.groups[up.to_u64()]
+    let depth = parent.depth + 1
+    let is_brace = t.sym(open) == bandage.lex.LBRACE
+    let shape = Shape.Plain
+    if is_brace {
+        if s.is_marked(open, TURNS) {
+            shape = .Loop
+            s.has_loop = true
+        } else if s.starts_task(open) {
+            shape = .Task
+        } else if !s.is_marked(open, ARMS) && is_closure(t, open) {
+            shape = .Closure
+            let i = open + 1
+            let is_type = false
+            while i < close && t.sym(i) != bandage.lex.FAT_ARROW {
+                let sym = t.sym(i)
+                if sym == bandage.lex.COMMA { is_type = false }
+                else if sym == bandage.lex.COLON { is_type = true }
+                if t.is_word(i) { if !is_type { s.bind(c, i, open, close, g) } else { s.mark(i, DONE) } }
+                i += 1
+            }
+        }
+    }
+    let in_fork = parent.in_fork || depth >= DEEPEST - 1 || (open > 0 && t.sym(open - 1) == bandage.lex.FORK)
+    let (closure, closure_hops) = if shape is .Closure | .Task { (g, 0u32) } else { (parent.closure, parent.closure_hops + 1) }
+    let esc_here = is_brace && s.is_escape_open(open)
+    let (escape, escape_hops) = if esc_here { (g, 0u32) } else { (parent.escape, parent.escape_hops + 1) }
+    s.groups.push(Group { open, close, up, shape, depth, in_fork, closure, closure_hops, escape, escape_hops })
+    g
+}
+
+/// The name at `at`, if it is one, stands for something unknown in `from..to`.
+priv fn Scan.bind(mut s: Scan, c: bandage.lint.Code, at: u32, from: u32, to: u32, g: u32) {
+    s.mark(at, DONE)
+    if is_name(c.t, at) { s.add(Word { at, sym: c.t.sym(at), group: g, role: .Other, from, to }) }
+}
+
+priv fn Scan.bind_all(mut s: Scan, c: bandage.lint.Code, pattern: u32, pattern_to: u32, from: u32, to: u32, g: u32) {
+    let t = c.t
+    // The namespace in a qualified pattern such as pkg.Event.Row { label }
+    // is part of the constructor name, never a new binding named pkg.
+    for i in pattern..pattern_to {
+        if t.is_word(i) && !(t.sym(i + 1) is bandage.lex.COLON | bandage.lex.DOT) { s.bind(c, i, from, to, g) }
+        else { s.mark(i, DONE) }
+    }
+}
+
+/// Whether a value begins at `at`, which no operator does.
+priv fn starts_value(t: bandage.tokens.Tokens, at: u32) -> bool {
+    let before = t.sym(at - 1)
+    (bandage.lex.is_open(before) || before is bandage.lex.COMMA | bandage.lex.ASSIGN | bandage.lex.COLON | bandage.lex.FAT_ARROW | bandage.lex.MOVE | bandage.lex.RETURN | bandage.lex.SEMI)
+}
+
+/// Goes into the closure `|a, b| ..` at `at`, and answers where its body starts.
+priv fn Scan.bars(mut s: Scan, c: bandage.lint.Code, at: u32, up: u32) -> (u32, u32) {
+    let t = c.t
+    let limit = s.groups[up.to_u64()].close
+    let body = at + 1
+    if t.sym(at) == bandage.lex.PIPE {
+        while body < limit && t.sym(body) != bandage.lex.PIPE { body = if bandage.lex.is_open(t.sym(body)) { t.after(body) } else { body + 1 } }
+        if body >= limit { return (up, at + 1) }
+        body += 1
+    }
+    let close = body
+    while close < limit && !(t.sym(close) is bandage.lex.COMMA | bandage.lex.SEMI) && !(close > body && s.ends_line(close)) {
+        close = if bandage.lex.is_open(t.sym(close)) { t.after(close) } else { close + 1 }
+    }
+    let g = s.groups.len().to_u32()
+    let parent = s.groups[up.to_u64()]
+    let depth = parent.depth + 1
+    let in_fork = parent.in_fork || depth >= DEEPEST - 1 || (at > 0 && t.sym(at - 1) == bandage.lex.FORK)
+    s.groups.push(Group {
+        open: at, close, up, shape: .Closure, depth, in_fork
+        closure: g, closure_hops: 0
+        escape: parent.escape, escape_hops: parent.escape_hops + 1
+    })
+    let is_type = false
+    for i in at + 1..body {
+        if t.sym(i) == bandage.lex.COMMA { is_type = false } else if t.sym(i) == bandage.lex.COLON { is_type = true }
+        if t.is_word(i) { if !is_type { s.bind(c, i, at, close, g) } else { s.mark(i, DONE) } }
+    }
+    (g, body)
+}
+
+/// Whether a new line starts at `at` that does not go on with the one before.
+@inline
+priv fn ends_line_tok(toks: [bandage.lex.Token], idx: u64, tok: bandage.lex.Token) -> bool {
+    let sym = tok.sym
+    if tok.kind() is .Punct && !(bandage.lex.is_open(sym) || sym is bandage.lex.AT | bandage.lex.BANG | bandage.lex.DOT) { return false }
+    // A variant can start a line, but what follows a value is one of its fields.
+    if sym == bandage.lex.DOT && (idx + 1 >= toks.len() || !toks[idx + 1].is_upper()) { return false }
+    if sym is bandage.lex.ELSE | bandage.lex.CATCH | bandage.lex.IS { return false }
+    let prev = toks[idx - 1]
+    !(prev.kind() is .Punct) || bandage.lex.is_close(prev.sym) || prev.sym is bandage.lex.QUEST | bandage.lex.GT
+}
+
+@inline
+fn Scan.ends_line(s: Scan, at: u32) -> bool {
+    let toks = s.c.t.tokens.view_of()
+    let idx = at.to_u64()
+    if idx >= toks.len() { return false }
+    let tok = toks[idx]
+    tok.newline() && ends_line_tok(toks, idx, tok)
+}
+
+/// Where the statement or value that goes on at `at` ends, in brackets that close at `close`.
+@inline
+fn Scan.end_of(s: Scan, at: u32, close: u32) -> u32 {
+    s.find(at, close, bandage.lex.SEMI, bandage.lex.SEMI)
+}
+
+/// The first of two symbols at the level of `at`, or where the statement or `close` ends it.
+fn Scan.find(s: Scan, at: u32, close: u32, a: u32, b: u32) -> u32 {
+    let toks = s.c.t.tokens.view_of()
+    let pairs = s.c.t.pairs.view_of()
+    let start = at.to_u64()
+    let lim = std.num.min(close.to_u64(), toks.len())
+    let i = start
+    while i < lim {
+        let tok = toks[i]
+        let sym = tok.sym
+        if sym == a || sym == b || sym == bandage.lex.SEMI { break }
+        if i > start && tok.newline() && ends_line_tok(toks, i, tok) { break }
+        i = if bandage.lex.is_open(sym) { pairs[i].to_u64() + 1 } else { i + 1 }
+    }
+    std.num.min(i.to_u32(), close)
+}
+
+/// In `assert key(a) == key(a.clone())`, the copy lets the test compare distinct buffers.
+/// Find it once per assertion, even when the expression contains many copies.
+priv fn Scan.compared_clone(s: Scan, at: u32, close: u32) -> u32 {
+    let t = s.c.t
+    let lo = at + 1
+    let hi = s.end_of(at, close)
+    while lo < hi && t.sym(lo) == bandage.lex.LPAREN && t.after(lo) == hi { lo += 1; hi -= 1 }
+    let eq = NONE
+    let i = lo
+    while i < hi {
+        if t.sym(i) is bandage.lex.AND | bandage.lex.OR { return NONE }
+        if t.sym(i) == bandage.lex.EQUAL {
+            if eq != NONE { return NONE }
+            eq = i
+        }
+        i = t.past(i)
+    }
+    if eq == NONE { return NONE }
+    let (left, right) = (eq - lo, hi - eq - 1)
+    let (longer, shorter, len) = if left == right + 4 { (lo, eq + 1, right) }
+        else if right == left + 4 { (eq + 1, lo, left) }
+        else { return NONE }
+    let k: u32 = 0
+    while k < len && same_spelling(t, longer + k, shorter + k) { k += 1 }
+    // `a.clone().field` and `a.field` also share the first dot.
+    if k > 0 && t.sym(longer + k - 1) == bandage.lex.DOT { k -= 1 }
+    let dot = longer + k
+    if t.sym(dot) != bandage.lex.DOT || t.sym(dot + 1) != bandage.lex.CLONE
+        || t.sym(dot + 2) != bandage.lex.LPAREN || t.sym(dot + 3) != bandage.lex.RPAREN { return NONE }
+    for offset in k..len {
+        if !same_spelling(t, longer + offset + 4, shorter + offset) { return NONE }
+    }
+    dot
+}
+
+priv fn same_spelling(t: bandage.tokens.Tokens, a: u32, b: u32) -> bool {
+    let (x, y) = (t.tokens[a.to_u64()], t.tokens[b.to_u64()])
+    x.sym == y.sym && x.kind() == y.kind() && x.raw() == y.raw()
+}
+
+/// The brace that opens the body of the `for`, `while`, `loop` or `match` whose head starts at `at`.
+fn Scan.body_of(s: Scan, at: u32, close: u32) -> u32 {
+    let t = s.c.t
+    let i = at
+    while i < close {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LBRACE {
+            // `Row { .. }.rows` and `is .Row { id }` go on after their own braces.
+            let goes_on = t.tokens[(i - 1).to_u64()].is_upper() && t.sym(t.after(i)) is bandage.lex.LBRACE | bandage.lex.DOT | bandage.lex.AND | bandage.lex.OR
+            if !goes_on && !is_closure(t, i) { return i }
+            // The arms of a match look like a closure.
+            if !goes_on && !(t.sym(i - 1) is bandage.lex.LPAREN | bandage.lex.COMMA) && !(t.sym(t.after(i)) is bandage.lex.LBRACE | bandage.lex.DOT) { return i }
+        }
+        if sym == bandage.lex.SEMI { return NONE }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    NONE
+}
+
+priv fn Scan.keyword(mut s: Scan, c: bandage.lint.Code, at: u32, g: u32) {
+    let t = c.t
+    let close = s.groups[g.to_u64()].close
+    match t.sym(at) {
+        bandage.lex.LET => s.bind_let(c, at, g, close)
+        bandage.lex.FOR => s.bind_each(c, at, g, close)
+        bandage.lex.WHILE => { let body = s.body_of(at + 1, close); if body != NONE { s.mark(body, TURNS) } }
+        bandage.lex.LOOP => {
+            let body = s.body_of(at + 1, close)
+            if body == NONE { return }
+            s.mark(body, TURNS)
+            if t.sym(at + 1) != bandage.lex.LPAREN { return }
+            let i = at + 2
+            while i < t.partner(at + 1) {
+                let name = if t.sym(i) == bandage.lex.MUT { i + 1 } else { i }
+                s.bind(c, name, body, t.partner(body), g)
+                i = next_part(t, i, t.partner(at + 1))
+            }
+        }
+        bandage.lex.MATCH => { let body = s.body_of(at + 1, close); if body != NONE { s.bind_arms(c, body, g) } }
+        bandage.lex.CATCH => {
+            let body = if t.is_word(at + 1) { at + 2 } else { at + 1 }
+            if t.sym(body) != bandage.lex.LBRACE { return }
+            if body == at + 2 { s.bind(c, at + 1, body, t.partner(body), g) }
+            s.bind_arms(c, body, g)
+        }
+        bandage.lex.IS => s.bind_is(c, at, g, close)
+        _ => {}
+    }
+}
+
+priv fn Scan.bind_let(mut s: Scan, c: bandage.lint.Code, at: u32, g: u32, close: u32) {
+    let t = c.t
+    let name = if t.sym(at + 1) == bandage.lex.MUT { at + 2 } else { at + 1 }
+    let simple = name < close && is_name(t, name)
+    let pattern_to = if simple && (t.sym(name + 1) is bandage.lex.COLON | bandage.lex.ASSIGN) {
+        name + 1
+    } else {
+        s.find(name, close, bandage.lex.COLON, bandage.lex.ASSIGN)
+    }
+    // `let x: Vec<u8>= y` has the end of a type and the `=` in one token.
+    let assign = if pattern_to < close && t.sym(pattern_to) == bandage.lex.ASSIGN {
+        pattern_to
+    } else {
+        s.find(pattern_to, close, bandage.lex.ASSIGN, bandage.lex.GE)
+    }
+    let has_value = t.sym(assign) is bandage.lex.ASSIGN | bandage.lex.GE
+    let value = if has_value { std.num.min(assign + 1, close) } else { assign }
+    let value_to = if has_value { s.end_of(value, close) } else { value }
+    for i in pattern_to..assign { s.mark(i, DONE) }
+    if pattern_to == name + 1 && simple {
+        s.mark(name, DONE)
+        s.add(Word { at: name, sym: t.sym(name), group: g, role: .Let, from: value_to, to: close, value, value_to })
+    } else { s.bind_all(c, name, pattern_to, value_to, close, g) }
+}
+
+priv fn Scan.bind_each(mut s: Scan, c: bandage.lint.Code, at: u32, g: u32, close: u32) {
+    let t = c.t
+    let in_at = s.find(at + 1, close, bandage.lex.IN, bandage.lex.IN)
+    if t.sym(in_at) != bandage.lex.IN { return }
+    let (from, to, value_to) = (at, close, close)
+    if t.sym(s.groups[g.to_u64()].open) == bandage.lex.LBRACKET {
+        // `[f(x) for x in xs]` uses the name before it is bound.
+        s.groups[g.to_u64()].shape = .Loop
+        s.groups[g.to_u64()].each = at
+        s.has_loop = true
+        from = s.groups[g.to_u64()].open
+        value_to = s.find(in_at + 1, close, bandage.lex.IF, bandage.lex.FOR)
+    } else {
+        let body = s.body_of(in_at + 1, close)
+        if body == NONE { return }
+        s.mark(body, TURNS)
+        from = body
+        value_to = body
+        to = t.partner(body)
+    }
+    let pat_end = s.find(at + 1, in_at, bandage.lex.COLON, bandage.lex.COLON)
+    for i in pat_end..in_at { s.mark(i, DONE) }
+    if pat_end == at + 2 && is_name(t, at + 1) && t.sym(in_at + 1) != bandage.lex.MUT {
+        s.mark(at + 1, DONE)
+        s.add(Word { at: at + 1, sym: t.sym(at + 1), group: g, role: .Each, from, to, value: in_at + 1, value_to })
+    } else { s.bind_all(c, at + 1, pat_end, from, to, g) }
+}
+
+/// Binds what the patterns in the braces at `open` name, each up to the next arm.
+priv fn Scan.bind_arms(mut s: Scan, c: bandage.lint.Code, open: u32, g: u32) {
+    let t = c.t
+    s.mark(open, ARMS)
+    let close = t.partner(open)
+    let (pattern, pattern_to): (u32, u32) = (NONE, 0)
+    let floor = open + 1
+    let i = floor
+    while i < close {
+        if t.sym(i) == bandage.lex.FAT_ARROW {
+            let start = arm_start(t, i, floor)
+            if pattern != NONE { s.bind_all(c, pattern, pattern_to, pattern_to, start, g) }
+            pattern = start
+            pattern_to = s.find(start, i, bandage.lex.IF, bandage.lex.IF)
+            floor = i + 1
+        }
+        i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+    }
+    if pattern != NONE { s.bind_all(c, pattern, pattern_to, pattern_to, close, g) }
+}
+
+/// Where the pattern before the arrow at `arrow` starts, at `floor` or after it.
+priv fn arm_start(t: bandage.tokens.Tokens, arrow: u32, floor: u32) -> u32 {
+    let i = arrow
+    while i > floor {
+        let before = t.sym(i - 1)
+        if before is bandage.lex.COMMA | bandage.lex.SEMI { return i }
+        if i < arrow && t.starts_line(i) && before != bandage.lex.PIPE && t.sym(i) != bandage.lex.PIPE { return i }
+        // The block of the arm before.
+        if before == bandage.lex.RBRACE && i < arrow && !(t.sym(i) is bandage.lex.PIPE | bandage.lex.IF | bandage.lex.AND | bandage.lex.OR) { return i }
+        i = std.num.max(if bandage.lex.is_close(before) { t.partner(i - 1) } else { i - 1 }, floor)
+    }
+    floor
+}
+
+priv fn Scan.bind_is(mut s: Scan, c: bandage.lint.Code, at: u32, g: u32, close: u32) {
+    let t = c.t
+    let i = at + 1
+    while i < close {
+        while i < close && (t.sym(i) == bandage.lex.DOT || t.sym(i) == bandage.lex.MINUS || t.sym(i) == bandage.lex.DOTDOT || !(t.kind(i) is .Punct))
+            && !(t.sym(i) is bandage.lex.ELSE | bandage.lex.IF | bandage.lex.CATCH) && !(i > at + 1 && s.ends_line(i)) { i += 1 }
+        if t.sym(i) == bandage.lex.LPAREN && !t.starts_line(i) { i = t.after(i) }
+        else if t.sym(i) == bandage.lex.LBRACE && t.tokens[(i - 1).to_u64()].is_upper() && t.sym(i + 2) is bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.RBRACE {
+            // Those of `if x is .Row { id }` may also be the body, so its names count as used too.
+            for k in i + 1..t.partner(i) { if is_name(t, k) { s.add(Word { at: k, sym: t.sym(k), group: g, role: .Use }) } }
+            i = t.after(i)
+        }
+        if t.sym(i) != bandage.lex.PIPE { break }
+        i += 1
+    }
+    s.bind_all(c, at + 1, std.num.min(i, close), std.num.min(i, close), close, g)
+}
+
+// Questions about names.
+
+/// What the name used at `at` is bound to.
+fn Scan.binder(s: Scan, sym: u32, at: u32) -> Option<Word> {
+    let sh = s.slots[sym.to_u64() & s.slot_mask]
+    if (sh.meta & SLOT_COUNT_MASK) > MOST_USES { return .None }
+    let best: Option<Word> = .None
+    let k = sh.bind
+    while k != NONE {
+        let w = s.words[k.to_u64()]
+        k = w.bind_next
+        if w.sym != sym || at < w.from || at >= w.to { continue }
+        if best is .Some(b) && b.at > w.at { continue }
+        best = .Some(w)
+    }
+    best
+}
+
+/// The name's only use in this range. Interpolation also counts as a use
+/// but cannot be a direct argument to another function.
+priv fn Scan.sole_use(s: Scan, sym: u32, from: u32 = 0, to: u32 = NONE) -> Option<Word> {
+    let sh = s.slots[sym.to_u64() & s.slot_mask]
+    if (sh.meta & SLOT_COUNT_MASK) > MOST_USES { return .None }
+    let found: Option<Word> = .None
+    let k = sh.head
+    while k != NONE {
+        let w = s.words[k.to_u64()]
+        k = w.next
+        if w.sym != sym || w.role.binds() || w.at < from || w.at >= to { continue }
+        if w.role is .Shown || found is .Some(_) { return .None }
+        found = .Some(w)
+    }
+    found
+}
+
+/// The innermost group of a shape around `at` in the group `g`. A closure hides the loops around it.
+fn Scan.around(s: Scan, g: u32, at: u32, shape: Shape) -> u32 {
+    if shape is .Closure {
+        if g == NONE { return NONE }
+        let grp = s.groups[g.to_u64()]
+        return if grp.closure_hops < DEEPEST { grp.closure } else { DEEP }
+    }
+    if shape is .Loop && !s.has_loop {
+        if g == NONE { return NONE }
+        let grp = s.groups[g.to_u64()]
+        return if grp.closure_hops < DEEPEST { NONE } else { DEEP }
+    }
+    let up = g
+    for _ in 0..DEEPEST {
+        if up == NONE { return NONE }
+        let group = s.groups[up.to_u64()]
+        if group.shape is .Closure | .Task { return NONE }
+        if group.shape == shape && at < group.each { return up }
+        up = group.up
+    }
+    DEEP
+}
+
+/// Whether both are in the same closure, or in none.
+@inline
+fn Scan.shares_closure(s: Scan, a: u32, b: u32) -> bool {
+    let of_a = if a == NONE { NONE } else { let ga = s.groups[a.to_u64()]; if ga.closure_hops < DEEPEST { ga.closure } else { DEEP } }
+    if of_a == DEEP { return false }
+    let of_b = if b == NONE { NONE } else { let gb = s.groups[b.to_u64()]; if gb.closure_hops < DEEPEST { gb.closure } else { DEEP } }
+    of_a == of_b
+}
+
+fn place_before(t: bandage.tokens.Tokens, end: u32) -> Option<Place> {
+    if end == 0 { return .None }
+    let i = end - 1
+    for _ in 0..DEEPEST {
+        if !(t.is_word(i) || t.kind(i) is .Number) { return .None }
+        if i == 0 || t.sym(i - 1) != bandage.lex.DOT { return if is_name(t, i) { .Some(Place { at: i, end }) } else { .None } }
+        if i < 2 { return .None }
+        i -= 2
+    }
+    .None
+}
+
+/// Where the fields and the elements after the name at `at` end, and the method that is called there.
+fn Scan.path_after(s: Scan, at: u32) -> (u32, Option<u32>) {
+    let t = s.c.t
+    let i = at + 1
+    while i < s.to {
+        if t.sym(i) == bandage.lex.LBRACKET && !t.starts_line(i) { i = t.after(i); continue }
+        if t.sym(i) != bandage.lex.DOT || t.kind(i + 1) is .Punct | .Str | .Char { break }
+        if t.sym(i + 2) is bandage.lex.LPAREN | bandage.lex.LT && t.is_word(i + 1) {
+            if t.sym(i + 2) == bandage.lex.LPAREN || t.kind(i + 3) is .Word { return (i, .Some(i + 1)) }
+        }
+        i += 2
+    }
+    (i, .None)
+}
+
+/// Methods of `std` that only look at their receiver and answer with a number or a yes.
+fn is_reader(name: view str) -> bool {
+    name is "len" | "is_empty" | "contains" | "starts_with" | "ends_with" | "byte" | "cap" | "index_of" | "contains_str" | "is_some" | "is_none"
+}
+
+priv fn is_quiet(name: view str) -> bool {
+    is_reader(name) || name is "clone" | "to_owned" | "view_of" | "get" | "get_view" | "get_cloned" | "lookup" | "keys" | "values" | "keys_view" | "values_view"
+        | "first" | "last" | "to_u64" | "to_u32" | "to_i64" | "to_f64" | "to_u8" | "any" | "all" | "map" | "filter" | "join" | "split" | "trim"
+}
+
+priv fn Scan.is_changed_at(s: Scan, w: Word, end: u32, method: Option<u32>) -> bool {
+    let t = s.c.t
+    let before = t.sym(w.at - 1)
+    if before is bandage.lex.MUT | bandage.lex.MOVE { return true }
+    if method is .Some(name) {
+        if t.sym(name) == bandage.lex.CLONE || is_quiet(t.text(name)) { return false }
+        let .Some(callee) = s.callee(name + 1) else { return true }
+        let .Some(slot) = s.slot(callee, 0, NONE) else { return true }
+        return callee.shift == 0 || !(slot.role is .Param)
+    }
+    // `+=` is two tokens.
+    t.sym(end) == bandage.lex.ASSIGN || (t.sym(end + 1) == bandage.lex.ASSIGN && t.kind(end) is .Punct && !bandage.lex.is_close(t.sym(end)) && !t.starts_line(end))
+}
+
+@inline
+priv fn Scan.alias_owner(s: Scan, current: Word) -> Option<Word> {
+    if !(current.role is .Let) || current.value >= current.value_to || !is_name(s.c.t, current.value) { return .None }
+    let (end, method) = s.path_after(current.value)
+    if method is .Some(_) || end != current.value_to { return .None }
+    s.binder(s.c.t.sym(current.value), current.value)
+}
+
+/// Whether what `binder` stands for may be mutated in `from..to` (not checking moves).
+fn Scan.is_disturbed_read(s: Scan, binder: Word, from: u32, to: u32) -> bool {
+    if s.direct_mutated(binder, from, to) { return true }
+    let current = binder
+    for _ in 0..DEEPEST {
+        let .Some(owner) = s.alias_owner(current) else { return false }
+        if s.direct_mutated(owner, from, to) { return true }
+        current = owner
+    }
+    true
+}
+
+@inline(always)
+priv fn Scan.next_use_in(s: Scan, sym: u32, from: u32, to: u32, mut k: u32) -> Option<Word> {
+    while k != NONE {
+        let w = s.words[k.to_u64()]
+        k = w.next
+        if w.sym == sym && w.role is .Use && w.at >= from && w.at < to { return .Some(w) }
+    }
+    .None
+}
+
+priv fn Scan.direct_mutated(s: Scan, binder: Word, from: u32, to: u32) -> bool {
+    let t = s.c.t
+    if binder.role is .Param && t.sym(binder.at + 2) != bandage.lex.MUT { return false }
+    let sh = s.slots[binder.sym.to_u64() & s.slot_mask]
+    if (sh.meta & SLOT_COUNT_MASK) > MOST_USES { return true }
+    let k = sh.head
+    while s.next_use_in(binder.sym, from, to, mut k) is .Some(w) {
+        if t.sym(w.at - 1) is bandage.lex.MUT | bandage.lex.MOVE { return true }
+        let (end, method) = s.path_after(w.at)
+        if s.is_changed_at(w, end, method) { return true }
+    }
+    false
+}
+
+/// Whether what `binder` stands for may be changed or moved away in `from..to`.
+fn Scan.is_disturbed_move(s: Scan, binder: Word, from: u32, to: u32, mut cache: JudgeCache) -> bool {
+    let no_call = ReadCall {}
+    s.conflicts(binder, from, to, true, mut no_call, mut cache)
+}
+
+/// In f(x.clone(), x), the second position must also be read-only. Check
+/// parameters here or require every affected bit when linking files.
+@derive(Copy)
+struct ReadCall {
+    open: u32 = NONE
+    shift: u32 = 0
+    required: u32 = 0
+}
+
+priv fn ReadCall.borrows(mut call: ReadCall, s: Scan, w: Word) -> bool {
+    if call.open == NONE || s.groups[w.group.to_u64()].open != call.open { return false }
+    let .Some(arg) = s.argument(call.open, w.at, w.at + 1) else { return false }
+    if arg.moves { return false }
+    if call.required == 0 {
+        let .Some(local) = s.callee(call.open) else { return false }
+        return s.borrows(local, arg, false) is .Some(_)
+    }
+    let index = call.shift + arg.index
+    if arg.label != NONE || index >= 32 { return false }
+    call.required |= 1u32 << index
+    true
+}
+
+/// Whether `w` is the receiver of `call.open` itself (`prep.pin.expand(prep.request.clone(), ...)`),
+/// requiring slot 0 of `call.open` to also be a read-borrow.
+priv fn ReadCall.borrows_receiver(mut call: ReadCall, s: Scan, w: Word, method: u32) -> bool {
+    if call.open == NONE || method + 1 != call.open || s.c.t.sym(w.at - 1) is bandage.lex.MUT | bandage.lex.MOVE { return false }
+    if call.required == 0 {
+        let .Some(local) = s.callee(call.open) else { return false }
+        if local.shift == 0 { return false }
+        let .Some(slot) = s.slot(local, 0, NONE) else { return false }
+        return slot.role is .Param && s.c.t.sym(slot.type_at) != bandage.lex.MUT
+    }
+    if call.shift != 1 { return false }
+    call.required |= 1u32
+    true
+}
+
+fn Scan.conflicts(s: Scan, binder: Word, from: u32, to: u32, moves: bool, mut call: ReadCall, mut cache: JudgeCache) -> bool {
+    if s.direct_conflict(binder, from, to, moves, mut call, mut cache) { return true }
+    // In "let row = table.entries[i]", a read of row.name can hold a view
+    // of table. The copy ends the borrow before a call that takes mut table.
+    let current = binder
+    for _ in 0..DEEPEST {
+        let .Some(owner) = s.alias_owner(current) else { return false }
+        if s.direct_conflict(owner, from, to, false, mut call, mut cache) { return true }
+        current = owner
+    }
+    true
+}
+
+priv fn Scan.direct_conflict(s: Scan, binder: Word, from: u32, to: u32, moves: bool, mut call: ReadCall, mut cache: JudgeCache) -> bool {
+    if binder.role is .Param && s.c.t.sym(binder.at + 2) != bandage.lex.MUT { return false }
+    let sh = s.slots[binder.sym.to_u64() & s.slot_mask]
+    if (sh.meta & SLOT_COUNT_MASK) > MOST_USES { return true }
+    let k = sh.head
+    while s.next_use_in(binder.sym, from, to, mut k) is .Some(w) {
+        let (end, method) = s.path_after(w.at)
+        if method is .Some(mname) && call.borrows_receiver(s, w, mname) { continue }
+        if s.is_changed_at(w, end, method) { return true }
+        if !moves || binder.role is .Changed | .Each { continue }
+        // A call of a method starts right after the name too, but does not take the value.
+        if end == w.at + 1 && method is .None {
+            if call.open != NONE && s.groups[w.group.to_u64()].open == call.open {
+                if !call.borrows(s, w) { return true }
+            } else if !s.use_is_non_moving(binder, w, end, mut cache) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether nothing keeps the value of the type `ty` where `w` uses it.
+priv fn Scan.is_viewed(s: Scan, w: Word, ty: Type, replacing: bool = false) -> bool {
+    if w.role is .Shown { return true }
+    let t = s.c.t
+    let before = t.sym(w.at - 1)
+    if before is bandage.lex.MUT | bandage.lex.MOVE { return false }
+    let (end, method) = s.path_after(w.at)
+    if method is .Some(name) { return is_reader(t.text(name)) }
+    if t.sym(end) is bandage.lex.EQUAL | bandage.lex.UNEQUAL || before is bandage.lex.EQUAL | bandage.lex.UNEQUAL { return true }
+    if end > w.at + 1 && (t.text(end - 1) == "len" || s.class_of(s.type_in(ty, Place { at: w.at, end })) is .Copies) { return true }
+    let open = s.groups[w.group.to_u64()].open
+    let .Some(arg) = s.argument(open, w.at, end) else { return false }
+    let .Some(callee) = s.callee(open) else { return !arg.moves && is_reader(t.text(open - 1)) && (is_std_borrower(t, open) || s.builtin_borrows(open, arg)) }
+    if arg.moves { return false }
+    let .Some(at) = s.borrows(callee, arg, true) else { return false }
+    if !replacing { return true }
+    // An ordinary read of V need not accept a view of V. In particular,
+    // copying a string into a mutable output can make its argument escape.
+    if t.sym(at) == bandage.lex.STR { return s.accepts_string_view(callee) }
+    if t.sym(at) == bandage.lex.LBRACKET && !s.is_array(at) { return false }
+    true
+}
+
+/// Whether all uses of a name for something of the type `ty` in `from..to` only look at it.
+priv fn Scan.is_only_viewed(s: Scan, sym: u32, ty: Type, from: u32, to: u32, view_group: u32 = NONE) -> bool {
+    let sh = s.slots[sym.to_u64() & s.slot_mask]
+    if (sh.meta & SLOT_COUNT_MASK) > MOST_USES { return false }
+    let k = sh.head
+    while k != NONE {
+        let w = s.words[k.to_u64()]
+        k = w.next
+        if w.sym != sym || w.role.binds() || w.at < from || w.at >= to { continue }
+        if view_group != NONE && (!s.shares_closure(w.group, view_group) || s.is_in_fork(w.group)) { return false }
+        if !s.is_viewed(w, ty, view_group != NONE) { return false }
+    }
+    true
+}
+
+// Questions about values.
+
+fn Scan.type_of(s: Scan, place: Place, depth: u32) -> Type {
+    let t = s.c.t
+    let .Some(w) = s.binder(t.sym(place.at), place.at) else { return .Unknown }
+    s.type_in(s.type_of_word(w, depth), place)
+}
+
+/// The type of what is at the end of a place that starts with something of the type `of`.
+fn Scan.type_in(s: Scan, of: Type, place: Place) -> Type {
+    let t = s.c.t
+    let ty = of
+    let i = place.at + 1
+    while i < place.end {
+        if t.sym(i) != bandage.lex.DOT { return .Unknown }
+        ty = s.field(ty, i + 1)
+        i += 2
+    }
+    ty
+}
+
+/// Two receivers in the same function can share a method link when both
+/// have the same unqualified concrete type, even if their names differ.
+fn Scan.same_owner(s: Scan, a: Word, b: Word) -> bool {
+    let .At(x) = s.type_of_word(a, 0) else { return false }
+    let .At(y) = s.type_of_word(b, 0) else { return false }
+    let t = s.c.t
+    t.is_word(x) && t.names.is_upper(t.sym(x)) && t.sym(x) == t.sym(y)
+        && !(t.sym(x + 1) is bandage.lex.DOT | bandage.lex.LT)
+        && !(t.sym(y + 1) is bandage.lex.DOT | bandage.lex.LT)
+}
+
+fn Scan.type_of_word(s: Scan, w: Word, depth: u32) -> Type {
+    if depth > 8 { return .Unknown }
+    match w.role {
+        .Param | .Taken | .Changed => .At(w.at + 2)
+        .Let => if s.c.t.sym(w.at + 1) == bandage.lex.COLON { .At(w.at + 2) } else { s.type_of_value(w.value, w.value_to, depth + 1) }
+        .Each => if s.c.t.sym(w.at + 1) == bandage.lex.COLON { .At(w.at + 2) } else { s.element(w, depth + 1) }
+        .Use | .Shown | .Other => .Unknown
+    }
+}
+
+/// The type of what a `for` goes through.
+priv fn Scan.element(s: Scan, w: Word, depth: u32) -> Type {
+    let t = s.c.t
+    if t.sym(s.find(w.value, w.value_to, bandage.lex.DOTDOT, bandage.lex.DOTDOT)) == bandage.lex.DOTDOT { return .Number }
+    if s.is_str_iter(w.value, w.value_to, depth) { return .Text }
+    let .At(at) = s.type_of_value(w.value, w.value_to, depth) else { return .Unknown }
+    if t.sym(at) == bandage.lex.LBRACKET { return .At(at + 1) }
+    let end = t.path_end(at)
+    if t.sym(end) == bandage.lex.VEC && t.sym(end + 1) == bandage.lex.LT { .At(end + 2) } else { .Unknown }
+}
+
+priv fn Scan.is_str_iter(s: Scan, value: u32, to: u32, depth: u32) -> bool {
+    let t = s.c.t
+    let last = to
+    while last > value && t.sym(last - 1) == bandage.lex.QUEST { last -= 1 }
+    if last <= value + 2 || t.sym(last - 1) != bandage.lex.RPAREN { return false }
+    let open = t.partner(last - 1)
+    if open <= value || !t.is_word(open - 1) { return false }
+    let name = t.text(open - 1)
+    if !(name is "lines" | "split" | "split_whitespace" | "splitn") { return false }
+    let first = first_word(t, open - 1)
+    if first == value && t.sym(first) == bandage.lex.STD && open == first + 5 && t.text(first + 2) == "text" { return true }
+    if open >= value + 3 && t.sym(open - 2) == bandage.lex.DOT {
+        if place_before(t, open - 2) is .Some(recv) && recv.at == value {
+            return s.is_str_type(s.type_of(recv, depth + 1))
+        }
+    }
+    false
+}
+
+fn Scan.is_str_type(s: Scan, ty: Type) -> bool {
+    match ty { .Text => true, .At(i) => s.c.t.sym(i) == bandage.lex.STR, _ => false }
+}
+
+priv fn is_std_text_call(t: bandage.tokens.Tokens, from: u32, end: u32) -> bool {
+    if t.sym(from) != bandage.lex.STD || end != from + 4 { return false }
+    let space = t.text(from + 2)
+    let name = t.text(end)
+    if space == "text" { return name is "replace" | "join" | "repeat" | "trim" | "trim_start" | "trim_end" | "from_scalar" | "to_lower" | "to_upper" }
+    if space == "path" { return name is "join" | "join_in" }
+    space == "os" && name == "temp_dir"
+}
+
+/// The type of the field at `at` of a value of the type `ty`.
+priv fn Scan.field(s: Scan, ty: Type, at: u32) -> Type {
+    let t = s.c.t
+    let .At(from) = ty else { return .Unknown }
+    if t.sym(from) is bandage.lex.VIEW | bandage.lex.MUT { from += 1 }
+    if t.kind(at) is .Number {
+        if t.sym(from) != bandage.lex.LPAREN || t.sym(at) < bandage.lex.FIRST || t.sym(at) > bandage.lex.LAST { return .Unknown }
+        let left = t.sym(at) - bandage.lex.FIRST
+        let i = from + 1
+        while left > 0 && i < t.partner(from) { i = next_part(t, i, t.partner(from)); left -= 1 }
+        return if i < t.partner(from) { .At(i) } else { .Unknown }
+    }
+    if !t.is_word(from) { return .Unknown }
+    let .Some(own) = s.own_type(from) else { return .Unknown }
+    let item = s.c.parsed.items[own.to_u64()]
+    if !(item.kind is .Struct) { return .Unknown }
+    for m in s.c.parsed.members_of(item) { if m.name == t.sym(at) && t.sym(m.at + 1) == bandage.lex.COLON { return .At(m.at + 2) } }
+    .Unknown
+}
+
+/// Whether `.name()` is the last thing in `from..to`.
+fn ends_in(t: bandage.tokens.Tokens, from: u32, to: u32) -> Option<u32> {
+    if to < from + 5 || t.sym(to - 1) != bandage.lex.RPAREN || t.sym(to - 2) != bandage.lex.LPAREN || t.sym(to - 4) != bandage.lex.DOT { return .None }
+    .Some(to - 3)
+}
+
+priv fn Scan.type_of_value(s: Scan, value: u32, to: u32, depth: u32) -> Type {
+    let t = s.c.t
+    let from = if t.sym(value) == bandage.lex.MOVE { value + 1 } else { value }
+    let last = to
+    while last > from && t.sym(last - 1) == bandage.lex.QUEST { last -= 1 }
+    if from >= last || depth > 8 { return .Unknown }
+    let kind = t.kind(from)
+    if from + 1 == last {
+        if kind is .Str { return if t.text(from).starts_with("\"") { .Text } else { .Unknown } }
+        let fsym = t.sym(from)
+        if kind is .Number | .Char || (fsym != NONE && (fsym == s.sym_true || fsym == s.sym_false)) { return .Number }
+    }
+    if t.sym(from) == bandage.lex.LBRACKET && t.after(from) == last { return .List }
+    if !(kind is .Word) { return .Unknown }
+    if ends_in(t, from, last) is .Some(name) && t.sym(name) == bandage.lex.CLONE { return s.type_of_value(from, name - 1, depth + 1) }
+    let end = from
+    while t.sym(end + 1) == bandage.lex.DOT && !(t.kind(end + 2) is .Punct) { end += 2 }
+    if end + 1 == last { return if is_name(t, from) { s.type_of(Place { at: from, end: last }, depth + 1) } else { .Unknown } }
+    let open = end + 1
+    // `Map<str, u64> { .. }`, `Map.new<str, u64>()` and `Option<T>.Some(..)`
+    if t.sym(open) == bandage.lex.LT { while open < last && !(t.sym(open) is bandage.lex.LPAREN | bandage.lex.LBRACE) { open += 1 } }
+    if open == last && t.sym(end + 1) == bandage.lex.LT && t.tokens[end.to_u64()].is_upper()
+        && last >= from + 3 && t.sym(last - 2) == bandage.lex.DOT && t.tokens[(last - 1).to_u64()].is_upper() { return .At(from) }
+    if open >= last || t.after(open) != last { return .Unknown }
+    if t.sym(open) == bandage.lex.LBRACE { return if t.tokens[end.to_u64()].is_upper() { .At(from) } else { .Unknown } }
+    if t.sym(open) != bandage.lex.LPAREN { return .Unknown }
+    if t.sym(end + 1) == bandage.lex.LT && t.tokens[end.to_u64()].is_upper()
+        && open >= from + 3 && t.sym(open - 2) == bandage.lex.DOT && t.tokens[(open - 1).to_u64()].is_upper() { return .At(from) }
+    if end >= from + 2 && (t.sym(end) is bandage.lex.NEW | bandage.lex.WITH_CAPACITY || t.text(end) == "filled") && is_container(t.text(end - 2)) { return .At(from) }
+    if open == end + 1 && is_std_text_call(t, from, end) { return .Text }
+    let .Some(callee) = s.callee(open) else { return .Unknown }
+    let arrow = t.after(callee.params)
+    if t.sym(arrow) == bandage.lex.ARROW { .At(arrow + 1) } else { .Unknown }
+}
+
+/// Token index immediately past balanced `< ... >` starting at `open_lt`, or `NONE`.
+fn skip_generics(t: bandage.tokens.Tokens, open_lt: u32, limit: u32) -> u32 {
+    if open_lt >= limit || t.sym(open_lt) != bandage.lex.LT { return NONE }
+    let i = open_lt + 1
+    let depth: u32 = 1
+    while i < limit && depth > 0 {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LT { depth += 1; i += 1 }
+        else if sym == bandage.lex.GT { depth -= 1; i += 1 }
+        else if sym == bandage.lex.SHR {
+            if depth < 2 { return NONE }
+            depth -= 2
+            i += 1
+        } else if sym is bandage.lex.SEMI | bandage.lex.ASSIGN | bandage.lex.FAT_ARROW | bandage.lex.LBRACE | bandage.lex.RBRACE | bandage.lex.RPAREN | bandage.lex.RBRACKET {
+            return NONE
+        } else if bandage.lex.is_open(sym) {
+            i = t.after(i)
+        } else { i += 1 }
+    }
+    if depth == 0 && i <= limit { i } else { NONE }
+}
+
+/// Token index of the `<` opening balanced generic call arguments immediately before `open_paren`, or `NONE`.
+priv fn before_call_generics(t: bandage.tokens.Tokens, open_paren: u32, floor: u32) -> u32 {
+    if open_paren <= floor + 1 { return NONE }
+    let last = open_paren - 1
+    let depth: u32 = if t.sym(last) == bandage.lex.GT { 1 } else if t.sym(last) == bandage.lex.SHR { 2 } else { return NONE }
+    let i = last
+    while i > floor && depth > 0 {
+        i -= 1
+        let sym = t.sym(i)
+        if sym == bandage.lex.GT { depth += 1 }
+        else if sym == bandage.lex.SHR { depth += 2 }
+        else if sym == bandage.lex.LT {
+            depth -= 1
+            if depth == 0 { return i }
+        } else if sym is bandage.lex.SEMI | bandage.lex.ASSIGN | bandage.lex.FAT_ARROW | bandage.lex.LBRACE | bandage.lex.RBRACE {
+            return NONE
+        } else if bandage.lex.is_close(sym) {
+            let p = t.partner(i)
+            if p <= floor || p >= i { return NONE }
+            i = p
+        }
+    }
+    NONE
+}
+
+/// Whether the type written at `at` is a view, slice, `mut` ref, or callable.
+priv fn Scan.is_view_or_callable(s: Scan, at: u32) -> bool {
+    let t = s.c.t
+    let sym = t.sym(at)
+    sym is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.PIPE | bandage.lex.FN || (sym == bandage.lex.LBRACKET && !s.is_array(at))
+}
+
+/// Whether `ty` is a primitive `bool`, integer, char, or float type (`copy_temps_fresh` scalars).
+priv fn Scan.is_scalar_type(s: Scan, ty: Type) -> bool {
+    match ty {
+        .Number => true
+        .At(at) => {
+            let t = s.c.t
+            t.is_word(at) && t.path_end(at) == at && t.names.is_basic(t.sym(at)) && t.sym(at) != bandage.lex.STR
+        }
+        _ => false
+    }
+}
+
+/// Whether `text` contains at least one lowercase ASCII letter (distinguishing UpperCamelCase variants from SCREAMING_CASE consts).
+priv fn has_lower(text: view str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if b >= 'a' && b <= 'z' { return true } }
+    false
+}
+
+/// End of one field or `..base` item inside a struct/braced-enum initializer.
+priv fn Scan.struct_item_end(s: Scan, from: u32, close: u32) -> u32 {
+    let t = s.c.t
+    let i = from
+    while i < close {
+        let sym = t.sym(i)
+        if sym == bandage.lex.COMMA { return i }
+        if i > from && (s.ends_line(i) || (t.starts_line(i) && sym == bandage.lex.DOTDOT)) { return i }
+        if sym == bandage.lex.LT && i > from && t.is_word(i - 1) {
+            let after_lt = skip_generics(t, i, close)
+            if after_lt != NONE { i = after_lt; continue }
+        }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    close
+}
+
+/// Whether `from..to` is a pure literal, value-copy, or aggregate whose every part is fresh,
+/// matching Blood's `copy_temps_fresh`. `typed` is true when the result cannot infer a `view` type.
+priv fn Scan.is_fresh_expr(s: Scan, from: u32, to: u32, depth: u32, typed: bool) -> bool {
+    let t = s.c.t
+    if from >= to || depth > 16 { return false }
+    // Explicit `.clone()` on a single non-view place. Without an explicit non-view annotation
+    // on the binding, require a known non-view source type so `v.clone()` on an inferred view
+    // never drops the subsequent owning copy.
+    if to >= from + 5 && t.sym(to - 1) == bandage.lex.RPAREN && t.sym(to - 2) == bandage.lex.LPAREN
+        && t.sym(to - 3) == bandage.lex.CLONE && t.sym(to - 4) == bandage.lex.DOT {
+        let .Some(p) = place_before(t, to - 4) else { return false }
+        if p.at != from { return false }
+        let bw = s.binder(t.sym(p.at), p.at)
+        if bw is .Some(w) && p.end == p.at + 1 && is_view_binding(t, w) { return false }
+        let pty = if bw is .Some(w) { s.type_in(s.type_of_word(w, 0), p) } else { Type.Unknown }
+        if pty is .At(at) && s.is_view_or_callable(at) { return false }
+        if !typed && pty is .Unknown { return false }
+        return true
+    }
+    // Single token: plain string literal, numeric/char/bool literal, or scalar local (inside an aggregate).
+    if from + 1 == to {
+        if is_plain_str(s.c, from) { return true }
+        if t.kind(from) is .Number | .Char { return true }
+        let fsym = t.sym(from)
+        if t.is_word(from) && !t.tokens[from.to_u64()].raw() && fsym != NONE && (fsym == s.sym_true || fsym == s.sym_false) { return true }
+        return depth > 0 && is_name(t, from) && s.is_scalar_type(s.type_of(Place { at: from, end: to }, 0))
+    }
+    // Unary literal/scalar prefix (`-1`, `!flag`, `~0u64`).
+    if t.sym(from) is bandage.lex.MINUS | bandage.lex.BANG | bandage.lex.TILDE {
+        return s.is_fresh_expr(from + 1, to, depth + 1, true)
+    }
+    // Unit `()`, parenthesized expression `(e)`, or tuple `(a, b)`.
+    if t.sym(from) == bandage.lex.LPAREN && t.after(from) == to {
+        if from + 2 == to { return true }
+        let close = to - 1
+        let first_end = part_end(t, from + 1, close)
+        if first_end == close { return s.is_fresh_expr(from + 1, close, depth + 1, typed) }
+        return s.fresh_parts(from + 1, close, depth + 1)
+    }
+    // List/array literal `[a, b]` or repeat `[v; n]`, never a comprehension `[e for x in xs]`.
+    if t.sym(from) == bandage.lex.LBRACKET && t.after(from) == to {
+        if from + 2 == to { return true }
+        let close = to - 1
+        let semi = NONE
+        let scan = from + 1
+        while scan < close {
+            let sym = t.sym(scan)
+            if sym == bandage.lex.FOR && is_keyword(t, scan) { return false }
+            if sym == bandage.lex.SEMI {
+                if semi != NONE { return false }
+                semi = scan
+            }
+            scan = if bandage.lex.is_open(sym) { t.after(scan) } else { scan + 1 }
+        }
+        if semi != NONE {
+            return s.is_fresh_expr(from + 1, semi, depth + 1, true) && s.is_fresh_expr(semi + 1, close, depth + 1, true)
+        }
+        return s.fresh_parts(from + 1, close, depth + 1)
+    }
+    // Struct/enum constructor, struct update, or unit enum variant:
+    // `Row { .. }`, `Row<T> { .. }`, `.Some(..)`, `Option<u32>.None`, `Enum.Variant`.
+    let leading_dot = t.sym(from) == bandage.lex.DOT
+    let cur = if leading_dot { from + 1 } else { from }
+    if cur >= to || !t.is_word(cur) { return false }
+    let prev_word = NONE
+    let saw_generics = false
+    let next: u32 = cur
+    loop {
+        if cur >= to || !t.is_word(cur) { return false }
+        next = cur + 1
+        if next < to && t.sym(next) == bandage.lex.LT {
+            let after_lt = skip_generics(t, next, to)
+            if after_lt == NONE { return false }
+            saw_generics = true
+            next = after_lt
+        }
+        if next < to && t.sym(next) == bandage.lex.DOT {
+            prev_word = cur
+            cur = next + 1
+            continue
+        }
+        break
+    }
+    if !t.tokens[cur.to_u64()].is_upper() { return false }
+    // Unit enum variant: `.Release`, `Option<u32>.None`, `Option.None` (never bare `CONST` or `Type.CONST`).
+    if next == to {
+        if leading_dot || saw_generics { return true }
+        return prev_word != NONE && t.tokens[prev_word.to_u64()].is_upper() && has_lower(t.text(cur))
+    }
+    let open = next
+    let sym = t.sym(open)
+    if !(sym is bandage.lex.LBRACE | bandage.lex.LPAREN) || t.after(open) != to { return false }
+    let close = to - 1
+    if sym == bandage.lex.LPAREN {
+        return s.fresh_parts(open + 1, close, depth + 1)
+    }
+    // Struct or braced-enum initializer: every field value and `..base` must be fresh.
+    let i = open + 1
+    while i < close {
+        let end = s.struct_item_end(i, close)
+        if i >= end { return false }
+        if t.sym(i) == bandage.lex.DOTDOT {
+            if !s.is_fresh_expr(i + 1, end, depth + 1, true) { return false }
+        } else if t.is_word(i) && i + 1 < end && t.sym(i + 1) == bandage.lex.COLON {
+            if !s.is_fresh_expr(i + 2, end, depth + 1, true) { return false }
+        } else if i + 1 == end && is_name(t, i) {
+            if !s.is_fresh_expr(i, end, depth + 1, true) { return false }
+        } else {
+            return false
+        }
+        i = after_part(t, end)
+    }
+    true
+}
+
+/// Whether a `let` gets a value that nothing else owns.
+priv fn Scan.is_fresh(s: Scan, w: Word) -> bool {
+    s.is_fresh_expr(w.value, w.value_to, 0, s.c.t.sym(w.at + 1) == bandage.lex.COLON)
+}
+
+/// Tuple elements, list elements and positional constructor arguments must all be fresh.
+priv fn Scan.fresh_parts(s: Scan, from: u32, close: u32, depth: u32) -> bool {
+    let t = s.c.t
+    let i = from
+    while i < close {
+        let end = part_end(t, i, close)
+        if !s.is_fresh_expr(i, end, depth, true) { return false }
+        i = after_part(t, end)
+    }
+    true
+}
+
+// Questions about calls.
+
+/// Resolve one unambiguous function in this file. Only last-use analysis
+/// can rely on a generic signature, and only for its argument modes.
+fn Scan.callee(s: Scan, open: u32, allow_generic: bool = false) -> Option<Callee> {
+    if s.fn_bloom1 == 0 { return .None }
+    let t = s.c.t
+    let name = if !allow_generic {
+        if open == 0 || t.sym(open) != bandage.lex.LPAREN || !t.is_word(open - 1) { return .None }
+        open - 1
+    } else {
+        call_name_before(t, open, s.open)
+    }
+    if name == NONE { return .None }
+    let name_sym = t.sym(name)
+    if (s.fn_bloom1 & bloom_bit1(name_sym)) == 0 || (s.fn_bloom2 & bloom_bit2(name_sym)) == 0 { return .None }
+    let k = s.fns.lookup(name_sym) ?? NONE
+    if k == NONE { return .None }
+    let first = name
+    while first >= 2 && t.sym(first - 1) == bandage.lex.DOT && t.is_word(first - 2) { first -= 2 }
+    if first > 0 && t.sym(first - 1) == bandage.lex.DOT { return .None }
+    let here = (s.item_at_fast(open) ?? return .None).ns
+    if s.binder(t.sym(first), first) is .Some(recv_w) {
+        if first == name { return .None }
+        return s.receiver_method_sig_with(recv_w, Place { at: first, end: name - 1 }, k, allow_generic)
+    }
+    let found = NONE
+    while k != NONE {
+        if s.is_named(s.c.parsed.items[k.to_u64()], first, name, here) {
+            if found != NONE { return .None }
+            found = k
+        }
+        k = s.alike[k.to_u64()]
+    }
+    s.signature(found, 0, allow_generic)
+}
+
+/// Resolve a method of a named place or a copy of it, given an already-resolved receiver binder and `fns` head.
+priv fn Scan.receiver_method_sig_with(s: Scan, recv_w: Word, place: Place, first_k: u32, allow_generic: bool) -> Option<Callee> {
+    let t = s.c.t
+    let .At(at) = s.type_in(s.type_of_word(recv_w, 0), place) else { return .None }
+    if t.sym(at) is bandage.lex.VIEW | bandage.lex.MUT { at += 1 }
+    if !t.is_word(at) { return .None }
+    let of = t.sym(t.path_end(at))
+    let k = first_k
+    let found = NONE
+    while k != NONE {
+        let path = s.c.parsed.path(s.c.parsed.items[k.to_u64()])
+        if path.len() > 1 && path[path.len() - 2] == of {
+            if found != NONE { return .None }
+            found = k
+        }
+        k = s.alike[k.to_u64()]
+    }
+    s.signature(found, 1, allow_generic)
+}
+
+/// Resolve a method of a named place or a copy of it.
+priv fn Scan.receiver_method_sig(s: Scan, place: Place, method_at: u32, allow_generic: bool) -> Option<Callee> {
+    let t = s.c.t
+    let msym = t.sym(method_at)
+    if (s.fn_bloom1 & bloom_bit1(msym)) == 0 || (s.fn_bloom2 & bloom_bit2(msym)) == 0 { return .None }
+    let k = s.fns.lookup(msym) ?? NONE
+    if k == NONE { return .None }
+    let .Some(recv_w) = s.binder(t.sym(place.at), place.at) else { return .None }
+    s.receiver_method_sig_with(recv_w, place, k, allow_generic)
+}
+
+priv fn Scan.signature(s: Scan, found: u32, shift: u32, allow_generic: bool) -> Option<Callee> {
+    if found == NONE { return .None }
+    let t = s.c.t
+    let item = s.c.parsed.items[found.to_u64()]
+    let params = t.path_end(item.name_at) + 1
+    if allow_generic && t.sym(params) == bandage.lex.LT {
+        params = skip_generics(t, params, item.to)
+        if params == NONE { return .None }
+    }
+    if t.sym(params) == bandage.lex.LPAREN { .Some(Callee { item: found, params, shift }) } else { .None }
+}
+
+/// The parameter at a place, or the one called `label`.
+fn Scan.slot(s: Scan, callee: Callee, index: u32, label: u32) -> Option<Slot> {
+    let t = s.c.t
+    let close = t.partner(callee.params)
+    let i = callee.params + 1
+    let k: u32 = 0
+    while i < close {
+        let role = if t.sym(i) == bandage.lex.MOVE { Role.Taken } else if t.sym(i) == bandage.lex.MUT { Role.Changed } else { Role.Param }
+        let at = if role is .Param { i } else { i + 1 }
+        if t.sym(at + 1) != bandage.lex.COLON { return .None }
+        if if label == NONE { k == index } else { t.sym(at) == label } { return .Some(Slot { role, type_at: at + 2 }) }
+        k += 1
+        i = next_part(t, i, close)
+    }
+    .None
+}
+
+/// The argument of the call at `open` that is just the value in `from..to`.
+fn Scan.argument(s: Scan, open: u32, from: u32, to: u32) -> Option<Argument> {
+    let t = s.c.t
+    let close = t.partner(open)
+    if from <= open || from >= to || to > close { return .None }
+    if to < close && t.sym(to) != bandage.lex.COMMA && !t.starts_line(to) { return .None }
+    if from > open + 1 && !(t.sym(from - 1) is bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.MOVE) && !t.starts_line(from) { return .None }
+    let i = open + 1
+    let index: u32 = 0
+    while i < close && index < MOST_USES {
+        let end = part_end(t, i, close)
+        if from < end {
+            let label = if t.is_word(i) && t.sym(i + 1) == bandage.lex.COLON { t.sym(i) } else { NONE }
+            let at = if label == NONE { i } else { i + 2 }
+            let moves = t.sym(at) == bandage.lex.MOVE
+            if moves { at += 1 }
+            return if at == from && end == to { .Some(Argument { index, label, moves }) } else { .None }
+        }
+        index += 1
+        i = after_part(t, end)
+    }
+    .None
+}
+
+/// Where the type of the parameter is written that only borrows the argument for the time of the call. When it `is_over`
+/// then for sure, the result has no memory that could be that of the argument.
+fn Scan.borrows(s: Scan, callee: Callee, arg: Argument, is_over: bool) -> Option<u32> {
+    let .Some(slot) = s.slot(callee, arg.index + callee.shift, arg.label) else { return .None }
+    if !(slot.role is .Param) || s.c.t.sym(slot.type_at) == bandage.lex.MUT { return .None }
+    let t = s.c.t
+    // Whether the result may hold on to it.
+    let i = t.after(callee.params)
+    if t.sym(i) != bandage.lex.ARROW || (is_over && s.class_at(i + 1, 0) is .Copies) { return .Some(slot.type_at) }
+    if is_over || !s.ends_borrow(i, s.c.parsed.items[callee.item.to_u64()].to) { .None } else { .Some(slot.type_at) }
+}
+
+fn Scan.ends_borrow(s: Scan, i: u32, limit: u32) -> bool {
+    let t = s.c.t
+    if t.sym(i) != bandage.lex.ARROW { return true }
+    let r = i + 1
+    if r + 1 < limit && t.sym(r + 1) == bandage.lex.LBRACE && t.is_word(r) {
+        let rsym = t.sym(r)
+        if rsym == bandage.lex.VIEW { return false }
+        if s.lend_bloom == 0 || !t.tokens[r.to_u64()].is_upper() { return true }
+        return !((s.lend_bloom & bloom_bit1(rsym)) != 0 && s.own_type_end(r, r) is .Some(own) && s.lends[own.to_u64()])
+    }
+    let to = r
+    while to < limit {
+        let sym = t.sym(to)
+        if sym is bandage.lex.LBRACE | bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM | bandage.lex.ASSIGN | bandage.lex.SEMI { break }
+        if sym == bandage.lex.VIEW { return false }
+        to = if bandage.lex.is_open(sym) { t.after(to) } else { to + 1 }
+    }
+    t.sym(to) != bandage.lex.FROM && !s.may_lend(r, to)
+}
+
+// The rules.
+
+priv fn Scan.judge(s: Scan, site: Site, mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    if t.sym(site.dot + 1) == s.lookup { if !s.in_test { s.get_cloned(site, mut cache, mut out) }; return }
+    if s.is_marked(site.dot, COMPARED_CLONE) { return }
+    if literal(c, site.dot, mut out) || t.partner(site.dot + 2) != site.dot + 3 { return }
+    let .Some(place) = place_before(t, site.dot) else { s.judge_indexed_loop(site, mut cache, mut out, mut b); return }
+    let .Some(w) = s.binder(t.sym(place.at), place.at) else { return }
+    let ty = s.type_in(s.type_of_word(w, 0), place)
+    let class = s.class_of(ty)
+    if class is .Copies { s.redundant(site, place, w, ty, mut out); return }
+    if c.enabled(.CloneThenClear) && !c.in_tests && !s.in_test { s.then_clear(site, place, w, ty, mut out) }
+    let first = out.len()
+    let pending = b.calls.len()
+    let loops = b.loops.len()
+    if c.enabled(.NeedlessClone) && s.is_last_use(site, place, w) {
+        c.fix(.NeedlessClone, place.at, "This is the last use of `${t.text(place.at)}`. Remove `.clone()`.", site.dot, site.dot + 4, "", mut out)
+    } else {
+        s.only_read(site, place, w, ty, class, mut cache, mut out, mut b)
+    }
+    if class is .Unknown && c.enabled(.RedundantSelfCopy) {
+        s.check_copy(site, place, w, ty, first, pending, loops, mut out, mut b)
+    }
+}
+
+/// Whether the binding `w` is explicitly annotated with a `view` type.
+fn is_view_binding(t: bandage.tokens.Tokens, w: Word) -> bool {
+    t.sym(w.at + 1) == bandage.lex.COLON && t.sym(w.at + 2) == bandage.lex.VIEW
+}
+
+/// Whether the declaration is in another file, prefer a proven Copy diagnosis over
+/// a last-use or borrowing hint. Keep the alternatives for the next watch edit.
+priv fn Scan.check_copy(s: Scan, site: Site, place: Place, w: Word, ty: Type, first: u64, pending: u64, loops: u64,
+                        mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let t = s.c.t
+    let (start, origin) = match ty {
+        .At(at) => {
+            let cur = at
+            if t.is_word(cur) {
+                let outer = t.path_end(cur)
+                if t.sym(outer) == bandage.lex.OPTION && (outer == cur || t.sym(cur) == bandage.lex.STD) && t.sym(outer + 1) == bandage.lex.LT {
+                    let inner = outer + 2
+                    if t.is_word(inner) && t.sym(t.path_end(inner) + 1) == bandage.lex.GT { cur = inner }
+                }
+            }
+            if !t.is_word(cur) || t.sym(cur) is bandage.lex.VIEW | bandage.lex.MUT || s.own_type(cur) is .Some(_) { return }
+            (cur, Origin.Named)
+        }
+        .Unknown => {
+            let src = w
+            if src.role == Role.Let && src.value < src.value_to && place.end == place.at + 1
+                && ends_in(t, src.value, src.value_to) is .Some(m) && t.sym(m) == bandage.lex.CLONE && m == src.value + 2 && is_name(t, src.value) {
+                if s.binder(t.sym(src.value), src.value) is .Some(prev) { src = prev }
+            }
+            if src.role != Role.Let || src.value >= src.value_to || place.end != place.at + 1 || !t.is_word(src.value) { return }
+            if s.binder(t.sym(src.value), src.value) is .Some(_) { return }
+            let val_end = src.value_to
+            while val_end > src.value && t.sym(val_end - 1) == bandage.lex.QUEST { val_end -= 1 }
+            let after = t.path_end(src.value) + 1
+            if after == val_end { (src.value, Origin.Constant) }
+            else if t.sym(after) == bandage.lex.LPAREN && t.after(after) == val_end { (src.value, Origin.Result) }
+            else { return }
+        }
+        _ => return
+    }
+    let end = t.path_end(start)
+    if t.sym(end + 1) == bandage.lex.LT || (!(origin is .Result) && !t.tokens[end.to_u64()].is_upper()) { return }
+    let item = s.item_index_fast(start)
+    if item >= s.c.parsed.items.len() || (end == start && s.is_type_param(s.c.parsed.items[item], t.sym(start))) { return }
+    let redundant = out.len()
+    s.redundant(site, place, w, ty, mut out)
+    if out.len() == redundant { return }
+    let path: Vec<u32> = []
+    let i = start
+    while i <= end { path.push(t.sym(i)); i += 2 }
+    out[redundant].deferred = true
+    let otherwise = if redundant > first { out[redundant - 1].deferred = true; (redundant - 1).to_u32() } else { NONE }
+    b.copies.push(CopyCheck { item: item.to_u32(), path, origin, redundant: redundant.to_u32(), otherwise })
+    if b.calls.len() > pending { b.calls[pending].guard = b.copies.len().to_u32() }
+    if b.loops.len() > loops { b.loops[loops].guard = b.copies.len().to_u32() }
+}
+
+/// The source of a place, as in `a.b`.
+fn Scan.shown(s: Scan, place: Place) -> str {
+    let out = ""
+    for i in place.at..place.end { out.push(s.c.t.text(i)) }
+    out
+}
+
+/// Whether the brace at `open` may give the fields of a value, and not the statements after a constant.
+priv fn is_literal(t: bandage.tokens.Tokens, open: u32) -> bool {
+    t.tokens[(open - 1).to_u64()].is_upper() && (t.sym(open + 1) == bandage.lex.DOTDOT || t.sym(open + 2) is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.RBRACE)
+}
+
+/// The brackets around a site that hold statements, and where its own statement starts there.
+fn Scan.statement(s: Scan, site: Site, at: u32) -> Option<(u32, u32)> {
+    let t = s.c.t
+    let g = site.group
+    let i = at
+    for _ in 0..DEEPEST {
+        let group = s.groups[g.to_u64()]
+        let is_block = t.sym(group.open) == bandage.lex.LBRACE && (group.up == NONE || !(group.shape is .Plain) || !is_literal(t, group.open))
+        if is_block {
+            while i > group.open + 1 && t.sym(i - 1) != bandage.lex.SEMI && !s.ends_line(i) { i = if bandage.lex.is_close(t.sym(i - 1)) { t.partner(i - 1) } else { i - 1 } }
+            return .Some((g, i))
+        }
+        i = group.open
+        g = group.up
+    }
+    .None
+}
+
+/// A copy of what is copied by reading it. Where a value is only lent, the copy may be there to keep it from a change.
+priv fn Scan.redundant(s: Scan, site: Site, place: Place, w: Word, ty: Type, mut out: Vec<bandage.lint.Hit>) {
+    let t = s.c.t
+    let end = site.dot + 4
+    let open = s.groups[site.group.to_u64()].open
+    let is_call = t.sym(open) == bandage.lex.LPAREN && (t.is_word(open - 1) || t.sym(open - 1) == bandage.lex.GT) && !t.tokens[(open - 1).to_u64()].is_upper()
+    let before = t.sym(place.at - 1)
+    let is_lent = is_call || t.sym(end) is bandage.lex.DOT | bandage.lex.LBRACKET || before is bandage.lex.MATCH | bandage.lex.IN
+    if is_lent {
+        let is_number = match ty { .Number => true, .At(at) => t.is_word(at) && t.names.is_basic(t.sym(at)), _ => false }
+        let (from, to) = (s.open, s.to)
+        if is_number || before is bandage.lex.MATCH | bandage.lex.IN {
+            let .Some((g, start)) = s.statement(site, place.at) else { return }
+            from = start
+            to = s.end_of(start, s.groups[g.to_u64()].close)
+        }
+        if s.is_disturbed_read(w, from, to) { return }
+    }
+    s.c.fix(.RedundantSelfCopy, place.at, "Reading `${s.shown(place)}` already copies it, so `.clone()` does nothing.", site.dot, end, "", mut out)
+}
+
+/// Token index of the callee name before `(` at `open` (peeling optional `<...>`), or `NONE`.
+priv fn call_name_before(t: bandage.tokens.Tokens, open: u32, floor: u32) -> u32 {
+    if open == 0 || t.sym(open) != bandage.lex.LPAREN { return NONE }
+    if t.is_word(open - 1) { return open - 1 }
+    if t.sym(open - 1) is bandage.lex.GT | bandage.lex.SHR {
+        let lt = before_call_generics(t, open, floor)
+        if lt != NONE && lt > 0 && t.is_word(lt - 1) { return lt - 1 }
+    }
+    NONE
+}
+
+/// Whether `sym` is a keyword that can precede a grouped expression or tuple `( ... )` rather than a call.
+priv fn is_non_call_keyword(sym: u32) -> bool {
+    sym is bandage.lex.LET | bandage.lex.IF | bandage.lex.ELSE | bandage.lex.MATCH | bandage.lex.LOOP
+        | bandage.lex.FOR | bandage.lex.WHILE | bandage.lex.RETURN | bandage.lex.IS | bandage.lex.IN
+        | bandage.lex.CATCH | bandage.lex.TRY | bandage.lex.MOVE | bandage.lex.MUT | bandage.lex.BREAK
+        | bandage.lex.CONTINUE | bandage.lex.ASSERT | bandage.lex.FAIL
+}
+
+/// Whether `(` at `open` is a function, method, or closure call (not a tuple, grouping, or uppercase constructor).
+priv fn Scan.is_call_paren(s: Scan, open: u32) -> bool {
+    let t = s.c.t
+    if open == 0 || t.sym(open) != bandage.lex.LPAREN { return false }
+    let prev = open - 1
+    if t.sym(prev) is bandage.lex.RPAREN | bandage.lex.RBRACKET { return true }
+    let name = call_name_before(t, open, s.open)
+    if name == NONE { return false }
+    if t.tokens[name.to_u64()].is_upper() { return false }
+    !(is_keyword(t, name) && is_non_call_keyword(t.sym(name)))
+}
+
+/// Whether this file declares a method `method_sym` on type `of`.
+priv fn Scan.has_own_method(s: Scan, of: u32, method_sym: u32) -> bool {
+    if (s.fn_bloom1 & bloom_bit1(method_sym)) == 0 || (s.fn_bloom2 & bloom_bit2(method_sym)) == 0 { return false }
+    let k = s.fns.lookup(method_sym) ?? NONE
+    while k != NONE {
+        let path = s.c.parsed.path(s.c.parsed.items[k.to_u64()])
+        if path.len() > 1 && path[path.len() - 2] == of { return true }
+        k = s.alike[k.to_u64()]
+    }
+    false
+}
+
+/// Whether `open` is `v.push(x)` on a standard `Vec<...>` (lowered by Blood to `buf_push` intrinsic).
+priv fn Scan.is_vec_push(s: Scan, open: u32, arg: Argument) -> bool {
+    let t = s.c.t
+    if arg.index != 0 || arg.label != NONE || arg.moves { return false }
+    let name = call_name_before(t, open, s.open)
+    if name == NONE || name < 2 || t.sym(name - 1) != bandage.lex.DOT || t.text(name) != "push" { return false }
+    let .Some(recv) = place_before(t, name - 1) else { return false }
+    if s.has_own_method(bandage.lex.VEC, t.sym(name)) { return false }
+    match s.type_of(recv, 0) {
+        .List => true
+        .At(at) => {
+            let cur = if t.sym(at) is bandage.lex.VIEW | bandage.lex.MUT { at + 1 } else { at }
+            if !t.is_word(cur) || s.own_type(cur) is .Some(_) { return false }
+            let end = t.path_end(cur)
+            (end == cur || (end == cur + 2 && t.sym(cur) == bandage.lex.STD)) && t.sym(end) == bandage.lex.VEC
+        }
+        _ => false
+    }
+}
+
+/// Whether `open` is `Vec.filled(n, x)` / `std.Vec.filled(n, x)` (lowered by Blood to `buf_filled` intrinsic).
+priv fn Scan.is_vec_filled(s: Scan, open: u32, arg: Argument) -> bool {
+    let t = s.c.t
+    if arg.index != 1 || arg.label != NONE || arg.moves { return false }
+    let name = call_name_before(t, open, s.open)
+    if name == NONE || name < 2 || t.sym(name - 1) != bandage.lex.DOT || t.text(name) != "filled" { return false }
+    let owner = name - 2
+    if t.sym(owner) != bandage.lex.VEC || s.own_type(owner) is .Some(_) { return false }
+    let first = first_word(t, name)
+    (first == owner || (first + 2 == owner && t.sym(first) == bandage.lex.STD))
+        && (first == 0 || t.sym(first - 1) != bandage.lex.DOT)
+}
+
+/// Innermost `fork`, `defer`, `errdefer`, `all`, or `race` brace group enclosing `g`, or `NONE`.
+@inline
+priv fn Scan.escape_boundary(s: Scan, g: u32) -> u32 {
+    if g == NONE { return NONE }
+    let grp = s.groups[g.to_u64()]
+    if grp.escape_hops < DEEPEST { grp.escape } else { DEEP }
+}
+
+/// Whether the function owns the value and does nothing with it but this copy, once.
+priv fn Scan.is_last_use(s: Scan, site: Site, place: Place, w: Word) -> bool {
+    let t = s.c.t
+    if place.end != place.at + 1 || !(w.role is .Taken | .Let) || place.at == 0
+        || t.sym(place.at - 1) is bandage.lex.MUT | bandage.lex.DOTDOT { return false }
+    if t.sym(w.at + 1) == bandage.lex.COLON && s.is_view_or_callable(w.at + 2) { return false }
+    if !s.shares_closure(site.group, w.group) { return false }
+    let turn = s.around(site.group, place.at, .Loop)
+    if turn == DEEP || turn != s.around(w.group, w.at, .Loop) { return false }
+    let bound = s.escape_boundary(site.group)
+    if bound == DEEP || bound != s.escape_boundary(w.group) { return false }
+    if s.sole_use(w.sym) is .None || (w.role is .Let && !s.is_fresh(w)) { return false }
+    if s.has_defer && s.statement(site, place.at) is .Some((_, start))
+        && t.sym(start) is bandage.lex.DEFER | bandage.lex.ERRDEFER && is_keyword(t, start) && w.at < start { return false }
+    // `x.clone().method(...)` passes the value as slot 0 of `method`: a `let` local needs a proven non-move receiver.
+    let end = site.dot + 4
+    if !(w.role is .Taken) && t.sym(end) == bandage.lex.DOT && t.is_word(end + 1) {
+        let mopen = end + 2
+        if t.sym(mopen) == bandage.lex.LT { mopen = skip_generics(t, mopen, s.to) }
+        if mopen != NONE && t.sym(mopen) == bandage.lex.LPAREN {
+            if s.receiver_method_sig(place, end + 1, true) is .Some(callee) {
+                let .Some(slot) = s.slot(callee, 0, NONE) else { return false }
+                return slot.role is .Param && t.sym(slot.type_at) != bandage.lex.MUT
+            }
+            return s.reads_string(s.type_in(s.type_of_word(w, 0), place), end)
+        }
+    }
+    // The compiler wants `move` written where a parameter takes the value; never guess on an unknown call.
+    let open = s.groups[site.group.to_u64()].open
+    if t.sym(open) == bandage.lex.LPAREN && s.is_call_paren(open) {
+        if s.argument(open, place.at, end) is .Some(arg) {
+            if arg.moves || w.role is .Taken { return true }
+            if s.callee(open, true) is .Some(callee) {
+                let .Some(slot) = s.slot(callee, arg.index + callee.shift, arg.label) else { return false }
+                return slot.role is .Param && t.sym(slot.type_at) != bandage.lex.MUT
+            }
+            return is_std_borrower(t, open) || s.builtin_borrows(open, arg) || s.is_vec_push(open, arg) || s.is_vec_filled(open, arg)
+        }
+    }
+    true
+}
+
+/// A method name alone cannot distinguish a standard read from a custom
+/// method taking ownership. Defer the latter to signature resolution.
+fn Scan.builtin_borrows(s: Scan, open: u32, arg: Argument) -> bool {
+    let t = s.c.t
+    if arg.index != 0 || arg.label != NONE || arg.moves || open < 3 || t.sym(open - 2) != bandage.lex.DOT { return false }
+    let method = t.text(open - 1)
+    if !(method is "push" | "contains" | "starts_with" | "ends_with") { return false }
+    let .Some(recv) = place_before(t, open - 2) else { return false }
+    let ty = s.type_of(recv, 0)
+    if s.is_str_type(ty) { return true }
+    if method != "contains" { return false }
+    if ty is .List { return true }
+    let .At(at) = ty else { return false }
+    if !t.is_word(at) || s.own_type(at) is .Some(_) { return false }
+    let last = t.path_end(at)
+    (last == at || (last == at + 2 && t.sym(at) == bandage.lex.STD)) && t.text(last) is "Vec" | "Set" | "Map"
+}
+
+/// Where a call written at `open` borrows what is in `from..to`: the type of the parameter, or the bracket for one of `std`.
+fn Scan.lent_to(s: Scan, open: u32, from: u32, to: u32) -> Option<u32> {
+    let t = s.c.t
+    if t.sym(open) != bandage.lex.LPAREN { return .None }
+    let .Some(arg) = s.argument(open, from, to) else { return .None }
+    if arg.moves { return .None }
+    if s.callee(open) is .Some(callee) { return s.borrows(callee, arg, false) }
+    if is_std_borrower(t, open) || s.builtin_borrows(open, arg) { .Some(open) } else { .None }
+}
+
+/// Whether a function of `std` is called that takes nothing by `move` that can be copied.
+fn is_std_borrower(t: bandage.tokens.Tokens, open: u32) -> bool {
+    if open < 2 || t.sym(open - 2) != bandage.lex.DOT || !t.is_word(open - 1) { return false }
+    let first = first_word(t, open - 1)
+    if t.sym(first) != bandage.lex.STD { return false }
+    if open < 3 { return false }
+    let space = t.text(open - 3)
+    (space == "Fs" && open == first + 7) || (space is "os" | "path" && open == first + 5)
+}
+
+/// The first word of the dotted path that ends with the word at `end`.
+fn first_word(t: bandage.tokens.Tokens, end: u32) -> u32 {
+    let i = end
+    while i >= 2 && t.sym(i - 1) == bandage.lex.DOT && t.is_word(i - 2) { i -= 2 }
+    i
+}
+
+/// Where the statement of the loop whose body is `turn` starts, or the comprehension.
+fn Scan.head_of(s: Scan, turn: Group) -> u32 {
+    let t = s.c.t
+    if turn.each != NONE || turn.up == NONE { return turn.open }
+    let floor = s.groups[turn.up.to_u64()].open
+    let i = turn.open
+    while i > floor + 1 && !(t.sym(i) is bandage.lex.WHILE | bandage.lex.FOR | bandage.lex.LOOP) { i = if bandage.lex.is_close(t.sym(i - 1)) { t.partner(i - 1) } else { i - 1 } }
+    i
+}
+
+/// Whether the loop is left right after the site, so that it is not reached on every turn.
+fn Scan.leaves(s: Scan, site: Site, at: u32, turn: u32) -> bool {
+    let t = s.c.t
+    let g = site.group
+    let i = at
+    while g != turn && g != NONE {
+        if s.is_left_from(g, i, turn) { return true }
+        i = s.groups[g.to_u64()].open
+        g = s.groups[g.to_u64()].up
+    }
+    t.sym(s.groups[turn.to_u64()].open) == bandage.lex.LBRACE && s.is_left_from(turn, i, turn)
+}
+
+/// Whether the value at `at` in the group `g` goes to a `return` or the like, or the last statement there is one.
+priv fn Scan.is_left_from(s: Scan, g: u32, at: u32, turn: u32) -> bool {
+    let t = s.c.t
+    let group = s.groups[g.to_u64()]
+    let i = at
+    while i > group.open + 1 && !(t.sym(i - 1) is bandage.lex.COMMA | bandage.lex.SEMI | bandage.lex.FAT_ARROW) && !s.ends_line(i) {
+        i = if bandage.lex.is_close(t.sym(i - 1)) { t.partner(i - 1) } else { i - 1 }
+        if is_exit(t, i) { return true }
+    }
+    if t.sym(group.open) != bandage.lex.LBRACE { return false }
+    let end = if t.sym(group.close - 1) == bandage.lex.SEMI { group.close - 1 } else { group.close }
+    i = end
+    while i > at && !(t.sym(i - 1) is bandage.lex.SEMI | bandage.lex.COMMA) && (i == end || !s.ends_line(i)) {
+        i = if bandage.lex.is_close(t.sym(i - 1)) { t.partner(i - 1) } else { i - 1 }
+    }
+    if i <= at { return false }
+    // A diagnostic just before an unconditional assertion failure can run
+    // only once. A longer condition such as `false || ok` can still pass.
+    let stop = i + 2 == end && t.sym(i) == bandage.lex.ASSERT && is_keyword(t, i)
+        && t.text(i + 1) == "false" && !t.tokens[(i + 1).to_u64()].raw()
+    if !stop && !is_exit(t, i) { return false }
+    // A later statement can start another iteration before reaching the exit.
+    // A continue in a different arm of this statement or in a nested loop cannot.
+    if s.continues.len() > MOST_USES.to_u64() { return false }
+    if s.continues.len() == 0 { return true }
+    let stmt_end = NONE
+    for (pos, target) in s.continues {
+        if pos >= i { break }
+        if target == turn && pos > at {
+            if stmt_end == NONE { stmt_end = s.end_of(at, i) }
+            if pos >= stmt_end { return false }
+        }
+    }
+    true
+}
+
+fn is_exit(t: bandage.tokens.Tokens, at: u32) -> bool {
+    t.sym(at) is bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.FAIL && is_keyword(t, at)
+}
+
+/// Reports a copy that is only read: again and again in a loop, or by a function that borrows it anyway.
+priv fn Scan.only_read(s: Scan, site: Site, place: Place, w: Word, ty: Type, class: Class, mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    let end = site.dot + 4
+    let group = s.groups[site.group.to_u64()]
+    let lent = s.lent_to(group.open, place.at, end)
+    let receiver = if lent is .None { s.reads_string(ty, end) } else { false }
+    let want_loop = c.enabled(.CloneInLoop)
+    let turn = if want_loop { s.around(site.group, place.at, .Loop) } else { NONE }
+    let in_loop = turn != NONE && turn != DEEP
+    if lent is .None && !receiver && !in_loop {
+        if t.sym(end) is bandage.lex.EQUAL | bandage.lex.UNEQUAL || t.sym(place.at - 1) is bandage.lex.IN | bandage.lex.EQUAL | bandage.lex.UNEQUAL { return }
+        if t.sym(end) == bandage.lex.DOT {
+            if !t.starts_line(end) || s.assigned_to(group, place, end) is .None { s.pending(site, place, w, .None, mut cache, mut b) }
+        } else if t.sym(group.open) == bandage.lex.LPAREN {
+            s.pending(site, place, w, .None, mut cache, mut b)
+        }
+        return
+    }
+    let local: Option<Word> = if lent is .None && !receiver { s.assigned_to(group, place, end) } else { .None }
+    let later: Option<Class> = .None
+    if local is .Some(v) && s.is_only_viewed(v.sym, ty, v.from, v.to) {
+        later = .Some(if t.sym(v.at + 1) == bandage.lex.COLON { s.class_at(v.at + 2, 0) } else { .Unknown })
+    }
+    let is_read = lent is .Some(_) || receiver || later is .Some(_) || t.sym(end) is bandage.lex.EQUAL | bandage.lex.UNEQUAL
+        || t.sym(place.at - 1) is bandage.lex.IN | bandage.lex.EQUAL | bandage.lex.UNEQUAL
+    if !is_read {
+        let before_calls = b.calls.len()
+        if local is .Some(v) {
+            if class is .Owns && in_loop {
+                if s.sole_use(v.sym, v.from, v.to) is .Some(arg)
+                    && s.binder(arg.sym, arg.at) is .Some(bound)
+                    && bound.at == v.at && s.shares_closure(arg.group, site.group) {
+                    s.pending(site, place, w, .Some(arg), mut cache, mut b)
+                }
+            }
+        } else { s.pending(site, place, w, .None, mut cache, mut b) }
+        if b.calls.len() == before_calls && in_loop { s.judge_loop_value(site, place, w, ty, class, turn, mut cache, mut out, mut b) }
+        return
+    }
+    // The parameter says what the value is where nothing before the call does.
+    let kind = if !(class is .Unknown) { class } else if lent is .Some(at) && at != group.open { s.class_at(at, 0) } else { later ?? .Unknown }
+    if kind is .Copies { return }
+    if in_loop && (kind is .Owns || lent is .Some(_)) && s.shares_closure(site.group, w.group) && s.is_same_each_turn(site, place, w, turn) {
+        let hint = if lent is .Some(_) { "The function it is passed to only borrows it, so pass it as it is." } else { "Copy it once before the loop, or read it without a copy." }
+        c.flag(.CloneInLoop, place.at, "`${s.shown(place)}` can be copied repeatedly in this loop. $hint", mut out)
+        return
+    }
+    // A task has to own what it is given.
+    if s.is_in_fork(site.group) || is_view_binding(t, w) { return }
+    if receiver {
+        if !s.is_disturbed_move(w, place.at, t.partner(end + 2), mut cache) {
+            c.advice(.NeedlessClone, place.at, "`${t.text(end + 1)}` only reads the string `${s.shown(place)}`. Call it without a copy.", mut out)
+        }
+        return
+    }
+    let .Some(type_at) = lent else {
+        if in_loop { s.judge_loop_value(site, place, w, ty, class, turn, mut cache, mut out, mut b) }
+        return
+    }
+    let call = ReadCall { open: group.open }
+    if s.conflicts(w, first_word(t, group.open - 1), group.close, true, mut call, mut cache) { return }
+    if (t.sym(type_at) is bandage.lex.VIEW | bandage.lex.LBRACKET) && s.is_disturbed_read(w, s.open, s.to) { return }
+    c.advice(.NeedlessClone, place.at, "`${t.text(group.open - 1)}` only borrows `${s.shown(place)}`, so it can be passed without a copy.", mut out)
+}
+
+@inline
+fn Scan.is_in_fork(s: Scan, g: u32) -> bool {
+    g != NONE && s.groups[g.to_u64()].in_fork
+}
+
+/// Whether the loop with the body `turn` reaches the site on every turn, with nothing changed about what `w` stands for.
+fn Scan.is_same_each_turn(s: Scan, site: Site, place: Place, w: Word, turn: u32) -> bool {
+    let body = s.groups[turn.to_u64()]
+    let head = s.head_of(body)
+    // A whole-variable replacement gives the binding more than one origin,
+    // even when it happens in an outer loop or on another path.
+    (w.at < head || w.at > body.close) && !s.has_reassignment(w, s.open, s.to)
+        && !s.is_disturbed_read(w, head, body.close) && !s.leaves(site, place.at, turn)
+}
+
+/// A name like len on an unknown type is insufficient evidence of a borrow.
+priv fn Scan.reads_string(s: Scan, ty: Type, end: u32) -> bool {
+    let t = s.c.t
+    if t.sym(end) != bandage.lex.DOT || t.sym(end + 2) != bandage.lex.LPAREN { return false }
+    let method = t.text(end + 1)
+    if !(method is "len" | "is_empty" | "starts_with" | "ends_with" | "byte" | "contains" | "split" | "trim" | "trim_start" | "trim_end") { return false }
+    if s.is_str_type(ty) { return true }
+    let msym = t.sym(end + 1)
+    if (s.fn_bloom1 & bloom_bit1(msym)) != 0 && (s.fn_bloom2 & bloom_bit2(msym)) != 0 && s.fns.lookup(msym) is .Some(_) { return false }
+    let close = t.partner(end + 2)
+    if method is "trim" | "trim_start" | "trim_end" { return close == end + 3 }
+    if method is "contains" | "starts_with" | "ends_with" {
+        return close == end + 4 && t.kind(end + 3) is .Str && !t.tokens[(end + 3).to_u64()].is_tagged()
+    }
+    false
+}
+
+/// A plain literal, a named value or a copy of one can outlive the branch.
+/// A fresh collection, a call result or an interpolated string may not.
+fn Scan.borrowable_arm(s: Scan, open: u32) -> bool {
+    let t = s.c.t
+    let end = t.partner(open)
+    if end <= open + 1 { return false }
+    if end == open + 2 && t.kind(open + 1) is .Str {
+        return !t.tokens[(open + 1).to_u64()].is_tagged() && !t.text(open + 1).contains("$$")
+    }
+    let copied = end > open + 5 && t.sym(end - 4) == bandage.lex.DOT && t.sym(end - 3) == bandage.lex.CLONE
+        && t.sym(end - 2) == bandage.lex.LPAREN && t.sym(end - 1) == bandage.lex.RPAREN
+    let .Some(source) = place_before(t, if copied { end - 4 } else { end }) else { return false }
+    source.at == open + 1 && s.binder(t.sym(source.at), source.at) is .Some(_)
+}
+
+/// Return the statement and initializer bounds when this expression occupies
+/// an entire arm of a conditional binding. Loop advice also accepts a new
+/// owned value in the opposite arm, since no borrow has to outlive it.
+fn Scan.branch_initializer(s: Scan, group: Group, from: u32, end: u32, in_loop: bool) -> Option<(u32, u32, u32)> {
+    let t = s.c.t
+    if group.up == NONE || group.open + 1 != from || group.close != end || t.sym(group.open) != bandage.lex.LBRACE { return .None }
+    let left = group.open
+    if t.sym(left - 1) == bandage.lex.ELSE && t.sym(left - 2) == bandage.lex.RBRACE { left = t.partner(left - 2) }
+    let right = t.after(left) + 1
+    if t.sym(right - 1) != bandage.lex.ELSE || t.sym(right) != bandage.lex.LBRACE { return .None }
+    let other = if group.open == left { right } else { left }
+    if !s.borrowable_arm(other) && !(in_loop && s.owned_arm(other)) { return .None }
+    let .Some((_, start)) = s.statement(Site { dot: left, group: group.up }, left) else { return .None }
+    if t.sym(start) != bandage.lex.LET { return .None }
+    let assign = s.find(start + 2, left, bandage.lex.ASSIGN, bandage.lex.GE)
+    if assign >= left || t.sym(assign + 1) != bandage.lex.IF || s.body_of(assign + 2, left + 1) != left { return .None }
+    .Some((start, assign + 1, t.after(right)))
+}
+
+/// The binding initialized by this copy, including copies in conditional arms.
+priv fn Scan.assigned_to(s: Scan, group: Group, place: Place, end: u32) -> Option<Word> {
+    let t = s.c.t
+    let (start, to) = if t.sym(place.at - 1) == bandage.lex.ASSIGN { (place.at, end) } else {
+        let (_, lo, hi) = s.branch_initializer(group, place.at, end, false)?
+        (lo, hi)
+    }
+    let name = start - 2
+    while name > s.open && t.sym(name - 1) != bandage.lex.LET && !t.starts_line(name) { name -= 1 }
+    if t.sym(name - 1) != bandage.lex.LET || !is_name(t, name) { return .None }
+    s.binding_at(name, start, to)
+}
+
+fn Scan.binding_at(s: Scan, name: u32, start: u32, to: u32) -> Option<Word> {
+    let k = s.slots[s.c.t.sym(name).to_u64() & s.slot_mask].bind
+    while k != NONE {
+        let w = s.words[k.to_u64()]
+        k = w.bind_next
+        if w.at != name || !(w.role is .Let) { continue }
+        return if w.value == start && w.value_to == to { .Some(w) } else { .None }
+    }
+    .None
+}
+
+/// `let all = list.clone()` and then `list.clear()` or `list = []`.
+priv fn Scan.then_clear(s: Scan, site: Site, place: Place, w: Word, ty: Type, mut out: Vec<bandage.lint.Hit>) {
+    let t = s.c.t
+    // Only a list has nothing but elements to lose.
+    let is_known = match ty {
+        .List => true
+        .At(at) => {
+            if !t.is_word(at) { false } else {
+                let end = t.path_end(at)
+                (t.sym(end) == bandage.lex.VEC || is_container(t.text(end))) && s.own_type_end(at, end) is .None
+            }
+        }
+        .Unknown | .Text | .Number => false
+    }
+    if !is_known { return }
+    let .Some((g, start)) = s.statement(site, place.at) else { return }
+    let close = s.groups[g.to_u64()].close
+    let end = s.end_of(start, close)
+    let next = if t.sym(end) == bandage.lex.SEMI { end + 1 } else { end }
+    let after = next + place.end - place.at
+    if after + 2 >= close + 1 { return }
+    for i in 0..place.end - place.at { if t.sym(next + i) != t.sym(place.at + i) { return } }
+    let is_empty_list = t.sym(after) == bandage.lex.ASSIGN && t.sym(after + 1) == bandage.lex.LBRACKET && t.partner(after + 1) == after + 2
+    let is_clear = t.sym(after) == bandage.lex.DOT && t.sym(after + 2) == bandage.lex.LPAREN && t.text(after + 1) == "clear"
+    if !is_empty_list && !is_clear { return }
+    let last = after + (if is_clear { 4 } else { 3 })
+    if last < close && t.sym(last) != bandage.lex.SEMI && !s.ends_line(last) { return }
+    // The statement has to run as a whole, and must not use the list in another way.
+    for i in start..end {
+        let sym = t.sym(i)
+        if (t.is_word(i) && ((sym >= bandage.lex.IF && sym <= bandage.lex.RETURN) || sym is bandage.lex.CATCH | bandage.lex.TRY | bandage.lex.BREAK | bandage.lex.CONTINUE | bandage.lex.ASSERT) && is_keyword(t, i))
+            || sym is bandage.lex.AND | bandage.lex.OR | bandage.lex.COALESCE | bandage.lex.QUEST | bandage.lex.FAT_ARROW | bandage.lex.PIPE { return }
+        if sym == w.sym && i != place.at && t.is_word(i) && t.sym(i - 1) != bandage.lex.DOT && s.overlaps(i, place) { return }
+    }
+    let k = bandage.syntax.first_hole(s.c.lexed.holes, start)
+    while k < s.c.lexed.holes.len() && s.c.lexed.holes[k].owner < end {
+        let hole = s.c.lexed.holes[k]
+        for h in hole.from.to_u64()..hole.to.to_u64() { if s.c.lexed.hole_tokens[h].sym == w.sym { return } }
+        k += 1
+    }
+    let name = s.shown(place)
+    let room = if is_clear { ", unless `$name` has to keep its capacity" } else { "" }
+    s.c.flag(.CloneThenClear, place.at, "`$name` is copied and then emptied. `std.mem.take(mut $name)` moves it out without a copy$room.", mut out)
+}
+
+/// Whether the place at `at` is `place`, a part of it, or has it.
+priv fn Scan.overlaps(s: Scan, at: u32, place: Place) -> bool {
+    let t = s.c.t
+    for i in 1..place.end - place.at {
+        if i % 2 == 1 { if t.sym(at + i) != bandage.lex.DOT { return true } } else if t.sym(at + i) != t.sym(place.at + i) { return false }
+    }
+    true
+}
+
+/// Map and vector lookups share a read-only alternative. A type of another
+/// package with the same last word does not establish that contract.
+priv fn Scan.collection(s: Scan, at: u32) -> Option<(u32, u32)> {
+    let t = s.c.t
+    let first = if t.sym(at) is bandage.lex.VIEW | bandage.lex.MUT { at + 1 } else { at }
+    if !t.is_word(first) { return .None }
+    let of = t.path_end(first)
+    if s.own_type_end(first, of) is .Some(_) { return .None }
+    if first != of && !(of == first + 2 && t.sym(first) == bandage.lex.STD) { return .None }
+    if t.sym(of + 1) != bandage.lex.LT { return .None }
+    if t.sym(of) == bandage.lex.VEC { return .Some((of, of + 2)) }
+    if !(t.text(of) is "Map" | "OrderedMap" | "SecureMap") { return .None }
+    let held = s.next_type(of + 2)
+    if held == NONE { .None } else { .Some((of, held)) }
+}
+
+/// Follow one indexed vector or a map's value buffer to its element. A view
+/// into a temporary receiver needs a lifetime check, so only offer advice.
+priv fn Scan.lookup_target(s: Scan, dot: u32) -> Option<(Place, u32, u32, bool)> {
+    let t = s.c.t
+    let end = if t.sym(dot - 1) == bandage.lex.QUEST { dot - 1 } else { dot }
+    let nested = t.sym(end - 1) == bandage.lex.RPAREN
+    let recv = dot
+    let buffer = false
+    if nested {
+        let get = t.partner(end - 1)
+        if get < 3 || t.text(get - 1) != "get" || t.sym(get - 2) != bandage.lex.DOT { return .None }
+        recv = get - 2
+        if recv >= 3 && t.text(recv - 1) == "values" && t.sym(recv - 2) == bandage.lex.DOT {
+            buffer = true
+            recv -= 2
+        }
+    }
+    let place = place_before(t, recv) ?? return .None
+    let .At(at) = s.type_of(place, 0) else { return .None }
+    let (of, held) = s.collection(at) ?? return .None
+    if nested {
+        if buffer { if t.text(of) != "Map" || end != dot { return .None } }
+        else if t.sym(of) != bandage.lex.VEC || end == dot { return .None }
+        let (inner, value) = s.collection(held) ?? return .None
+        return .Some((place, inner, value, true))
+    }
+    .Some((place, of, held, false))
+}
+
+/// `match m.get_cloned(k) { .Some(v) => v.len(), .None => 0 }` and the like, where nothing keeps `v`.
+priv fn Scan.get_cloned(s: Scan, site: Site, mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>) {
+    let c = s.c
+    let t = c.t
+    let open = site.dot + 2
+    let end = t.after(open)
+    let (place, of, held, nested) = s.lookup_target(site.dot) ?? return
+    let .Some(w) = s.binder(t.sym(place.at), place.at) else { return }
+    if s.argument(open, open + 1, end - 1) is .None || end < open + 3 { return }
+    if !(s.class_at(held, 0) is .Owns) { return }
+    let close = s.groups[site.group.to_u64()].close
+    // Where the value is matched, and how far what it holds can be seen.
+    let before = t.sym(place.at - 1)
+    let (from, to) = (end, close)
+    if before == bandage.lex.MATCH {
+        if t.sym(end) != bandage.lex.LBRACE { return }
+        to = t.partner(end)
+    } else if t.sym(end) == bandage.lex.IS {
+        let .Some((g, start)) = s.statement(site, place.at) else { return }
+        to = s.groups[g.to_u64()].close
+        // An `if` and a `while` show it to their first block alone.
+        if t.sym(start) is bandage.lex.IF | bandage.lex.WHILE {
+            let body = s.body_of(end, to)
+            if body == NONE { return }
+            to = t.partner(body)
+        }
+    } else if before == bandage.lex.ASSIGN && t.sym(end) == bandage.lex.ELSE {
+        from = place.at - 1
+        while from > s.open && t.sym(from) != bandage.lex.LET { if t.sym(from) == bandage.lex.COLON || is_nested(t, from) { return }; from -= 1 }
+    } else { return }
+    if s.is_disturbed_move(w, from, to, mut cache) || s.alias_owner_disturbed(w, from, to, mut cache) { return }
+    if s.sym_get_view != NONE && s.has_own_method(t.sym(of), s.sym_get_view) { return }
+    if !s.is_payload_viewed(held, from, to, end) { return }
+    if !nested && !s.has_own_method(t.sym(of), s.lookup) && is_steady(t, open + 1, end - 1)
+        && s.is_payload_viewed(held, from, to, end, site.group) {
+        c.fix(.NeedlessGetCloned, place.at, "`get_cloned` copies the value only to look at it. `get_view` borrows it.", site.dot + 1, site.dot + 2, "get_view", mut out)
+    } else {
+        c.flag(.NeedlessGetCloned, place.at, "The result of `get_cloned` is only read here. Check whether its uses accept a borrowed view.", mut out)
+    }
+}
+
+/// A brace, which a pattern in front of the value may have, belongs to another statement.
+priv fn is_nested(t: bandage.tokens.Tokens, at: u32) -> bool { t.sym(at) is bandage.lex.LBRACE | bandage.lex.RBRACE | bandage.lex.SEMI }
+
+/// The type argument after the one at `at`.
+priv fn Scan.next_type(s: Scan, at: u32) -> u32 {
+    let t = s.c.t
+    let depth: u32 = 0
+    let i = at
+    while i < s.c.t.tokens.len().to_u32() {
+        match t.sym(i) {
+            bandage.lex.COMMA => if depth == 0 { return i + 1 }
+            bandage.lex.LT => { depth += 1 }
+            bandage.lex.GT | bandage.lex.SHR | bandage.lex.GE => {
+                let by: u32 = if t.sym(i) == bandage.lex.SHR { 2 } else { 1 }
+                if depth < by { return NONE }
+                depth -= by
+            }
+            bandage.lex.SEMI | bandage.lex.LBRACE | bandage.lex.RBRACE | bandage.lex.RPAREN => return NONE
+            _ => {}
+        }
+        i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+    }
+    NONE
+}
+
+/// Whether nothing is made for the call that would be gone before the view is: names, fields and literals.
+priv fn is_steady(t: bandage.tokens.Tokens, from: u32, to: u32) -> bool {
+    for i in from..to { if t.kind(i) is .Punct && t.sym(i) != bandage.lex.DOT { break false } } else { true }
+}
+
+/// Whether an outer owner that `binder` aliases is mutated or moved in `from..to`.
+priv fn Scan.alias_owner_disturbed(s: Scan, binder: Word, from: u32, to: u32, mut cache: JudgeCache) -> bool {
+    let current = binder
+    for _ in 0..DEEPEST {
+        let .Some(owner) = s.alias_owner(current) else { return false }
+        if s.is_disturbed_move(owner, from, to, mut cache) { return true }
+        current = owner
+    }
+    true
+}
+
+/// Whether `at` binds the whole payload of `.Some(v)`, `Option.Some { value }`, or `Option.Some { value: v }`.
+priv fn is_whole_some(t: bandage.tokens.Tokens, at: u32) -> bool {
+    if at < 2 { return false }
+    if t.sym(at - 1) == bandage.lex.LPAREN && t.sym(at - 2) == bandage.lex.SOME && t.sym(at + 1) == bandage.lex.RPAREN { return true }
+    if t.sym(at - 1) == bandage.lex.LBRACE && t.sym(at - 2) == bandage.lex.SOME && t.text(at) == "value" && t.sym(at + 1) == bandage.lex.RBRACE { return true }
+    at >= 4 && t.sym(at - 1) == bandage.lex.COLON && t.text(at - 2) == "value"
+        && t.sym(at - 3) == bandage.lex.LBRACE && t.sym(at - 4) == bandage.lex.SOME && t.sym(at + 1) == bandage.lex.RBRACE
+}
+
+/// A plain str parameter may retain a copy through a mutable output, a
+/// callback or a task. Only offer an edit for simple local readers.
+priv fn Scan.accepts_string_view(s: Scan, callee: Callee) -> bool {
+    let t = s.c.t
+    let item = s.c.parsed.items[callee.item.to_u64()]
+    let close = t.partner(callee.params)
+    if close <= callee.params || close >= item.to { return false }
+    for p in callee.params + 1..close {
+        if t.sym(p) is bandage.lex.MUT | bandage.lex.PIPE | bandage.lex.OR | bandage.lex.FN | bandage.lex.ARROW { return false }
+    }
+    let body = t.after(callee.params)
+    while body < item.to && t.sym(body) != bandage.lex.LBRACE {
+        if t.sym(body) is bandage.lex.FAILS | bandage.lex.NEEDS { return false }
+        body = t.past(body)
+    }
+    if body >= item.to || t.sym(body) != bandage.lex.LBRACE { return false }
+    let body_end = t.partner(body)
+    if body_end <= body || body_end > item.to || body_end - body > MOST_USES { return false }
+    for k in body + 1..body_end {
+        let sym = t.sym(k)
+        if sym is bandage.lex.PIPE | bandage.lex.OR && starts_value(t, k) { return false }
+        if sym == bandage.lex.LBRACE && (s.starts_task(k) || is_closure(t, k)) { return false }
+    }
+    true
+}
+
+/// Whether the patterns of the value that ends at `end` bind something, and it is only looked at in `from..to`. The type of
+/// the value is at `held`.
+priv fn Scan.is_payload_viewed(s: Scan, held: u32, from: u32, to: u32, end: u32, view_group: u32 = NONE) -> bool {
+    let t = s.c.t
+    let is_match = t.sym(end) == bandage.lex.LBRACE
+    // Everything that one `is` binds can be seen from the same place.
+    let seen = NONE
+    let is_bound = false
+    for idx in s.other_words {
+        let w = s.words[idx.to_u64()]
+        if w.at < from || w.at >= to { continue }
+        if t.sym(from) == bandage.lex.LET { if w.at > end { continue } }
+        else if is_match { if !s.is_arm_of(w, to) { continue } }
+        else { if seen == NONE { seen = w.from }; if w.from != seen { continue } }
+        // `.Some(row)` has the value itself.
+        let is_whole = is_whole_some(t, w.at)
+        if !is_whole && view_group != NONE { return false }
+        if !s.is_only_viewed(w.sym, if is_whole { .At(held) } else { .Unknown }, w.from, std.num.min(w.to, to), view_group) { return false }
+        is_bound = true
+    }
+    is_bound
+}
+
+/// Whether `w` can be seen from between the arms of the match that closes at `close`, as what their patterns bind.
+priv fn Scan.is_arm_of(s: Scan, w: Word, close: u32) -> bool {
+    let t = s.c.t
+    let i = w.from
+    while i < close && !bandage.lex.is_close(t.sym(i)) { i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 } }
+    i == close
+}

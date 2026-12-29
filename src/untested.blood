@@ -39,7 +39,7 @@ priv fn candidates(p: bandage.project.Project, g: bandage.graph.Graph, r: bandag
     let is_old = old.has(found)
     for k in 0..nodes.len() {
         let n = g.nodes[nodes[k].to_u64()]
-        if is_old[k] || n.is_root || r.state[nodes[k].to_u64()] is .Dead | .Test { continue }
+        if is_old[k] || g.is_root(n) || r.state[nodes[k].to_u64()] is .Dead | .Test { continue }
         let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
         if !is_bench(p, parsed.path(parsed.items[n.item.to_u64()])) { out.push(nodes[k]) }
     }
@@ -55,7 +55,7 @@ priv fn tests(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<u32> {
         let to = from + p.files[f].parsed.items.len().to_u32()
         for i in from..to {
             let n = g.nodes[i.to_u64()]
-            if n.kind is .Test || (n.kind is .Impl && n.is_root) || (in_tests && n.is_root) { out.push(i) }
+            if n.kind is .Test || (n.kind is .Impl && g.is_root(n)) || (in_tests && g.is_root(n)) { out.push(i) }
         }
     }
     out

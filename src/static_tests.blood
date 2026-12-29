@@ -1,0 +1,115 @@
+namespace bandage.check
+
+const BOXES: str = """
+    struct Box { n: u64 }
+    fn Box.none() -> Box { Box { n: 0 } }
+    fn Box.make(n: u64) -> Box { Box { n } }
+    fn Box.pair(a: u64, b: u64 = 2) -> Box { Box { n: a + b } }
+    fn Box.maybe(n: u64) -> Option<Box> { .Some(Box { n }) }
+    fn Box.grown(b: Box, by: u64) -> Box { Box { n: b.n + by } }
+    fn Box.size(b: Box) -> u64 { b.n }
+    const Box.Big: Box = Box { n: 9 }
+    enum Way { Big(u64), Zoom { by: u64 }, Off }
+    fn way() -> Way { .Off }
+    fn page() -> Box { Box { n: 1 } }
+    fn on() -> bool { true }
+    """
+
+/// Whether nothing uses `Box.name` beside `uses` in `main` and the declarations `more`.
+fn is_spare(name: str, uses: str, more: str = "") -> bool {
+    found_of("Box.$name", app("let _ = page().n; let _ = way(); let _ = on()\n$uses", "$BOXES$more")) != ""
+}
+
+test "a call with its type left out takes the arguments of the function and gives a value of that type" {
+    for (name, uses, expected) in [
+        ("none", "let b: Box = .none()", false), ("none", "let b: Box = .none(1)", true)
+        ("make", "let b: Box = .make(1)", false), ("make", "let b: Box = .make()", true), ("make", "let b: Box = .make(1, 2)", true)
+        ("make", "let b: Box = .make(\n1\n)", false), ("make", "let b: Box = .make(n: 1)", false)
+        ("pair", "let b: Box = .pair(1)", false), ("pair", "let b: Box = .pair(1, 2)", false), ("pair", "let b: Box = .pair(1, 2, 3)", true)
+        ("grown", "let b: Box = .grown(page(), 1)", false), ("grown", "let b: Box = .grown(page())", true)
+        ("maybe", "let b: Option<Box> = .maybe(1)", true), ("size", "outside(.size(page()))", true), ("size", "outside().size()", false)
+        // Many arguments are not counted.
+        ("make", "let b: Box = .make(1, 2, 3, 4, 5, 6, 7, 8, 9)", true)
+    ] { std.test.assert_msg(is_spare(name, uses) == expected, "$name in $uses") }
+    let many = "fn Box.many(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> Box { Box { n: a } }"
+    assert !is_spare("many", "let b: Box = .many(1, 2, 3, 4, 5, 6, 7, 8, 9)", many) && is_spare("many", "let b: Box = .many(1, 2)", many)
+}
+
+test "what a function may give back with its type left out may have another name or a parameter's" {
+    for (name, item) in [
+        ("own", "fn Box.own(n: u64) -> Self { Box { n } }"), ("seen", "fn Box.seen(n: u64) -> view Box { page() }")
+        ("full", "fn Box.full(n: u64) -> app.Box { Box { n } }"), ("alias", "type Crate = Box\nfn Box.alias(n: u64) -> Crate { Box { n } }")
+        ("any", "fn Box.any<T>(n: T) -> T { n }"), ("hard", "struct Bad {}\nfn Box.hard(n: u64) -> Box fails { Bad } { Box { n } }")
+    ] { std.test.assert_msg(!is_spare(name, "let b: Box = .$name(1)", item), name) }
+    assert is_spare("nothing", "let b: Box = .nothing(1)", "fn Box.nothing(n: u64) {}") && is_spare("list", "let b: Box = .list(1)", "fn Box.list(n: u64) -> [Box] { [] }")
+}
+
+test "a variant is no constant or function of another type" {
+    let zoom = "fn Box.Zoom(n: u64) -> Box { Box { n } }\nfn Box.Off() -> Box { Box { n: 1 } }"
+    for (name, uses) in [
+        ("Big", "let w: Way = .Big(1)"), ("Zoom", "let w: Way = .Zoom { by: 2 }"), ("Off", "let w: Way = .Off(1)")
+        ("Zoom", "match way() { .Zoom { by } => {}, .Big(n) => {}, _ => {} }")
+    ] { std.test.assert_msg(is_spare(name, uses, zoom), "$name in $uses") }
+    assert !is_spare("Big", "let b = Box.Big") && !is_spare("Zoom", "let b: Box = .Zoom(1)", zoom) && !is_spare("Off", "if on() { page() }\n.Off()", zoom)
+}
+
+test "braces after a condition or a match are no closure, and brackets on the next line are no arguments" {
+    let rest = "struct Page { on: bool, at: u64 }\nfn Box.on(b: Box, f: |u64| -> u64) -> u64 { f(b.n) }\nfn Box.at(b: Box, n: u64) -> u64 { b.n + n }\nfn turn() -> Page { Page { on: true, at: 1 } }"
+    for uses in [
+        "let p = outside()\nlet x = if p.on { (1, 2) } else { (3, 4) }"
+        "let p = outside()\nif p.on { [1, 2] } else { [3] }"
+        "let p = outside()\nif p.on {\nlet k: u64 = 1\n}"
+        "let p = outside()\nwhile p.on { (p.f)(1) }"
+        "let p = outside()\nmatch p.f(1).on { x => x }"
+        "let p = outside()\nmatch p.on { (a, b) => a }"
+        "let p = outside()\nlet k = p.on\n{ x => x }"
+    ] { std.test.assert_msg(is_spare("on", uses, rest), uses) }
+    for uses in [
+        "let p = outside()\np.on { x => x }", "let p = outside()\np.on { (a, b) => a }", "let p = outside()\np.on { mut (a, b), c => a }"
+        "let p = outside()\np.on { x: Vec<(u64, u64)> => 1 }", "let p = outside()\np.on { f: |u64| -> u64, [a, b] => 1 }", "let p = outside()\np.on { => 1 }"
+        "let p = outside()\nmatch way() { .Off => p.on { x => x }, _ => 1 }"
+    ] { std.test.assert_msg(!is_spare("on", uses, rest), uses) }
+    assert is_spare("at", "let p = outside()\nlet k = p.at\n(1, 2)", rest) && is_spare("at", "let p = outside()\nlet k = p.at\n(1)", rest) && !is_spare("at", "let p = outside()\nlet k = p.at(\n1)", rest)
+}
+
+test "a call by a type means no method of another" {
+    let rest = "trait Runs { fn size(x: Self) -> u64 }\nstruct Page { n: u64 }\nfn run<G: Runs>(g: G) -> u64 { G.size(g) }\nstruct Hold { app: u64 }\nfn app.Page.open() -> Page { Page { n: 1 } }\nfn Box.open(b: Box) -> Box { Box { n: b.n } }"
+    for (name, uses) in [
+        ("size", "let _ = run<Page>(outside())"), ("size", "let c = ui.Color.size()"), ("size", "let ui = 1\nlet c = Page.size()"), ("open", "let h = Hold { app: 1 }\nlet c = app.Page.open()")
+    ] { std.test.assert_msg(is_spare(name, uses, rest), "$name in $uses") }
+    // Each of these may still be a value, or another name of the type.
+    for (name, uses) in [
+        ("size", "let c = outside()\nc.Color.size()"), ("size", "let c = Page.FIRST.size()"), ("size", "let T = Box\nlet n = T.size(outside())"), ("open", "let app = outside()\napp.open()")
+    ] { std.test.assert_msg(!is_spare(name, uses, rest), "$name in $uses") }
+}
+
+test "a method that a derive gives is no other type's" {
+    let rest = "@derive(std.Name) enum Tone { Low, High }\n@derive(std.Enum) enum Side { Left, Right }\nenum Plain { One, Two }\nfn tone() -> Tone { .Low }\nfn side() -> Side { .Left }\nfn plain() -> Plain { .One }\nfn Box.name(b: Box) -> str { \"\" }\nfn Box.index(b: Box) -> u64 { b.n }"
+    assert is_spare("name", "let _ = tone().name()", rest) && is_spare("name", "let _ = Side.Left.name()", rest) && is_spare("index", "let _ = side().index()", rest)
+    assert !is_spare("index", "let _ = tone().index()", rest) && !is_spare("name", "let _ = plain().name()", rest)
+}
+
+test "a local in a pattern, a contract or an inner string is no use of a function with its name" {
+    let rest = "fn key(n: u64) -> u64 { n }\nstruct Hit { key: Box, wrap: u64 }\nenum Event { Focus { key: Box }, Drop(Box), Blur }\nfn event() -> Event { .Blur }"
+    let spare = "unused-function:main.blood:app.key"
+    for (uses, expected) in [
+        ("match event() { Event.Focus { key } => say(key.n), _ => {} }", spare.clone())
+        ("match event() { app.Event.Focus { key: k } | app.Event.Drop(k) => say(k.n), _ => {} }", spare.clone())
+        ("match event() { Event.Drop(key) if key.n > 1 => say(key), _ => {} }", spare.clone())
+        ("match event() { .Drop(key) => say(\"$${say(\"$${key.n}\")}\"), _ => {} }", spare.clone())
+        ("let x = key.first.page", spare)
+        ("match event() { Event.Focus { key: k } => say(key), _ => {} }", "")
+        ("match event() { Event.Drop(k) => say(k), _ => say(key(1)) }", "")
+        ("say(\"$${say(\"$${key(1)}\")}\")", "")
+    ] { std.test.assert_eq_str(uses, found_of("app.key", app("$uses\nlet _ = Hit { key: page(), wrap: 1 }", "$BOXES$rest")), expected) }
+    std.test.assert_eq_str("contract", found_of("app.key", app("low(1)", "fn key(n: u64) -> u64 { n }\nfn low(key: u64) requires key < 9 { let _ = key }")), "unused-function:main.blood:app.key")
+    let split = "fn key(n: u64) -> u64 { n }\nfn used() {}\nfn low(key: u64) requires if key < 9 { true } else { false } { let _ = key; used() }"
+    std.test.assert_eq_str("braces in a contract", found_of("app.key", app("low(1)", split)), "unused-function:main.blood:app.key")
+    std.test.assert_eq_str("the body after them", found_of("app.used", app("low(1)", split)), "")
+    std.test.assert_eq_str("attribute", found_of("app.wrap", app("low()", "fn wrap(n: u64) -> u64 { n }\n@overflow(wrap) fn low() {}")), "unused-function:main.blood:app.wrap")
+}
+
+test "a derive on a function gives it members" {
+    let rest = "pub trait work {}\n@derive(app.work) fn Shop(n: u64) -> u64 { n }"
+    std.test.assert_eq_str("used", found_of("Shop", app("outside(Shop.Registry {})", rest)), "")
+}

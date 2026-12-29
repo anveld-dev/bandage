@@ -8,7 +8,7 @@ test "what a baseline records is hidden until it grows, and what is gone is coun
     let old: Vec<bandage.finding.Finding> = [at(.HighComplexity, "a.blood", "app.f", 30), at(.UnusedConst, "a.blood", "app.C", 1), at(.CodeDuplication, "a.blood", "dup:0011", 2)]
     let k = parse(render(old))?
     let now: Vec<bandage.finding.Finding> = [at(.HighComplexity, "a.blood", "app.f", 30), at(.CodeDuplication, "a.blood", "dup:0011", 3), at(.UnusedConst, "b.blood", "app.D", 1)]
-    let t = apply(k, bandage.check.EVERYTHING.to_vec(), mut now)
+    let t = apply(k, bandage.rules.EVERYTHING.to_vec(), mut now)
     assert t.hidden == 1 && t.gone == 1
     assert now.len() == 2 && now[0].was == 2 && now[1].was == 0
 }
@@ -21,7 +21,7 @@ test "a rule that did not run cannot say a known finding is gone" {
     // Nor that a comment suppresses something again.
     for (name, by_other, by_same) in [("unused-const", 0u32, 1u32), ("all rules", 0, 0), ("no-such-rule", 1, 1)] {
         let known = of([at(.StaleSuppression, "a.blood", name, 1)])
-        assert apply(known, [.Complexity], mut now).gone == by_other && apply(known, [.Dead], mut now).gone == by_same && apply(known, bandage.check.EVERYTHING.to_vec(), mut now).gone == 1
+        assert apply(known, [.Complexity], mut now).gone == by_other && apply(known, [.Dead], mut now).gone == by_same && apply(known, bandage.rules.EVERYTHING.to_vec(), mut now).gone == 1
     }
 }
 

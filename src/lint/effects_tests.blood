@@ -1,0 +1,510 @@
+namespace bandage.lint.effects
+
+/// The same as `collect` for a file whose neighbors nobody asks.
+priv fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
+    let links = Links.new()
+    collect(c, mut out, mut links)
+    drop_unconfirmed(links.late, mut out)
+}
+
+/// `rule:name` for each finding in `src`, in the order of the lines.
+priv fn found(src: str) -> str {
+    let hits = bandage.lint.sample("namespace app\n$src\nfn canary() -> u8 { provide { std.mem.Arena } { 7 } }\n", { c, mut out => scan(c, mut out) })
+    hits.sort_by { a, b => if a.line == b.line { a.message.cmp(b.message) } else { a.line.cmp(b.line) } }
+    // Code that does not parse has no findings, not even this one.
+    if hits.len() == 0 || short(hits[hits.len() - 1]) != "arena" { return "no sense" }
+    std.text.join([short(hits[i]) for i in 0..hits.len() - 1], " ")
+}
+
+priv fn short(h: bandage.lint.Hit) -> str {
+    match h.rule {
+        .UnusedPureResult => "result:${h.message.split("`")[1]}"
+        .UnusedNeeds => "needs:${h.message.split("`")[1]}"
+        .UnusedFails => "fails:${h.message.split("`")[1]}"
+        .DeadProvideArena => "arena"
+        _ => "other"
+    }
+}
+
+/// What is found of a function that lists the clock, with these statements.
+priv fn timed(body: str) -> str { found("$KNOWN\nfn f(x: X, n: u64, job: fn(u64) -> u64) -> u64 needs { std.sys.Clock } {\n$body\n}") }
+
+/// What is found of a function that lists the failure `Bad`, with these statements.
+priv fn failing(body: str) -> str { found("$KNOWN\nfn f(x: X, n: u64, job: fn(u64) -> u64) -> u64 fails { Bad } {\n$body\n}") }
+
+/// What is found of a function that provides an arena to these statements.
+priv fn lent(body: str) -> str { found("$KNOWN\nfn f(x: X, n: u64, job: fn(u64) -> u64) -> u64 {\nprovide { std.mem.Arena } {\n$body\n}\n}") }
+
+/// What is found of a function with these statements.
+priv fn dropping(body: str) -> str { found("$KNOWN\nfn f(x: X, n: u64) {\n$body\n}") }
+
+priv const KNOWN: str = "@derive(Copy)
+struct Bad {}
+@derive(Copy)
+struct Worse {}
+@derive(Copy)
+enum Kind { Missing, Odd(u64) }
+type Trouble = Bad
+struct X { n: u64 }
+fn X.size(x: X) -> u64 { x.n }
+fn X.tick(x: X) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + x.n }
+fn plus(a: u64, b: u64) -> u64 { a + b }
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+fn Now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+fn bad(n: u64) -> u64 fails { Bad } { if n > 3 { fail Bad {} }; n }
+fn worse(n: u64) -> u64 fails { Worse } { if n > 3 { fail Worse {} }; n }
+fn trouble(n: u64) -> u64 fails { Trouble } { if n > 3 { fail Bad {} }; n }
+fn result(n: u64) -> Result<u64, Bad> { .Ok(n) }
+fn lend() -> u64 needs { std.mem.Arena } { 1 }"
+
+test "the declarations the other tests build on have no findings" {
+    assert found(KNOWN) == ""
+}
+
+test "a service nothing uses is reported" {
+    assert found("fn calc(n: u8) -> u8 needs { std.sys.Clock } { n + 1 }") == "needs:Clock"
+    assert found("fn calc() needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } { std.sys.Clock.sleep(1) }") == "needs:Fs needs:Tasks"
+    assert timed("n") == "needs:Clock"
+    assert timed("plus(n, x.n.to_u64())") == "needs:Clock"
+    assert timed("std.num.min(n, 3)") == "needs:Clock"
+    assert timed("job(n)") == "needs:Clock"
+    assert timed("let k = Kind.Odd(n)\nlet o: Option<u64> = .Some(n)\nlet p = X { n }\nif o is .Some(m) { m } else { p.n }") == "needs:Clock"
+    assert timed("// std.sys.Clock.now()\nlet s = \"Clock.now()\"\ns.len()") == "needs:Clock"
+    assert timed("let s = \"$${plus(n, 1)} $${n}\"\ns.len()") == "needs:Clock"
+    // The text of a string is no code.
+    assert timed("let s = \"(\"\nlet q = \"?\"\nlet b = \"}\"\nlet f = \"$${plus(n, 1)} (\"\ns.len()") == "needs:Clock"
+}
+
+test "a service is used by name, by a function of the file, and in a string" {
+    assert timed("std.sys.Clock.now()") == ""
+    assert timed("now()") == ""
+    assert timed("app.now()") == ""
+    assert timed("Now()") == ""
+    assert timed("plus(1, now())") == ""
+    assert timed("x.tick()") == ""
+    assert timed("let s = \"$${now()}\"\ns.len()") == ""
+    assert timed("let s = \"$${std.sys.Clock.now()}\"\ns.len()") == ""
+    assert timed("std.sys.Poll.wait_timers(1)") == ""
+    assert found("fn f(n: u64) -> u64 needs { std.sys.Clock } requires n < std.sys.Clock.now() { n }") == ""
+    assert found("fn f() -> bool needs { std.sys.Fs } { std.sys.Stdio.stdin_stat() is .Some(_) }") == ""
+    assert found("fn f() -> bool needs { std.sys.Fs } { std.sys.Stdio.stdout_is_tty() }") == "needs:Fs"
+}
+
+test "code from elsewhere may use any service" {
+    assert timed("elsewhere(n)") == ""
+    assert timed("Elsewhere(n)") == ""
+    assert timed("Client.Send(n)") == ""
+    assert timed("http.min(n)") == ""
+    assert timed("x.elsewhere()") == ""
+    // `x` may have been given another type on the way.
+    assert timed("x.size()") == ""
+    assert timed("x.Send(n)") == ""
+    assert timed("x.size().Send(n)") == ""
+    assert timed("elsewhere { n }") == ""
+    assert timed("view<X>(n)") == ""
+    assert timed("std.sys.stdin_size()") == ""
+    assert timed("let s = \"$${elsewhere(n)}\"\ns.len()") == ""
+    assert timed("let g = { a: u64 => a }\ng(n)") == ""
+    assert timed("provide { Elsewhere } { n }") == ""
+    assert timed("scope { s => n }") == ""
+}
+
+test "only services that say when they are used are looked for" {
+    assert found("fn f() -> u8 needs { std.sys.Host } { 1 }") == ""
+    assert found("fn f() -> u8 needs { std.mem.Arena } { 1 }") == ""
+    assert found("fn f() -> u8 needs { std.os.Libc } { 1 }") == ""
+    assert found("fn f() -> u8 needs { http.Client } { 1 }") == ""
+    assert found("service Mark {}\nfn f() -> u8 needs { Mark } { 1 }") == ""
+}
+
+test "a service of the file is used through its own operations" {
+    let log = "service Log { fn put(line: str); }"
+    assert found("$log\nfn f() -> u8 needs { Log } { 1 }") == "needs:Log"
+    assert found("$log\nfn f() needs { Log } { Log.put(\"a\") }") == ""
+    assert found("$log\nfn f() needs { Log, std.sys.Clock } { Log.put(\"a\") }") == "needs:Clock"
+    // Defined in another file, with needs of its own.
+    assert found("$log\nfn f() needs { Log, std.sys.Clock } { Log.stamp() }") == ""
+    assert found("$log\nfn note() needs { Log } { Log.put(\"a\") }\nfn f() needs { Log, std.sys.Fs } { note() }") == "needs:Fs"
+}
+
+test "what a layer needs is needed by whoever provides it" {
+    let layer = "service Log { fn put(line: str); }\nlayer Timed for Log needs { std.sys.Clock } { fn put(line: str) { std.sys.Clock.sleep(1) } }"
+    assert found("$layer\nfn f() -> u8 needs { std.sys.Clock } { provide { Timed } { 1 } }") == ""
+    assert found("$layer\nfn f() -> u8 needs { std.sys.Clock, std.sys.Fs } { provide { Timed } { 1 } }") == "needs:Fs"
+}
+
+test "a signature that something else decides is left alone" {
+    assert found("trait T { fn go(self) -> u8; }\nservice S { fn go() -> u8 fails { Bad }; }") == ""
+    assert found("@todo\nfn f() -> u8 needs { std.sys.Clock } { 1 }") == ""
+    assert found("@target(linux)\nfn f() -> u8 needs { std.sys.Clock } { 1 }") == ""
+    assert found("@inline(always)\nfn f() -> u8 needs { std.sys.Clock } { 1 }") == "needs:Clock"
+}
+
+test "a failure nothing raises is reported" {
+    assert found("@derive(Copy)\nstruct Bad {}\nfn lookup() -> u8 fails { Bad } { 3 }") == "fails:Bad"
+    assert failing("n") == "fails:Bad"
+    assert failing("elsewhere(n)") == "fails:Bad"
+    assert failing("let _ = try result(n)\nn") == "fails:Bad"
+    assert failing("n.lookup(1) ?? 3") == "fails:Bad"
+    assert failing("// fail Bad {}\n\"fail Bad {}\".len()") == "fails:Bad"
+    assert found("$KNOWN\nfn f(n: u64) -> u64 fails { Bad, Worse } { bad(n)? }") == "fails:Worse"
+    assert found("$KNOWN\nfn f(n: u64) -> u64 fails { Bad, Worse } { fail Worse {} }") == "fails:Bad"
+}
+
+test "a failure is raised by name, by variant and by a call" {
+    assert failing("fail Bad {}") == ""
+    assert failing("if n > 1 { fail app.Bad {} }; n") == ""
+    assert failing("bad(n)?") == ""
+    assert failing("trouble(n)?") == ""
+    assert failing("result(n)?") == ""
+    assert failing("elsewhere(n)?") == ""
+    assert failing("x.elsewhere()?") == ""
+    assert failing("bad(n) catch { e => fail e }") == ""
+    assert failing("let s = \"$${bad(n)?}\"\ns.len()") == ""
+    assert found("$KNOWN\nfn f() fails { Kind } { fail .Missing }") == ""
+    assert found("$KNOWN\nfn f() fails { Kind } { fail Kind.Odd(3) }") == ""
+    assert found("$KNOWN\nfn f() fails { Kind, Bad } { fail .Missing }") == "fails:Bad"
+}
+
+test "a failure from elsewhere may be the listed one" {
+    assert failing("fail elsewhere(n)") == ""
+    assert failing("fail Elsewhere(n)") == ""
+    assert failing("fail std.sys.io(.Invalid, \"a\")") == ""
+    assert failing("fail x.elsewhere") == ""
+    assert found("fn f() fails { std.sys.IoError } { fail std.sys.io(.Invalid, \"a\") }") == ""
+    // By another name.
+    assert found("$KNOWN\nfn f() fails { Trouble } { fail Bad {} }") == ""
+    assert found("fn f() fails { other.Bad } { fail Bad {} }") == ""
+}
+
+test "a failure without a mark is seen" {
+    assert failing("with_timeout(n) { n }") == ""
+    assert failing("race { { n }, { 1 } }") == ""
+    assert failing("provide { Elsewhere } { n }") == ""
+    assert found("struct Bad {}\nservice Log { fn put(line: str); }\nlayer L for Log fails { Bad } { fn put(line: str) {} }\nfn f() -> u8 fails { Bad } { provide { L } { 1 } }") == ""
+    assert found("fn run<E>(job: fn() fails E -> u8) -> u8 fails E { job()? }") == ""
+}
+
+test "a value called `needs` or `fails` opens no clause" {
+    assert found("struct Bad {}\nfn f(fails: bool) fails { Bad } { if fails { fail Bad {} } }") == ""
+    assert found("fn f(needs: Vec<u8>) needs { std.sys.Clock } { for n in needs { std.sys.Clock.sleep(n) } }") == ""
+}
+
+test "an arena nothing allocates from is reported" {
+    assert lent("n") == "arena"
+    assert lent("plus(n, x.n.to_u64())") == "arena"
+    assert lent("let v: Vec<u64> = Vec.new()\nv.push_u64(n)\nv[0]") == "arena"
+    assert found("test \"t\" { provide { std.mem.Arena } { assert 1 == 1 } }") == "arena"
+    // The outer one, as all is taken from the inner.
+    assert lent("provide { std.mem.Arena } { lend() }") == "arena"
+}
+
+test "an arena is used by a function that needs it, a list, and code from elsewhere" {
+    assert lent("lend()") == ""
+    assert lent("let v: [u64] = [n, 2]\nv[0]") == ""
+    assert lent("let v = std.slice.new<u64>(3)\nv[0]") == ""
+    assert lent("elsewhere(n)") == ""
+    assert lent("x.elsewhere()") == ""
+    assert lent("\"$${lend()}\".len()") == ""
+    assert lent("quote { n }\nn") == ""
+}
+
+test "only a block that is given an arena and nothing else is looked at" {
+    assert found("fn f() -> u8 { provide { std.mem.Arena, std.os.Libc } { 1 } }") == ""
+    assert found("fn f() -> u8 { provide { Arena, std.os.Libc } { 1 } }") == ""
+    assert found("service Arena {}\nfn f() -> u8 { provide { Arena } { 1 } }") == ""
+    assert found("fn f() -> u8 { provide { mem.Arena } { 1 } }") == ""
+}
+
+/// The words that the fix for the one dead arena in `src` takes out, and the one after them.
+priv fn cut(src: str) -> str {
+    let out = "none"
+    let _ = bandage.lint.sample("namespace app\n$src\n", { c, mut found =>
+        scan(c, mut found)
+        assert found.len() == 1 && found[0].rule is .DeadProvideArena
+        if found[0].edit is .Some(e) {
+            assert e.replacement == ""
+            out = std.text.join(["${c.t.text(i)}" for i in e.from..e.to + 1], " ")
+        }
+    })
+    out
+}
+
+test "the fix takes out the arena and leaves the block" {
+    let words = "provide { std . mem . Arena } {"
+    assert cut("fn hello() -> u8 { provide { std.mem.Arena } { 7 } }") == words
+    assert cut("fn f() -> u8 { let x = provide { std.mem.Arena } { 7 }; x }") == words
+    assert cut("fn f() -> u8 { let x = 1\nprovide { std.mem.Arena } {\n// kept\nx } }") == words
+    assert cut("fn f(n: u8) -> u8 { match n { 0 => provide { std.mem.Arena } { 7 }, _ => 1 } }") == words
+    assert cut("fn f(n: u8) { provide { std.mem.Arena } { let _ = n }\nlet _ = n }") == words
+}
+
+test "there is no fix where the block alone may mean something else" {
+    // Read as a closure of the call, or as the fields of a pattern.
+    assert cut("fn f(n: u8) -> u8 { plus(provide { std.mem.Arena } { 7 }, n) }") == "none"
+    assert cut("fn f(n: K) -> u8 { if n is .A && provide { std.mem.Arena } { true } { 1 } else { 2 } }") == "none"
+    // Read as a statement, which the rest does not go on with.
+    assert cut("fn f() -> u8 { provide { std.mem.Arena } { 7 } + 1 }") == "none"
+    assert cut("fn f() -> u8 { provide { std.mem.Arena } { 7 }.min(3) }") == "none"
+    assert cut("fn f() { provide { std.mem.Arena } {} }") == "none"
+    // The comment would go too.
+    assert cut("fn f() -> u8 { provide { std.mem.Arena }\n// why\n{ 7 } }") == "none"
+}
+
+test "a result that nothing takes is reported" {
+    assert found("fn plus(n: u8) -> u8 { n + 1 }\npub fn main() { plus(4); () }") == "result:plus"
+    assert dropping("plus(n, 1)\nlet _ = n") == "result:plus"
+    assert dropping("app.plus(n, 1);") == "result:plus"
+    assert dropping("let s = \"{\"\nplus(n, 1)\nlet _ = s") == "result:plus"
+    assert dropping("X.size(x)\nplus(n, 1);") == "result:size result:plus"
+    assert dropping("if n > 1 { plus(n, 1) } else if n > 0 { plus(n, 2) } else { plus(n, 3) }\nlet _ = n") == "result:plus result:plus result:plus"
+    assert dropping("for i in 0..n { plus(i, 1) }") == "result:plus"
+    assert dropping("while n > 3 { plus(n, 1) }") == "result:plus"
+    assert dropping("defer plus(n, 1)\nlet _ = n") == "result:plus"
+    assert found("$KNOWN\ntest \"t\" { plus(1, 2); assert true }") == "result:plus"
+}
+
+test "a result that something takes is not" {
+    assert dropping("let _ = plus(n, 1)") == ""
+    assert dropping("let y = plus(n,\nplus(n, 1))\nlet _ = y") == ""
+    assert dropping("let y = n +\nplus(n, 1)\nlet _ = y") == ""
+    assert dropping("let y = if n > 1 { plus(n, 1) } else { plus(n, 2) }\nlet _ = y") == ""
+    assert dropping("let y = match n { 0 => plus(n, 1), _ => { plus(n, 2) } }\nlet _ = y") == ""
+    assert dropping("let y = { plus(n, 1) }\nlet _ = y") == ""
+    assert dropping("if plus(n, 1) > 2 { return }") == ""
+    assert dropping("plus(n, 1)\n.elsewhere()") == ""
+    assert dropping("elsewhere { plus(n, 1) }") == ""
+    assert found("$KNOWN\nfn f(n: u64) -> u64 { plus(n, 1) }") == ""
+    assert found("$KNOWN\nfn f(n: u64) -> u64 { if n > 1 { plus(n, 1) } else { plus(n, 2) } }") == ""
+    assert found("$KNOWN\nfn f(n: u64) -> u64 { return plus(n, 1) }") == ""
+}
+
+test "a call that may do more than return is not reported" {
+    let called = "fn main() {\ngo(1)\nlet _ = 1\n}"
+    assert found("fn go(n: u8) -> u8 { n }\n$called") == "result:go"
+    assert found("fn go(n: u8) { let _ = n }\n$called") == ""
+    assert found("fn go(n: u8) -> () { let _ = n }\n$called") == ""
+    assert found("fn go(n: u8) -> u8 needs { std.sys.Clock } { std.sys.Clock.sleep(1); n }\n$called") == ""
+    assert found("struct Bad {}\nfn go(n: u8) -> u8 fails { Bad } { fail Bad {} }\n$called") == ""
+    assert found("fn go(mut n: u8) -> u8 { n += 1; n }\n$called") == ""
+    assert found("fn go(n: fn() -> u8) -> u8 { n() }\n$called") == ""
+    assert found("fn go(n: Elsewhere) -> u8 { 1 }\n$called") == ""
+    assert found("fn go<T>(n: T) -> T { n }\n$called") == ""
+    assert found("fn go(n: u8) -> u8 { assert n > 1; n }\n$called") == ""
+    assert found("fn go(n: u8) -> u8 { dbg(n) }\n$called") == ""
+    assert found("struct S { at: std.sync.Mutex<u8> }\nfn go(n: S) -> u8 { 1 }\n$called") == ""
+    assert found("linear struct S { at: u8 }\nfn go(move n: S) -> u8 { 1 }\n$called") == ""
+    assert found("@interior_mut\nstruct S { at: u8 }\nfn go(n: S) -> u8 { 1 }\n$called") == ""
+    assert found("struct S { at: u8 }\nenum E { A, B(S) }\nfn go(n: E) -> u8 { 1 }\n$called") == "result:go"
+}
+
+test "a call is only known by a name that means one function" {
+    assert dropping("elsewhere(n)\nlet _ = n") == ""
+    assert dropping("other.plus(n, 1)\nlet _ = n") == ""
+    assert dropping("x.size()\nlet _ = n") == ""
+    assert dropping("let plus = { a: u64, b: u64 => note(a) }\nplus(n, 1)\nlet _ = n") == ""
+    assert found("@target(linux)\nfn go() -> u8 { 1 }\n@target(macos)\nfn go() -> u8 { 2 }\nfn f() { go(); () }") == ""
+}
+
+test "findings are at the function header, the arena and the call" {
+    let src = "namespace app\nstruct Bad {}\nfn f() -> u8\n    needs {\n        std.sys.Clock,\n    } fails {\n        Bad\n    } {\n    let x = 1\n    provide {\n        std.mem.Arena } { x }\n}\nfn g() {\n    f2(\n        1)\n    ()\n}\nfn f2(n: u8) -> u8 { n }\n"
+    let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out) })
+    hits.sort_by { a, b => a.line.cmp(b.line) }
+    assert std.text.join(["${short(h)}:${h.line}:${h.name}" for h in hits], " ") == "needs:Clock:3:app.f fails:Bad:3:app.f arena:10:app.f result:f2:14:app.g"
+}
+
+/// Everything the scan has a branch for, in a few lines.
+priv const DENSE: str = "namespace app
+struct Bad {}
+enum Kind { Missing, Odd(u64) }
+layer L for S needs { std.sys.Clock } fails { Bad } { fn go() { x() } }
+fn plus<T: Ord<u8>>(a: u64, k: Kind) -> u64 needs { std.sys.Clock, S } fails { Bad, Kind } requires a > 1 {
+    let .Some(y) = k else { plus(1, 2) }
+    if a is .Some { n } && y { plus<X<u8>>(1, 2) } else if b { fail .Odd(3) } else { fail a.B }
+    for i in 0..3 { provide { std.mem.Arena } { [1, \"$${plus(1)? catch { [f(x)] }}\"] } }
+    defer f(x) { y => y }?
+    match k { .Odd(m) if m > 1 => plus(1, 2), _ => { g()? } }
+    let _ = try { a.b.C(1) } catch { Bad { .. } => quote { z } }
+    provide { S = L(plus(1)), std.mem.Arena } { while x { plus(1, 2) } }
+}
+test \"t\" { provide { std.mem.Arena } {} ; plus(1, 2) }
+"
+
+test "code that is cut off anywhere or misses a mark stops nothing" {
+    let n: u64 = 0
+    let from: u64 = 0
+    for i in 0..DENSE.len() {
+        if !(DENSE.byte(i) is ' ' | '\n' | '{' | '}' | '(' | ')' | '<' | '>' | '.' | '?') { continue }
+        n += bandage.lint.sample(DENSE[0..i].clone(), { c, mut out => scan(c, mut out) }).len()
+        n += bandage.lint.sample("${DENSE[0..from]}${DENSE[i..DENSE.len()]}", { c, mut out => scan(c, mut out) }).len()
+        from = i
+    }
+    assert n > 0
+}
+
+test "deep nesting is gone through without depth" {
+    for (open, close) in [("(", ")"), ("if n > 1 { ", " }"), ("provide { std.mem.Arena } { ", " }"), ("plus(1, ", ")")] {
+        let src = "namespace app\nfn plus(a: u64, b: u64) -> u64 { a }\nfn f(n: u64) needs { std.sys.Clock } { ${std.text.repeat(open, 400)}plus(n, 1)${std.text.repeat(close, 400)}; () }\n"
+        let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out) })
+        assert hits.len() > 0
+    }
+}
+
+/// What is found with two failures listed by a function that has these statements.
+priv fn risky(body: str) -> str { found("$KNOWN\nfn both(n: u64) -> u64 fails { Bad, Worse } { bad(n)? + worse(n)? }\nfn f(x: X, n: u64) -> u64 fails { Bad, Worse } {\n$body\n}") }
+
+test "a failure that a catch takes does not leave the function" {
+    assert failing("bad(n) catch { Bad {} => 1 }") == "fails:Bad"
+    assert failing("bad(n) catch { _ => 1 }") == "fails:Bad"
+    assert failing("try { bad(n)? } catch { Bad { .. } => 1 }") == "fails:Bad"
+    assert failing("let r = try { bad(n)? }\nif r is .Ok(m) { m } else { 1 }") == "fails:Bad"
+    assert risky("try { both(n)? } catch { Bad { .. } => 1, _ => ? }") == "fails:Bad"
+    assert risky("try { both(n)? } catch { Bad { .. } | Worse {} => 1 }") == "fails:Bad fails:Worse"
+    assert risky("bad(n) catch { Bad { .. } => fail Worse {} }") == "fails:Bad"
+    assert risky("try { both(n)? } catch {\nBad { .. } => { worse(n)? }\nWorse {} => 1\n}") == "fails:Bad"
+}
+
+test "a failure that a catch lets through leaves the function" {
+    assert failing("try { bad(n)? } catch { _ => ? }") == ""
+    assert failing("try { bad(n)? } catch { e => fail e }") == ""
+    assert failing("try { bad(n)? } catch { Bad { .. } if n > 3 => 1, _ => ? }") == ""
+    assert failing("try { bad(n)? } catch { _ => 1 }\nbad(n)?") == ""
+    assert failing("let r = try { bad(n)? }\nr?") == ""
+    assert risky("try { both(n)? } catch { Bad { n: 3 } => 1, _ => ? }") == ""
+    assert found("$KNOWN\nfn kind(n: u64) -> u64 fails { Kind } { fail Kind.Odd(n) }\nfn f(n: u64) -> u64 fails { Kind } { try { kind(n)? } catch { Kind.Missing => 1, _ => ? } }") == ""
+    // The arm of the inner one raises what the outer one lets through.
+    assert risky("try { try { worse(n)? } catch { Worse {} => bad(n)? } } catch { Worse {} => 1, _ => ? }") == "fails:Worse"
+}
+
+/// What is found of a function that lists a log and the clock, with these statements.
+priv fn logged(body: str) -> str {
+    let layers = "service Log { fn put(line: str); }\nlayer Quiet: Log { fn put(line: str) {} }\nlayer Timed: Log needs { std.sys.Clock } { fn put(line: str) { std.sys.Clock.sleep(1) } }\nlayer Twice: Log needs { Log } { fn put(line: str) { Log.put(line) } }"
+    found("$KNOWN\n$layers\nfn f() needs { Log, std.sys.Clock } {\n$body\n}")
+}
+
+test "a service that the function provides itself is not the one it lists" {
+    assert logged("provide { Quiet } { Log.put(\"a\") }") == "needs:Clock needs:Log"
+    assert logged("provide { Log = Quiet } { Log.put(\"a\") }\nlet _ = now()") == "needs:Log"
+    assert logged("provide { std.sys.Clock.Fixed } { let _ = now() }\nLog.put(\"a\")") == "needs:Clock"
+    assert logged("provide { Timed } { Log.put(\"a\") }") == "needs:Log"
+    // Outside the block, and by a layer that hands on to the one around it.
+    assert logged("provide { Quiet, std.sys.Clock.Fixed } { Log.put(\"a\") }\nLog.put(\"b\")") == "needs:Clock"
+    assert logged("provide { Twice } { Log.put(\"a\") }") == "needs:Clock"
+    assert logged("provide { Elsewhere } { Log.put(\"a\") }") == ""
+}
+
+test "only who holds a service may provide one that reaches the machine" {
+    assert logged("provide { std.sys.Clock.Live } { let _ = now() }") == "needs:Log"
+    assert found("fn f() needs { std.sys.Fs } { provide { std.sys.SystemFs } {} }") == ""
+    assert found("fn f() needs { std.sys.Fs } { provide { std.sys.Fs.Empty } {} }") == "needs:Fs"
+    assert logged("provide { std.sys.Clock.Fixed, Timed } { Log.put(\"a\") }") == "needs:Log"
+}
+
+test "what another caller does without, a function of another file does without" {
+    assert found("fn g(n: u64) -> u64 { far(n) }\nfn f(n: u64) -> u64 needs { std.sys.Clock } { far(n) }") == "needs:Clock"
+    assert found("fn g(n: u64) -> u64 needs { std.sys.Fs } { far(n) }\nfn f(n: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } { far(n) }") == "needs:Clock"
+    // Neither can be what it needs.
+    assert found("fn g(n: u64) -> u64 needs { std.sys.Fs } { far(n) }\nfn f(n: u64) -> u64 needs { std.sys.Clock } { far(n) }") == "needs:Fs needs:Clock"
+    assert found("test \"t\" { assert far(1) == 1 }\nfn f(n: u64) -> u64 needs { std.sys.Clock } { far(n) }") == "needs:Clock"
+    assert found("fn g(n: u64) -> u64 { net.far(n) }\nfn f(n: u64) -> u64 needs { std.sys.Clock } { net.far(n) }") == "needs:Clock"
+    // It has the service all the same, or may be another function.
+    for other in [
+        "fn g(n: u64) -> u64 needs { std.sys.Host } { far(n) }", "fn g(n: u64) -> u64 needs { Elsewhere } { far(n) }"
+        "fn g(n: u64) -> u64 { provide { std.sys.Clock.Fixed } { far(n) } }", "fn g(n: u64) -> u64 { provide { Elsewhere } { far(n) } }"
+        "test \"t\" { provide { std.sys.Host } { far(1) } }", "fn g(n: u64) -> u64 { hand { n => far(n) } }"
+        "fn g(n: u64) -> u64 { other.far(n) }", "fn g(far: |u64| -> u64, n: u64) -> u64 { far(n) }", "@todo\nfn g(n: u64) -> u64 { far(n) }", "fn g(n: u64) -> u64 { n.far(n) }"
+    ] { assert found("$other\nfn f(n: u64) -> u64 needs { std.sys.Clock } { far(n) }") == "" }
+}
+
+test "what another caller does not fail with, a function of another file does not fail with" {
+    let f = "fn f(n: u64) -> u64 fails { Bad, Worse } { far(n)? }"
+    assert found("$KNOWN\nfn g(n: u64) -> u64 fails { Bad } { far(n)? }\n$f") == "fails:Worse"
+    assert found("$KNOWN\nfn g(n: u64) -> u64 fails { Bad } { fail far(n) }\nfn f(n: u64) -> u64 fails { Bad, Worse } { fail far(n) }") == "fails:Worse"
+    for other in [
+        "fn g(n: u64) -> u64 fails { Bad } { try { far(n)? } catch { Worse {} => 1, _ => ? } }", "test \"t\" { assert far(1)? == 1 }"
+        "fn g(n: u64) -> Result<u64, Bad> { far(n)? }", "fn g<E>(n: u64) -> u64 fails E { far(n)? }", "fn g(n: u64) -> u64 { far(n) catch { _ => 1 } }"
+        "fn g(n: u64) -> u64 fails { Elsewhere } { far(n)? }", "fn g(n: u64) -> u64 fails { Bad } { fail far(n) }"
+    ] { assert found("$KNOWN\n$other\n$f") == "" }
+}
+
+test "a function that is handed on brings along what it does" {
+    assert found("$KNOWN\nfn g(n: u64) -> u64 { far(plus, n) }\nfn tick(n: u64) -> u64 needs { std.sys.Clock } { now() + n }\nfn f(n: u64) -> u64 needs { std.sys.Clock } { far(tick, n) }") == ""
+    assert found("$KNOWN\nfn g(n: u64) -> u64 fails { Worse } { far(worse, n)? }\nfn f(n: u64) -> u64 fails { Bad } { far(bad, n)? }") == ""
+}
+
+test "what the functions of std do is known" {
+    assert timed("std.text.trim(\"a\").len()") == "needs:Clock"
+    assert timed("std.sys.Command.new(\"a\")\nn") == "needs:Clock"
+    assert timed("std.time.sleep(n)") == ""
+    assert found("fn f() needs { std.sys.Fs, std.sys.Env } { std.sys.which(\"a\") }") == ""
+    assert found("fn f(p: str) -> str needs { std.sys.Fs, std.sys.Env } { std.path.resolve(p) }") == "needs:Env"
+    let listed = "fails { std.Malformed, std.Overflow, std.NotFound }"
+    assert found("fn f(s: str) -> u64 $listed { std.num.parse_u64(s)? }") == "fails:NotFound"
+    assert found("fn f(s: str) -> u64 $listed { std.text.find(s, \"a\")? }") == "fails:Malformed fails:Overflow"
+    // `Fault` may be another name for the `IoError` that is not listed.
+    assert found("fn f(p: str) -> str needs { std.sys.Fs } fails { other.Fault, std.Malformed } { std.sys.Fs.read_text(p)? }") == ""
+    assert found("fn f(p: str) -> str needs { std.sys.Fs } fails { other.Fault, std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(p)? }") == "fails:Fault"
+    assert found("fn f(s: str) -> u64 $listed { std.nowhere.find(s, \"a\")? }") == ""
+}
+
+test "the methods of a list, a text and a number are known by the type of the value" {
+    assert timed("let v: Vec<u64> = []\nv.push(n)\nv.len()") == "needs:Clock"
+    assert timed("let v = Vec.new<u64>()\nv.push(n)\nv.len()") == "needs:Clock"
+    assert timed("let v = elsewhere\nv.push(n)\nn") == ""
+    // Two values of one name.
+    assert timed("let v: Vec<u64> = []\nif n > 3 { let v = Elsewhere\nv.push(n) }\nn") == ""
+    assert found("struct Set { n: u64 }\nfn f(s: Set) needs { std.sys.Clock } { s.push(1) }") == ""
+    assert found("fn f<Vec>(v: Vec) needs { std.sys.Clock } { v.push(1) }") == ""
+    assert found("$KNOWN\nfn f(v: Vec<u64>) -> u64 fails { Bad, std.NotFound } { v.get(1)? }") == "fails:Bad"
+    // The failure of the closure, or of what is in the list.
+    assert found("$KNOWN\nfn f(mut v: Vec<u64>, by: |u64| -> u64) fails { Bad } { v.sort_by_key(by)? }") == ""
+    assert found("$KNOWN\nfn f(o: Option<u64>) -> u64 fails { Bad } { o.ok_or(Bad {})? }") == ""
+}
+
+test "an assert is a use of what a test asserts with" {
+    assert found("fn f(n: u64) needs { std.test.Asserts } { assert n > 1 }") == ""
+    assert found("fn f(n: u64) -> u64 needs { std.test.Asserts } { n + 1 }") == "needs:Asserts"
+}
+
+test "an arena is not taken from by a function that another caller gives none" {
+    assert found("fn g() -> u64 { far(1) }\nfn f() -> u64 { provide { std.mem.Arena } { far(2) } }") == "arena"
+    assert found("fn g() -> u64 { provide { std.mem.Arena } { far(1) } }") == ""
+    assert found("test \"t\" { provide { std.mem.Arena } { far(1) } }\nfn f() -> u64 { provide { std.mem.Arena } { far(2) } }") == ""
+}
+
+test "a value of std that nothing takes is reported" {
+    assert found("fn f(s: str) { std.text.trim(s)\n() }") == "result:trim"
+    assert found("fn f(s: str) { s.trim()\n() }") == "result:trim"
+    assert found("fn f(root: str) { std.path.join(root, \"a\"); () }") == "result:join"
+    assert found("fn f(s: str) { let _ = s.trim()\n() }") == ""
+    assert found("fn f(s: str) -> str { s.trim() }") == ""
+    assert found("fn f(mut s: str) { s.push(\"a\")\n() }") == ""
+    assert found("fn f(s: Elsewhere) { s.trim()\n() }") == ""
+    assert found("fn f(s: Elsewhere) { std.text.push(s)\n() }") == ""
+}
+
+/// The rest of what the scan has a branch for.
+priv const DENSER: str = "service S { fn go(); }
+layer Q: S { fn go() {} }
+layer T: S needs { S, std.sys.Clock } { fn go() { S.go() } }
+fn a(s: str, mut v: Vec<u64>) -> u64 needs { S, std.sys.Clock, std.sys.Fs } fails { Bad, std.NotFound, o.Far } {
+    let w: [u64] = []; let k = Vec.new<u64>(); s.trim(); v.push(1); std.text.trim(s)
+    provide { S = Q, T, std.sys.Clock.Live, std.sys.SystemFs } { provide { o.L(far(1)) } { far(far)? } }
+    try { try { v.get(1)?; far(2)? } catch { Bad { n: 1, .. } | o.Far.Near if s is .A(x) | .B => 1, o.Far { .. } => fail far(3) } } catch { std.NotFound {} => 2, e => { fail e }, _ => ? }
+    far(4) catch { o.Far { at } => at, _ => ? } + sql\"a $${far(5)?}\"?
+}
+test \"t\" { provide { std.sys.Host } { far(6)? ; hand { x => far(x) } } }
+"
+
+test "code with layers and catches that is cut off stops nothing either" {
+    let from: u64 = 0
+    for i in 0..DENSER.len() {
+        if !(DENSER.byte(i) is ' ' | '\n' | '{' | '}' | '(' | ')' | '<' | '>' | '.' | '?' | '|' | ',') { continue }
+        for head in ["namespace app\n", ""] {
+            let _ = bandage.lint.sample("$head${DENSER[0..i]}", { c, mut out => scan(c, mut out) })
+            let _ = bandage.lint.sample("$head${DENSER[0..from]}${DENSER[i..DENSER.len()]}", { c, mut out => scan(c, mut out) })
+        }
+        from = i
+    }
+    assert bandage.lint.sample("namespace app\n$DENSER", { c, mut out => scan(c, mut out) }).len() > 0
+}

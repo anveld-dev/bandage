@@ -1,0 +1,24 @@
+namespace bandage.finding
+
+test "grouping a large report preserves severity order and the order of identical locations" {
+    let all: Vec<Finding> = []
+    for i in 0..2048 {
+        let rule = bandage.rules.TABLE[(i * 19) % bandage.rules.TABLE.len].rule
+        let severity: bandage.rules.Severity = if i % 3 == 0 { .Advice } else if i % 3 == 1 { .Warn } else { .Error }
+        let line = (i % 7).to_u32() + 1
+        let name = if i % 5 < 3 { "z" } else { "a" }
+        let path = if i % 8 < 4 { "z.blood" } else { "a.blood" }
+        all.push(Finding { rule, severity, path, line, end_line: line, name, message: "", weight: 1, was: 0, related: [], repair: i.to_u32() + 1 })
+    }
+    // These rows differ only in the edit attached to each finding.
+    for i in 0..128 {
+        let copy = all[i].clone()
+        copy.repair += 2048
+        all.push(move copy)
+    }
+    let reference = all.clone()
+    reference.sort_by({ a, b => cmp_finding(a, b) })
+    sort(mut all)
+    assert all.len() == reference.len()
+    for i in 0..all.len() { assert all[i].repair == reference[i].repair }
+}

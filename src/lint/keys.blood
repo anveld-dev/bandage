@@ -1,0 +1,1344 @@
+/// Opt-in rules for a compiler that keeps its results in a cache. A key that loses the order, the ends or the absence of its
+/// parts finds the wrong entry, and so may a digest that is cut short. The names are those of Blood's own compiler.
+///
+/// Most calls can be identified from locals, fields and signatures in this file.
+/// A method that needs a declaration from another file is checked after linking.
+namespace bandage.lint.keys
+
+/// The files that define digests and domains. Others use what is there.
+priv const OWNERS: [str; 4] = ["pkg/core/identity.blood", "pkg/core/cache.blood", "compiler/ir/hash.blood", "compiler/store_v2/wal.blood"]
+
+/// How a comment begins that says why the order of a hash's input does not matter.
+priv const WAIVER: str = "cache-key: order-independent:"
+
+/// The last words of the names that matter, so that no other name has to be put together. What sorts is told by its beginning.
+priv const LEAVES: [str; 69] = [
+    "blake3", "blake3_keyed", "blake3_derive_key", "blake3_derive_key_from_cv", "blake3_tag", "derive_key_cv", "derive_key_cv_short",
+    "blake3_chunk_cv", "blake3_subtree_cv", "blake3_parent_cv", "blake3_parent_root", "new", "keyed", "derive_key", "derive_key_from_cv",
+    "update", "push_subtree_cv", "finish", "finish_into", "digest", "digest_from_cv", "member_hash", "derived_def_hash",
+    "from_blake3_tiles", "table", "verify_all", "input_digest", "request_id", "cache_key", "judgment", "facet_digest",
+    "streamed_facet_digest", "ready_digest", "projection", "domain", "blob_id", "path_id", "content_hash", "id", "envelope", "wal_frame",
+    "wal_address", "head_bytes", "open_envelope", "payload", "zero_hash", "zero", "push_str", "push_str_range", "pack", "pack_u8_buf",
+    "pack_u8_vec", "append_le", "hash_hex", "digest_hex", "layout_hex", "state_abi_hex", "symbol_hex", "nominal_hex", "hash32_hex",
+    "hex", "to_hex", "hex_32", "hex_str", "hex_str_in", "qv2_hex", "hash_to_bytes", "hash_bytes", "with_capacity",
+]
+
+priv fn is_blake3(name: view str) -> bool {
+    name is "std.hash.blake3" | "std.hash.blake3_keyed" | "std.hash.blake3_derive_key" | "std.hash.blake3_derive_key_from_cv"
+        | "std.hash.blake3_tag" | "std.hash.derive_key_cv" | "std.hash.derive_key_cv_short" | "std.hash.blake3_chunk_cv"
+        | "std.hash.blake3_subtree_cv" | "std.hash.blake3_parent_cv" | "std.hash.blake3_parent_root" | "std.hash.Blake3.new"
+        | "std.hash.Blake3.keyed" | "std.hash.Blake3.derive_key" | "std.hash.Blake3.derive_key_from_cv" | "std.hash.Blake3.update"
+        | "std.hash.Blake3.push_subtree_cv" | "std.hash.Blake3.finish" | "std.hash.Blake3.finish_into"
+}
+
+priv fn is_hash(name: view str) -> bool {
+    is_blake3(name) || name is "blood.digest" | "blood.digest_from_cv" | "blood.member_hash" | "blood.derived_def_hash"
+        | "blood.Hash.from_blake3_tiles" | "blood_core.digest" | "blood_core.input_digest" | "blood_core.request_id"
+        | "blood_core.cache_key" | "blood_core.judgment" | "blood_core.facet_digest" | "blood_core.streamed_facet_digest"
+        | "blood_core.ready_digest" | "blood_core.projection" | "blood_core.domain" | "blood_core.blob_id" | "blood_core.path_id"
+        | "blood_core.content_hash" | "blood_core.Snapshot.id" | "blood.store_v2.envelope" | "blood.store_v2.wal_frame"
+        | "blood.store_v2.wal_address" | "blood.store_v2.head_bytes" | "blood.ChunkHasher.new" | "blood.ChunkHasher.digest"
+        | "blood.ingest.ChunkAuth.new" | "blood.ingest.ChunkAuth.table" | "blood.ingest.ChunkAuth.verify_all"
+}
+
+/// Whether the first argument is a domain.
+priv fn takes_domain(name: view str) -> bool {
+    name is "blood.digest" | "blood_core.digest" | "std.hash.blake3_derive_key" | "std.hash.Blake3.derive_key" | "std.hash.derive_key_cv"
+        | "std.hash.derive_key_cv_short" | "blood.store_v2.envelope" | "blood.store_v2.open_envelope" | "blood.store_v2.payload"
+        | "blood.ChunkHasher.new" | "blood.ingest.ChunkAuth.new" | "blood.ingest.ChunkAuth.table" | "blood.ingest.ChunkAuth.verify_all"
+}
+
+priv fn is_sort_word(word: view str) -> bool { word == "sort" || word.starts_with("sort_") }
+
+/// A name without a dot is that of a method, called on a value of an unknown type.
+priv fn is_sort(name: view str) -> bool {
+    for start in ["std.Vec.", "std.slice.", "std.sort."] { if name.starts_with(start) { return is_sort_word(name[start.len()..name.len()]) } }
+    is_sort_word(name)
+}
+
+priv fn is_bare_text(name: view str) -> bool {
+    name is "std.buf.push_str" | "std.Vec.push_str" | "std.Vec.push_str_range" | "std.bytes.Bytes.push_str" | "std.bytes.Bytes.push_str_range"
+        | "std.text.Builder.push_str" | "std.text.Builder.push_str_range" | "push_str" | "push_str_range"
+}
+
+priv fn is_zero(name: view str) -> bool { name is "blood.zero_hash" | "blood_core.ContentDigest.zero" }
+
+/// How many arguments the function takes that writes as many hex digits as one of them says, and which one that is.
+priv fn digits_argument(name: view str) -> Option<(u32, u32)> {
+    match name {
+        "compiler.hash_hex" | "compiler.digest_hex" | "compiler.layout_hex" | "compiler.state_abi_hex" | "compiler.symbol_hex" => .Some((2, 1))
+        "compiler.nominal_hex" => .Some((3, 2))
+        "compiler.hash32_hex" => .Some((5, 4))
+        _ => .None
+    }
+}
+
+/// How a digest is written out.
+@derive(Copy, Eq)
+priv enum Digest { Hex, Bytes }
+
+/// What a call to `name` writes out. A digest in hex is told by the last word, whichever type or module has it.
+priv fn digest_of(name: view str) -> Option<Digest> {
+    if name is "blood.hash_to_bytes" | "compiler.hash_bytes" | "std.hash.blake3" | "std.hash.blake3_keyed" | "std.hash.blake3_derive_key"
+        | "std.hash.blake3_derive_key_from_cv" | "std.hash.blake3_parent_root" | "std.hash.Blake3.finish"
+        | "blood.ChunkHasher.digest" { return .Some(.Bytes) }
+    let start = match std.bytes.rfind_byte(name, '.') { .Some(dot) => dot + 1, .None => 0 }
+    let leaf: view str = name[start..name.len()]
+    let is_hex = name == "std.enc.hex_str_in" || leaf is "hex" | "to_hex" | "hex_32" | "hex_str" | "hash_hex" | "digest_hex" | "hash32_hex"
+        | "qv2_hex" | "symbol_hex" | "layout_hex" | "state_abi_hex" | "nominal_hex"
+    if is_hex { .Some(.Hex) } else { .None }
+}
+
+/// Whether a local or a field is called like a digest in hex.
+priv fn is_hex_word(word: view str) -> bool { word == "hex" || word.starts_with("hex_") || word.ends_with("_hex") || word.contains("_hex_") }
+
+/// The tokens of the file, or those of an expression in the string at `hole`.
+@derive(Copy)
+priv struct Part { t: bandage.tokens.Tokens, hole: Option<u32> }
+
+/// Where in the file the token `i` is.
+priv fn Part.place(p: Part, i: u32) -> u32 { p.hole ?? i }
+
+priv fn Part.before(p: Part, i: u32) -> u32 { if i == 0 { bandage.lex.BLANK } else { p.t.sym(i - 1) } }
+
+/// The symbol at `i`, unless it is an escaped word such as `r#let`, which means nothing by itself.
+priv fn Part.key(p: Part, i: u32) -> u32 {
+    if i.to_u64() < p.t.tokens.len() && p.t.tokens[i.to_u64()].raw() { bandage.lex.BLANK } else { p.t.sym(i) }
+}
+
+priv fn Part.is_upper(p: Part, i: u32) -> bool { i.to_u64() < p.t.tokens.len() && p.t.tokens[i.to_u64()].is_upper() }
+
+/// The index after the token at `i`, or after its group if it opens one.
+priv fn Part.past(p: Part, i: u32) -> u32 { if bandage.lex.is_open(p.t.sym(i)) { p.t.after(i) } else { i + 1 } }
+
+/// The index after the dotted words that begin at `i`. A dot and an upper letter on a new line begin a value of their own.
+priv fn Part.path_end(p: Part, i: u32) -> u32 {
+    let end = i + 1
+    while p.t.sym(end) == bandage.lex.DOT && p.t.is_word(end + 1) && !(p.t.starts_line(end) && p.is_upper(end + 1)) { end += 2 }
+    end
+}
+
+/// The first of the dotted words that end with the one at `last`. In `is .Some` the first is `Some`.
+priv fn Part.path_start(p: Part, last: u32) -> u32 {
+    let i = last
+    while i > 1 && p.t.sym(i - 1) == bandage.lex.DOT && p.t.is_word(i - 2) && !p.is_before_value(i - 2) { i -= 2 }
+    i
+}
+
+/// Whether the word at `i` has a value or a pattern behind it, and is no name.
+priv fn Part.is_before_value(p: Part, i: u32) -> bool {
+    p.key(i) is bandage.lex.IS | bandage.lex.IN | bandage.lex.RETURN | bandage.lex.MOVE | bandage.lex.MATCH | bandage.lex.IF | bandage.lex.ELSE
+        | bandage.lex.LET | bandage.lex.FOR | bandage.lex.BREAK | bandage.lex.FAIL
+}
+
+/// The bracket with the arguments of the name `from..end`, if it is called. One closure needs no parentheses.
+priv fn Part.arguments(p: Part, from: u32, end: u32) -> Option<u32> {
+    let tokens = p.t.tokens.view_of()
+    let open = bandage.calls.after_types(tokens, end.to_u64()).to_u32()
+    if p.t.starts_line(open) { return .None }
+    let is_call = p.t.sym(open) == bandage.lex.LPAREN
+        || (p.t.sym(open) == bandage.lex.LBRACE && bandage.calls.made(tokens, p.t.pairs.view_of(), from.to_u64(), end.to_u64(), false) != bandage.calls.NONE)
+    if is_call { .Some(open) } else { .None }
+}
+
+/// More dots and brackets than one expression has. What is longer is only read in part, so that no file takes long.
+priv const LONGEST: u32 = 128
+
+/// Where the expression begins that the name at `i` goes on from, as `rows` in `rows.of(key)[0].sort()`.
+priv fn Part.start_of(p: Part, i: u32) -> u32 {
+    let k = i
+    let left = LONGEST
+    while k > 1 && left > 0 && p.t.sym(k - 1) == bandage.lex.DOT {
+        k -= 2
+        left -= 1
+        while k > 0 && left > 0 && (p.t.sym(k) == bandage.lex.QUEST || bandage.lex.is_close(p.t.sym(k))) {
+            left -= 1
+            k = if p.t.sym(k) == bandage.lex.QUEST { k - 1 } else { p.t.partner(k) }
+            if k > 0 && bandage.lex.is_open(p.t.sym(k)) && (p.t.is_word(k - 1) || p.before(k) is bandage.lex.RPAREN | bandage.lex.RBRACKET) { k -= 1 }
+        }
+    }
+    k
+}
+
+/// The range `from..to` without the parentheses around all of it.
+priv fn Part.bared(p: Part, from: u32, to: u32) -> (u32, u32) {
+    let (a, b) = (from, to)
+    while a + 1 < b && p.t.sym(a) == bandage.lex.LPAREN && p.t.partner(a) == b - 1 { a += 1; b -= 1 }
+    (a, b)
+}
+
+/// The number that is all of `from..to`. One too large to matter is cut down.
+priv fn Part.number(p: Part, from: u32, to: u32) -> Option<u64> {
+    let (at, end) = p.bared(from, to)
+    if at + 1 != end || !(p.t.kind(at) is .Number) { return .None }
+    let text = p.t.text(at)
+    let base: u8 = if text.starts_with("0x") { 16 } else if text.starts_with("0b") { 2 } else if text.starts_with("0o") { 8 } else { 10 }
+    let start: u64 = if base == 10 { 0 } else { 2 }
+    let digits: [u8] = text[start..text.len()]
+    let n: u64 = 0
+    for b in digits {
+        if b == '_' { continue }
+        let digit = std.num.digit_value(b)
+        // The type at the end.
+        if digit >= base { break }
+        n = std.num.min(n * base.to_u64() + digit.to_u64(), 0xFFFF_FFFF)
+    }
+    .Some(n)
+}
+
+/// The pattern that the word or text at `i` is in, where it is compared or bound and nothing is made of it: the index after
+/// all of the pattern, and how many of `opens` are around it.
+priv fn Part.pattern(p: Part, opens: Vec<Open>, i: u32) -> Option<(u32, u64)> {
+    let found: Option<(u32, u64)> = .None
+    let (from, to) = (i, i + 1)
+    let depth = opens.len()
+    for _ in 0..LONGEST {
+        let next = p.key(to)
+        if p.before(from) == bandage.lex.IS || next == bandage.lex.FAT_ARROW { return .Some((to, depth)) }
+        let has_guard = next == bandage.lex.IF && !p.t.starts_line(to) && p.before(from) != bandage.lex.IN
+        if p.before(from) == bandage.lex.PIPE || next == bandage.lex.PIPE || has_guard { found = .Some((to, depth)) }
+        if depth == 0 { break }
+        depth -= 1
+        from = opens[depth].at
+        to = p.t.after(from)
+        if p.before(from) == bandage.lex.IS { return .Some((to, depth)) }
+        if p.t.sym(from) == bandage.lex.LBRACKET { break }
+        // `.Some(name)`, `Row { name }` and `(name, 1)` may be patterns, and `call(name)` and a block are none.
+        let is_named = from > 0 && p.t.is_word(from - 1)
+        if is_named != p.is_upper(from - std.num.min(from, 1)) || (!is_named && p.t.sym(from) == bandage.lex.LBRACE) { break }
+        if is_named {
+            from = p.path_start(from - 1)
+            if p.before(from) == bandage.lex.DOT { from -= 1 }
+        }
+    }
+    found
+}
+
+/// Where the names are gone that the pattern before `from` gives: behind the block of its `if`, its arm or its statement.
+priv fn Part.scope_end(p: Part, from: u32, to: u32) -> u32 {
+    let is_arm = false
+    let k = from
+    while k < to {
+        let s = p.key(k)
+        if s is bandage.lex.COMMA | bandage.lex.SEMI || bandage.lex.is_close(s) || (k > from && p.begins_argument(k)) { return k }
+        if is_arm && p.t.starts_line(k) && s == bandage.lex.DOT && p.is_upper(k + 1) { return k }
+        if s == bandage.lex.LBRACE && (p.before(k) == bandage.lex.FAT_ARROW || !(is_arm || p.is_condition(k))) { return p.t.after(k) }
+        if s == bandage.lex.FAT_ARROW { is_arm = true }
+        k = p.past(k)
+    }
+    to
+}
+
+/// Whether the braces at `open` are part of a condition, as in `if row is .Pair { a, b } && a > b {`.
+priv fn Part.is_condition(p: Part, open: u32) -> bool {
+    let next = p.t.after(open)
+    p.key(next) is bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || (p.key(next) == bandage.lex.LBRACE && !p.t.starts_line(next))
+}
+
+/// Where the block begins that belongs to the `if` at `i`. A guard in a `match` has none.
+priv fn Part.then_block(p: Part, i: u32, to: u32) -> Option<u32> {
+    let k = i + 1
+    while k < to {
+        let s = p.key(k)
+        if s == bandage.lex.LBRACE && !p.is_condition(k) { return .Some(k) }
+        if s is bandage.lex.FAT_ARROW | bandage.lex.SEMI | bandage.lex.RBRACE { return .None }
+        k = p.past(k)
+    }
+    .None
+}
+
+/// Whether `from..to` can only be true if some value is there: `x is .Some(v)`, maybe with more conditions.
+priv fn Part.asks_for_some(p: Part, from: u32, to: u32) -> bool {
+    let left: Vec<(u32, u32)> = [(from, to)]
+    while left.try_pop() is .Some(range) {
+        let (first, end) = p.bared(range.0, range.1)
+        let count = left.len()
+        let start = first
+        let is: Option<u32> = .None
+        let k = first
+        while k < end {
+            match p.key(k) {
+                // Either side may be the one that is true.
+                bandage.lex.OR => { left.truncate(count); start = first; is = .None; break }
+                bandage.lex.AND => { left.push((start, k)); start = k + 1 }
+                bandage.lex.IS => { is = .Some(k) }
+                _ => {}
+            }
+            k = p.past(k)
+        }
+        if start > first { left.push((start, end)) }
+        else if is is .Some(at) && p.key(first) != bandage.lex.BANG && p.names_some(at + 1, end) { return true }
+    }
+    false
+}
+
+/// Whether `Some` is one of the variants of the pattern `from..to`.
+priv fn Part.names_some(p: Part, from: u32, to: u32) -> bool {
+    let is_first = true
+    let k = from
+    while k < to {
+        let s = p.t.sym(k)
+        if s == bandage.lex.PIPE || (is_first && s is bandage.lex.LPAREN | bandage.lex.DOT) { is_first = true; k += 1; continue }
+        if is_first && p.t.is_word(k) {
+            k = p.path_end(k)
+            if p.t.sym(k - 1) == bandage.lex.SOME { return true }
+        } else { k = p.past(k) }
+        is_first = false
+    }
+    false
+}
+
+/// Whether nothing is in the block at `open`, or only an empty one.
+priv fn Part.is_empty_block(p: Part, open: u32) -> bool {
+    let k = open
+    loop {
+        let close = p.t.partner(k)
+        if k + 1 == close { break true }
+        if !(p.t.sym(k + 1) is bandage.lex.LBRACE | bandage.lex.LPAREN) || p.t.partner(k + 1) != close - 1 { break false }
+        k += 1
+    }
+}
+
+/// The argument `which` of the call with the parenthesis at `open`, if it has `count` of them.
+priv fn Part.argument(p: Part, open: u32, count: u32, which: u32) -> Option<(u32, u32)> {
+    let close = p.t.partner(open)
+    let found: Option<(u32, u32)> = .None
+    let n: u32 = 0
+    let from = open + 1
+    while from < close {
+        let comma = bandage.tokens.param_end(p.t.tokens.view_of(), p.t.pairs.view_of(), from, close)
+        let end = p.past(from)
+        while end < comma && !p.begins_argument(end) { end = p.past(end) }
+        if n == which { found = .Some((from, end)) }
+        n += 1
+        from = std.num.max(bandage.tokens.next_param(p.t.tokens.view_of(), end), from + 1)
+    }
+    if n == count { found } else { .None }
+}
+
+/// Whether a new line before `k` stands for a comma, as it does between two values.
+priv fn Part.begins_argument(p: Part, k: u32) -> bool {
+    p.t.starts_line(k) && !(p.t.kind(k) is .Punct) && !(p.key(k) is bandage.lex.IS | bandage.lex.ELSE) && (!(p.t.kind(k - 1) is .Punct) || bandage.lex.is_close(p.before(k)))
+}
+
+/// Whether a statement can end before `k`.
+priv fn Part.ends_before(p: Part, k: u32) -> bool { p.t.starts_line(k) || p.t.sym(k) is bandage.lex.SEMI | bandage.lex.RBRACE | bandage.lex.ELSE }
+
+/// Whether the dot at `k` goes on from the value before it, and does not begin a value on the next line.
+priv fn Part.goes_on(p: Part, k: u32) -> bool { p.t.sym(k) == bandage.lex.DOT && p.t.is_word(k + 1) && !(p.t.starts_line(k) && p.is_upper(k + 1)) }
+
+/// The bar behind the parameters of a closure that the bar at `i` opens, if it opens one: `|a, b: u64|`.
+priv fn Part.bars(p: Part, i: u32, to: u32) -> Option<u32> {
+    let is_value = i == 0 || p.before(i) is bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LBRACE | bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.ASSIGN
+        | bandage.lex.FAT_ARROW | bandage.lex.SEMI | bandage.lex.RETURN | bandage.lex.MOVE | bandage.lex.ELSE | bandage.lex.COALESCE | bandage.lex.PIPE
+    if !is_value { return .None }
+    let k = i + 1
+    while k < to && !(p.t.sym(k) is bandage.lex.SEMI | bandage.lex.FAT_ARROW) && !bandage.lex.is_close(p.t.sym(k)) {
+        if p.t.sym(k) == bandage.lex.PIPE { return .Some(k) }
+        k = p.past(k)
+    }
+    .None
+}
+
+/// Where the closure ends whose parameters end with the bar at `bar`. A type between bars has no body.
+priv fn Part.closure_end(p: Part, bar: u32, to: u32) -> Option<u32> {
+    let k = bar + 1
+    let has_type = p.t.sym(k) == bandage.lex.ARROW
+    while k < to && !(p.t.sym(k) == bandage.lex.SEMI || bandage.lex.is_close(p.t.sym(k))) {
+        if has_type {
+            if p.t.sym(k) == bandage.lex.ASSIGN { return .None }
+            if p.t.sym(k) == bandage.lex.LBRACE && !(p.before(k) is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM) { return .Some(p.t.after(k)) }
+        } else if p.t.sym(k) == bandage.lex.COMMA || (k > bar + 1 && p.begins_argument(k)) { break }
+        k = p.past(k)
+    }
+    if has_type { .None } else { .Some(k) }
+}
+
+/// What is known of a type. The words of its name are `from..to` in the file.
+@derive(Copy)
+priv enum Of {
+    Unknown
+    Named { from: u32, to: u32 }
+    /// One that is written out, with the name of the type of its first value if that is known.
+    List { from: u32, to: u32 }
+    /// The type of what it holds is at `at` in the file.
+    Slice { at: u32 }
+    Text
+}
+
+/// A value that ends before `end`. The digest is what its last call writes.
+@derive(Copy)
+priv struct Read { of: Of, digest: Option<Digest>, end: u32 }
+
+/// A local, with what it hides: the last one of the same name.
+@derive(Copy)
+priv struct Bind { sym: u32, of: Of, digest: Option<Digest>, before: Option<u32> }
+
+/// An open bracket, and how many locals there were before it.
+@derive(Copy)
+priv struct Open { at: u32, binds: u64 }
+
+/// A `let` that is still at its value, in `depth` brackets.
+@derive(Copy)
+priv struct Pending { depth: u64, sym: u32, of: Of, digest: Option<Digest> }
+
+/// A local that a pattern hides in `from..to`.
+@derive(Copy)
+priv struct Hidden { from: u32, to: u32, sym: u32 }
+
+/// A loop whose block opens at `open`. Its names are `from..mid`, those of a `for` or the state of a `loop`.
+@derive(Copy)
+priv struct Loop { open: u32, from: u32, mid: u32, is_for: bool }
+
+/// The block of an `if` that asks for a value and does nothing without it.
+@derive(Copy)
+priv struct Branch { at: u32, open: u32, close: u32 }
+
+/// What a body, a contract or a value does by itself, and through what it calls in the same file.
+@derive(Copy)
+priv struct Root { hashes: bool = false, sorts: bool = false }
+
+/// Something that is wrong only in a root that hashes. The call it is runs from line `first` to line `last`.
+priv struct Held { rule: bandage.rules.Rule, root: u64, at: u32, name: str, first: u32, last: u32 }
+
+/// How a name reads in full, or only its last word for a method of a value whose type is not known.
+priv struct Name { text: str, on_value: bool }
+
+@derive(Copy)
+priv struct Wanted { in_hash: bool, blake3: bool, short: bool, absent: bool, domains: bool }
+
+priv struct Walk {
+    want: Wanted
+    is_owner: bool
+    /// Symbols of `LEAVES` and of the functions here.
+    leaves: Set<u32>
+    /// The namespace of the item at hand, and where the function at hand begins.
+    ns: str
+    begin: u32
+    /// Every text in the item is a domain.
+    is_domain: bool = false
+    /// The types of the fields that structs here have, by the names of both.
+    fields: Map<(u32, u32), Of>
+    /// The types that functions here give back.
+    results: Map<str, Of>
+    binds: Vec<Bind> = []
+    last: Map<u32, u32>
+    branches: Vec<Branch> = []
+    roots: Vec<Root> = []
+    /// The functions with a name, each with the root that is its body.
+    bodies: Map<str, u64>
+    held: Vec<Held> = []
+    calls: Vec<Held> = []
+    /// A root might hash by calling a method on a value of a type declared elsewhere.
+    candidates: Vec<(u64, bandage.lint.Receiver)> = []
+    raw: Vec<bandage.lint.Conditional> = []
+}
+
+pub fn scan(c: bandage.lint.Code, mut pending: bandage.lint.Queries, mut out: Vec<bandage.lint.Hit>) {
+    let want = Wanted {
+        in_hash: c.enabled(.CacheKeySortInHash) || c.enabled(.CacheKeyPushStrInHash) || c.enabled(.CacheKeyZeroHashInHash)
+        blake3: c.enabled(.CacheKeyRawBlake3), short: c.enabled(.CacheKeyTruncatedDigest), absent: c.enabled(.CacheKeySilentSomePack)
+        domains: c.enabled(.CacheKeyDomainLiteral) || c.enabled(.CacheKeyDuplicateDomain)
+    }
+    if !(want.in_hash || want.blake3 || want.short || want.absent || want.domains) || c.lexed.fault is .Some(_) { return }
+    let is_owner = for path in OWNERS { if c.input.path == path { break true } } else { false }
+    let leaves = Set.with_capacity<u32>(LEAVES.len())
+    for word in LEAVES { if c.t.names.find(word) is .Some(sym) { let _ = leaves.insert(sym) } }
+    for item in c.parsed.items { if item.kind is .Fn { let _ = leaves.insert(last_word(c, item)) } }
+    let w = Walk { want, is_owner, leaves, ns: "", begin: 0, fields: fields(c), results: results(c), last: Map.new(), bodies: Map.new() }
+    let next: u64 = 0
+    for n in 0..c.parsed.items.len() {
+        let item = c.parsed.items[n]
+        let first = next
+        while next < c.parsed.funcs.len() && c.parsed.funcs[next].item.to_u64() == n { next += 1 }
+        if item.kind is .Test { continue }
+        w.enter(c, item)
+        match item.kind {
+            .Const => { w.value(c, item, mut out) }
+            .Alias => { w.rule(c, item, mut out) }
+            .Layer => { w.steps(c, item, mut out) }
+            _ => {}
+        }
+        for i in first..next { w.function(c, c.parsed.funcs[i], mut out) }
+    }
+    w.finish(c, mut pending.hashes, mut out)
+    pending.direct.append_move(move w.raw)
+}
+
+priv fn fields(c: bandage.lint.Code) -> Map<(u32, u32), Of> {
+    let out: Map<(u32, u32), Of> = Map.new()
+    let p = Part { t: c.t, hole: .None }
+    for item in c.parsed.items {
+        if !(item.kind is .Struct) { continue }
+        for m in c.parsed.members_of(item) { out.insert((last_word(c, item), m.name), p.type_at(m.at + 2)) }
+    }
+    out
+}
+
+/// The types that the functions of the file say they give back, by their full names.
+priv fn results(c: bandage.lint.Code) -> Map<str, Of> {
+    let out: Map<str, Of> = Map.new()
+    let p = Part { t: c.t, hole: .None }
+    for f in c.parsed.funcs {
+        let item = c.parsed.items[f.item.to_u64()]
+        if !(item.kind is .Fn) { continue }
+        let k = f.name_to
+        while k < f.body && p.t.sym(k) != bandage.lex.LPAREN { k += 1 }
+        if k >= f.body || p.t.sym(p.t.after(k)) != bandage.lex.ARROW { continue }
+        let of = p.type_at(p.t.after(k) + 1)
+        // The `?` after the call of one that fails is for the failure, and not for an `Option`.
+        let may_fail = for i in k..f.body { if p.key(i) == bandage.lex.FAILS { break true } } else { false }
+        if !(may_fail && p.held_in(of) is .Some(_)) { out.insert(c.parsed.full_name(c.t.names, item), of) }
+    }
+    out
+}
+
+/// The type of the value in an `Option` or a `Result` that is written in the file.
+priv fn Part.held_in(p: Part, of: Of) -> Option<Of> {
+    let .Named { from, to } = of else { return .None }
+    if to != from + 1 || p.t.sym(to) != bandage.lex.LT || !(p.t.text(from) is "Option" | "Result") { return .None }
+    .Some(p.type_at(to + 1))
+}
+
+priv fn last_word(c: bandage.lint.Code, item: bandage.syntax.Item) -> u32 {
+    let path = c.parsed.path(item)
+    path[path.len() - 1]
+}
+
+priv fn Walk.enter(mut w: Walk, c: bandage.lint.Code, item: bandage.syntax.Item) {
+    let ns = ""
+    for sym in c.parsed.namespaces[item.ns.to_u64()] {
+        if ns.len() > 0 { ns.push(".") }
+        ns.push(c.t.names.text_of(sym))
+    }
+    // A name of a file without a namespace is still no method.
+    w.ns = if ns == "" { "_" } else { ns }
+    w.begin = item.from
+    let is_domain = item.kind is .Const && {
+        let name = c.t.names.text_of(last_word(c, item))
+        name == "DOMAIN" || name.ends_with("_DOMAIN")
+    }
+    w.is_domain = is_domain
+}
+
+/// Reads the value of a const.
+priv fn Walk.value(mut w: Walk, c: bandage.lint.Code, item: bandage.syntax.Item, mut out: Vec<bandage.lint.Hit>) {
+    let p = Part { t: c.t, hole: .None }
+    let k = item.name_at
+    while k < item.to && p.t.sym(k) != bandage.lex.ASSIGN { k = p.past(k) }
+    if k < item.to { let _ = w.root(c, k + 1, item.to, mut out) }
+}
+
+/// Reads what a type asks of its values after `where`.
+priv fn Walk.rule(mut w: Walk, c: bandage.lint.Code, item: bandage.syntax.Item, mut out: Vec<bandage.lint.Hit>) {
+    let p = Part { t: c.t, hole: .None }
+    let k = item.name_at
+    while k < item.to && p.t.text(k) != "where" { k = p.past(k) }
+    if k < item.to { let _ = w.root(c, k + 1, item.to, mut out) }
+}
+
+/// Reads what a layer does before and after its functions, one step at a time.
+priv fn Walk.steps(mut w: Walk, c: bandage.lint.Code, item: bandage.syntax.Item, mut out: Vec<bandage.lint.Hit>) {
+    let p = Part { t: c.t, hole: .None }
+    if p.t.sym(item.to - 1) != bandage.lex.RBRACE { return }
+    let k = p.t.partner(item.to - 1) + 1
+    let step: Option<u32> = .None
+    while k < item.to {
+        let s = p.key(k)
+        if s is bandage.lex.LET | bandage.lex.DEFER | bandage.lex.ERRDEFER | bandage.lex.FN | bandage.lex.RBRACE {
+            if step is .Some(from) { let _ = w.root(c, from, k, mut out) }
+            step = if s is bandage.lex.FN | bandage.lex.RBRACE { .None } else { .Some(k) }
+        }
+        k = p.past(k)
+    }
+}
+
+priv fn Walk.function(mut w: Walk, c: bandage.lint.Code, f: bandage.syntax.Func, mut out: Vec<bandage.lint.Hit>) {
+    let p = Part { t: c.t, hole: .None }
+    let count = w.binds.len()
+    w.begin = f.from
+    let k = f.name_to
+    while k < f.body && p.t.sym(k) != bandage.lex.LPAREN { k += 1 }
+    if k < f.body { w.params(p, k + 1, p.t.partner(k)); k = p.t.after(k) }
+    while k < f.body {
+        let is_contract = p.key(k) is bandage.lex.REQUIRES | bandage.lex.ENSURES
+        k = p.past(k)
+        if !is_contract { continue }
+        let from = k
+        while k < f.body && !(p.key(k) is bandage.lex.REQUIRES | bandage.lex.ENSURES | bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM) { k = p.past(k) }
+        let _ = w.root(c, from, std.num.min(k, f.body), mut out)
+    }
+    let root = w.root(c, f.body + 1, f.to - 1, mut out)
+    let item = c.parsed.items[f.item.to_u64()]
+    if w.want.in_hash && item.kind is .Fn { w.bodies.insert(c.parsed.full_name(c.t.names, item), root) }
+    w.leave(count)
+}
+
+/// Reads `from..to` as code that hashes or not by itself, and answers its number.
+priv fn Walk.root(mut w: Walk, c: bandage.lint.Code, from: u32, to: u32, mut out: Vec<bandage.lint.Hit>) -> u64 {
+    let count = w.binds.len()
+    w.roots.push(Root {})
+    w.branches.clear()
+    w.range(c, Part { t: c.t, hole: .None }, from, to, mut out)
+    w.leave(count)
+    w.roots.len() - 1
+}
+
+/// Adds the parameters `start..close`. One without a type only hides what has its name.
+priv fn Walk.params(mut w: Walk, p: Part, start: u32, close: u32) {
+    let from = start
+    while from < close {
+        let end = bandage.tokens.param_end(p.t.tokens.view_of(), p.t.pairs.view_of(), from, close)
+        let name = from
+        while name < end && p.t.is_word(name) && p.t.sym(name + 1) != bandage.lex.COLON { name += 1 }
+        if name < end && p.t.is_word(name) { w.bind(p.t.sym(name), p.type_at(name + 2), .None) }
+        else if name > from { w.hide(p, name - 1, name) }
+        from = std.num.max(bandage.tokens.next_param(p.t.tokens.view_of(), end), from + 1)
+    }
+}
+
+priv fn Walk.bind(mut w: Walk, sym: u32, of: Of, digest: Option<Digest>) {
+    let before = w.last.get_cloned(sym)
+    w.last.insert(sym, w.binds.len().to_u32())
+    w.binds.push(Bind { sym, of, digest, before })
+}
+
+/// Forgets all locals but the first `count`.
+priv fn Walk.leave(mut w: Walk, count: u64) {
+    while w.binds.len() > count && w.binds.try_pop() is .Some(b) {
+        match b.before {
+            .Some(i) => { w.last.insert(b.sym, i) }
+            .None => { let _ = w.last.remove(b.sym) }
+        }
+    }
+}
+
+priv fn Walk.local(w: Walk, sym: u32) -> Option<Bind> {
+    let .Some(i) = w.last.get_cloned(sym) else { return .None }
+    .Some(w.binds[i.to_u64()])
+}
+
+/// How a type reads in full, or nothing if it is not known.
+priv fn Walk.type_name(w: Walk, c: bandage.lint.Code, of: Of) -> str {
+    match of {
+        .Named { from, to } => w.path(c.t, from, to)
+        .List { .. } => "std.Vec"
+        .Slice { .. } => "std.slice"
+        .Text => "std.str"
+        .Unknown => ""
+    }
+}
+
+/// The type of the field `name` of a struct in this file.
+priv fn Walk.field(w: Walk, c: bandage.lint.Code, of: Of, name: u32) -> Of {
+    let .Named { from, to } = of else { return .Unknown }
+    let p = Part { t: c.t, hole: .None }
+    // `other.Row` is not the `Row` that is here.
+    if to > from + 1 && !p.is_upper(from) && w.path(c.t, from, to) != "${w.ns}.${c.t.text(to - 1)}" { return .Unknown }
+    w.fields.get_cloned((c.t.sym(to - 1), name)) ?? .Unknown
+}
+
+priv fn Walk.is_vec(w: Walk, c: bandage.lint.Code, of: Of) -> bool {
+    of is .List { .. } || (of is .Named { from, to } && c.t.text(to - 1) == "Vec" && w.path(c.t, from, to) == "std.Vec")
+}
+
+/// The type of one value in a list.
+priv fn Walk.element(w: Walk, c: bandage.lint.Code, of: Of) -> Of {
+    let p = Part { t: c.t, hole: .None }
+    match of {
+        .Slice { at } => p.type_at(at)
+        .List { from, to } => if to > from { .Named { from, to } } else { .Unknown }
+        .Named { to, .. } => {
+            if !w.is_vec(c, of) { return .Unknown }
+            // `Vec<Row>`, or `Vec.new<Row>()` where it is made.
+            let open = if p.t.sym(to) == bandage.lex.DOT { to + 2 } else { to }
+            if p.t.sym(open) == bandage.lex.LT { p.type_at(open + 1) } else { .Unknown }
+        }
+        _ => .Unknown
+    }
+}
+
+/// What the call of `leaf` on a value of the type `of` gives back.
+priv fn Walk.called(w: Walk, c: bandage.lint.Code, p: Part, of: Of, leaf: u32) -> (Of, Option<Digest>) {
+    let is_same = match p.t.text(leaf) {
+        "clone" => true
+        "to_owned" | "trim" => of is .Text
+        "view_of" | "to_vec" => of is .Slice { .. } || w.is_vec(c, of)
+        _ => false
+    }
+    if is_same { return (of, .None) }
+    if !w.leaves.contains(p.t.sym(leaf)) { return (.Unknown, .None) }
+    let type_name = w.type_name(c, of)
+    let name = if type_name == "" { p.t.text(leaf).to_owned() } else { "$type_name.${p.t.text(leaf)}" }
+    (if type_name == "" { .Unknown } else { w.results.get_cloned(name) ?? .Unknown }, digest_of(name))
+}
+
+/// Reads the value at `from` with all its fields, calls and brackets, but no operator behind them.
+priv fn Walk.read(w: Walk, c: bandage.lint.Code, p: Part, from: u32, to: u32) -> Read {
+    let first = if p.key(from) == bandage.lex.MOVE { from + 1 } else { from }
+    let x = Read { of: .Unknown, digest: .None, end: first }
+    if p.before(first) == bandage.lex.DOT { return x }
+    if p.t.kind(first) is .Str { x.of = .Text; x.end = first + 1 }
+    else if p.t.sym(first) == bandage.lex.LBRACKET { x.of = .List { from: 0, to: 0 }; x.end = p.t.after(first) }
+    else if p.t.is_word(first) {
+        if w.local(p.t.sym(first)) is .Some(b) { x = Read { of: b.of, digest: b.digest, end: first + 1 } }
+        else {
+            let end = p.path_end(first)
+            if p.is_upper(end - 1) && p.t.sym(end) == bandage.lex.LBRACE && end < to { x.of = p.type_at(first); x.end = p.t.after(end) }
+            else if p.arguments(first, end) is .Some(open) && open < to { x = w.read_call(c, p, first, end, open) }
+            else { return x }
+        }
+    }
+    while x.end < to {
+        let k = x.end
+        let s = p.t.sym(k)
+        if s == bandage.lex.LBRACKET && !p.t.starts_line(k) {
+            // A part of a list is a list of the same.
+            x = Read { of: if p.is_range(k) { x.of } else { w.element(c, x.of) }, digest: .None, end: p.t.after(k) }
+        } else if s == bandage.lex.QUEST && !p.t.starts_line(k) {
+            x.of = Part { t: c.t, hole: .None }.held_in(x.of) ?? x.of
+            x.end = k + 1
+        } else if !p.goes_on(k) { break }
+        else if p.arguments(k + 1, k + 2) is .Some(open) {
+            let (of, digest) = w.called(c, p, x.of, k + 1)
+            x = Read { of, digest, end: p.t.after(open) }
+        } else { x = Read { of: w.field(c, x.of, p.t.sym(k + 1)), digest: .None, end: k + 2 } }
+    }
+    x
+}
+
+/// Reads the call of a function by its whole name `from..to`, with its arguments at `open`.
+priv fn Walk.read_call(w: Walk, c: bandage.lint.Code, p: Part, from: u32, to: u32, open: u32) -> Read {
+    let x = Read { of: .Unknown, digest: .None, end: p.t.after(open) }
+    if !w.leaves.contains(p.t.sym(to - 1)) { return x }
+    let name = w.name(c, p, from, to)
+    x.digest = digest_of(name.text)
+    let makes = p.t.text(to - 1) is "new" | "with_capacity" | "keyed" | "derive_key" | "derive_key_from_cv"
+    if w.results.get_cloned(name.text) is .Some(of) { x.of = of }
+    else if makes && p.hole is .None && to - from > 2 && p.is_upper(to - 3) { x.of = .Named { from, to: to - 2 } }
+    x
+}
+
+/// Whether the bracket at `open` takes a part, as `rows[1..n]`.
+priv fn Part.is_range(p: Part, open: u32) -> bool {
+    let k = open + 1
+    while k < p.t.partner(open) { if p.t.sym(k) == bandage.lex.DOTDOT { return true }; k = p.past(k) }
+    false
+}
+
+/// Whether a branch can end before `k`. In a block it has to end at `close`.
+priv fn Part.ends_branch(p: Part, k: u32, close: Option<u32>) -> bool {
+    if close is .Some(all) { k == all } else { p.ends_before(k) || p.t.sym(k) == bandage.lex.COMMA }
+}
+
+/// Whether the local that begins the value at `at` is named between `from` and there too. It may be another one, that of the
+/// pattern in `.Some(row) => row`.
+priv fn Walk.may_rebind(w: Walk, p: Part, from: u32, at: u32) -> bool {
+    let first = if p.key(at) == bandage.lex.MOVE { at + 1 } else { at }
+    if !p.t.is_word(first) || w.local(p.t.sym(first)) is .None { return false }
+    for i in from..at { if p.t.sym(i) == p.t.sym(first) && p.before(i) != bandage.lex.DOT { break true } } else { false }
+}
+
+/// The type of the `if` or the `match` at `from`. All its branches have the same one, so the first that tells it is enough.
+priv fn Walk.joined(w: Walk, c: bandage.lint.Code, p: Part, from: u32, to: u32) -> Of {
+    // Where a branch begins, and where it has to end to be all of its block.
+    let left: Vec<(u32, Option<u32>)> = [(from, .None)]
+    while left.try_pop() is .Some((at, close)) {
+        if p.t.sym(at) == bandage.lex.LBRACE { left.push((at + 1, .Some(p.t.partner(at)))); continue }
+        if !(p.key(at) is bandage.lex.IF | bandage.lex.MATCH) {
+            let x = w.read(c, p, at, to)
+            if !(x.of is .Unknown) && p.ends_branch(x.end, close) && !w.may_rebind(p, from, at) { return x.of }
+            continue
+        }
+        let count = left.len()
+        let .Some(open) = p.then_block(at, to) else { continue }
+        let end = p.t.after(open)
+        if p.key(at) == bandage.lex.MATCH {
+            let k = open + 1
+            while k < end - 1 { if p.key(k) == bandage.lex.FAT_ARROW { left.push((k + 1, .None)) }; k = p.past(k) }
+        } else {
+            left.push((open, .None))
+            loop {
+                // Without an `else` it has no value.
+                if p.key(end) != bandage.lex.ELSE { left.truncate(count); break }
+                let next = end + 1
+                if p.key(next) == bandage.lex.IF && p.then_block(next, to) is .Some(other) { left.push((other, .None)); end = p.t.after(other); continue }
+                if p.t.sym(next) == bandage.lex.LBRACE { left.push((next, .None)); end = p.t.after(next) } else { left.truncate(count) }
+                break
+            }
+        }
+        if !p.ends_branch(end, close) { left.truncate(count) }
+    }
+    .Unknown
+}
+
+/// Hides what is known of the locals that the pattern `from..to` binds again.
+priv fn Walk.hide(mut w: Walk, p: Part, from: u32, to: u32) {
+    for i in from..to { if p.t.is_word(i) && w.local(p.t.sym(i)) is .Some(_) { w.bind(p.t.sym(i), .Unknown, .None) } }
+}
+
+/// The type that is written at `at`.
+priv fn Part.type_at(p: Part, at: u32) -> Of {
+    let k = at
+    while p.key(k) is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.MOVE { k += 1 }
+    if p.hole is .Some(_) { return .Unknown }
+    if p.t.sym(k) == bandage.lex.LBRACKET { return .Slice { at: k + 1 } }
+    if p.t.is_word(k) && p.key(k) != bandage.lex.SELF_TYPE { .Named { from: k, to: p.path_end(k) } } else { .Unknown }
+}
+
+/// The `=` before the value of the `let` whose pattern or name is at `at`.
+priv fn Part.equals(p: Part, at: u32, to: u32) -> Option<u32> {
+    let k = at
+    while k < to && !(p.t.sym(k) is bandage.lex.SEMI | bandage.lex.RBRACE | bandage.lex.LET) {
+        if p.t.sym(k) == bandage.lex.ASSIGN { return .Some(k) }
+        k = p.past(k)
+    }
+    .None
+}
+
+/// What the value at `at` says of the local it is given to.
+priv fn Walk.made(w: Walk, c: bandage.lint.Code, p: Part, at: u32, to: u32) -> (Of, Option<Digest>) {
+    if p.key(at) is bandage.lex.IF | bandage.lex.MATCH { return (w.joined(c, p, at, to), .None) }
+    let x = w.read(c, p, at, to)
+    if !p.ends_before(x.end) { return (.Unknown, .None) }
+    if x.of is .List { .. } && x.end == p.t.after(at) {
+        let value = w.read(c, p, at + 1, x.end - 1)
+        if value.of is .Named { from, to: last } && (value.end == x.end - 1 || p.t.sym(value.end) is bandage.lex.COMMA | bandage.lex.SEMI) { return (.List { from, to: last }, .None) }
+    }
+    (x.of, x.digest)
+}
+
+/// The end at `at` for the names that come now, or that of the names around them if it is before.
+priv fn Walk.until(w: Walk, ends: Vec<Open>, at: u32) -> Open {
+    Open { at: if ends.len() > 0 { std.num.min(at, ends[ends.len() - 1].at) } else { at }, binds: w.binds.len() }
+}
+
+/// Hides the locals that the parameters `from..to` of a closure have the names of, and adds those with a type.
+priv fn Walk.takes(mut w: Walk, p: Part, from: u32, to: u32) {
+    w.hide(p, from, to)
+    w.params(p, from, to)
+}
+
+/// Gives the names `from..mid` of a `for` to one value of what is in `mid + 1..to`.
+priv fn Walk.each(mut w: Walk, c: bandage.lint.Code, p: Part, from: u32, mid: u32, to: u32) {
+    let of: Of = .Unknown
+    if mid == from + 1 && p.t.is_word(from) && p.t.sym(mid + 1) != p.t.sym(from) {
+        let x = w.read(c, p, mid + 1, to)
+        if x.end == to || p.key(x.end) is bandage.lex.IF | bandage.lex.FOR { of = w.element(c, x.of) }
+    }
+    w.hide(p, from, mid)
+    if !(of is .Unknown) { w.bind(p.t.sym(from), of, .None) }
+}
+
+/// Gives names to the values of the `for`s in the bracket at `open`, which are behind what is made of them.
+priv fn Walk.comprehension(mut w: Walk, c: bandage.lint.Code, p: Part, open: u32) {
+    let close = p.t.partner(open)
+    let k = open + 1
+    while k < close && !(p.t.sym(k) is bandage.lex.COMMA | bandage.lex.SEMI) {
+        if p.key(k) == bandage.lex.FOR {
+            let mid = p.names_end(k + 1, close)
+            if mid < close { w.each(c, p, k + 1, mid, close) }
+        }
+        k = p.past(k)
+    }
+}
+
+/// Where the `in` is after the names of a `for` that begin at `from`.
+priv fn Part.names_end(p: Part, from: u32, to: u32) -> u32 {
+    let k = from
+    while k < to && !(p.t.sym(k) is bandage.lex.IN | bandage.lex.LBRACE) { k += 1 }
+    k
+}
+
+/// Gives the names of finished `let`s to what comes after them.
+priv fn Walk.settle(mut w: Walk, mut lets: Vec<Pending>, depth: u64) {
+    while lets.len() > 0 && lets[lets.len() - 1].depth >= depth {
+        let .Some(done) = lets.try_pop() else { return }
+        if done.depth == depth { w.bind(done.sym, done.of, done.digest) }
+    }
+}
+
+/// Reads code once, from left to right.
+priv fn Walk.range(mut w: Walk, c: bandage.lint.Code, p: Part, from: u32, to: u32, mut out: Vec<bandage.lint.Hit>) {
+    let opens: Vec<Open> = []
+    // Where the names of closures and patterns are gone again, the innermost last.
+    let ends: Vec<Open> = []
+    let hidden: Vec<Hidden> = []
+    let loops: Vec<Loop> = []
+    let lets: Vec<Pending> = []
+    let i = from
+    while i < to {
+        while ends.len() > 0 && ends[ends.len() - 1].at <= i && ends.try_pop() is .Some(end) { w.leave(end.binds) }
+        while hidden.len() > 0 && hidden[hidden.len() - 1].from <= i && hidden.try_pop() is .Some(one) {
+            ends.push(w.until(ends, one.to))
+            w.bind(one.sym, .Unknown, .None)
+        }
+        let s = p.key(i)
+        if lets.len() > 0 && (s == bandage.lex.SEMI || p.t.starts_line(i)) { w.settle(mut lets, opens.len()) }
+        // What is in a template is code of whoever uses it.
+        if s == bandage.lex.QUOTE && p.t.sym(i + 1) == bandage.lex.LBRACE { i = p.t.after(i + 1); continue }
+        if bandage.lex.is_open(s) {
+            if s == bandage.lex.LBRACKET && w.want.short { w.slice(c, p, i, mut out) }
+            opens.push(Open { at: i, binds: w.binds.len() })
+            if s == bandage.lex.LBRACKET { w.comprehension(c, p, i) }
+            else if s == bandage.lex.LBRACE {
+                if loops.len() > 0 && loops[loops.len() - 1].open == i && loops.try_pop() is .Some(one) { if one.is_for { w.each(c, p, one.from, one.mid, i) } else { w.params(p, one.from, one.mid) } }
+                else if bandage.calls.starts_closure(p.t.tokens.view_of(), p.t.pairs.view_of(), i.to_u64()) {
+                    let end = i + 1
+                    while end < to && p.t.sym(end) != bandage.lex.FAT_ARROW { end = p.past(end) }
+                    w.takes(p, i + 1, end)
+                }
+            }
+        } else if bandage.lex.is_close(s) {
+            if opens.try_pop() is .Some(open) { w.settle(mut lets, opens.len() + 1); w.leave(open.binds) }
+        } else if p.t.kind(i) is .Str {
+            w.text(c, p, opens, i, mut out)
+        } else if s == bandage.lex.PIPE {
+            if p.bars(i, to) is .Some(bar) {
+                // One that is the body of another ends with it.
+                let end: Option<u32> = if p.before(i) == bandage.lex.PIPE && ends.len() > 0 { .Some(ends[ends.len() - 1].at) } else { p.closure_end(bar, to) }
+                if end is .Some(at) { ends.push(w.until(ends, at)); w.takes(p, i + 1, bar); i = bar }
+            }
+        } else if p.t.is_word(i) {
+            match s {
+                bandage.lex.LET => { w.binding(c, p, i, to, opens.len(), mut lets) }
+                bandage.lex.FOR => {
+                    let end = p.enclosing(opens, to)
+                    let mid = p.names_end(i + 1, end)
+                    if mid < end && p.then_block(mid, end) is .Some(open) { loops.push(Loop { open, from: i + 1, mid, is_for: true }) }
+                }
+                bandage.lex.LOOP => {
+                    if p.t.sym(i + 1) == bandage.lex.LPAREN && p.then_block(i, p.enclosing(opens, to)) is .Some(open) { loops.push(Loop { open, from: i + 2, mid: p.t.partner(i + 1), is_for: false }) }
+                }
+                bandage.lex.IF => { if w.want.absent && p.hole is .None { w.branch(p, i, p.enclosing(opens, to)) } }
+                _ => { i = w.word(c, p, opens, i, mut hidden, mut out); continue }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Where the innermost open bracket closes, or `to`.
+priv fn Part.enclosing(p: Part, opens: Vec<Open>, to: u32) -> u32 { if opens.len() > 0 { p.t.partner(opens[opens.len() - 1].at) } else { to } }
+
+/// Notes the local of the `let` at `i`.
+priv fn Walk.binding(mut w: Walk, c: bandage.lint.Code, p: Part, i: u32, to: u32, depth: u64, mut lets: Vec<Pending>) {
+    let name = i + 1
+    let .Some(equals) = p.equals(name, to) else { return }
+    if !p.t.is_word(name) || !(p.t.sym(name + 1) is bandage.lex.COLON | bandage.lex.ASSIGN) { w.hide(p, name, equals); return }
+    let (of, digest) = w.made(c, p, equals + 1, to)
+    if equals > name + 1 { of = p.type_at(name + 2) }
+    lets.push(Pending { depth, sym: p.t.sym(name), of, digest })
+}
+
+/// Notes the `if` at `i` if it asks for a value and has nothing to do without one.
+priv fn Walk.branch(mut w: Walk, p: Part, i: u32, to: u32) {
+    let .Some(open) = p.then_block(i, to) else { return }
+    let close = p.t.partner(open)
+    let is_silent = p.key(close + 1) != bandage.lex.ELSE || (p.t.sym(close + 2) == bandage.lex.LBRACE && p.is_empty_block(close + 2))
+    if is_silent && p.asks_for_some(i + 1, open) { w.branches.push(Branch { at: i, open, close }) }
+}
+
+/// The name that the words `from..to` stand for. That of a local is empty.
+priv fn Walk.name(w: Walk, c: bandage.lint.Code, p: Part, from: u32, to: u32) -> Name {
+    let leaf = p.t.text(to - 1)
+    let is_method = p.before(from) == bandage.lex.DOT
+    if is_method || w.local(p.t.sym(from)) is .Some(_) {
+        if !is_method && to == from + 1 { return Name { text: "", on_value: true } }
+        // The value ends where the last dot is.
+        let x = w.read(c, p, if is_method { p.start_of(from) } else { from }, to - 2)
+        let type_name = if x.end == to - 2 { w.type_name(c, x.of) } else { "" }
+        return Name { text: if type_name == "" { leaf.to_owned() } else { "$type_name.$leaf" }, on_value: true }
+    }
+    if to > from + 1 && !p.is_upper(from) && !p.is_upper(to - 3) && w.is_value(c, p.t.sym(from), p.place(from)) {
+        return Name { text: leaf.to_owned(), on_value: true }
+    }
+    Name { text: w.path(p.t, from, to), on_value: false }
+}
+
+/// Whether the function wrote `sym` alone before `at`, as it does to bind it. Of a namespace only parts are written.
+priv fn Walk.is_value(w: Walk, c: bandage.lint.Code, sym: u32, at: u32) -> bool {
+    for i in w.begin + 1..at {
+        if c.t.sym(i) == sym && c.t.sym(i - 1) != bandage.lex.DOT && !(c.t.sym(i + 1) is bandage.lex.DOT | bandage.lex.LPAREN) { return true }
+    }
+    false
+}
+
+/// The words `from..to`, after the namespace that they are looked up in.
+priv fn Walk.path(w: Walk, t: bandage.tokens.Tokens, from: u32, to: u32) -> str {
+    let is_short = to == from + 1 || t.tokens[from.to_u64()].is_upper()
+    let out = if !is_short { "" } else if t.text(from) is "Vec" | "buf" | "str" { "std" } else { w.ns.clone() }
+    for i in from..to {
+        if !t.is_word(i) { continue }
+        if out.len() > 0 { out.push(".") }
+        out.push(t.text(i))
+    }
+    out
+}
+
+/// Looks at the dotted name that begins at `i`, and answers where it ends.
+priv fn Walk.word(mut w: Walk, c: bandage.lint.Code, p: Part, opens: Vec<Open>, i: u32, mut hidden: Vec<Hidden>, mut out: Vec<bandage.lint.Hit>) -> u32 {
+    let end = p.path_end(i)
+    let is_method = p.before(i) == bandage.lex.DOT
+    let is_alone = end == i + 1 && !is_method
+    let open = p.arguments(i, end)
+    // A pattern that binds the name of a local again hides it.
+    if is_alone && open is .None {
+        if w.local(p.t.sym(i)) is .Some(b) && (b.digest is .Some(_) || !(b.of is .Unknown)) && p.pattern(opens, i) is .Some((from, depth)) {
+            let to = if depth > 0 { p.t.partner(opens[depth - 1].at) } else { p.t.tokens.len().to_u32() }
+            hidden.push(Hidden { from, to: p.scope_end(from, to), sym: p.t.sym(i) })
+        }
+        return end
+    }
+    let leaf = end - 1
+    let may_sort = w.want.in_hash && !is_alone && open is .Some(_) && is_sort_word(p.t.text(leaf))
+    if !may_sort && !w.leaves.contains(p.t.sym(leaf)) { return end }
+    let name = w.name(c, p, i, end)
+    let at = p.place(leaf)
+    if !w.is_owner && is_blake3(name.text) && raw_hit(c, at, name.text) is .Some(hit) { out.push(move hit) }
+    if is_zero(name.text) { w.hold(.CacheKeyZeroHashInHash, p, i, leaf, open, name.text) }
+    if open is .Some(paren) { w.call(c, p, i, leaf, paren, name, mut out) }
+    end
+}
+
+priv fn raw_hit(c: bandage.lint.Code, at: u32, name: view str) -> Option<bandage.lint.Hit> {
+    c.hit(.CacheKeyRawBlake3, at, "`$name` is used outside the files that own digests. Use `blood_core.digest`, `blood.digest` or `blood.store_v2.envelope`.")
+}
+
+/// Require proof of the receiver type, even when the method takes no arguments
+/// and its result is used as a digest. Unrelated types also provide finish or id.
+priv fn Walk.candidate(mut w: Walk, c: bandage.lint.Code, leaf: u32, text: view str) {
+    let expected: bandage.lint.Expected = match text {
+        "finish" | "finish_into" | "update" | "push_subtree_cv" => .Blake3
+        "id" => .Snapshot
+        "digest" => .ChunkHasher
+        _ => return
+    }
+    let .Some(on) = c.receiver(leaf, expected) else { return }
+    if w.want.in_hash { w.candidates.push((w.roots.len() - 1, on)) }
+    if w.want.blake3 && !w.is_owner && expected is .Blake3 {
+        if raw_hit(c, leaf, "std.hash.Blake3.$text") is .Some(hit) { w.raw.push(bandage.lint.Conditional { hit, on }) }
+    }
+}
+
+/// Looks at the call of `name`, whose words begin at `i` and end with `leaf`.
+priv fn Walk.call(mut w: Walk, c: bandage.lint.Code, p: Part, i: u32, leaf: u32, open: u32, name: Name, mut out: Vec<bandage.lint.Hit>) {
+    let text: view str = name.text
+    let at = p.place(leaf)
+    if name.on_value && p.hole is .None { w.candidate(c, leaf, text) }
+    if w.want.in_hash {
+        let root = w.roots.len() - 1
+        if is_hash(text) { w.roots[root].hashes = true }
+        if is_sort(text) { w.roots[root].sorts = true; w.hold(.CacheKeySortInHash, p, i, leaf, .Some(open), text) }
+        else if is_bare_text(text) { w.hold(.CacheKeyPushStrInHash, p, i, leaf, .Some(open), text) }
+        else if text != "" && !(name.on_value && !text.contains(".")) { w.calls.push(p.held(.CacheKeySortInHash, root, i, leaf, .Some(open), text)) }
+    }
+    if w.want.short && digits_argument(text) is .Some((count, which)) && p.argument(open, count, which) is .Some((from, to)) {
+        if !(p.number(from, to) is .Some(n) && n >= 64) {
+            c.flag(.CacheKeyTruncatedDigest, at, "`$text` is not sure to write all 64 hex digits of the digest. Pass `64` for a key or a path in the cache.", mut out)
+        }
+    }
+    if w.branches.len() > 0 && is_pack(p, name, open) {
+        for b in w.branches {
+            if b.open < at && at < b.close {
+                c.flag(.CacheKeySilentSomePack, b.at, "This packs a value if there is one, and nothing to tell when there is none. Pack a tag in both cases, or the `Option` itself.", mut out)
+            }
+        }
+        // Each is told once, and those that ended are of no more use.
+        w.branches.retain { b => at < b.open }
+    }
+}
+
+/// Whether the call writes a value into what is hashed. With one `mut` argument any type's `pack` does.
+priv fn is_pack(p: Part, name: Name, open: u32) -> bool {
+    if name.text is "bind.Pack.pack" | "bind.pack_u8_buf" | "bind.pack_u8_vec" | "blood_core.ContentDigest.append_le" | "std.hash.Blake3.update" | "std.hash.Blake3.push_subtree_cv" { return true }
+    let is_writer = name.on_value && (name.text is "pack" | "append_le" || name.text.ends_with(".pack"))
+    is_writer && p.key(open + 1) == bandage.lex.MUT && p.argument(open, 1, 0) is .Some(_)
+}
+
+priv fn Part.held(p: Part, rule: bandage.rules.Rule, root: u64, i: u32, leaf: u32, open: Option<u32>, name: view str) -> Held {
+    let last = match open { .Some(paren) => p.t.partner(paren), .None => leaf }
+    Held { rule, root, at: p.place(leaf), name: name.to_owned(), first: p.t.line(p.start_of(i)), last: p.t.line(last) }
+}
+
+priv fn Walk.hold(mut w: Walk, rule: bandage.rules.Rule, p: Part, i: u32, leaf: u32, open: Option<u32>, name: view str) {
+    if w.want.in_hash { w.held.push(p.held(rule, w.roots.len() - 1, i, leaf, open, name)) }
+}
+
+/// Checks the bracket at `open` if it cuts a part out of a digest.
+priv fn Walk.slice(w: Walk, c: bandage.lint.Code, p: Part, open: u32, mut out: Vec<bandage.lint.Hit>) {
+    if open == 0 || p.t.starts_line(open) { return }
+    let close = p.t.partner(open)
+    let dots = open + 1
+    while dots < close && p.t.sym(dots) != bandage.lex.DOTDOT { dots = p.past(dots) }
+    if dots >= close { return }
+    let .Some(digest) = w.digest_before(c, p, open) else { return }
+    let full: u64 = if digest is .Hex { 64 } else { 32 }
+    let is_inclusive = p.t.sym(dots + 1) == bandage.lex.ASSIGN
+    let end = if is_inclusive { dots + 2 } else { dots + 1 }
+    let is_to_end = end >= close || p.is_length(end, close, open)
+    let to: Option<u64> = match p.number(end, close) { .Some(n) => .Some(if is_inclusive { n + 1 } else { n }), .None => .None }
+    let from: Option<u64> = if dots == open + 1 { .Some(0) } else { p.number(open + 1, dots) }
+    let is_short = match from {
+        .Some(a) => if is_to_end { a > 0 } else if to is .Some(b) { b < a + full } else { true }
+        .None => !is_to_end && to is .Some(b) && b < full
+    }
+    if !is_short { return }
+    let all = if digest is .Hex { "64 hex digits" } else { "32 bytes" }
+    c.flag(.CacheKeyTruncatedDigest, p.place(open - 1), "This may keep less than the $all of a digest, and then two keys can be the same. Keep all of them in a key or a path in the cache.", mut out)
+}
+
+/// What kind of digest the value before the bracket at `open` is.
+priv fn Walk.digest_before(w: Walk, c: bandage.lint.Code, p: Part, open: u32) -> Option<Digest> {
+    let at = open - 1
+    if p.t.sym(at) == bandage.lex.RPAREN {
+        let paren = p.t.partner(at)
+        if paren == 0 || !w.leaves.contains(p.t.sym(paren - 1)) { return .None }
+        return digest_of(w.name(c, p, p.path_start(paren - 1), paren).text)
+    }
+    if !p.t.is_word(at) { return .None }
+    if p.before(at) != bandage.lex.DOT && w.local(p.t.sym(at)) is .Some(b) && b.digest is .Some(d) { return .Some(d) }
+    // `HEX_DIGITS` is a const and no digest.
+    if !p.is_upper(at) && is_hex_word(p.t.text(at)) { .Some(.Hex) } else { .None }
+}
+
+/// Whether `from..to` is the length of what stands before the bracket at `open`, as `key.hex.len()` for `key.hex`.
+priv fn Part.is_length(p: Part, from: u32, to: u32, open: u32) -> bool {
+    let end = if to > from + 1 && p.t.sym(to - 1) == bandage.lex.RPAREN && p.t.partner(to - 1) == to - 2 { to - 2 } else { to }
+    let start = p.path_start(open - 1)
+    if end < from + 3 || end - 2 - from != open - start || p.before(start) == bandage.lex.DOT { return false }
+    if p.t.text(end - 1) != "len" || p.t.sym(end - 2) != bandage.lex.DOT { return false }
+    for i in 0..open - start { if p.t.sym(from + i) != p.t.sym(start + i) { return false } }
+    true
+}
+
+/// Looks at the text at `i`, and at the expressions in it.
+priv fn Walk.text(mut w: Walk, c: bandage.lint.Code, p: Part, opens: Vec<Open>, i: u32, mut out: Vec<bandage.lint.Hit>) {
+    if p.hole is .None { w.holes(c, i, mut out) }
+    if !w.want.domains { return }
+    let raw = p.t.text(i)
+    let is_named = w.is_domain || w.is_domain_argument(c, p, i)
+    // Nearly every text is told by how it begins.
+    let may_be = is_named || raw.starts_with("\"blood.") || raw.starts_with("\"b2.") || raw.starts_with("\"k2.") || raw.starts_with("r") || raw.starts_with("\"\"\"") || raw.contains("\\")
+    if !may_be || p.t.tokens[i.to_u64()].is_tagged() || p.pattern(opens, i) is .Some(_) { return }
+    let .Some(domain) = literal(raw) else { return }
+    if !is_named && !is_versioned(domain) { return }
+    let at = p.place(i)
+    if !w.is_owner {
+        c.flag(.CacheKeyDomainLiteral, at, "The cache domain ${std.json.encode(domain)} is written outside the files that own digests. Declare it in one of them, or use one that is there.", mut out)
+    } else if domain.len() <= 6 || !domain.starts_with("blood.") {
+        c.flag(.CacheKeyDomainLiteral, at, "The cache domain ${std.json.encode(domain)} does not begin with `blood.`. Name it like `blood.area.name.v1`.", mut out)
+    }
+    c.flag(.CacheKeyDuplicateDomain, at, domain, mut out)
+}
+
+/// Whether the text at `i` is all of the first argument of a call that takes a domain there.
+priv fn Walk.is_domain_argument(w: Walk, c: bandage.lint.Code, p: Part, i: u32) -> bool {
+    if i < 2 || p.t.sym(i - 1) != bandage.lex.LPAREN || !w.leaves.contains(p.t.sym(i - 2)) { return false }
+    let is_all = p.t.sym(i + 1) is bandage.lex.COMMA | bandage.lex.RPAREN || (p.t.starts_line(i + 1) && p.t.sym(i + 1) != bandage.lex.DOT)
+    is_all && takes_domain(w.name(c, p, p.path_start(i - 2), i - 1).text)
+}
+
+/// Reads the expressions in the string at `i`. Those in a string within one of them are in the same list.
+priv fn Walk.holes(mut w: Walk, c: bandage.lint.Code, i: u32, mut out: Vec<bandage.lint.Hit>) {
+    let holes = c.lexed.holes.view_of()
+    let pairs: Vec<u32> = []
+    let h = holes.partition_point { hole => hole.owner < i }
+    while h < holes.len() && holes[h].owner == i {
+        let (from, to) = (holes[h].from.to_u64(), holes[h].to.to_u64())
+        h += 1
+        // A name alone does nothing that is looked for.
+        if to < from + 3 { continue }
+        let tokens = c.lexed.hole_tokens.view_of()[from..to].to_vec()
+        if !bandage.values.partners(tokens, mut pairs) { continue }
+        let count = w.binds.len()
+        w.range(c, Part { t: bandage.tokens.Tokens { tokens, pairs, names: c.t.names }, hole: .Some(i) }, 0, tokens.len().to_u32(), mut out)
+        w.leave(count)
+    }
+}
+
+/// A deferred hash check is reported once per source site, even if several
+/// methods in a recursive call graph could establish that it hashes.
+priv struct Deferred { root: u64, except: Option<u64>, hit: bandage.lint.Hit }
+
+pub struct HashChecks {
+    pub tests: Vec<(u64, bandage.lint.Receiver)> = []
+    priv hashes: Vec<bool> = []
+    priv callers: Vec<Vec<u64>> = []
+    priv held: Vec<Deferred> = []
+}
+
+pub fn HashChecks.new() -> HashChecks { HashChecks {} }
+
+/// The retained facts are immutable so a watch edit can change an answer in either direction.
+pub fn HashChecks.judge(q: HashChecks, matches: (bandage.lint.Receiver) -> bool, emit: (bandage.lint.Hit) -> ()) {
+    if q.tests.len() == 0 { return }
+    let hashes = q.hashes.clone()
+    for (root, on) in q.tests { if matches(on) { hashes[root] = true } }
+    spread(mut hashes, q.callers)
+    for h in q.held {
+        if hashes[h.root] && !(h.except is .Some(body) && hashes[body]) { emit(h.hit) }
+    }
+}
+
+/// A caller of a helper that both sorts and hashes is told at the sort itself.
+priv fn Walk.finish(mut w: Walk, c: bandage.lint.Code, mut pending: HashChecks, mut out: Vec<bandage.lint.Hit>) {
+    if w.held.len() == 0 { return }
+    let hashes: Vec<bool> = [r.hashes for r in w.roots]
+    if w.candidates.len() == 0 && !hashes.contains(true) { return }
+    let sorts: Vec<bool> = [r.sorts for r in w.roots]
+    let callers: Vec<Vec<u64>> = [[] for _ in w.roots]
+    for call in w.calls { if w.bodies.get_cloned(call.name) is .Some(body) { callers[body].push(call.root) } }
+    spread(mut hashes, callers)
+    spread(mut sorts, callers)
+    // Discard candidates that cannot influence a diagnostic. A single walk
+    // over all possible roots avoids one traversal per unresolved call.
+    let possible = hashes.clone()
+    if w.candidates.len() > 0 {
+        for (root, _) in w.candidates { possible[root] = true }
+        spread(mut possible, callers)
+    }
+    let waivers = waivers(c)
+    for h in w.held {
+        if !possible[h.root] { continue }
+        let .Some(hit) = held_hit(c, h, waivers) else { continue }
+        if hashes[h.root] { out.push(move hit) }
+        else { pending.held.push(Deferred { root: h.root, except: .None, hit }) }
+    }
+    for call in w.calls {
+        if !possible[call.root] { continue }
+        if w.bodies.get_cloned(call.name) is .Some(body) && sorts[body] && !hashes[body] {
+            let .Some(hit) = held_hit(c, call, waivers) else { continue }
+            if hashes[call.root] && !possible[body] { out.push(move hit) }
+            else { pending.held.push(Deferred { root: call.root, except: .Some(body), hit }) }
+        }
+    }
+    if pending.held.len() > 0 {
+        pending.tests = std.mem.take(mut w.candidates)
+        pending.hashes = move hashes
+        pending.callers = move callers
+    }
+}
+
+/// Marks every root that comes to a marked one by calls.
+priv fn spread(mut marked: Vec<bool>, callers: Vec<Vec<u64>>) {
+    let left: Vec<u64> = []
+    for i in 0..marked.len() { if marked[i] { left.push(i) } }
+    while left.try_pop() is .Some(i) {
+        for caller in callers[i] { if !marked[caller] { marked[caller] = true; left.push(caller) } }
+    }
+}
+
+priv fn held_hit(c: bandage.lint.Code, h: Held, waivers: Vec<Waiver>) -> Option<bandage.lint.Hit> {
+    let message = match h.rule {
+        .CacheKeySortInHash => {
+            for x in waivers { if x.line == h.first || x.line == h.last || (x.is_alone && x.line + 1 == h.first) { return .None } }
+            "`${h.name}` in a function that hashes can lose the order of what goes into the key. Keep the order, or say why it does not matter: `// $WAIVER <reason>`."
+        }
+        .CacheKeyPushStrInHash => "`${h.name}` writes a text without its length in a function that hashes, so other parts can give the same key. Use `bind.Pack.pack`."
+        _ => "`${h.name}` stands for a missing value in a function that hashes. Use an `Option`, and a tag that says whether it is there."
+    }
+    c.hit(h.rule, h.at, message)
+}
+
+/// A comment that says why a sort is right, for its line, or for the next one if nothing else is on its own.
+@derive(Copy)
+priv struct Waiver { line: u32, is_alone: bool }
+
+priv fn waivers(c: bandage.lint.Code) -> Vec<Waiver> {
+    let out: Vec<Waiver> = []
+    let source: [u8] = c.input.source
+    for n in c.lexed.comments {
+        if n.doc { continue }
+        let text = c.input.source[n.lo.to_u64() + 2..n.hi.to_u64()].trim()
+        if !text.starts_with(WAIVER) || text.len() == WAIVER.len() { continue }
+        let i = n.lo.to_u64()
+        while i > 0 && source[i - 1] is ' ' | '\t' { i -= 1 }
+        out.push(Waiver { line: n.line, is_alone: i == 0 || source[i - 1] is '\n' | '\r' })
+    }
+    out
+}
+
+/// Whether the text reads like `blood.area.name.v1`.
+priv fn is_versioned(text: view str) -> bool {
+    let bytes: [u8] = text
+    let start: u64 = if text.starts_with("blood.") { 6 } else if text.starts_with("b2.") || text.starts_with("k2.") { 3 } else { return false }
+    let digits = bytes.len()
+    while digits > start && std.text.is_ascii_digit(bytes[digits - 1]) { digits -= 1 }
+    if digits == bytes.len() || digits < start + 3 || bytes[digits - 1] != 'v' || !(bytes[digits - 2] is '.' | '/') { return false }
+    for b in bytes[start..digits - 2] { if !(std.text.is_ascii_alnum(b) || b is '.' | '_' | '-') { return false } }
+    true
+}
+
+/// The text that a literal stands for, unless it holds expressions, is one of bytes or for C, or is not well formed.
+priv fn literal(raw: view str) -> Option<str> {
+    let end = raw.len()
+    if raw.starts_with("r") {
+        let quote = std.bytes.find_byte(raw, 0, end, '"')
+        return if end > 2 * quote { .Some(raw[quote + 1..end - quote].clone()) } else { .None }
+    }
+    if !raw.starts_with("\"") || end < 2 { return .None }
+    if end < 6 || !raw.starts_with("\"\"\"") { return decoded(raw[1..end - 1]) }
+    // The blanks before the closing quotes are before every line and no part of the text.
+    let body = raw[3..end - 3].clone()
+    let lines = body.split("\n")
+    let margin: view str = lines[lines.len() - 1]
+    let text = ""
+    for i in 1..std.num.max(lines.len(), 2) - 1 {
+        if i > 1 { text.push("\n") }
+        let line: view str = lines[i]
+        if line.ends_with("\r") { line = line[0..line.len() - 1] }
+        text.push(line[if line.starts_with(margin) { margin.len() } else { 0 }..line.len()])
+    }
+    decoded(text)
+}
+
+/// The text with its escapes read, or nothing if it has an expression or an escape that there is not.
+priv fn decoded(text: view str) -> Option<str> {
+    let bytes: [u8] = text
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let i = std.bytes.find_byte2(bytes, from, bytes.len(), '\\', '$')
+        out.push(text[from..i])
+        if i == bytes.len() { break .Some(out) }
+        let next: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        from = i + 2
+        if bytes[i] == '$' {
+            if next == '{' || next == '_' || std.text.is_ascii_alpha(next) { break .None }
+            out.push("$$")
+            if next != '$' { from = i + 1 }
+            continue
+        }
+        let code: Option<u32> = match next {
+            'n' => .Some(10)
+            'r' => .Some(13)
+            't' => .Some(9)
+            '0' => .Some(0)
+            '"' | '\'' | '\\' => .Some(next.to_u32())
+            'x' => { from = i + 4; scalar(bytes, i + 2, from) }
+            'u' => {
+                let start: u64 = if i + 3 < bytes.len() && bytes[i + 3] == '+' { i + 4 } else { i + 3 }
+                let close = std.bytes.find_byte(bytes, i, bytes.len(), '}')
+                from = close + 1
+                if close == bytes.len() { .None } else { scalar(bytes, start, close) }
+            }
+            _ => .None
+        }
+        let .Some(ch) = code else { break .None }
+        std.text.push_scalar(mut out, ch)
+    }
+}
+
+/// The character with the hex digits `from..to` as its number.
+priv fn scalar(bytes: [u8], from: u64, to: u64) -> Option<u32> {
+    if from >= to || to > bytes.len() { return .None }
+    let n: u32 = 0
+    for b in bytes[from..to] {
+        let digit = std.num.digit_value(b).to_u32()
+        if digit >= 16 { return .None }
+        n = n * 16 + digit
+        if n > 0x10_FFFF { return .None }
+    }
+    if n >= 0xD800 && n < 0xE000 { .None } else { .Some(n) }
+}

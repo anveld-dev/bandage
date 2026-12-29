@@ -10,7 +10,7 @@
 **Stop the bleeding in your Blood codebase.**
 
 A code analyzer for [Blood](https://blood-lang.org), written in Blood.<br>
-Find dead code, unused dependencies, import cycles and duplicate functions without a build.
+Find dead code, silent failures, unnecessary copies and dependency problems without a build.
 
 [Quickstart](#quickstart) · [What it finds](#what-it-finds) · [Trace](#trace) · [CI](#in-ci) · [Configure](#configure) · [Compiler comparison](#can-i-trust-it)
 
@@ -28,15 +28,20 @@ Find dead code, unused dependencies, import cycles and duplicate functions witho
 </div>
 
 The shop above passes `blood check`. bandage still finds two unused functions, an unused dependency
-and an import cycle. Each rule suggests a fix. When bandage can't tell whether something is used, it stays quiet.
+and an import cycle. Each rule suggests a fix. If you publish a library, tell bandage
+[which APIs have callers outside the workspace](#libraries-and-external-callers).
 
-On a 16-core desktop, bandage checks all 4.3 million lines of Blood's repository in about 0.2 seconds.
-There's no cache to warm up. It works offline, even with type errors. If it can't read a file,
-it reports the problem and keeps going.
+Bandage works offline, even with type errors. If it can't read a file, it reports the
+problem and keeps going. On 4.49 million lines of Blood 0.0.26 source, watch mode took a median
+[39 ms to analyze an edit](#performance-after-an-edit).
 
 ## Quickstart
 
-On Linux x86-64 with AVX2, run this at the root of a Blood project.
+**Lint preview.** The published 0.2.2 binaries predate `bandage lint`. To use the
+lint command on this branch, run `blood pkg fetch`, `blood build --release` and
+`./bandage lint` from this checkout.
+
+To install the latest release on Linux x86-64 with AVX2, run this at the root of a Blood project.
 
 ```sh
 curl -fsSL https://github.com/anveld-dev/bandage/releases/latest/download/bandage-linux-x86_64.tar.gz | tar xz bandage
@@ -64,26 +69,130 @@ blood build --release          # writes ./bandage
 Put `bandage` on your `PATH` for the examples below.
 
 ```sh
+bandage lint                   # source lints and unwired public functions
 bandage src/app                # report only findings under src/app
 bandage watch                  # check once, then report changes after each save
-bandage explain unused-export  # see an example, caveats and a fix
+bandage dead-code              # includes library APIs and generated definitions
+bandage explain unused-function  # see an example, caveats and a fix
 ```
 
 ## What it finds
 
-`bandage` runs all four checks. `bandage explain` lists each rule and its default severity.
+A plain `bandage` scan includes lint, dead code, bugs, duplication, architecture and complexity.
+`bandage explain` lists the rules and their default severities.
+
+### Lint
+
+```sh
+bandage lint                         # fail on warnings, show advice
+bandage lint src/parse.blood app.run  # report just these files or symbols
+bandage lint --dead --entry app.run  # check reachability from this entry point
+bandage lint --fix --dry-run          # preview edits and show what would remain
+bandage lint --fix                    # validate the edits and apply them
+```
+
+The source checks look for swallowed failures, ignored values, unused locals and closure
+parameters, misleading interpolation, ineffective tests, redundant effects and copies,
+expensive collection operations, and ambiguous APIs. For example, `"$xs[0]"` prints the
+value of `xs` followed by literal brackets. Write `"${xs[0]}"` to print its first element.
+Run `bandage explain bare-interp-access` to see the rule and its caveats.
+The [rule catalog](src/rules.blood) covers the 42 general checks and 22 project policies
+in Blood 0.0.26. Project policies depend on the source paths or [lint settings](#lint-settings).
+
+Plain lint also finds public functions that only tests reach in a program. It reports
+these under `test-only-definition`, Bandage's name for the broader check. Add `--dead`
+for the full dead-code and dependency report. With `--dead`, each `--entry NAME` supplies
+a replacement program root. Use a qualified definition name, or name a package or
+namespace to select its public `@export` functions. Repeat the option for several roots.
+
+A file, directory or symbol limits both the findings you see and the edits Bandage
+can apply. The analysis still follows calls across the workspace. Exact names win
+over short names, then public definitions over private ones. If a name is ambiguous,
+Bandage exits with code 1, lists file-qualified choices and leaves the files alone.
+For example, `bandage lint src/io.blood:app.parse` selects one definition. The same
+syntax works for `.🩸` files, including with `--fix`. JSON errors include these choices
+in `candidates`.
+
+Like the dead-code check, lint includes generated definitions by default. It never
+offers edits for files marked `@generated` or `DO NOT EDIT` in the leading comments.
+Use `--open-world` to skip generated definitions or `ignore` to exclude specific paths.
+
+Bandage reads source directly. The rules use local declarations, control flow and the
+workspace graph. Missing types, indirect calls and generated code can change what is
+visible. Keep `blood check` for type, ownership, effect and contract validation.
+
+#### Applying lint fixes
+
+Only `bandage lint --fix` changes source. Eligible cases include a redundant copy,
+an unnecessary clone, a read-only `get_cloned` lookup, an unused arena provider
+and a `let assert` pattern that always succeeds.
+Use `--fix --dry-run` for an in-memory preview. Suppressed and baselined findings are
+excluded. A second pass reports the findings left after the edits, even for a preview.
+With `--json`, edits appear in `fixes` with half-open UTF-8 byte offsets, the old and new
+text, and an `applied` flag.
+
+Before applying edits, Bandage runs `blood check` on a temporary copy of the workspace
+sources and lockfile. This requires a working `blood` on PATH. If the proposed copy
+cannot be checked, for instance because it relies on files outside the workspace,
+the originals stay unchanged. Bandage also checks for source and lockfile changes
+during validation. It preserves file permissions on POSIX, skips edits that would remove
+comments, and defers overlapping edits. Review the diff and run your tests after applying fixes.
 
 ### Dead code and dependencies
 
 `bandage dead-code` finds unreachable functions, types, constants, services and files.
-It also flags unread struct fields and definitions used only by tests, and can flag exports unused in the workspace when `unused-export` is enabled.
+It also flags unread struct fields and definitions used only by tests.
 In manifests, it checks for unused, unlisted and test-only dependencies.
+
+Inside functions, `unused-param` finds parameters a private function never reads. `unread-local` finds
+lists and strings that code fills but never reads.
 
 For enum variants, bandage distinguishes two cases.
 
 - `unused-variant` means nothing names the variant.
 - `unbuilt-variant` means code names the variant but no production code creates it. For example,
   a `match` handles `.Lost` but only tests ever set a parcel's state to `.Lost`.
+
+#### Libraries and external callers
+
+By default, bandage assumes all callers are in the workspace, like `blood lint --dead`. It checks
+library exports and generated Blood files, follows tests separately from program entry points,
+and reports each dead definition individually. To group findings by file, set `unused-file = "warn"`
+or `"error"` under `[rules]`. Explicit `ignore` patterns still apply.
+
+**If you publish a library**, list its package in `public_packages` to keep the public API and
+everything it uses. Bandage recognizes benchmark entry points with the signature
+`pub fn bench_name(mut b: std.perf.Bencher) -> u64`. For other benchmark runners,
+individual callbacks or build tools, use `entry`. Put these settings before any
+section in `bandage.toml`.
+
+```toml
+public_packages = ["shop.client"]
+entry = ["shop.plugins.*", "shop.on_frame"]
+```
+
+For the previous behavior across all libraries, set `closed_world = false` or pass `--open-world`.
+This also skips generated definitions and groups dead files. In this mode, you can review
+unused exports separately with `unused-export = "warn"` under `[rules]`. A library's own tests
+don't count as clients. Tests in another package do.
+
+```sh
+bandage dead-code --open-world
+bandage trace --closed-world shop.pricing.discount
+```
+
+Both flags override the configuration for a plain run, `dead-code`, `lint`, `trace`, `audit` or `watch`.
+Check for native callers before deleting code. The default scan warns about private `@c_fn`
+and `@export` functions and exported constants with no visible caller.
+
+### Bugs
+
+`bandage bugs` finds code that can crash on unusual input.
+
+- `utf8-slice` means a string is cut at a byte that may be in the middle of a character. `name[0..20]` crashes
+  if an `é` or an emoji sits across byte 20.
+- `ffi-null-check` means code checks a C result for null, but the declaration says it's never null.
+  Blood stops the program before that check runs. Declare the result as an `Option` instead.
 
 ### Duplication
 
@@ -111,8 +220,10 @@ A plain `bandage` run counts these warnings without listing each function.
 **Who calls `discount`?** In the shop example, `bandage trace shop.pricing.discount` shows the path
 from `shop.main` through `shop.cart.total` to `discount`. If there's no path, `trace` says so.
 
-bandage follows names without resolving types. For ambiguous calls like `x.close()`,
-`~>` and `likely` mark a probable match. `perhaps` marks other possibilities.
+For a call like `x.close()`, bandage follows the type of `x` through parameters, local bindings,
+fields, return types and patterns. When the type is still unknown, `~>` and `likely` mark a
+probable match. `perhaps` marks other possibilities. A `priv` method is local to its file.
+A `quote` can put a call into a different file when the compiler expands it.
 
 **What if I delete `total`?** `trace --cut` shows which callers would break and which other
 definitions would become unused. It doesn't edit any files.
@@ -138,8 +249,9 @@ bandage audit --base origin/main --format github
 `audit` checks the whole project and reports only what got worse. Delete the last call to a function
 and bandage flags it as dead, even in a file you didn't touch.
 
-- **Exit codes.** By default, `0` means no errors, `1` means errors and `2` means bandage couldn't run.
-  Add `--fail-on warn` to fail on warnings too.
+- **Exit codes.** A run returns `1` for findings at or above the failure threshold, `0` otherwise,
+  and `2` if the command could not run. The threshold defaults to `warn` for `lint` and `error`
+  for other checks. Use `--fail-on error|warn|advice|never` to change it.
 - **Output.** Use `--format github` for GitHub annotations, `--format sarif` for code scanning
   or `--format json` for scripts.
 
@@ -193,7 +305,35 @@ unused-variant = "error"
 max = 25
 ```
 
-To suppress a finding, give a reason on the line above it.
+#### Lint settings
+
+Existing `blood-lint.json` files at the project root are read automatically by commands
+that include lint. Bandage understands `allow` (rules to disable), `affine` (move-only
+types), `lexicon` and `cache_keys`. Explicit entries in `bandage.toml` take precedence.
+
+```toml
+[lint]
+lexicon = true
+affine = ["app.Socket"]
+
+[rules]
+silent-catch = "error"
+shadowed-param = "advice"
+bool-param-flag = "off"
+```
+
+The naming rules focus on public APIs in `std/` and `pkg/`. Set `lexicon` to extend them
+to your own code. Some policies are repository-specific, including checks for
+multi-letter generic parameters in `std/` and compiler protocol matches. The eight
+cache-key checks require `cache_keys = true` and apply under `compiler/` and `pkg/core/`.
+
+Use `error`, `warn`, `advice` or `off` under `[rules]`. Blood spellings such as
+`unused_local` and `unwired_export` work in settings, suppressions and `explain`.
+Reports use `unused-local` and `test-only-definition` respectively.
+
+To suppress a finding, give a reason on the line above it. For a finding on
+a declaration that names a particular parameter, effect or catch, you can also
+put the comment immediately above that part of the declaration.
 
 ```blood
 // bandage-ignore-next-line unused-function -- called from the generated bindings
@@ -205,34 +345,131 @@ bandage warns about comments that no longer suppress anything. It skips this che
 
 ## Can I trust it?
 
-Use `bandage watch` while editing, `bandage audit` on pull requests and `blood lint --dead` for a deeper check.
+Use `bandage watch` while editing and `bandage audit` to review a change. Before removing an API,
+check its callers with `bandage trace` and confirm with `blood lint --dead` when the project compiles.
 
-If five functions are called `parse`, the compiler can tell which one a call means. When bandage
-can't tell, it stays quiet. One call can keep all five alive.
+### Lint coverage
 
-We compared both tools on Blood's own repository at version 0.0.26, with 155 packages,
-6,122 files and 4.5 million lines.
+On the [Blood 0.0.26 sources](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d),
+`bandage lint` matched **22,223 of 22,223** findings from `blood lint` (100% recall).
+The compiler reported findings for 46 rules. Both tools read the project's
+`blood-lint.json`, which enables the naming and cache-key policies.
 
-| | bandage | `blood lint --dead` |
-| --- | --- | --- |
-| Unused struct fields, enum variants and dependencies | Checks all three | No |
-| Code with type errors | Works | Has to compile first |
-| Report only what got worse | `bandage audit` | No |
-| Time on Blood's repository | About 0.2 s, every run | As fast when nothing changed, minutes on a first run or after a change |
+Run `tools/oracle WORKSPACE --lint --check-coverage` to repeat this check. It compares
+the rule, relative path and line, counting repeated findings separately. It ignores
+wording, severity and fix availability. Other workspaces can exercise different
+cases or rules.
 
-The compiler listed 1,272 dead definitions. bandage marked 86 as dead,
-flagged 229 more as unused exports or test-only, and missed 957.
+We reviewed all **1,654 additional findings** on that release and judged them
+valid. They include 1,649 for `needless-clone`, one for `clone-in-loop` and four
+for `reverse-pop-drain`. Applying those edits to a disposable copy passed
+`blood check` and left the compiler's 22,223 lint findings unchanged.
 
-The compiler agreed on all 827 definitions bandage marked dead or test-only.
+Only three of those extra findings offer automatic edits. Review the rest in
+context. For example, `assert key(a) == key(a.clone())` can check that separate
+buffers with the same contents yield the same key. Bandage keeps the copy when
+removing it would make both sides of a test's equality assertion identical.
 
-| Finding | Count | Compiler disagreed |
-| --- | ---: | ---: |
-| Dead function, type, const or service | 86 | **0** |
-| Only tests use it | 741 | **0** |
-| Export unused in the workspace (warning) | 2,505 | 28 |
+Severity and fix availability also agreed on 22,219 of the 22,223 matches.
+Bandage kept the other four as advice without an automatic edit. Three involve
+copies passed to read-only parameters. In the fourth, switching from `get_cloned`
+to `get_view` could let a borrowed value escape. Preview changes with
+`bandage lint --fix --dry-run`.
 
-The compiler generates code that uses those 28 exports. Before deleting a public export,
-check for generated code and callers outside your workspace.
+### Dead-code coverage
+
+On the [Blood 0.0.26 release](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d),
+the default scan matched every dead and test-only definition from `blood lint --dead`.
+We compared category, full name and relative file path, excluding downloaded
+dependencies under `.blood/pkgs/`.
+
+| Workspace | Dead matched | Test-only matched | Extra dead | Extra test-only |
+| --- | ---: | ---: | ---: | ---: |
+| Blood 0.0.26 | 1,272 / 1,272 | 31,397 / 31,397 | 1 | 8 |
+| Earlier comparison across 68 workspaces | 23,914 / 23,914 | 73,425 / 73,425 | 2 | 20 |
+
+The nine extra findings in Blood 0.0.26 involve methods named `is_str`, `disarm`
+and `wipe` on different types. We gave the affected methods distinct names and
+updated their callers in a temporary copy. It passed `blood check`. Blood then
+reported all nine in the same categories as Bandage. The table uses the unmodified
+release. Bandage recognizes implicit runtime calls such as `std.rt.box_alloc_cell`
+without an `entry` override.
+
+The earlier comparison used saved compiler reports. Its Blood workspace used
+compiler 0.0.23 on the 0.0.25 sources at `427981f`. The compiler refused one
+test-only service, `LiveVariadicPointerHost`. We removed it and its dependent
+test from a temporary copy and ran both tools there. Both matched 1,368 dead
+and 30,979 test-only definitions. With `--open-world`, which keeps library APIs,
+Bandage matched 103 dead and 1,067 test-only definitions on that copy.
+
+For a call like `Row.load().close()`, bandage reads the code that generates `load` without
+running it. It follows helper functions, local variables and branches that depend on
+the shape of `Row`. If `load` returns a `File`, this call keeps `File.close` alive and
+leaves `Socket.close` eligible for a dead-code warning. Both a plain run and
+`bandage dead-code` do this by default.
+
+In a separate check of 433 compiler-accepted programs that exercise custom derives, both
+commands matched all 15,440 dead definitions without reporting any extra ones.
+
+Results can differ on other workspaces. If several builders disagree about the return
+type, bandage keeps all plausible callees. When it can identify the receiver, it may
+flag a same-named method on another type that the compiler kept.
+
+Bandage also checks fields, variants and dependencies, works on incomplete code, and can
+limit reports to new or worsened findings. The compiler has more information about inferred
+types and generated code. Neither tool sees every call made from outside the workspace.
+
+### Performance after an edit
+
+On Blood's 6,122 files, `bandage lint --json` took a median **366.5 ms** after
+one edit with the default worker settings. `blood lint --json` took **63.7 s**.
+On an unchanged workspace, Blood can reuse its saved report. Bandage scans the
+source on every run. Blood also checks types and ownership.
+
+| Default worker settings | Bandage | Blood 0.0.26 | Pairs |
+| --- | ---: | ---: | ---: |
+| Blood, one edit | 366.5 ms | 63.7 s | 4 |
+| Blood, unchanged | 377.3 ms | 64.1 ms | 4 |
+| Blood, first run | 388.6 ms | 129.4 s | 4 |
+
+| With eight workers | Bandage | Blood 0.0.26 | Pairs |
+| --- | ---: | ---: | ---: |
+| Blood, one edit | 777.9 ms | 93.4 s | 4 |
+| Blood, unchanged | 791.3 ms | 71.19 ms | 4 |
+| Blood, first run | 785.9 ms | 174.1 s | 4 |
+| Bandage, one edit | 22.95 ms | 875.4 ms | 12 |
+| Bandage, unchanged | 22.41 ms | 17.89 ms | 12 |
+| Bandage, first run | 22.80 ms | 4.063 s | 12 |
+
+These are median wall times, including startup and output. We used identical
+input for both commands and alternated which ran first. Each pair started with an
+empty workspace cache, local dependencies and a warm OS file cache. We ran each
+command again with no changes, then changed one number and timed both commands
+again. On Blood we edited the compiler, standard library, CSV package and time
+package in separate pairs. On Bandage's 177 files, we rotated through three rules.
+
+We also compared profile-guided Bandage builds before and after the latest
+optimizations. Each setting used 16 paired runs with an edit in Blood's JSON
+cursor module. Both builds produced byte-for-byte identical reports in every
+pair. With the default worker count, median CPU time fell 17% and wall time
+fell 14.8%.
+
+| Bandage build comparison | Previous | Optimized | Median peak memory |
+| --- | ---: | ---: | ---: |
+| Default workers | 428 ms | 365 ms | 350 to 358 MiB |
+| Eight workers | 898 ms | 780 ms | 329 to 342 MiB |
+
+With 12 workers, `bandage watch` took a median 583.7 ms to start on Blood.
+Across 64 saves, it took a median **39 ms** to analyze an edit and **98.0 ms**
+from the start of the write to the printed summary, including the wait for saves
+to finish. In each of four sessions we edited and restored a comment and a number
+in each of the same four files.
+
+The benchmarks used profile-guided Bandage builds on a shared 16-core Ryzen 9
+5900XT. Timings vary with machine load and the file you change. To repeat the
+comparison on a disposable copy of a Blood 0.0.26 checkout, run
+`tools/lint-bench --blood-root DIR`. Add `--default-workers` to let each
+runtime choose its worker count.
 
 ## Develop
 
@@ -242,13 +479,36 @@ check for generated code and callers outside your workspace.
 ```sh
 blood test && blood lint && ./bandage
 tools/cli-test                    # test the built binary end to end
-tools/oracle WORKSPACE            # compare findings with the compiler
+tools/lint-test                   # exercise lint selection, settings, diagnostics and repairs
+tools/lint-test --oracle          # compare trigger cases, selectors and cross-file copies with Blood
+tools/lint-bench                  # time both linters after edits to a temporary copy of Bandage
+tools/lint-bench --blood-root DIR # time first runs, unchanged reruns and edits on copies of Blood 0.0.26
+tools/oracle WORKSPACE --lint     # compare ordinary lint findings by rule, file and line
+tools/oracle WORKSPACE --missed   # compare definitions with blood lint --dead
 tools/compare OLD NEW WORKSPACE   # compare two builds
 tools/watch-test WORKSPACE        # compare watch with fresh runs
 tools/lexer WORKSPACE             # compare the lexer with a reference implementation
+tools/pgo WORKSPACE               # build as for a release, with a profile of a run on WORKSPACE
 ```
 
-`tools/update-blood` updates the Blood pin, runs the checks and compares both builds on Blood's source.
+For a workspace lint comparison, `tools/oracle WORKSPACE --lint` runs both tools.
+Use `--lint-json FILE` to reuse the output of `blood lint --json`. Repeated findings
+on a single line count separately. A diagnostic on a declaration in one report and on
+its parameter in the other counts as two differing locations. Use `--missed` to see
+the locations. By default, additional Bandage findings make the comparison fail.
+`--check-coverage` instead fails on missing compiler findings.
+
+For dead code, add `--dead FILE` to `tools/oracle` to reuse a saved compiler report.
+The comparison matches the full name and relative file path, skips downloaded packages
+and counts each verdict separately. It exits
+with status 1 when bandage reports a live definition or marks a test-only definition dead.
+To check coverage, add `--check-coverage`. The comparison then fails if a compiler finding
+is missing or falls in a different category. Extra findings are still printed for review.
+Use `--missed` with it to list missing and misclassified definitions. Project settings still
+apply. For example, an `entry` can keep a function that only tests call in the workspace.
+
+`tools/update-blood` updates the Blood pin, runs the checks and tests the lint examples
+against the new compiler. It also compares both builds on Blood's source.
 
 To release, add notes under `Unreleased` in the [changelog](CHANGELOG.md), run
 `tools/release VERSION`, then commit and push to `main`. The [workflow](.github/workflows/release.yml)

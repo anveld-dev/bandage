@@ -1,0 +1,64 @@
+/// Types that a signature or the header of an impl tells: parameters without commas, functions as values, `Self` and tasks.
+/// `TWO` and `idle` are those of the receiver tests.
+namespace bandage.check
+
+test "parameters on lines of their own need no commas" {
+    std.test.assert_eq_str("first", idle("f(b(), 1)", "fn f(\n    x: B\n    n: u64\n) { let _ = n; x.go() }"), "A")
+    std.test.assert_eq_str("next", idle("f(1, b())", "fn f(\n    n: u64\n    mut x: B\n) { let _ = n; x.go() }"), "A")
+    std.test.assert_eq_str("some commas", idle("f([], b(), 1)", "fn f(\n    all: Vec<A>=[]\n    x: B,\n    n: u64\n) { let _ = all.len() + n; x.go() }"), "A")
+    std.test.assert_eq_str("type over two lines", idle("f([], b())", "fn f(\n    all: Box<\n        A>\n    x: B\n) { let _ = all; x.go() }"), "A")
+    std.test.assert_eq_str("type argument from the first", idle("one(b(), 1).go()", "fn one<T>(\n    x: T\n    n: u64\n) -> T { let _ = n; x }"), "A")
+    std.test.assert_eq_str("closure", idle("each(1) { x => x.go() }", "fn each(\n    n: u64\n    body: |B| -> u64\n) -> u64 { body(b()) + n }"), "A")
+    // Another name may be that of any type.
+    std.test.assert_eq_str("another", idle("f(1, b())", "fn f(\n    n: u64\n    x: Named\n) { let _ = n; x.go() }\ntype Named = B"), "")
+}
+
+test "calling a parameter that is a function gives what its type says" {
+    for (uses, more) in [
+        ("f({ => b() })", "fn f(make: () -> B) { make().go() }")
+        ("f({ n => b() })", "fn f(make: u64 -> B) { let x = make(1)\nx.go() }")
+        ("f({ n => pair() })", "fn f(make: Vec<A> -> Pair) { make([]).b.go() }")
+        ("f({ n => hard()? })", "fn f(make: u64 -> B fails { Bad }) { let x = make(1)?\nx.go() }")
+        ("f({ n => maybe() })", "fn f(make: (u64, A) -> Option<B>) { if make(1, a()) is .Some(x) { x.go() } }")
+    ] { std.test.assert_eq_str(more, idle(uses, more), "A") }
+    for (uses, more) in [
+        ("f(b())", "fn f(x: B) { x(1).go() }")
+        ("f({ n => outside() })", "fn f(make: u64 -> Named) { make(1).go() }\ntype Named = B")
+        ("let make = outside()\nmake(1).go()", "")
+    ] { std.test.assert_eq_str("$uses $more", idle(uses, more), "") }
+}
+
+test "Self in an impl has the type arguments that the impl is for" {
+    let more = """
+        trait Runs { fn run(r: Self) -> u64; }
+        struct Notes<E> { journal: B, last: Option<E> }
+        struct Held<X, J> { it: Box<J>, other: X }
+        fn held() -> Held<u64, u64> { outside() }
+        """
+    let told = "impl<X, E> Runs for Held<X, Notes<E>> { fn run(r: Self) -> u64 { r.it.it.journal.go() } }"
+    std.test.assert_eq_str("argument", idle("Runs.run(held())", "$more$told"), "A")
+    std.test.assert_eq_str("list", idle("Runs.run(held())", "${more}impl Runs for Held<u64, Vec<B>> { fn run(r: Self) -> u64 { r.it.it[0].go() } }"), "A")
+    std.test.assert_eq_str("view", idle("Runs.run(held())", "${more}impl Runs for Held<u64, B> { fn run(r: view Self) -> u64 { r.it.it.go() } }"), "A")
+    // The next impl is for another.
+    let next = "impl Runs for Held<u64, A> { fn run(r: Self) -> u64 { r.it.it.go() } }"
+    std.test.assert_eq_str("two", idle("Runs.run(held())", "$more$told\n$next"), "")
+    std.test.assert_eq_str("another name", idle("Runs.run(held())", "${more}impl Runs for Held<u64, Named> { fn run(r: Self) -> u64 { r.it.it.go() } }\ntype Named = B"), "")
+}
+
+test "joining a task gives what its block does" {
+    for uses in [
+        "let t = fork { b() }\nif t.join() is .Ok(x) { x.go() }"
+        "let t = fork { hard()? }\nlet x = t.join()?\nx.go()"
+        "let t = fork { let n = 1; list() }\nlet all = t.join()?\nall[0].go()"
+        "let t = fork { if outside() { b() } else { b() } }\nlet x = t.join()?\nx.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "A") }
+    for uses in [
+        "let t = fork { outside() }\nlet x = t.join()?\nx.go()"
+        "let t = fork { b(); }\nlet x = t.join()?\nx.go()"
+        "let t = fork { b() }\nif t.join() is .Err(x) { x.go() }"
+        // One who declares `Task` themselves says what it gives.
+        "let t = fork { b() }\nt.other().go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "") }
+    std.test.assert_eq_str("own std", idle("let t = fork { b() }\nlet x = t.join()?\nx.go()", "fn std.str.shout(s: str) -> str { s }"), "")
+    std.test.assert_eq_str("a local", idle("let fork = b()\nlet x = fork\nx.go()\nmatch fork { x => x.go() }", ""), "A")
+}

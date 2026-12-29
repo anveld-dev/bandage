@@ -1,0 +1,194 @@
+/// What the names in patterns, the results of closures and the operations of traits are, where more than one step tells it.
+namespace bandage.check
+
+/// Each of `cases` is code for `main` and which of `A.go` and `B.go` nothing uses then.
+fn expect_idle(more: str, cases: [(str, str)]) needs { std.test.Asserts } {
+    for (uses, expected) in cases { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+}
+
+test "alternatives share their names wherever those are" {
+    let more = """
+        enum Node { Call { id: u64, it: B, by: A }, Lazy { it: B, id: u64 }, Pure(B, u64), Deep(Option<Node>), Odd { it: A } }
+        fn node() -> Node { outside() }
+        """
+    expect_idle(more, [
+        ("match node() { .Call { id, it, .. } | .Lazy { id, it } => it.go(), _ => 0 }", "A")
+        ("match node() { .Pure(x, _) | .Call { it: x, .. } | .Lazy { it: x, .. } => x.go(), _ => 0 }", "A")
+        ("match outside() { Node.Call { it, .. } | Node.Lazy { it, .. } => it.go(), _ => 0 }", "A")
+        ("match outside() { Node.Call { it, .. } => it.go(), _ => 0 }", "A")
+        ("match outside() { app.Node.Call { it, .. }\n | app.Node.Lazy { it, .. } if it.n > 0 => it.go(), _ => 0 }", "A")
+        ("match node() { .Deep(.Some(.Call { it, .. } | .Lazy { it, .. })) => it.go(), _ => 0 }", "A")
+        ("let .Call { it, .. } | .Lazy { it, .. } = node() else { return }\nit.go()", "A")
+        ("if node() is .Call { it, .. } | .Lazy { it, .. } { it.go() }", "A")
+        ("let ok = node() is .Pure(x, _) | .Lazy { it: x, .. } && x.go() > 0", "A")
+        // In code that is not finished they may differ, or one lacks the name.
+        ("match node() { .Call { it, .. } | .Odd { it } => it.go(), _ => 0 }", "")
+        ("match node() { .Call { it, .. } | .Pure(_, _) => it.go(), _ => 0 }", "")
+        ("match node() { .Pure(_, _) | .Call { it, .. } => it.go(), _ => 0 }", "")
+        ("match outside() { .Call { it, .. } | .Lazy { it, .. } => it.go(), _ => 0 }", "")
+        ("match outside() { elsewhere.Node.Call { it, .. } => it.go(), _ => 0 }", "")
+        ("match outside() { elsewhere.Node.Call { it, .. } | elsewhere.Node.Lazy { it, .. } => it.go(), _ => 0 }", "")
+    ])
+}
+
+test "the path of a pattern tells the type where the value does not" {
+    let more = """
+        struct Proof { it: A }
+        struct Proof.Guard { it: B }
+        fn guard() -> Proof.Guard { outside() }
+        """
+    expect_idle(more, [
+        ("match outside() { Either.One(x) => x.go(), _ => 0 }", "A")
+        ("let Proof.Guard { it } = guard()\nit.go()", "A")
+        // Nothing says that this is the struct `Proof.Guard` and no variant.
+        ("let Proof.Guard { it } = outside()\nit.go()", "")
+        ("match (outside(), 1) { (Either.One(x), _) => x.go(), _ => 0 }", "A")
+    ])
+    let fields = std.text.join(["f$k: _" for k in 0..40], ", ")
+    std.test.assert_eq_str("long", idle("let Wide { $fields, it } = wide()\nit.go()", "struct Wide { it: B }\nfn wide() -> Wide { outside() }"), "A")
+}
+
+test "a name counts through all of a condition" {
+    expect_idle("", [
+        ("if a().n > 0\n && maybe() is .Some(x)\n{\n x.go()\n}", "A")
+        ("let ok = maybe() is .Some(x) && if x.n > 0 { x.go() > 1 } else { x.go() > 2 }", "A")
+        ("let ok = maybe() is .Some(x) && if x.n > 0 { true } else if x.n > 1 { x.go() > 1 } else { x.go() > 2 }", "A")
+        ("let ok = maybe() is .Some(x) && x.go() > 0 && either() is .One(_) | .None", "A")
+        ("if move (maybe()) is .Some(x) { x.go() }", "A")
+        ("match provide { Env } { maybe() } { .Some(x) => x.go(), .None => 0 }", "A")
+        // The brackets in the next line are no part of the pattern.
+        ("let x = b()\nlet _ = maybe() is .None\n(x.go() > 0)", "A")
+        ("let x = a()\nlet _ = maybe() is .Some(x)\n{ x.go() }", "")
+    ])
+}
+
+test "a loop over a const is no literal, whatever begins the next line" {
+    let more = "const ALL: [B; 1] = [B { n: 1 }]\nfn first() -> Option<u64> {\n for x in ALL { x.go() }\n .None\n}"
+    std.test.assert_eq_str("loop", idle("first()", more), "A")
+}
+
+test "a closure says itself what it gives" {
+    let more = "fn each<T>(n: u64, f: |u64| -> T from {}) -> Vec<T> { [] }"
+    expect_idle(more, [
+        ("for x in each(1, |n: u64| -> B { outside() }) { x.go() }", "A")
+        ("for x in each(1, { (n: u64) -> B => outside() }) { x.go() }", "A")
+        ("for x in each(1, |n: u64| -> Option<B> { if n > 1 { return .None }\noutside() }) { if x is .Some(y) { y.go() } }", "A")
+        ("for x in each(1, |n: u64| -> elsewhere.Row { outside() }) { x.go() }", "AB")
+        ("for x in each(1, |n: u64| { outside() }) { x.go() }", "")
+    ])
+}
+
+test "what a pattern finds in `.Some(x)` is `x`, and nothing is told of its methods" {
+    expect_idle("enum Perhaps { Some(B), None }\nfn Perhaps.go(p: Perhaps) -> u64 { 1 }", [
+        ("let .Some(x) = (if a().n > 0 { .Some(b()) } else { .None }) else { return }\nx.go()", "A")
+        ("let .Some(x) = (try { .Some(hard()?) } catch { Bad {} => .None }) else { return }\nx.go()", "A")
+        ("match (.Some(b()), 1) { (.Some(x), _) => x.go(), _ => 0 }", "A")
+        ("let m = .Some(b())\nm.go()", "")
+        ("let m = if a().n > 0 { .Some(outside()) } else { maybe() }\nif m is .Some(x) { x.go() }", "A")
+    ])
+}
+
+test "an operation of a trait returns `Self` as the type it is called for" {
+    let more = """
+        trait Pack { fn unpack(n: u64) -> Self; fn all(n: u64) -> Option<Self>; fn of<U>(n: U) -> Self; fn twin(x: Self) -> Self; fn split(x: Self) -> (B, u64) }
+        fn split_all<S: Pack>(s: S) { let (x, _) = s.split()
+        x.go() }
+        fn split_any<S: elsewhere.Pack>(s: S) { let (x, _) = s.split()
+        x.go() }
+        fn split_two<S: Pack + Other>(s: S) { let (x, _) = s.split()
+        x.go() }
+        @derive(app.Pack) struct Named { n: u64 }
+        @derive(elsewhere.Pack) struct Other { n: u64 }
+        fn named() -> Named { outside() }
+        fn other() -> Other { outside() }
+        """
+    expect_idle(more, [
+        ("Pack.unpack<B>(1).go()", "A")
+        ("if app.Pack.all<B>(1) is .Some(x) { x.go() }", "A")
+        ("Pack.twin(b()).go()", "A")
+        ("split_all(b())", "A")
+        ("let (x, _) = named().split()\nx.go()", "A")
+        // The type argument is that of the operation.
+        ("Pack.of<B>(b()).go()", "")
+        ("Pack.unpack(1).go()", "")
+        ("split_any(b())", "")
+        ("split_two(b())", "")
+        ("let (x, _) = other().split()\nx.go()", "")
+    ])
+}
+
+test "a call takes the success type from what `try` made" {
+    let more = "fn settled<T>(n: u64, move r: Result<T, Bad>) -> T { outside() }"
+    for (uses, expected) in [("let r = try hard()\nsettled(1, r).go()", "A"), ("let r = outside()\nsettled(1, r).go()", "")] {
+        std.test.assert_eq_str(uses, idle(uses, more), expected)
+        // Also where the standard library is a part of the workspace.
+        let files = app("keep()\n$uses", "$TWO$more")
+        files.push(("std.blood", "namespace std\npub enum Result<T, E> { Ok(T), Err(E) }\nfn spare() -> u64 { 1 }"))
+        let ids = "${found(files, [.Dead])}\n"
+        std.test.assert_eq_str("std, $uses", "${if ids.contains(".A.go\n") { "A" } else { "" }}${if ids.contains(".B.go\n") { "B" } else { "" }}", expected)
+        assert ids.contains("spare")
+    }
+}
+
+test "a list literal in a branch is the `Vec` of the other, and a const has fields" {
+    let uses = "keep()\nlet v: Vec<str> = outside()\nlet w = if v.items.len > 0 { v } else { [x for x in v if x.trim() == \"\"] }\nlet x = w.get(0) ?? return\nx.trim()"
+    assert idle_std(uses).contains("app.Row.trim")
+    let files = app("keep()\nfor i in 0..ROWS.len { let _ = i }", "const ROWS: [str; 2] = [\"a\", \"b\"]\nstruct Row { n: u64 }\nfn Row.len(r: Row) -> u64 { r.n }\nfn keep() { let _ = Row { n: 1 } }")
+    std.test.assert_eq_str("const", found(files, [.Dead]), "unused-function:main.blood:app.Row.len")
+}
+
+test "an expression spliced into a quote sees the names outside of it" {
+    std.test.assert_eq_str("outside", idle("f()", "fn f() -> std.meta.Expr { let x = b()\nquote { $$(x.go()) } }"), "A")
+    std.test.assert_eq_str("inside", idle("f()", "fn f() -> std.meta.Expr { let x = b()\nquote { let x = 1\n$$(x.go()) } }"), "")
+    std.test.assert_eq_str("beside", idle("f()", "fn f() -> std.meta.Expr { let x = b()\nquote { $$(x.n)\nx.go() } }"), "")
+}
+
+test "a type of the language is no use of a function by that name" {
+    let more = """
+        fn bool(n: u64) -> u64 { n }
+        fn each(by: fn(u64) -> u64) { let _ = by }
+        struct Flags { ok: bool, all: [bool] }
+        struct Held { by: fn(u64) -> u64 }
+        enum Kind { Bool(bool), Named { ok: bool }, Held { by: fn(u64) -> u64 } }
+        trait Told { fn told(x: Self, ok: bool) -> bool }
+        impl Told for bool { fn told(x: Self, ok: bool) -> bool { let y: bool = ok
+        y } }
+        fn pairs(a: Option<bool>, b: (u64, bool)) -> (bool, u64) { outside() }
+        fn keep() { let _ = pairs(outside(), outside()); let _: Kind = outside(); let _: Flags = outside() }
+        """
+    let id = "unused-function:main.blood:app.bool"
+    for (uses, is_used) in [("", false), ("let _ = bool(1)", true), ("let f = bool", true), ("each(bool)", true), ("each(by: bool)", true), ("let fs = [bool]", true), ("let _ = 1 < bool(1)", true), ("let _ = (1 < bool, 2)", true), ("let _ = Held { by: bool }", true), ("let _ = Kind.Held { by: bool }", true)] {
+        assert found(app("keep()\n$uses", more), [.Dead]).contains(id) != is_used
+    }
+}
+
+test "a pattern stops at the branch body and a variant can start a match result on the next line" {
+    let more = """
+        enum Inner { Bit { it: B }, Off, On }
+        enum Outer { Wrap(Inner) }
+        fn inner() -> Inner { outside() }
+        fn outer() -> Outer { outside() }
+        """
+    expect_idle(more, [
+        ("if inner() is .Off | .On { let x: B = outside()\nx.go() } else { 0 }", "A")
+        ("match outer() { .Wrap(.Bit { it }) =>\n.Some(it.go()), _ => .None }", "A")
+    ])
+}
+
+test "a condition may stretch across many calls before an is pattern" {
+    let more = "fn flag() -> bool { true }"
+    let many = std.text.join([ "flag()" for _ in 0..24 ], " && ")
+    expect_idle(more, [
+        ("if $many && either() is .One(it) && flag()\n{ it.go() }", "A")
+        ("if $many && either() is .One(it) || flag()\n{ it.go() }", "")
+    ])
+}
+
+test "a loop takes the value that breaks out of it" {
+    expect_idle("", [
+        ("let x = loop (y: B = b()) { break y }\nx.go()", "A")
+        ("let x = loop { let y = b()\nmatch maybe() { .None => break y, .Some(_) => continue } }\nx.go()", "A")
+        ("let x = loop { let inner = loop { break a() }\nbreak b() }\nx.go()", "A")
+        ("let x = loop { if outside() { break a() }\nbreak b() }\nx.go()", "")
+    ])
+}

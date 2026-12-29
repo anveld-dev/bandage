@@ -68,7 +68,7 @@ priv fn outside(p: bandage.project.Project, g: bandage.graph.Graph, was: bandage
         let n = g.nodes[i.to_u64()]
         if n.at == bandage.graph.NONE { continue }
         let note = if p.entries.contains(g.name_of(p.names, i)) { "breaks the program that starts there" }
-            else if n.is_root || bandage.reach.is_entry(p.config, g.name_of(p.names, i)) { "may break what is outside, which can call it by its name" }
+            else if g.is_root(n) || bandage.reach.is_entry(p.config, g.name_of(p.names, i)) { "may break what is outside, which can call it by its name" }
             else if !(n.vis is .Priv) && was.library[n.pkg.to_u64()] && !p.files[n.file.to_u64()].in_tests { "may break what is outside: it is public in `${bandage.report.plain(p.packages[n.pkg.to_u64()].name)}`" } else { continue }
         if !out.contains(note) { out.push(note) }
     }
@@ -209,7 +209,7 @@ priv fn classify_cut_hit(
     if methods.len() > 0 {
         let n = g.nodes[k.to_u64()]
         matched.clear()
-        for m in g.methods_named_by(n) { if bandage.graph.bit_get(bits, m) { matched.push(m) } }
+        for m in g.names_called_by(n) { if bandage.graph.bit_get(bits, m) && is_any_meant(g, methods, k, m) { matched.push(m) } }
         if matched.len() > 0 {
             if can_near.len() > 0 && can_near[k.to_u64()] { return .Some(CutHit { user: k, direct_other, line: 0, needs_near: true }) }
             let line = first_call_line(p, g, is_const, n, methods, matched, mut words_buf)
@@ -220,13 +220,26 @@ priv fn classify_cut_hit(
     if direct_other > 0 { .Some(CutHit { user: k, direct_other, line: 0, needs_near: false }) } else { .None }
 }
 
+/// The calls that some of the methods called `sym` takes.
+priv fn takes_of(g: bandage.graph.Graph, methods: Vec<CutMethod>, sym: u32) -> u32 {
+    let out: u32 = 0
+    for m in methods { if m.sym == sym { out |= g.nodes[m.node.to_u64()].takes } }
+    out
+}
+
+/// Whether `user` can call one of the methods that are called `sym`.
+priv fn is_any_meant(g: bandage.graph.Graph, methods: Vec<CutMethod>, user: u32, sym: u32) -> bool {
+    for m in methods { if m.sym == sym && g.can_mean(user, m.node) { return true } }
+    false
+}
+
 /// First direct sure use of `cut` in `k`, and first shadowed direct use (or 0 for either).
 priv fn direct_use(g: bandage.graph.Graph, is_cut: Vec<bool>, k: u32) -> (u32, u32) {
     let other: u32 = 0
     for use in g.uses_of(g.nodes[k.to_u64()]) {
         if !is_cut[use.node.to_u64()] { continue }
         // `T.go` is a method, even where `T` may be a local's name.
-        if use.sure() || g.nodes[use.node.to_u64()].owner != bandage.graph.NONE { return (use.line(), 0) }
+        if use.resolved(g) { return (use.line(), 0) }
         if other == 0 { other = use.line() }
     }
     (0, other)
@@ -238,7 +251,7 @@ priv fn first_call_line(
     methods: Vec<CutMethod>, matched: Vec<u32>, mut words_buf: Vec<u32>
 ) -> u32 {
     if matched.len() == 1 {
-        return bandage.trace.line_of_word(p, g, is_const, n, matched[0], mut words_buf)
+        return bandage.trace.line_of_word(p, g, is_const, n, matched[0], takes_of(g, methods, matched[0]), mut words_buf)
     }
     let lines: Vec<u32> = Vec.filled(matched.len(), 0)
     let file: view bandage.project.File = p.files[n.file.to_u64()]
@@ -246,7 +259,7 @@ priv fn first_call_line(
         for i in 0..words.len() {
             let w = words[i]
             for mi in 0..matched.len() {
-                if matched[mi] == w && lines[mi] == 0 && bandage.trace.is_value_member(p, g, is_const, chain, words, i) {
+                if matched[mi] == w && lines[mi] == 0 && bandage.trace.is_value_member(p, g, is_const, chain, words, i, takes_of(g, methods, w)) {
                     lines[mi] = chain.line()
                 }
             }
@@ -264,11 +277,11 @@ priv fn first_call_line(
 priv fn call_in_near(p: bandage.project.Project, g: bandage.graph.Graph, mut near: bandage.trace.Near, user: u32, methods: Vec<CutMethod>, bits: Vec<u64>, mut matched: Vec<u32>) -> (u32, bool) {
     let n = g.nodes[user.to_u64()]
     matched.clear()
-    for m in g.methods_named_by(n) { if bandage.graph.bit_get(bits, m) { matched.push(m) } }
+    for m in g.names_called_by(n) { if bandage.graph.bit_get(bits, m) { matched.push(m) } }
     let at: u32 = 0
     for m in methods {
-        if !matched.contains(m.sym) { continue }
-        let line = near.line_of(p, g, n, m.sym)
+        if !matched.contains(m.sym) || !g.can_mean(user, m.node) { continue }
+        let line = near.line_of(p, g, n, m.node)
         if line == 0 { continue }
         // It may read the field of that name.
         if m.can_be_likely && near.meant(g, user, m.sym) == m.node { return (line, true) }

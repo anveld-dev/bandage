@@ -1,0 +1,129 @@
+/// Calls into the `http` and `sql` that come with Blood. `TWO` is that of the receiver tests.
+namespace bandage.check
+
+const HTTP: str = "Dep { name: \"http\", source: .Blood, caps: [.Net] }"
+const SQL: str = "Dep { name: \"sql\", source: .Blood }"
+
+test "what http gives is its own whatever goes in" {
+    let more = "\nfn load(r: http.ClientRequest) -> Result<B, http.ClientError> { outside() }\nfn text() -> str { \"\" }"
+    for (uses, expected) in [
+        ("let r = http.Client.execute(http.ClientRequest.get(text()))?\nr.go()\nr.headers.go()", "AB")
+        ("for url in [text()] { http.Client.get(url)?.go() }", "AB")
+        ("let r = http.Client.execute(outside()) catch { e => fail e.go() }\nr.go()", "AB")
+        ("match (try http.Client.post(text(), outside())) { .Ok(r) => r.headers.go(), .Err(e) => e.go() }", "AB")
+        ("let r = http.Response.text(outside())\nr.go()\nr.go()", "AB")
+        ("let sent = http.ClientStubCtrl.requests()\nsent[0].headers.go()\nfor one in sent { one.go() }", "AB")
+        ("let (cycle, reactor, wire) = http.SignalCycle.open(outside())?\ncycle.go()\nreactor.go()\nwire.go()", "AB")
+        ("for (k, v) in http.parse_query_pairs(outside()) { k.go(); v.go() }", "AB")
+        ("let r = http.Response.text(text())\nlet all = [r, http.Response.empty(outside())]\nall[1].go()", "AB")
+        // Its own names beside a type of the project.
+        ("let r = http.Response.text(text())\nr.go()\nb().go()", "A")
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, more, HTTP), expected) }
+}
+
+test "what http passes on or decodes stays unknown" {
+    for uses in [
+        "http.With.new(200, b()).body.go()"
+        "let w = http.With.new(outside(), b())\nw.body.go()"
+        "let w = http.With.new(200, b())\nw.take().go()"
+        "http.With.new({ => b() }).body.go()"
+        "let r: http.Request = outside()\nlet x = r.json()?\nkeep_b(x)\nx.go()"
+        "http.Request.json(outside()).go()"
+        "http.OffloadQueue.new(outside()).take().go()"
+        "http.NoOneLookedAtThis.make(b()).go()"
+        "http.parse_query(outside()).go()"
+    ] { std.test.assert_eq_str(uses, if idle_beside(uses, "\nfn keep_b(x: B) {}", HTTP).contains("B") { "B is said to be unused" } else { "" }, "") }
+}
+
+test "a value of http is no type of the project, even if it holds one" {
+    for (uses, expected) in [
+        ("http.With.new(200, b()).go()", "AB")
+        ("http.With.new<B>(200, b()).body.go()", "A")
+        ("let w: http.With<B> = outside()\nw.body.go()", "A")
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, "", HTTP), expected) }
+}
+
+test "a http or sql that may know the project tells nothing" {
+    let (get, tx) = ("http.Client.execute(b())?.go()", "sql.tx_write({ t => t.go() })")
+    std.test.assert_eq_str("http", idle_beside(get, "", HTTP), "AB")
+    std.test.assert_eq_str("sql", idle_beside(tx, "", SQL), "AB")
+    for (uses, name) in [(get.clone(), "http"), (tx.clone(), "sql")] {
+        std.test.assert_eq_str("$name of no known source", idle_beside(uses, "", "Dep { name: \"$name\" }"), "")
+        std.test.assert_eq_str("$name in no manifest", idle_beside(uses, "", "Dep { name: \"pg\", source: .Blood }"), "")
+    }
+    // A package of the workspace stands before the one of that name in the toolchain.
+    std.test.assert_eq_str("own http", idle_beside(get, "\nstruct http.Client {}\nfn http.Client.execute(x: B) -> B fails { Bad } { x }", HTTP), "A")
+    std.test.assert_eq_str("own sql", idle_beside(tx, "\nfn sql.tx_write<T>(body: |A| -> T) -> T { body(a()) }", SQL), "B")
+}
+
+test "a closure given to sql gets what sql has" {
+    let more = "\nstruct Row { n: u64 }"
+    for (uses, expected) in [
+        ("sql.tx_write(|mut tx| tx.go())?", "AB")
+        ("sql.tx { mut tx => tx.go() }", "AB")
+        ("sql.tx_retry_with(outside()) { mut tx => tx.go() }", "AB")
+        ("sql.insert_many(outside(), \"rows\", [\"n\"], list(), { x, mut row => row.go() })?", "AB")
+        // The rows are of the project.
+        ("sql.insert_many(outside(), \"rows\", [\"n\"], outside(), { x, mut row => x.go() })?", "")
+        // What the closure gives is not followed.
+        ("sql.tx_write({ mut tx => outside() }).go()", "")
+        ("sql.tx_write<B>({ mut tx => outside() })?.go()", "")
+        ("sql.each_of_them({ x => x.go() })", "")
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, more, SQL), expected) }
+}
+
+test "written type arguments say which rows a query gives" {
+    for (uses, expected) in [
+        ("let tx: sql.Tx = outside()\nlet rows = tx.query_as<B>(sql\"select $${1}\")?\nfor r in rows { r.go() }", "A")
+        ("for r in sql\"select 1\".query_as<B>()? { r.go() }", "A")
+        ("let r = sql\"select 1\".query_one<Pair>()?\nr.b.go()", "A")
+        ("let found = try sql\"select 1\".query_opt<B>()\nif found is .Ok(.Some(x)) { x.go() }", "A")
+        // What it makes is up to the closure.
+        ("sql\"select 1\".map_rows<B>({ r => outside() }).go()", "")
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, "", SQL), expected) }
+}
+
+test "a tried call in an argument is its result" {
+    let more = "\nfn kept<T>(move r: Result<T, Bad>) -> T { outside() }\nservice Store { fn read(n: u64) -> B fails { Bad }; }\nfn text() -> str { \"\" }"
+    for (uses, expected) in [
+        ("kept(try hard()).go()", "A")
+        ("let x = kept(try hard())\nx.go()", "A")
+        ("kept(try Store.read(1)).go()", "A")
+        ("kept(try std.json.decode<B>(text())).go()", "A")
+        // A block has a value of its own.
+        ("kept(try { outside() }).go()", "")
+        ("kept(try outside()).go()", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+}
+
+test "a typed query returns the row even with a custom derive" {
+    let more = """
+        @derive(sql.Row)
+        struct Row { b: B }
+        """
+    for uses in [
+        "let rows = sql.begin(0, 0).finish().query_as<Row>()?\nrows[0].b.go()"
+        "let tx: sql.Tx = outside()\ntx.query_one<Row>(outside())?.b.go()"
+        "let st: sql.Stmt = outside()\nif st.query_opt<Row>(outside())? is .Some(r) { r.b.go() }"
+        "let q: sql.Query = outside()\nfor r in q.returning_all<Row>()? { r.b.go() }"
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, more, SQL), "A") }
+    // A slot in a batch and the value of an arbitrary operation need not be rows.
+    for uses in [
+        "let b: sql.Batch = outside()\nb.returning_all<Row>(outside()).go()"
+        "let q: sql.Query = outside()\nq.unknown<Row>().go()"
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, more, SQL), "") }
+}
+
+test "a PostgreSQL query carries bytes even when the caller supplies parameters" {
+    let uses = "let c: pg.Conn = outside()\nlet result = c.query(outside(), outside(), 0, outside())?\nresult.rows.go()"
+    std.test.assert_eq_str(uses, idle_beside(uses, ""), "AB")
+    std.test.assert_eq_str("a different source", idle_beside(uses, "", "Dep { name: \"pg\", source: .Path { path: \"../pg\" } }"), "")
+}
+
+test "canvas literals and constructors give objects of the UI package" {
+    let dep = "Dep { name: \"ui\", source: .Blood }"
+    for uses in [
+        "let x = ui.canvas.Ctx.new(outside(), outside())\nx.go()"
+        "let x = ui.canvas.Ctx { bounds: outside() }\nx.go()"
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, "", dep), "AB") }
+}

@@ -1,0 +1,157 @@
+/// What a closure or a task gives, and what a closure takes. `TWO` and `idle` are those of the receiver tests.
+namespace bandage.check
+
+const RUNS: str = """
+
+    fn held() -> std.sync.Mutex<Vec<B>> { outside() }
+    fn deep() -> std.sync.Shared<std.sync.Mutex<Pair>> { outside() }
+    fn yes() -> bool { outside() }
+    fn hard_b() -> Option<B> fails { Bad } { outside() }
+    fn told() -> Result<A, A> { outside() }
+    fn Box.edit<T, R>(b: Box<T>, tag: u64, f: |T| -> R from { f }) -> R { f(b.it) }
+    fn Box.turn<T, R>(b: Box<T>, f: T -> R) -> Vec<R> { [f(b.it)] }
+    fn Box.try_edit<T, R>(b: Box<T>, f: |T| -> Option<R> fails E) -> Option<R> fails E { f(b.it)? }
+    fn once<R>(f: () -> R) -> R { f() }
+    fn both<R>(n: u64, f: |A, B| -> R) -> R { f(a(), b()) }
+    fn two<R>(f: |A, B| -> u64, g: |B| -> R) -> R { g(b()) }
+    fn table() -> std.Map<u64, B> { outside() }
+    fn on<T>(x: T, n: u64, f: |mut T| -> ()) { f(mut x) }
+    const ALL: Vec<B> = []
+    """
+
+test "a call gives what its closure does" {
+    for uses in [
+        "held().with { mut v => v[0].clone() }.go()"
+        "let l = held()\nlet x = l.with({ mut v => v.clone() })\nx[0].go()"
+        "let l = held()\nlet x = l.with(|mut v| v[0])\nx.go()"
+        "let l = held()\nlet x = l.with { mut v =>\n    let n = v.len()\n    keep()\n    v[n - 1]\n}\nx.go()"
+        "if held().try_with { mut v => v[0] } is .Some(x) { x.go() }"
+        "let x = deep().with_mutex { mut p => p.b }\nx.go()"
+        "let x = deep().share().with_mutex { mut p => p.b }\nx.go()"
+        "let y = maybe().map { move x => x.clone() }\ny?.go()"
+        "let y = maybe().map_or(b()) { x => x }\ny.go()"
+        "let y = told().map { x => b() }\nif y is .Ok(x) { x.go() }"
+        "let y = told().map_err { x => b() }\nif y is .Err(x) { x.go() }"
+        "let ys = list().map { x => x.clone() }\nys[0].go()"
+        "for y in pair().many.map({ x => x }) { y.go() }"
+        "let ys = list().map { x => pair() }\nys[0].b.go()"
+        "let x = boxed().edit(1) { x => x }\nx.go()"
+        "boxed().turn { x => x }[0].go()"
+        "let x = once({ => b() })\nx.go()"
+        // It says so itself.
+        "let x = both(1, |x: A, y: B| -> B { outside() })\nx.go()"
+        "let x = both(1, { (x, y) -> B => outside() })\nx.go()"
+        "let x = boxed().edit(1, |x| -> Vec<B> { [] })\nx[0].go()"
+        "let x = both(1, |x, y| -> B { boxed().edit(1, |z| -> A { a() }); outside() })\nx.go()"
+        "let x = two(|x, y| -> A { a() }, |z| -> B { outside() })\nx.go()"
+        "two(|x, y| 1, |z| z.go())"
+        "let x = table().entries()\nx[0].1.go()"
+        "for (k, x) in table().entries() { x.go() }"
+        "let x = both(1, { x, y => b() })\nx.go()"
+        "let y = list().fold(0) { n, x => b() }\ny.go()"
+        "let x = held().with { mut v => if yes() { v[0] } else { b() } }\nx.go()"
+        "let x = held().with { mut v => hard()? }?\nx.go()"
+        "say(\"$${held().with { mut v => v[0] }.go()}\")"
+    ] { std.test.assert_eq_str(uses, idle(uses, RUNS), "A") }
+}
+
+test "a container that is named before the call is one like that before a dot" {
+    for uses in [
+        "Shared.with_mutex(deep()) { mut p => p.b.go() }"
+        "let d = deep()\nlet x = Shared.with_mutex(d) { mut p => p.b }\nx.go()"
+        "let l = held()\nstd.sync.Mutex.with(l, { mut v => v[0].go() })"
+        "let x = std.sync.Mutex.with<Vec<A>, B>(unknown(), { mut v => outside() })\nx.go()"
+        "std.sync.Mutex.with<Vec<B>, u64>(unknown(), { mut v => v[0].go() })"
+        "let m = Mutex.new(b())\nm.with { mut x => x.go() }"
+        "let m = Shared.new_mutex(pair())\nm.with_mutex { mut p => p.b.go() }"
+        "let x = b()\nlet m = Shared.new(x)\nm.with { y => y.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, RUNS), "A") }
+    let own = "$RUNS\nstruct Mutex<T> { x: T }\nfn Mutex.with<T>(m: Mutex<T>, f: |A| -> u64) -> u64 { f(a()) }"
+    std.test.assert_eq_str("one of the project", idle("Mutex.with(m) { x => x.go() }", own), "B")
+}
+
+test "a closure's parameter has the type that is written or that the call gives it" {
+    for uses in [
+        "let x = a()\nunknown({ mut x: B => x.go() })"
+        "let x = a()\nunknown { x: B => x.go() }"
+        "let y = a()\nunknown({ x: A, mut y: B =>\n    y.go()\n})"
+        "unknown(1, |mut x: B| x.go())"
+        "on(b(), 1) { mut x => x.go() }"
+        "on(B { n: 1 }, 1, { mut x => x.go() })"
+        "on(pair().b, 1, |mut x| x.go())"
+        "app.ALL.any { x => x.go() > 0 }"
+        "ALL.find_index({ x => x.go() > 0 })"
+        "let _ = table().modify(1) { mut x => x.go() }"
+        "table().update_or_insert(1, { => b() }, { mut x => x.go() })"
+        "list().sort_by_key { x => x.go() }"
+        "on(hard() catch { Bad => return }, 1) { mut x => x.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, RUNS), "A") }
+    // The name counts from the arrow on, and up to the brace.
+    std.test.assert_eq_str("after", idle("let x = a()\nunknown({ x: B => x.n })\nx.go()", RUNS), "B")
+    std.test.assert_eq_str("inner", idle("unknown({ x: B =>\n    let x = a()\n    x.go()\n})", RUNS), "B")
+    std.test.assert_eq_str("arms", idle("match either() { .One(x) => x.go(), .Three(x) => x.go(), _ => 0 }", RUNS), "")
+}
+
+test "a task gives what its code does" {
+    for uses in [
+        "let t = fork { b() }\nif t.join() is .Ok(x) { x.go() }"
+        "let t = fork { hard()? }\nlet x = t.join().ok() ?? b()\nx.go()"
+        "let t = fork { b() }\nt.join_ok().go()"
+        "let t = fork { b() }\nlet x = t.join()?\nx.go()"
+        "let t = fork {\n    keep()\n    pair()\n}\nmatch t.join() { .Ok(x) => x.b.go(), .Err(_) => 0 }"
+        "let t: std.tasks.Task<B, Bad> = outside()\nt.join()?.go()"
+        "let x = scope { let t = fork { b() }; t.join()? }\nx.go()"
+        "let x = scope(max_concurrency = 2) {\n    b()\n}\nx.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, RUNS), "A") }
+    // A task is no type of the project, whatever it gives.
+    let more = "$RUNS\nfn A.join(a: A) -> u64 { a.n }"
+    let files = app("keep()\nlet t = fork { unknown() }\nlet _ = t.join()", "$TWO$more")
+    std.test.assert_eq_str("join", found_of("A.join", files), "unused-function:main.blood:app.A.join")
+}
+
+test "a closure or a task that may give something else keeps all methods" {
+    for uses in [
+        // It has more than one way out.
+        "let x = held().with { mut v =>\n    if yes() { return unknown() }\n    b()\n}\nx.go()"
+        "let t = fork {\n    if yes() { return unknown() }\n    b()\n}\nt.join()?.go()"
+        "let x = held().with { mut v => if yes() { a() } else { b() } }\nx.go()"
+        // Nobody knows what comes last, or that is no value.
+        "let x = b()\nlet y = held().with { mut v => unknown(v) }\ny.go()"
+        "let y = held().with { mut v => b(); }\ny.go()"
+        "let t = fork { unknown() }\nt.join()?.go()"
+        "let t = fork { b() }\nif t.join() is .Err(e) { e.go() }"
+        // The question mark may be for the closure, and leave the option.
+        "let y = held().with { mut v => hard_b()? }?\ny.go()"
+        "let y = maybe().map { x => hard()? }?\ny.go()"
+        "let y = boxed().try_edit { x => maybe() }?\ny.go()"
+        // Only the name of a function is there, or the function decides.
+        "let y = maybe().map(unknown)\ny?.go()"
+        "let ys = list().map(unknown)\nys[0].go()"
+        "let y = list().sorted { x => b() }\ny.go()"
+        "let y = unknown({ x => b() })\ny.go()"
+        // The names of functions of the project.
+        "let y = fork(b())\ny.go()"
+        "let y = scope { x => b() }\ny.go()"
+    ] { std.test.assert_eq_str(uses, if idle(uses, RUNS).contains("A") { "A is said to be unused" } else { "" }, "") }
+    // A method that the project adds to a container gives what it says.
+    let more = "$RUNS\nfn std.Vec.map<T>(xs: Vec<T>, f: T -> B) -> A { a() }"
+    assert !idle("list().map { x => b() }.go()", more).contains("A")
+}
+
+test "calls with closures in each other are read without a long wait or a deep stack" {
+    let deep = "${"held().with { v => ".repeat(300)}b()${" }".repeat(300)}"
+    std.test.assert_eq_str("bodies", idle("let x = $deep\nx.go()", RUNS), "A")
+    let args = "${"once2(".repeat(300)}b()${", { x => x })".repeat(300)}"
+    let _ = idle("let x = $args\nx.go()", "$RUNS\nfn once2<T>(x: T, f: T -> T) -> T { f(x) }")
+}
+
+test "a field that a pattern gives another name to is no value of its own name" {
+    for uses in [
+        "let b = b()\nmatch either() { .Two { b: x, .. } => b.go(), _ => 0 }"
+        "let b = b()\nif either() is .Two { b: x, .. } && x.n > 0 { b.go() }"
+        "let b = b()\nlet Pair { b: x, .. } = pair()\nb.go()"
+        "match either() { .Two { b: x, .. } => x.go(), _ => 0 }"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "A") }
+    // Without a colon it is one.
+    std.test.assert_eq_str("short", idle("let a = b()\nmatch either() { .Two { a, .. } => a.go(), _ => 0 }", ""), "B")
+}

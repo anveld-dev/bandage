@@ -1,0 +1,185 @@
+/// Functions of the standard library that run a closure, its containers with keys and values, and what it has of its own. `TWO`
+/// and `idle` are those of the receiver tests.
+namespace bandage.check
+
+const KEPT: str = """
+
+    fn rows() -> std.OrderedMap<A, B> { outside() }
+    fn sorted() -> std.BTreeMap<A, Vec<B>> { outside() }
+    fn secret() -> std.SecureMap<u64, B> { outside() }
+    fn queue() -> std.VecDeque<B> { outside() }
+    fn heap() -> std.BinaryHeap<B> { outside() }
+    fn some() -> std.BTreeSet<B> { outside() }
+    fn channel() -> std.sync.Channel<B> { outside() }
+    fn address() -> std.sys.SocketAddr { outside() }
+    fn node() -> std.json.DocNode { outside() }
+    fn thread() -> std.sys.Thread<B> { outside() }
+    fn yes() -> bool { outside() }
+    fn keep_if<K, V>(mut m: std.OrderedMap<K, V>, keep: (K, V) -> bool) {}
+    fn change<T, R>(mut x: Option<T>, f: (mut T) -> R) -> Option<R> { .None }
+    fn load() -> B fails { Bad } { b() }
+    layer Quiet {}
+    """
+
+/// Fails if `uses` may not need the method of `A`, though that is not told.
+fn stays_open(uses: str, more: str = "") needs { std.test.Asserts } { std.test.assert_eq_str(uses, if idle(uses, "$KEPT$more").contains("A") { "A is said to be unused" } else { "" }, "") }
+
+test "a function of the standard library gives what its closure does" {
+    for uses in [
+        "for x in std.tasks.par_map(list(), { x => pair() }) { x.b.go() }"
+        "let l = list()\nlet rs = std.tasks.par_map_dynamic(l.view_of(), 1) { x =>\n    keep()\n    pair()\n}\nfor r in move rs { r.b.go() }"
+        "let rs = std.tasks.for_n_bounded(8, 4) { i => list() }\nfor i in 0..rs.len() { rs[i][0].go() }"
+        "let rs = std.tasks.run_workers(8, |i| b())\nrs[0].go()"
+        "let rs = std.tasks.par_map<A, B>(unknown(), unknown)\nrs[0].go()"
+        "let rs = std.tasks.for_n_bounded<B>(8, 4, unknown)\nrs[0].go()"
+        "if std.tasks.all_n(8, 4) { i => try load() } is .Ok(xs) { xs[0].go() }"
+        "if std.tasks.all_n<B, u64>(8, 4, unknown) is .Ok(xs) { xs[0].go() }"
+        "if std.tasks.race_n_ok(8, 4) { i => try load() } is .Ok(x) { x.go() }"
+        "let x = std.hot.with_box<A, B>(1) { x => outside() }\nx.go()"
+        "let x = std.hot.with_box_mut(1) { mut x: A => b() }\nx.go()"
+        "if std.hot.try_with_box<A, B>(1) { x => outside() } is .Some(x) { x.go() }"
+        "let x = std.hot.try_with_box_mut(1) { x: A => b() }\nx?.go()"
+        "let xs = Vec.from_fn(8) { i => b() }\nxs[0].go()"
+        "let xs = std.Vec.from_fn<B>(8, unknown)\nxs[0].go()"
+        "let xs = Vec.new_linear<B>()\nxs[0].go()"
+        "let xs = Vec.filled<B>(8, outside())\nxs[0].go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, KEPT), "A") }
+}
+
+test "a function of the standard library passes on what it is given or told" {
+    for uses in [
+        "let _ = std.tasks.par_map(list(), { x => x.go() })"
+        "std.tasks.par_for(pair().many) { x => let _ = x.go() }"
+        "let _ = std.tasks.par_map_dynamic<B, u64>(unknown(), 1) { x => x.go() }"
+        "std.hot.with_box<B, u64>(1) { x => x.go() }"
+        "let _ = std.hot.try_with_box_mut<Pair, u64>(1) { mut p => p.b.go() }"
+        "std.hot.try_with_box<Pair, u64>(1, |p| p.many[0].go())"
+    ] { std.test.assert_eq_str(uses, idle(uses, KEPT), "A") }
+    // The number of a task has no method of the project.
+    std.test.assert_eq_str("number", idle("let _ = std.tasks.for_n_bounded(8, 4) { i => i.go() }", KEPT), "AB")
+}
+
+test "a function of the standard library whose closure is not told keeps all methods" {
+    for uses in [
+        "let rs = std.tasks.par_map(list(), { x => unknown(x) })\nrs[0].go()"
+        "let rs = std.tasks.par_map(list(), unknown)\nrs[0].go()"
+        "let rs = std.tasks.for_n_bounded(8, 4) { i =>\n    if yes() { return unknown() }\n    b()\n}\nrs[0].go()"
+        "let rs = std.tasks.for_n_bounded(8, 4) { i => if yes() { a() } else { b() } }\nrs[0].go()"
+        "let _ = std.tasks.par_map(unknown(), { x => x.go() })"
+        "std.hot.with_box(1) { x => x.go() }"
+        "let x = std.hot.with_box(1) { x => unknown(x) }\nx.go()"
+        "let x = std.hot.try_with_box(1) { x => b() }\nlet y = unknown(x)\ny.go()"
+        "if std.tasks.all_n(8, 4) { i => try load() } is .Err(e) { let y = unknown(e)\ny.go() }"
+        "let xs = Vec.filled(8, a())\nxs[0].go()"
+        "let xs = Vec.from_fn(8, unknown)\nxs[0].go()"
+        "let rs = std.tasks.unheard(list(), { x => b() })\nrs[0].go()"
+    ] { stays_open(uses) }
+    // One of the project comes first.
+    let own = "\nfn std.tasks.par_map(xs: Vec<B>, f: B -> B) -> Vec<A> { [] }"
+    stays_open("let rs = std.tasks.par_map(list(), { x => b() })\nrs[0].go()", own)
+}
+
+test "the containers with keys and values pass and give both" {
+    for uses in [
+        "rows().for_each { k, v => let _ = v.go() }"
+        "rows().for_each({ k, v => let _ = v.go() })"
+        "rows().for_each(|k, v| v.go())"
+        "let m = rows()\nm.for_each_mut { _, mut v => let _ = v.go() }"
+        "let m: Map<A, B> = outside()\nm.for_each { k, v => let _ = v.go() }"
+        "let m: Map<A, B> = outside()\nm.retain({ k, v => v.go() > 0 })"
+        "let m = rows()\nkeep_if(mut m, { k, v => v.go() > 0 })"
+        "for (k, v) in rows().entries() { v.go() }"
+        "if rows().get_view(a()) is .Some(v) { v.go() }"
+        "let (k, v) = rows().at_index(0)?\nv.go()"
+        "if sorted().replace(a(), []) is .Some(vs) { vs[0].go() }"
+        "if sorted().pop_first() is .Some((k, vs)) { vs[0].go() }"
+        "if secret().get_cloned(1) is .Some(v) { v.go() }"
+        "if some().first_cloned() is .Some(x) { x.go() }"
+        "some().for_each { x => let _ = x.go() }"
+        "let q = queue()\nif q.pop_front() is .Some(x) { x.go() }"
+        "let h = heap()\nif h.pop() is .Some(x) { x.go() }"
+        "heap().into_sorted_vec()[0].go()"
+        "let h = std.BinaryHeap.from_vec(list())\nif h.peek_view() is .Some(x) { x.go() }"
+        "let x = channel().recv()?\nx.go()"
+        "let s = channel().sink()\nlet c = std.sync.Channel.unbounded<B>()\nif c.try_recv() is .Ok(x) { x.go() }"
+        "list().sort_by { x, y => if x.go() < y.go() { .Less } else { .Greater } }"
+        "let n = list().fold(0) { n, x => n + x.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, KEPT), "A") }
+    for uses in ["rows().for_each { k, v => let _ = k.go() }", "for k in sorted().keys_cloned() { k.go() }", "let (k, v) = rows().at_index(0)?\nk.go()", "if rows().key_view_at(0) is .Some(k) { k.go() }"] {
+        std.test.assert_eq_str(uses, idle(uses, KEPT), "B")
+    }
+    std.test.assert_eq_str("none", idle("rows().len().go()\nqueue().len().go()\nlet n = channel().len()\nn.go()", KEPT), "AB")
+}
+
+test "a container that may hold something else keeps all methods" {
+    for uses in [
+        "let m = std.OrderedMap.new()\nm.for_each { k, v => let _ = v.go() }"
+        "let q = std.VecDeque.new()\nif q.pop_front() is .Some(x) { x.go() }"
+        "let m: other.OrderedMap<A, B> = outside()\nm.for_each { k, v => let _ = v.go() }"
+        "let c: std.OrderedMap.Entry<A, B> = outside()\nunknown(c).go()"
+        "rows().unheard { k, v => let _ = v.go() }"
+        "rows().for_each { (k, v) => let _ = v.go() }"
+        "list().fold(a()) { n, x => n.go() }"
+        "if channel().try_recv() is .Err(e) { unknown(e).go() }"
+    ] { stays_open(uses) }
+    let own = "\nstruct OrderedMap<K, V> { k: K }\nfn OrderedMap.for_each<K, V>(m: OrderedMap<K, V>, f: |V, K| -> ()) {}"
+    std.test.assert_eq_str("one of the project", idle("let m: OrderedMap<A, B> = outside()\nm.for_each { k, v => let _ = v.go() }", "$KEPT$own"), "B")
+}
+
+test "a type of the standard library without type parameters gives none of the project" {
+    for uses in [
+        "address().with_port(outside()).go()"
+        "let to = address().with_port(outside())\nto.go()"
+        "let seen = std.sys.Net.recv_from(outside(), outside())?\nseen.addr.go()"
+        "let out = std.compress.zstd.compress(outside(), 3)\nout.go()"
+        "let map = std.ReadMap.from_vec(outside())?\nmap.go()"
+        "let fields = node().fields()\nwhile fields.next(outside()) is .Some(field) { let v = field.value\nv.go() }"
+        "let w = std.json.Writer.with_capacity(64)\nlet raw = w.finish()\nraw.go()"
+        "let text = if yes() { \"\" } else { std.sys.hostname(outside()) }\ntext.go()"
+        "let bytes = std.sys.Fs.read_regular_bounded(outside(), 9)?\nlet text = bytes.to_str() ?? \"\"\ntext.go()"
+        "if try std.json.format_pretty(outside()) is .Ok(p) { let ls = p.lines()\nls.go() }"
+        "let dir = std.test.TempDir.with_prefix(\"x\")?\nlet path = dir.path()\npath.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, KEPT), "AB") }
+    for uses in [
+        "let x = std.os.interrupted(outside())\nx.go()"
+        "let x = std.os.settle(outside())\nx.go()"
+        "let x = thread().join()\nx.go()"
+        "let x = std.sys.Fs.with_lock(\"x\", outside(), { => a() })?\nx.go()"
+        "let x = std.test.with_temp_dir(\"x\") { dir => a() }?\nx.go()"
+        "let x = node().decode()\nx.go()"
+        "let xs = std.sys.Fs.list_all(outside()).map { x => a() }\nxs[0].go()"
+        "let x = std.json.decode(outside())?\nx.go()"
+    ] { stays_open(uses) }
+    // One that the project adds gives what it says.
+    stays_open("address().first().go()", "\nfn std.sys.SocketAddr.first(s: std.sys.SocketAddr) -> A { a() }")
+}
+
+test "failures of two namespaces of the standard library are told apart in a handler" {
+    let more = "$KEPT\nfn hard_two() -> u64 fails { std.sys.IoError, std.json.Bad, B } { 1 }"
+    for (uses, want) in [
+        ("let _ = hard_two() catch { std.sys.IoError { .. } => 0, std.json.Bad { .. } => 0, e => e.go() }", "A")
+        ("let _ = hard_two() catch { B { .. } => 0, e => e.go() }", "AB")
+        ("let _ = hard_two() catch { std.sys.IoError { .. } => 0, e => e.go() }", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), want) }
+}
+
+test "a variant of an option that is written out holds what it is given" {
+    for uses in [
+        "let x = Option.Some(b())\nif x is .Some(y) { y.go() }"
+        "let x = std.Result.Err(b())\nif x is .Err(y) { y.go() }"
+        "let x = if yes() { Option.None } else { Option.Some(b()) }\nx?.go()"
+        "let p = maybe()\nlet x = change(mut p, { mut y => if yes() { Option.None } else { Option.Some(std.mem.replace(mut y, b())) } })\nlet .Some(.Some(z)) = move x else { return }\nz.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, KEPT), "A") }
+    stays_open("let x = Option.Some(outside())\nif x is .Some(y) { y.go() }")
+}
+
+test "a condition after a tuple belongs to a pattern, and a block that is matched to what provides for it" {
+    for uses in [
+        "match (maybe(), maybe()) { (.None, _) => 0, (.Some(x), .Some(y)) if x.go() != y.go() => 1, _ => 2 }"
+        "match (maybe(), 1) { (.Some(x), _) if x.n > 1 => x.go(), _ => 0 }"
+        "match provide { Quiet } { try load() } { .Ok(x) => say(\"$${x.go()}\"), .Err(_) => 0 }"
+        "let x = provide { Quiet } { b() }\nx.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, KEPT), "A") }
+    // Without one it is what a closure takes.
+    std.test.assert_eq_str("closure", idle("let x = b()\nunknown { (x, y) => x.go() }", KEPT), "")
+}

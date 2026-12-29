@@ -52,13 +52,47 @@ pub struct Copies { places: Vec<bandage.finding.Place>, name: str }
 
 priv const READ_CHUNK: u64 = 32
 
+/// One file's candidates. An edit gives the file a new batch, and a rename can change its index.
+priv struct Shapes { path: str, batch: u32, items: Vec<Function> }
+
+/// Only the first pass depends on one file alone. Grouping and comparisons use the current project.
+pub struct ShapeCache {
+    priv keep: bool
+    priv files: Vec<Shapes> = []
+}
+
+pub fn ShapeCache.new(keep: bool) -> ShapeCache { ShapeCache { keep } }
+
+priv fn ShapeCache.collect(mut cache: ShapeCache, c: Code, config: bandage.config.Config) -> Vec<Function> needs { std.tasks.Tasks } {
+    let found: Vec<Function> = []
+    if !cache.keep {
+        let parts = weighted_parts(c.files, config, std.tasks.Tasks.width())
+        for some in std.tasks.par_map_dynamic(parts.view_of(), 1, { part => functions(c, config, part.0, part.1) }) { found.append_copy(some) }
+        return found
+    }
+    let files = std.mem.take(mut cache.files)
+    if files.len() != c.files.len() {
+        files = [Shapes { path: "", batch: bandage.lex.NO_ID, items: [] } for _ in 0..c.files.len()]
+    }
+    let size = 8u64
+    std.tasks.par_for_chunks_mut(mut files, size, { chunk, mut some =>
+        for i in 0..some.len() {
+            let at = chunk * size + i
+            let f: view bandage.project.File = c.files[at]
+            if some[i].batch == f.batch && some[i].path == f.path { continue }
+            some[i] = Shapes { path: f.path.clone(), batch: f.batch, items: functions(c, config, at, at + 1) }
+        }
+    })
+    for some in files { found.append_copy(some.items) }
+    cache.files = move files
+    found
+}
+
 /// Every function that is there more than once.
-pub fn find(p: bandage.project.Project) -> Vec<Copies> needs { std.tasks.Tasks } {
+pub fn find(p: bandage.project.Project, mut cache: ShapeCache) -> Vec<Copies> needs { std.tasks.Tasks } {
     if p.config.severity_of(.DuplicateFunction) is .Off { return [] }
     let c = Code { files: p.files, ids: p.ids, names: p.names, flags: symbol_flags(p.names) }
-    let width = std.tasks.Tasks.width()
-    let found: Vec<Function> = []
-    for some in std.tasks.par_map_dynamic(weighted_parts(p.files, p.config, width).view_of(), 1, { part => functions(c, p.config, part.0, part.1) }) { found.append_copy(some) }
+    let found = cache.collect(c, p.config)
     let likely = flat_alike(mut twice(found))
     if likely.len() == 0 { return [] }
     // Few functions have the shape of another, and only those are read in full, evenly sliced across workers.
@@ -802,8 +836,8 @@ priv fn Reader.is_tuple(r: Reader, c: Code, k: u64) -> bool {
     let open = r.starts[k + 1].to_u64()
     if open == 0 || open > k { return true }
     let before = r.tokens[open - 1]
-    // Keywords have the first numbers.
-    before.to_u64() < bandage.lex.SEEDS || !c.is_word(before)
+    // Keywords have the first numbers. From `quote` on they are names of functions and types.
+    before < bandage.lex.QUOTE || !c.is_word(before)
 }
 
 /// Whether the token at `k`, which begins a statement, could go on with the one before as well.

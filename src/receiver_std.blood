@@ -1,0 +1,300 @@
+/// What the methods of standard containers give, for a project that is read without the standard library. Only what holds a
+/// value of the project matters: anything not listed is unknown, and a call on its result may mean any method.
+/// See `std/vec.blood`, `std/option_ops.blood`, `std/map.blood`, `std/btree`, `std/heap`, `std/sync`, `std/tasks.blood`,
+/// `std/hot.blood` and `std/arena.blood` of Blood 0.0.25.
+namespace bandage.receivers
+
+/// A container whose type arguments are what it holds. A `Map` is any of those with keys and values, which share the names of
+/// their methods, and a `Set` one with keys alone. A `Queue` gives back an option where a `List` fails.
+@derive(Copy, Eq)
+pub enum Holder { List, Maybe, Mutex, Shared, Task, Map, Set, Arena, Queue, Channel }
+
+/// In place of the number of a type argument: a tuple of both.
+pub const BOTH: u32 = 2
+
+/// The result of a method, or what it passes to a closure. The number is that of the type argument.
+@derive(Copy, Eq)
+pub enum Gives {
+    Unknown
+    /// The container itself.
+    Same
+    /// Nothing that has methods of the project, as a length.
+    Nothing
+    Held(u32)
+    /// `Held`, from a call that can fail.
+    Tried(u32)
+    Optional(u32)
+    Many(u32)
+    /// A `Result` with the same type arguments.
+    Outcome
+}
+
+/// How the result of a method is made from what its closure gives.
+@derive(Copy, Eq)
+pub enum Made {
+    Unknown
+    /// It is that.
+    Same
+    /// An option of it, or a `Result` that keeps what it fails with.
+    Optional
+    /// A `Result` that fails with it.
+    Error
+    Many
+    /// It is a `Result`, and all of those that succeed go into a list.
+    Gathered
+    /// The closure only does something.
+    Nothing
+}
+
+/// What a call of the method `name` returns.
+pub fn returned(of: Holder, name: str) -> Gives {
+    match of {
+        .List => match name {
+            "view_of" | "view_of_mut" | "slice" | "view_linear" | "to_vec" | "filter" | "clone" | "copy" | "to_owned" | "slice_mut" | "into_view" => .Same
+            "len" | "len_linear" | "cap" | "is_empty" | "is_empty_linear" | "contains" | "any" | "all" | "count" | "find_index" | "index_of" | "partition_point" | "binary_search" => .Nothing
+            "get" | "take" | "pop" | "pop_linear" | "remove" | "remove_copy" | "swap_remove" | "replace" => .Tried(0)
+            "get_cloned" | "get_view" | "find" | "try_pop" | "try_remove" => .Optional(0)
+            _ => .Unknown
+        }
+        .Maybe => match name {
+            "clone" | "copy" | "to_owned" | "take" | "filter" => .Same
+            "is_some" | "is_none" | "is_ok" | "is_err" => .Nothing
+            "unwrap_or" | "unwrap_or_else" => .Held(0)
+            "get" | "value" => .Tried(0)
+            "error" => .Tried(1)
+            "ok" => .Optional(0)
+            "err" => .Optional(1)
+            _ => .Unknown
+        }
+        .Mutex => match name {
+            "into_inner" => .Held(0)
+            "is_locked" | "is_poisoned" => .Nothing
+            _ => .Unknown
+        }
+        .Shared => match name { "share" => .Same, "strong_count" => .Nothing, _ => .Unknown }
+        .Task => match name { "join" => .Outcome, "join_ok" => .Held(0), "id" | "cancel" => .Nothing, _ => .Unknown }
+        .Map => match name {
+            "clone" | "copy" | "to_owned" => .Same
+            "filter" | "difference" | "union_with" => .Same
+            "len" | "is_empty" | "capacity" | "contains" | "contains_str" | "index_of" | "put" | "ensure" | "ensure_str" | "modify" | "update_or_insert" | "update_or_insert_str" => .Nothing
+            "get" | "get_str" | "value_at" => .Tried(1)
+            "get_cloned" | "get_cloned_str" | "get_view" | "get_view_str" | "lookup" | "lookup_str" | "lookup_bytes" | "remove" | "shift_remove" | "replace" | "value_view_at" => .Optional(1)
+            "take_or" | "take_or_default" => .Held(1)
+            "key_at" => .Tried(0)
+            "key_view_at" => .Optional(0)
+            "at_index" => .Tried(BOTH)
+            "first_key_value_cloned" | "last_key_value_cloned" | "pop_first" | "pop_last" => .Optional(BOTH)
+            "entries" | "into_entries" | "entries_cloned" | "range_cloned" => .Many(BOTH)
+            "keys" | "keys_view" | "keys_cloned" => .Many(0)
+            "values" | "values_view" | "values_view_mut" => .Many(1)
+            _ => .Unknown
+        }
+        .Arena => match name {
+            "len" | "is_empty" | "contains" => .Nothing
+            "at" | "at_view" => .Held(1)
+            "get" | "get_view" => .Optional(1)
+            "alloc" | "next_id" => .Held(0)
+            "first_id" | "last_id" => .Optional(0)
+            "ids" => .Many(0)
+            "values" | "values_view" => .Many(1)
+            _ => .Unknown
+        }
+        .Set => match name {
+            "clone" | "copy" | "to_owned" | "union" | "difference" | "intersection" | "symmetric_difference" => .Same
+            "len" | "is_empty" | "contains" | "contains_str" | "insert" | "remove" | "shift_remove" => .Nothing
+            "first_cloned" | "last_cloned" | "pop_first" | "pop_last" => .Optional(0)
+            "items" | "items_view" | "range_cloned" | "to_vec_cloned" => .Many(0)
+            _ => .Unknown
+        }
+        .Queue => match name {
+            "clone" | "copy" | "to_owned" => .Same
+            "len" | "is_empty" | "capacity" => .Nothing
+            "get" | "front" | "back" | "pop_front" | "pop_back" | "pop" | "peek_view" | "peek_cloned" | "replace_top" => .Optional(0)
+            "into_vec" | "into_sorted_vec" => .Many(0)
+            _ => .Unknown
+        }
+        .Channel => match name {
+            "share" | "sink" => .Same
+            "len" | "is_closed" | "drain" | "wake_count" => .Nothing
+            "recv" => .Tried(0)
+            "try_recv" | "recv_timeout" => .Optional(0)
+            "into_vec" => .Many(0)
+            _ => .Unknown
+        }
+    }
+}
+
+/// What the method `name` passes to its closure as the argument `(index, count)`, with indices starting at zero.
+pub fn passed_as(of: Holder, name: str, nth: (u32, u32)) -> Gives {
+    let (index, count) = nth
+    if count == 1 { return passed(of, name) }
+    if count != 2 { return .Unknown }
+    match of {
+        .List => match name {
+            "sort_by" | "sort_unstable_by" | "sort_indexed_by" | "dedup_by" | "insert_top_k" => .Held(0)
+            "fold" if index == 1 => .Held(0)
+            _ => .Unknown
+        }
+        .Map => match name {
+            "for_each" | "for_each_mut" | "for_each_range" | "retain" | "filter" => .Held(index)
+            "union_with" => .Held(1)
+            _ => .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+/// The same for a closure with one parameter.
+priv fn passed(of: Holder, name: str) -> Gives {
+    match of {
+        .List => match name {
+            "any" | "all" | "find_index" | "map" | "filter" | "retain" | "find" | "count" | "for_each" | "drain_with" | "partition_point" | "sort_by_key" => .Held(0)
+            _ => .Unknown
+        }
+        .Maybe => match name { "map" | "map_or" | "and_then" | "filter" => .Held(0), "map_err" | "unwrap_or_else" => .Held(1), _ => .Unknown }
+        .Mutex => match name { "with" | "try_with" => .Held(0), _ => .Unknown }
+        .Shared => if name is "with" | "release_with" { .Held(0) } else { .Unknown }
+        .Task | .Queue => .Unknown
+        .Channel => match name { "with_receiver" => .Same, "close_drain" => .Held(0), _ => .Unknown }
+        .Set => match name { "for_each" | "for_each_range" | "retain" => .Held(0), _ => .Unknown }
+        .Arena => if name is "update" | "update_at" { .Held(1) } else { .Unknown }
+        .Map => if name is "with_value_mut" | "modify" | "map_values" | "update_or_insert" | "update_or_insert_str" { .Held(1) } else { .Unknown }
+    }
+}
+
+/// What the method `name` makes of what its closure gives.
+pub fn made(of: Holder, name: str) -> Made {
+    match of {
+        .List => match name { "map" => .Many, "fold" => .Same, _ => .Unknown }
+        .Maybe => match name { "map" => .Optional, "map_err" => .Error, "map_or" | "and_then" => .Same, _ => .Unknown }
+        .Mutex => match name { "with" => .Same, "try_with" => .Optional, _ => .Unknown }
+        .Shared => match name { "with" | "with_mutex" => .Same, "try_with_mutex" => .Optional, _ => .Unknown }
+        .Channel => if name == "with_receiver" { .Same } else { .Unknown }
+        _ => .Unknown
+    }
+}
+
+/// What a function of the standard library passes to the closure that it runs.
+@derive(Copy, Eq)
+pub enum Passes {
+    /// A number.
+    Count
+    /// One after the other from the list that it is given first.
+    Each
+    /// What only its first type argument tells.
+    Told
+}
+
+/// Such a function. Its closure gives the type argument number `gives`, or a `Result` of `BOTH`. None of them lets its closure
+/// fail, so what they give cannot be told from an error.
+@derive(Copy)
+pub struct Runner { pub passes: Passes, pub gives: u32, pub made: Made }
+
+/// The function `std.space.name` if it runs a closure.
+pub fn runner(space: str, name: str) -> Option<Runner> {
+    if space == "tasks" {
+        return match name {
+            "par_map" | "par_map_dynamic" => .Some(Runner { passes: .Each, gives: 1, made: .Many })
+            "par_for" => .Some(Runner { passes: .Each, gives: 1, made: .Nothing })
+            "run_workers" | "for_n_bounded" => .Some(Runner { passes: .Count, gives: 0, made: .Many })
+            "parallel_for" | "for_n_unordered" => .Some(Runner { passes: .Count, gives: 0, made: .Nothing })
+            "all_n" => .Some(Runner { passes: .Count, gives: BOTH, made: .Gathered })
+            "race_n_ok" => .Some(Runner { passes: .Count, gives: BOTH, made: .Same })
+            _ => .None
+        }
+    }
+    if space != "hot" { return .None }
+    match name {
+        "with_box" | "with_box_mut" => .Some(Runner { passes: .Told, gives: 1, made: .Same })
+        "try_with_box" | "try_with_box_mut" => .Some(Runner { passes: .Told, gives: 1, made: .Optional })
+        _ => .None
+    }
+}
+
+/// Whether the function `name` of a container makes a new one as `new` and `with_capacity` do, whose type arguments are those
+/// written for the call.
+pub fn makes_one(name: str) -> bool {
+    name is "new_linear" | "with_capacity_default" | "filled" | "from_fn" | "unbounded" | "with_key" | "with_key_and_capacity"
+}
+
+/// Whether the method can give back something of another type than what it is called on holds, as told by its arguments.
+pub fn brings_in(name: str) -> bool {
+    name is "map" | "map_or" | "map_err" | "map_values" | "and_then" | "ok_or" | "fold" | "zip" | "extend" | "from_fn" | "filter_map_fold" | "intersection_with" | "decode"
+        | "transaction" | "transaction_immediate"
+}
+
+/// The namespaces of the standard library, and some of its types, whose functions have no type parameter but for those that
+/// `is_generic`. The others neither return a type of the project nor pass one to a closure.
+pub const CLOSED: Vec<str> = [
+    "sys", "os", "test", "bigint", "compress", "cpu", "enc", "gen", "hash", "io", "log", "meta", "mime", "path", "perf", "time", "utf16", "uuid"
+    "BitSet", "BitMatrix", "IdSet", "MmapTable", "ReadMap", "SharedReadMap", "SharedReadWriteMap", "Worklist"
+    "f16", "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"
+]
+
+/// Whether the function `std.space..name` in one of those has a type parameter. `above` is the word before its name.
+pub fn is_generic(space: str, above: str, name: str) -> bool {
+    match space {
+        "sys" | "os" => above == "Thread" || name is "with_lock" | "val" | "interrupted" | "settle" | "with_win32_handle" | "with_win32_socket"
+        "test" => name is "assert_eq" | "with_temp_dir" | "with_temp_dir_in"
+        _ => false
+    }
+}
+
+/// Whether what a call of `package.space..name`, or of the function `package.space`, returns is of that package that comes with
+/// Blood or of the language, whatever goes in: no function there has a type parameter or `Self` in its result. Left out are
+/// those with one that does, such as `http.Request`, `http.With` and `sql.Tx`, and all that nobody looked at.
+pub fn is_bundled(package: str, space: str) -> bool {
+    match package {
+        "http" => space is "App" | "BodyHandle" | "BodyReader" | "BoundServer" | "Call" | "Client" | "ClientBody" | "ClientError" | "ClientFetchCtrl" | "ClientHeaders"
+            | "ClientRequest" | "ClientStubConfig" | "ClientStubCtrl" | "ClientTimeout" | "Cookie" | "CookieJar" | "Exchange" | "ExchangeSession" | "FlightId"
+            | "HttpStream" | "OpenedResponse" | "PipeLane" | "Reactor" | "Response" | "Route" | "Router" | "RouterBuilder" | "ServerHandle" | "SignalCycle"
+            | "SseHub" | "SseParser" | "SseWriter" | "StubRoute" | "TestReq" | "TestServer" | "WorkerLane" | "WorkerPool" | "WsClient" | "WsConn"
+            | "call" | "call_exchange" | "call_req" | "get_text" | "parse_date" | "parse_head" | "parse_ip" | "parse_query_pairs" | "parse_url"
+            | "request_text" | "resolve_location" | "serve_file" | "ws_parse_url"
+        "sql" => space is "Db" | "Dialect" | "Migration" | "QueryBudgetCtrl" | "RecorderCtrl"
+        _ => false
+    }
+}
+
+/// What the function `name` of the package `sql` passes to its closure in the place `nth.0` of `nth.1`: a `sql.Tx`, or as the
+/// second of two the `Vec<sql.Val>` that a row is written to. The first of those is one of the rows it was given.
+pub fn sql_passes(name: str, nth: (u32, u32)) -> Gives {
+    match name {
+        "tx" | "tx_with" | "tx_write" | "tx_retry" | "tx_retry_with" | "tx_retry_write" => if nth.1 == 1 { .Nothing } else { .Unknown }
+        "insert_many" | "insert_many_chunked" => if nth.0 == 1 && nth.1 == 2 { .Many(0) } else { .Unknown }
+        _ => .Unknown
+    }
+}
+
+/// Whether the function `space.name` of the standard library gives back what it is given first.
+pub fn returns_first(space: str, name: str) -> bool {
+    (space == "mem" && name is "take" | "replace") || (space == "num" && name is "min" | "max" | "clamp")
+}
+
+/// Whether the result of `std.space..name` leaves no type argument open that later code could tell. What talks to the
+/// system has types of its own, but for the two that wrap any result. The others have no function with a type parameter in
+/// its result, but for those of `returns_first`.
+pub fn is_settled(space: str, name: str) -> bool {
+    (space is "sys" | "os" && !(name is "interrupted" | "settle"))
+        || space is "text" | "url" | "enc" | "crypto" | "time" | "path" | "hash" | "bytes" || (space == "num" && !returns_first(space, name))
+        || (space == "json" && name is "format_pretty" | "format_pretty_with")
+}
+
+/// Whether `@derive(std..name)` gives a type the method `method`. See `std/meta/name.blood` and `std/arena.blood`.
+pub fn derives(name: str, method: str) -> bool {
+    match name {
+        "Name" => method == "name"
+        "FromName" => method == "from_name"
+        "Variants" => method is "count" | "at" | "values"
+        "EnumTag" => method == "tag"
+        "Ordinal" => method is "index" | "of"
+        "Enum" => derives("Name", method) || derives("FromName", method) || derives("Variants", method) || derives("Ordinal", method)
+        "Eq" => method == "eq"
+        "Ord" => method == "cmp"
+        "Hash" => method == "hash"
+        "Show" => method == "show"
+        "Default" => method == "default"
+        "Json" => method is "to_json" | "from_json"
+        _ => false
+    }
+}

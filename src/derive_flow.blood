@@ -1,0 +1,699 @@
+/// Follow scopes and control flow in the functions of a deriver. The plan
+/// reads values on demand, but must visit every possible method construction.
+namespace bandage.derived
+
+/// Follow the whole place being changed, including tuple fields and indexes.
+priv fn member_end(t: bandage.tokens.Tokens, i: u32, end: u32) -> u32 {
+    let tail = t.path_end(i)
+    while tail < end {
+        if t.sym(tail + 1) == bandage.lex.LBRACKET { tail = t.path_end(t.partner(tail + 1)) }
+        else if t.sym(tail + 1) == bandage.lex.DOT && t.kind(tail + 2) is .Number { tail = t.path_end(tail + 2) }
+        else { break }
+    }
+    tail
+}
+
+/// A direct method cannot change its receiver unless the first parameter is
+/// mutable. Require every matching declaration to agree before keeping a value.
+priv fn Run.read_only(mut r: Run, c: Source, s: Site, tail: u32, old: Local, depth: u32) -> bool {
+    let t = c.read(s)
+    if old.owner == bandage.lex.OPTION && t.text(tail) == "unwrap_or" { return true }
+    if t.text(tail) == "len" {
+        let value = r.origin(c, old.value, depth + 1)
+        if value.kind is .Fields(_) | .Uses | .Name | .Schema | .Info { return true }
+        let src = c.read(old.value)
+        if src.sym(old.value.at) == bandage.lex.LBRACKET && src.after(old.value.at) == old.value.end { return true }
+    }
+    let found = false
+    for call in c.plan.code[s.fn_id.to_u64()].at(tail) {
+        if !call.method || !r.accepts(c, s, call) { continue }
+        let body: view bandage.syntax.BuilderBody = c.plan.code[call.dest.to_u64()].body
+        let src = body.source(c.names)
+        let at = find(src, body.params, body.open, bandage.lex.LPAREN)
+        if at == body.open || src.sym(at + 1) == bandage.lex.MUT { return false }
+        found = true
+    }
+    found
+}
+
+/// Forget writes we cannot model, including changes through an index or field.
+/// The environment is persistent, so earlier expressions keep their old values.
+priv fn Run.invalidate(mut r: Run, c: Source, s: Site, depth: u32) -> u32 {
+    let t = c.read(s)
+    let env = s.env
+    for i in s.at..s.end {
+        if !t.is_word(i) || t.sym(i - 1) is bandage.lex.DOT | bandage.lex.LET { continue }
+        // Only a direct invocation below can recover a callback's effects.
+        if r.local(env, t.sym(i)) is .Some(binding) && binding.value.kind is .Callback {
+            env = r.replace(env, binding, UNKNOWN)
+            continue
+        }
+        let tail = member_end(t, i, s.end)
+        let trailing = t.sym(tail + 1) == bandage.lex.LBRACE && t.sym(i - 1) != bandage.lex.MATCH &&
+            t.sym(i - 1) != bandage.lex.MOVE && find(t, tail + 2, t.partner(tail + 1), bandage.lex.FAT_ARROW) < t.partner(tail + 1)
+        let method = tail > i && (trailing || t.sym(tail + 1) is bandage.lex.LPAREN | bandage.lex.LT) && t.sym(tail) != bandage.lex.CLONE
+        if !method && t.sym(i - 1) != bandage.lex.MUT && t.sym(tail + 1) != bandage.lex.ASSIGN && !compound(t, tail + 1) { continue }
+        if r.local(env, t.sym(i)) is .Some(old) && old.value.known() {
+            if method && r.read_only(c, s, tail, old, depth) { continue }
+            let value = if old.value.kind is .Fields(_) && i == s.at && tail == i + 2 && s.end == i + 5 &&
+                t.text(tail) == "clear" && t.sym(i + 3) == bandage.lex.LPAREN && t.sym(i + 4) == bandage.lex.RPAREN {
+                Site { kind: .Fields(0), ..old.value }
+            } else { UNKNOWN }
+            env = r.replace(env, old, value)
+        }
+    }
+    env
+}
+
+fn Run.call(mut r: Run, c: Source, id: u32, args: [Site], emit: bool, depth: u32) -> Site {
+    if !r.step(depth) { return UNKNOWN }
+    let s = r.frame(c, id, args, depth == 0)
+    r.block(c, s, emit, depth + 1).value
+}
+
+priv fn Run.frame(mut r: Run, c: Source, id: u32, args: [Site], entry: bool) -> Site {
+    let f: view Routine = c.plan.code[id.to_u64()]
+    let t = f.body.source(c.names)
+    let s = Site { fn_id: id, at: f.body.open + 1, end: t.partner(f.body.open), env: 0 }
+    let params = parts(t, s, find(t, f.body.params, f.body.open, bandage.lex.LPAREN))
+    for i in 0..params.len() {
+        let at = params[i].at
+        while at < params[i].end && t.sym(at) is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.VIEW { at += 1 }
+        if !t.is_word(at) || t.sym(at) == bandage.lex.BLANK { continue }
+        let value = if params.len() == args.len() { args[i] } else { UNKNOWN }
+        if entry && meta(t, at + 2, "Schema") { value = Site { kind: .Schema, ..s } }
+        s.env = r.bind(s.env, t.sym(at), value)
+    }
+    s
+}
+
+/// Recover the first mutable parameter of a stand-alone helper call. Other
+/// mutations remain invalidated, as do changes through unknown dispatch.
+priv fn Run.after_call(mut r: Run, c: Source, s: Site, env: u32, depth: u32) -> u32 {
+    let t = c.read(s)
+    let k = t.path_end(s.at)
+    if t.sym(k + 1) != bandage.lex.LPAREN || t.after(k + 1) != s.end { return env }
+    if r.local(s.env, t.sym(s.at)) is .Some(old) {
+        if k == s.at && old.value.kind is .Callback {
+            return r.after_closure(c, s, old, env, depth)
+        }
+        if k == s.at + 2 && t.text(k) == "push" {
+            let args = parts(t, s, k + 1)
+            if args.len() != 1 { return env }
+            let index = r.updates.len().to_u32()
+            r.updates.push(Update { base: old.value, field: bandage.lex.NO_ID, value: args[0] })
+            return r.replace(env, old, Site { kind: .Appended(index), ..s })
+        }
+    }
+    let dest: Option<Call> = .None
+    for call in c.plan.code[s.fn_id.to_u64()].at(k) {
+        if call.first != s.at || !r.accepts(c, s, call) { continue }
+        if dest is .Some(_) { return env }
+        dest = .Some(call)
+    }
+    let .Some(call) = dest else { return env }
+    let f: view Routine = c.plan.code[call.dest.to_u64()]
+    if f.writes { return env }
+    let args = arguments(c, s, call)
+    if args.len() == 0 { return env }
+    let callback = args[args.len() - 1]
+    if t.sym(callback.at) == bandage.lex.LBRACE && t.after(callback.at) == callback.end && !block_value(t, callback) {
+        if call.method || r.invalidate(c, s.span(s.at, callback.at), depth) != s.env { return env }
+        args[args.len() - 1].kind = .Callback
+        return r.after_callbacks(c, call.dest, args, env, depth)
+    }
+    return r.after_mutation(c, call, args, env, depth)
+}
+
+priv fn Run.after_mutation(mut r: Run, c: Source, call: Call, args: [Site], env: u32, depth: u32) -> u32 {
+    let arg = args[0]
+    if !arg.known() { return env }
+    let t = c.read(arg)
+    let f: view Routine = c.plan.code[call.dest.to_u64()]
+    let local = if call.method { arg.at } else if t.sym(arg.at) == bandage.lex.MUT { arg.at + 1 } else { return env }
+    if local + 1 != arg.end || !t.is_word(local) { return env }
+    let .Some(old) = r.local(arg.env, t.sym(local)) else { return env }
+    let src = f.body.source(c.names)
+    let first = find(src, f.body.params, f.body.open, bandage.lex.LPAREN) + 1
+    if src.sym(first) != bandage.lex.MUT || !src.is_word(first + 1) { return env }
+    let sym = src.sym(first + 1)
+    let frame = r.frame(c, call.dest, args, false)
+    let .Some(before) = r.local(frame.env, sym) else { return env }
+    let result = r.block(c, frame, false, depth + 1)
+    let .Some(after) = r.local(result.env, sym) else { return env }
+    if after.binding != before.binding || result.ends() { return env }
+    r.replace(env, old, after.value)
+}
+
+/// A callback's environment holds its captures before the first call. Carry
+/// the updates across consecutive calls and return them only if every use
+/// of the callback was accounted for, including the case of no calls.
+priv fn Run.after_callbacks(mut r: Run, c: Source, id: u32, args: [Site], env: u32, depth: u32) -> u32 {
+    let frame = r.frame(c, id, args, false)
+    if frame.env == 0 { return env }
+    let param = r.locals[frame.env.to_u64() - 1]
+    if !(param.value.kind is .Callback) { return env }
+    let result = r.block(c, frame, false, depth + 1)
+    if result.ends() { return env }
+    let .Some(after) = r.local(result.env, param.sym) else { return env }
+    if after.binding != param.binding || !(after.value.kind is .Callback) { return env }
+    after.value.env
+}
+
+priv fn Run.after_closure(mut r: Run, c: Source, s: Site, binding: Local, env: u32, depth: u32) -> u32 {
+    let closure = binding.value
+    let args = parts(c.read(s), s, s.at + 1)
+    let body = r.closure(c, closure, args)
+    if !body.known() { return env }
+    let result = r.block(c, body, false, depth + 1)
+    if result.ends() { return env }
+    let changed = Site { env: r.assigned(closure.env, result.env), ..closure }
+    r.replace(env, binding, changed)
+}
+
+/// A branch which certainly returned ends the scan. A possible return still
+/// permits later writes, but rules out a unique result for a value helper.
+@derive(Copy)
+struct Exit { value: Site = UNKNOWN, returned: bool = false, breaks: bool = false, skips: bool = false, env: u32 = 0 }
+
+priv fn Exit.ends(e: Exit) -> bool { e.returned || e.breaks || e.skips }
+
+/// Unknown control flow must not turn a possible early return into a
+/// definite fallthrough to the last expression of a helper.
+priv fn may_return(t: bandage.tokens.Tokens, s: Site) -> bool {
+    let i = s.at
+    while i < s.end {
+        if t.sym(i) == bandage.lex.RETURN { return true }
+        if t.sym(i) == bandage.lex.QUOTE && t.sym(i + 1) == bandage.lex.LBRACE { i = t.after(i + 1) }
+        else { i += 1 }
+    }
+    false
+}
+
+priv fn continues(sym: u32) -> bool {
+    sym is bandage.lex.AND | bandage.lex.OR | bandage.lex.IS | bandage.lex.EQUAL | bandage.lex.UNEQUAL |
+        bandage.lex.LT | bandage.lex.GT | bandage.lex.LE | bandage.lex.GE | bandage.lex.PLUS | bandage.lex.MINUS |
+        bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT | bandage.lex.AMP | bandage.lex.PIPE |
+        bandage.lex.CARET | bandage.lex.SHL | bandage.lex.SHR | bandage.lex.COALESCE
+}
+
+priv fn end_of(t: bandage.tokens.Tokens, start: u32, end: u32) -> u32 {
+    let i = start
+    while i < end {
+        let sym = t.sym(i)
+        if sym == bandage.lex.SEMI { break }
+        if i > start && (sym is bandage.lex.LET | bandage.lex.RETURN ||
+            (t.starts_line(i) && (sym != bandage.lex.DOT || t.names.is_upper(t.sym(i + 1))) && !(sym is bandage.lex.ELSE | bandage.lex.CATCH | bandage.lex.QUEST) && !continues(sym) && t.sym(i - 1) != bandage.lex.DOT && !continues(t.sym(i - 1)))) { break }
+        i = t.past(i)
+    }
+    std.num.min(i, end)
+}
+
+fn brace(t: bandage.tokens.Tokens, from: u32, end: u32) -> u32 {
+    let open = find(t, from, end, bandage.lex.LBRACE)
+    while open < end && open >= from + 3 && t.sym(open - 2) == bandage.lex.DOT && t.names.is_upper(t.sym(open - 1)) && find(t, from, open, bandage.lex.IS) < open { open = find(t, t.after(open), end, bandage.lex.LBRACE) }
+    open
+}
+
+fn Site.inside(s: Site, t: bandage.tokens.Tokens, open: u32) -> Site { s.span(open + 1, t.partner(open)) }
+
+fn block_value(t: bandage.tokens.Tokens, s: Site) -> bool {
+    t.sym(s.at) == bandage.lex.LBRACE && t.after(s.at) == s.end &&
+        find(t, s.at + 1, s.end - 1, bandage.lex.FAT_ARROW) == s.end - 1
+}
+
+fn Run.block(mut r: Run, c: Source, input: Site, emit: bool, depth: u32) -> Exit {
+    if !r.step(depth) { return Exit {} }
+    let s = input
+    let t = c.read(s)
+    let i = s.at
+    let tail = UNKNOWN
+    while i < s.end && r.step(depth) {
+        let sym = t.sym(i)
+        if sym == bandage.lex.SEMI { i += 1; continue }
+        if sym == bandage.lex.BREAK { return Exit { env: s.env, breaks: true } }
+        if sym == bandage.lex.CONTINUE { return Exit { env: s.env, skips: true } }
+        if sym is bandage.lex.IF | bandage.lex.FOR | bandage.lex.WHILE | bandage.lex.LOOP {
+            let open = brace(t, i + 1, s.end)
+            if open < s.end {
+                let (after, result) = r.branch(c, s.span(i, s.end), open, emit, depth + 1)
+                if result.ends() { return result }
+                s.env = r.assigned(s.env, result.env)
+                tail = result.value
+                i = after
+                continue
+            }
+        }
+        let (end, result) = r.statement(c, s.span(i, s.end), emit, depth)
+        if result.ends() { return result }
+        s.env = result.env
+        tail = result.value
+        i = std.num.max(i + 1, end)
+    }
+    Exit { value: tail, env: s.env }
+}
+
+priv fn compound(t: bandage.tokens.Tokens, i: u32) -> bool {
+    let op = t.sym(i)
+    t.sym(i + 1) == bandage.lex.ASSIGN && ((op >= bandage.lex.PLUS && op <= bandage.lex.CARET) || op is bandage.lex.PIPE | bandage.lex.SHL | bandage.lex.SHR)
+}
+
+/// Stay within the range shared by signed and unsigned counters. Arithmetic
+/// whose result could depend on the type or overflow mode remains unknown.
+priv fn Run.counted(mut r: Run, c: Source, s: Site, depth: u32) -> Site {
+    let t = c.read(s)
+    let .Some(n) = r.number(c, s.span(s.at, s.at + 1), depth + 1) else { return UNKNOWN }
+    let .Some(step) = r.number(c, s.span(s.at + 3, s.end), depth + 1) else { return UNKNOWN }
+    if n > 127 || step > 127 { return UNKNOWN }
+    let op = t.sym(s.at + 1)
+    if op == bandage.lex.PLUS && n + step <= 127 { return Site { kind: .Number(n + step), ..s } }
+    if op == bandage.lex.MINUS && n >= step { return Site { kind: .Number(n - step), ..s } }
+    UNKNOWN
+}
+
+/// A let, an assignment, a return or the final expression of a block.
+priv fn Run.statement(mut r: Run, c: Source, input: Site, emit: bool, depth: u32) -> (u32, Exit) {
+    let s = input
+    let t = c.read(s)
+    let i = s.at
+    let sym = t.sym(i)
+    let returns = sym == bandage.lex.RETURN
+    let equal = if sym == bandage.lex.LET { find(t, i + 1, s.end, bandage.lex.ASSIGN) } else { s.end }
+    let from = if equal < s.end { equal + 1 } else if returns { i + 1 } else { i }
+    let end = end_of(t, from, s.end)
+    let assignment = t.is_word(i) && t.sym(i + 1) == bandage.lex.ASSIGN && end > i + 2
+    let member = end > i + 4 && t.is_word(i) && t.sym(i + 1) == bandage.lex.DOT && t.is_word(i + 2) && t.sym(i + 3) == bandage.lex.ASSIGN
+    let expr = s.span(if assignment { i + 2 } else if member { i + 4 } else { from }, end)
+    if equal < s.end && !(t.sym(from) is bandage.lex.IF | bandage.lex.MATCH) {
+        let fallback = find(t, from, end, bandage.lex.ELSE)
+        if fallback < end && t.sym(fallback + 1) == bandage.lex.LBRACE {
+            return (end, r.let_else(c, s.span(i + 1, equal), expr, fallback, emit, depth))
+        }
+    }
+    let result = r.expression(c, expr, emit, depth)
+    if result.ends() { return (end, result) }
+    if returns { return (end, Exit { returned: true, ..result }) }
+    if equal < s.end {
+        let pattern = Site { env: result.env, ..s.span(i + 1, equal) }
+        return (end, Exit { env: r.pattern(c, pattern, result.value, depth + 1) })
+    }
+    if (assignment || member) && r.local(result.env, sym) is .Some(old) {
+        let value = result.value
+        if member {
+            let index = r.updates.len().to_u32()
+            r.updates.push(Update { base: old.value, field: t.sym(i + 2), value })
+            value = Site { kind: .Updated(index), ..expr }
+        }
+        return (end, Exit { env: r.replace(result.env, old, value) })
+    }
+    if compound(t, i + 1) && r.local(result.env, sym) is .Some(old) {
+        let value = r.counted(c, expr, depth)
+        return (end, Exit { env: r.replace(result.env, old, value) })
+    }
+    if result.env != s.env && t.is_word(i) {
+        return (end, Exit { env: r.after_call(c, expr, result.env, depth), ..result })
+    }
+    (end, result)
+}
+
+priv fn Run.let_else(mut r: Run, c: Source, pattern: Site, expr: Site, fallback: u32, emit: bool, depth: u32) -> Exit {
+    let t = c.read(expr)
+    let start = expr.span(expr.at, fallback)
+    if emit { r.visit(c, start, depth + 1) }
+    let source = r.origin(c, start, depth + 1)
+    let (env, matches) = r.arm(c, source, pattern, depth + 1)
+    if !(matches is .Some(true)) {
+        let failed = r.block(c, expr.inside(t, fallback + 1), emit, depth + 1)
+        if matches is .Some(false) { return failed }
+        if !emit { return Exit { returned: true } }
+    }
+    Exit { env }
+}
+
+/// A conditional inside a binding can also return from this function.
+/// Process that control flow even when the binding is never read.
+priv fn Run.expression(mut r: Run, c: Source, expr: Site, emit: bool, depth: u32) -> Exit {
+    let t = c.read(expr)
+    let end = expr.end
+    let value = t.sym(expr.at)
+    if block_value(t, expr) {
+        let result = r.block(c, expr.inside(t, expr.at), emit, depth + 1)
+        return Exit { env: r.assigned(expr.env, result.env), ..result }
+    }
+    let open = if value == bandage.lex.MATCH { find(t, expr.at + 1, end, bandage.lex.LBRACE) }
+        else if value == bandage.lex.IF { brace(t, expr.at + 1, end) } else { end }
+    if open < end && (value == bandage.lex.IF || t.after(open) == end) {
+        let result = if value == bandage.lex.IF {
+            let (after, taken) = r.branch(c, expr, open, emit, depth + 1)
+            if after == end || taken.returned { taken } else { Exit { env: r.invalidate(c, expr, depth) } }
+        } else { r.choose(c, expr, open, emit, depth + 1) }
+        if result.ends() { return result }
+        return Exit { env: r.assigned(expr.env, result.env), ..result }
+    }
+    let env = r.invalidate(c, expr, depth)
+    if emit {
+        // A method receives the original object. Its arguments are
+        // evaluated before the method can mutate the receiver.
+        let call = t.path_end(expr.at) + 1
+        let direct = t.is_word(expr.at) && t.sym(call) == bandage.lex.LPAREN && t.after(call) == end
+        let before = if direct && t.sym(call + 1) == bandage.lex.MUT && call + 4 == end { expr.env }
+            else if direct && call > expr.at + 1 { r.invalidate(c, expr.inside(t, call), depth) } else { env }
+        r.visit(c, Site { env: before, ..expr }, depth + 1)
+    } else if may_return(t, expr) { return Exit { returned: true } }
+    Exit { env, value: Site { env, ..expr } }
+}
+
+priv fn Run.pattern(mut r: Run, c: Source, pattern: Site, value: Site, depth: u32) -> u32 {
+    if !r.step(depth) || !pattern.known() { return pattern.env }
+    let t = c.read(pattern)
+    let sym = t.sym(pattern.at)
+    if sym == bandage.lex.LPAREN {
+        let actual = r.origin(c, value, depth + 1)
+        let values: Vec<Site> = []
+        if actual.known() {
+            let src = c.read(actual)
+            if src.sym(actual.at) == bandage.lex.LPAREN && src.after(actual.at) == actual.end { values = parts(src, actual, actual.at) }
+        }
+        let bindings = parts(t, pattern, pattern.at)
+        let env = pattern.env
+        for i in 0..bindings.len() {
+            let v = if values.len() == bindings.len() { values[i] } else { UNKNOWN }
+            env = r.pattern(c, Site { env, ..bindings[i] }, v, depth + 1)
+        }
+        return env
+    }
+    if t.is_word(pattern.at) && t.sym(pattern.at + 1) == bandage.lex.LBRACE && t.after(pattern.at + 1) == pattern.end {
+        let record = r.origin(c, value, depth + 1)
+        let env = r.hide(t, pattern)
+        if !record.known() || !(record.kind is .Expr) { return env }
+        let src = c.read(record)
+        if constructor(c, record) != sym { return env }
+        let open = src.path_end(record.at) + 1
+        for part in parts(t, pattern, pattern.at + 1) {
+            if part.at + 1 == part.end && t.is_word(part.at) { env = r.bind(env, t.sym(part.at), field(src, record, open, t.text(part.at))) }
+        }
+        return env
+    }
+    if !t.is_word(pattern.at) || (pattern.at + 1 < pattern.end && t.sym(pattern.at + 1) != bandage.lex.COLON) { return r.hide(t, pattern) }
+    if sym == bandage.lex.BLANK { return pattern.env }
+    // A method call can change the value in place, but not its nominal type.
+    let owner = if value.known() && value.kind is .Expr { constructor(c, value) } else { bandage.lex.NO_ID }
+    if pattern.at + 2 < pattern.end && t.sym(pattern.at + 1) == bandage.lex.COLON && t.sym(pattern.at + 2) == bandage.lex.OPTION { owner = bandage.lex.OPTION }
+    r.bind(pattern.env, sym, value, owner)
+}
+
+/// A possible break or continue rules out carrying a definite assignment
+/// to the next iteration. For an unknown loop the writes are already
+/// invalidated, so a conditional jump leaves unrelated values intact.
+priv fn Run.iteration(mut r: Run, c: Source, body: Site, emit: bool, unknown: bool, depth: u32) -> Exit {
+    let outer = r.unknown_iteration
+    r.unknown_iteration = unknown
+    let result = r.block(c, body, emit, depth + 1)
+    r.unknown_iteration = outer
+    result
+}
+
+/// Follow a builder called once per item of a known list. One unknown item
+/// represents a loop whose input is unavailable.
+priv fn Run.each(mut r: Run, c: Source, s: Site, open: u32, emit: bool, depth: u32) -> Exit {
+    let t = c.read(s)
+    let from = s.at + 1
+    let body = s.inside(t, open)
+    let marker = find(t, from, open, bandage.lex.IN)
+    let input = s.span(marker + 1, open)
+    if emit { r.visit(c, input, depth + 1) }
+    let .Some(list) = r.list(c, input, depth + 1) else {
+        let env = r.invalidate(c, s, depth)
+        body.env = r.pattern(c, Site { env, ..s.span(from, marker) }, UNKNOWN, depth + 1)
+        let result = r.iteration(c, body, emit, true, depth)
+        return Exit { env, returned: !emit && result.returned }
+    }
+    let env = r.invalidate(c, input, depth)
+    for val in list {
+        if !r.step(depth) { return Exit {} }
+        body.env = r.pattern(c, Site { env, ..s.span(from, marker) }, val, depth + 1)
+        let result = r.iteration(c, body, emit, false, depth)
+        if result.returned { return result }
+        env = r.assigned(env, result.env)
+        if result.breaks { break }
+    }
+    Exit { env }
+}
+
+/// Keep the scope of successful pattern bindings separate from the scope
+/// after testing the condition.
+priv fn Run.condition(mut r: Run, c: Source, s: Site, open: u32, emit: bool, depth: u32) -> (Site, Site, Option<bool>) {
+    let t = c.read(s)
+    let from = s.at + 1
+    let body = s.inside(t, open)
+    let cond = s.span(from, open)
+    cond.env = r.invalidate(c, cond, depth)
+    if emit { r.visit(c, cond, depth + 1) }
+    body.env = cond.env
+    let yes = if t.sym(s.at) == bandage.lex.LOOP { Option.Some(true) } else { r.truth(c, cond, depth + 1) }
+    let marker = find(t, from, open, bandage.lex.IS)
+    if marker < open && find(t, marker, open, bandage.lex.AND) == open && find(t, marker, open, bandage.lex.OR) == open {
+        let value = r.origin(c, cond.span(from, marker), depth + 1)
+        let (bound, matches) = r.arm(c, value, cond.span(marker + 1, open), depth + 1)
+        body.env = bound
+        if matches is .Some(_) { yes = matches }
+    }
+    (cond, body, yes)
+}
+
+priv fn Run.repeat(mut r: Run, c: Source, input: Site, open: u32, emit: bool, depth: u32) -> Exit {
+    let s = input
+    for _ in 0..ITERATIONS {
+        if !r.step(depth) { return Exit {} }
+        let (cond, body, yes) = r.condition(c, s, open, emit, depth)
+        if yes is .Some(false) { return Exit { env: cond.env } }
+        if yes is .None {
+            // An unknown number of iterations can also change what an item
+            // inside the loop reads on a subsequent iteration.
+            let env = r.invalidate(c, s, depth)
+            let uncertain = r.invalidate(c, body, depth)
+            let result = r.iteration(c, Site { env: uncertain, ..body }, emit, true, depth)
+            return Exit { env, returned: !emit && result.returned }
+        }
+        let result = r.iteration(c, body, emit, false, depth)
+        if result.returned { return result }
+        s.env = r.assigned(cond.env, result.env)
+        if result.breaks { return Exit { env: s.env } }
+    }
+    r.unknown = true
+    Exit {}
+}
+
+fn Run.branch(mut r: Run, c: Source, s: Site, open: u32, emit: bool, depth: u32) -> (u32, Exit) {
+    if !r.step(depth) { return (s.end, Exit {}) }
+    let t = c.read(s)
+    let next = t.after(open)
+    if t.sym(s.at) == bandage.lex.FOR {
+        return (next, r.each(c, s.span(s.at, next), open, emit, depth))
+    }
+    if t.sym(s.at) is bandage.lex.WHILE | bandage.lex.LOOP {
+        return (next, r.repeat(c, s.span(s.at, next), open, emit, depth))
+    }
+    let (cond, body, yes) = r.condition(c, s, open, emit, depth)
+    let a = if yes is .Some(false) { Exit {} } else { r.block(c, body, emit, depth + 1) }
+    let (after, b) = r.alternative(c, Site { env: cond.env, ..s }, next, yes is .Some(true), emit, depth)
+    next = after
+    if yes is .Some(k) { return (next, if k { a } else { b }) }
+    if !r.unknown_iteration && (a.breaks || b.breaks || a.skips || b.skips) { r.unknown = true }
+    (next, Exit { env: r.invalidate(c, s.span(s.at, next), depth), returned: if emit { a.returned && b.returned } else { a.returned || b.returned } })
+}
+
+/// Skip the whole else-if chain after a known match.
+priv fn Run.alternative(mut r: Run, c: Source, s: Site, start: u32, taken: bool, emit: bool, depth: u32) -> (u32, Exit) {
+    let t = c.read(s)
+    let next = start
+    let b = Exit { env: s.env }
+    while next < s.end && t.sym(next) == bandage.lex.ELSE {
+        if t.sym(next + 1) == bandage.lex.LBRACE {
+            if !taken { b = r.block(c, s.inside(t, next + 1), emit, depth + 1) }
+            next = t.after(next + 1)
+            break
+        }
+        if t.sym(next + 1) != bandage.lex.IF { break }
+        let then = brace(t, next + 2, s.end)
+        if then >= s.end { break }
+        if taken { next = t.after(then); continue }
+        let (after, other) = r.branch(c, s.span(next + 1, s.end), then, emit, depth + 1)
+        next = after
+        b = other
+        break
+    }
+    (next, b)
+}
+
+priv fn Run.visit_calls(mut r: Run, c: Source, s: Site, i: u32, depth: u32) {
+    let t = c.read(s)
+    for call in c.plan.code[s.fn_id.to_u64()].at(i) {
+        if !c.plan.code[call.dest.to_u64()].writes { continue }
+        // A local can share its name with the top-level function.
+        if !call.method && call.first == i && r.local(s.env, t.sym(call.first)) is .Some(_) {
+            if t.sym(i + 1) == bandage.lex.LPAREN { r.unknown = true; return }
+            continue
+        }
+        if !r.accepts(c, s, call) { continue }
+        if t.sym(i + 1) != bandage.lex.LPAREN { r.unknown = true; return }
+        let _ = r.invoke(c, s, call, true, depth + 1)
+    }
+}
+
+priv fn Run.visit_group(mut r: Run, c: Source, s: Site, i: u32, depth: u32) {
+    let t = c.read(s)
+    let sym = t.sym(i)
+    let body = s.inside(t, i)
+    if sym == bandage.lex.LBRACE {
+        let arrow = find(t, body.at, body.end, bandage.lex.FAT_ARROW)
+        if arrow < body.end {
+            body.env = r.hide(t, body.span(body.at, arrow))
+            body.at = arrow + 1
+        }
+        let _ = r.block(c, body, true, depth + 1)
+    }
+    else { r.visit(c, body, depth + 1) }
+}
+
+/// Visit every construction of an item, including calls in lists, other calls
+/// and blocks. The contents of a quotation run in the generated program.
+priv fn Run.visit(mut r: Run, c: Source, s: Site, depth: u32) {
+    if !r.step(depth) || !s.known() { return }
+    let t = c.read(s)
+    let i = s.at
+    while i < s.end && r.step(depth) {
+        let sym = t.sym(i)
+        if sym == bandage.lex.QUOTE && t.sym(i + 1) == bandage.lex.LBRACE { i = t.after(i + 1); continue }
+        if sym == bandage.lex.MATCH {
+            let open = find(t, i + 1, s.end, bandage.lex.LBRACE)
+            if open < s.end {
+                let _ = r.choose(c, s.span(i, t.after(open)), open, true, depth + 1)
+                i = t.after(open)
+                continue
+            }
+        }
+        if sym == bandage.lex.IF {
+            let open = brace(t, i + 1, s.end)
+            if open < s.end {
+                let (after, _) = r.branch(c, s.span(i, s.end), open, true, depth + 1)
+                i = after
+                continue
+            }
+        }
+        if t.is_word(i) {
+            if t.text(i) == "Fn" && t.sym(i + 1) == bandage.lex.LBRACE {
+                r.record(c, s, i + 1, depth + 1)
+                i = t.after(i + 1)
+                continue
+            }
+            r.visit_calls(c, s, i, depth)
+        }
+        if bandage.lex.is_open(sym) {
+            r.visit_group(c, s, i, depth)
+        }
+        i = t.past(i)
+    }
+}
+
+/// Unsupported patterns and closure parameters must not accidentally pick up
+/// the type of a binding with the same name outside this scope.
+priv fn Run.hide(mut r: Run, t: bandage.tokens.Tokens, pattern: Site) -> u32 {
+    let env = pattern.env
+    for i in pattern.at..pattern.end {
+        let sym = t.sym(i)
+        if t.is_word(i) && r.lookup(pattern.env, sym) is .Some(_) { env = r.bind(env, sym, UNKNOWN) }
+    }
+    env
+}
+
+/// Bind one pattern in its own scope. Unknown variants, guards and alternatives
+/// keep all arms possible, even if one of their names looks familiar.
+fn Run.arm(mut r: Run, c: Source, value: Site, pattern: Site, depth: u32) -> (u32, Option<bool>) {
+    if !r.step(depth) { return (pattern.env, .None) }
+    let t = c.read(pattern)
+    let (a, b) = (pattern.at, pattern.end)
+    let hidden = r.hide(t, pattern)
+    let split = find(t, a, b, bandage.lex.PIPE)
+    if split < b {
+        let (_, left) = r.arm(c, value, pattern.span(a, split), depth + 1)
+        let (_, right) = r.arm(c, value, pattern.span(split + 1, b), depth + 1)
+        if left is .Some(true) || right is .Some(true) { return (hidden, .Some(true)) }
+        if left is .Some(false) && right is .Some(false) { return (hidden, .Some(false)) }
+        return (hidden, .None)
+    }
+    if b == a + 1 && t.sym(a) == bandage.lex.BLANK { return (hidden, .Some(true)) }
+    if t.sym(a) != bandage.lex.DOT || b < a + 2 { return (hidden, .None) }
+    let tag = t.text(a + 1)
+    if value.kind is .Shape && t.sym(a + 2) == bandage.lex.LBRACE && t.after(a + 2) == b {
+        let .Some(matches) = c.has_shape(tag) else { return (hidden, .None) }
+        if b == a + 5 && t.sym(a + 3) == bandage.lex.DOTDOT { return (hidden, .Some(matches)) }
+        if tag == "Struct" && b == a + 7 && t.text(a + 3) == "fields" && t.sym(a + 4) == bandage.lex.COMMA && t.sym(a + 5) == bandage.lex.DOTDOT {
+            let fields = Site { kind: .Fields(c.fields), ..value }
+            return (r.bind(hidden, t.sym(a + 3), fields), .Some(matches))
+        }
+    }
+    return r.variant_arm(c, value, pattern, hidden, depth)
+}
+
+priv fn Run.variant_arm(mut r: Run, c: Source, value: Site, pattern: Site, hidden: u32, depth: u32) -> (u32, Option<bool>) {
+    let t = c.read(pattern)
+    let (a, b) = (pattern.at, pattern.end)
+    if b > a + 2 && (!(t.sym(a + 2) is bandage.lex.LBRACE | bandage.lex.LPAREN) || t.after(a + 2) != b) { return (hidden, .None) }
+    let .Some(k) = r.variant(c, value) else { return (hidden, .None) }
+    let src = c.read(value)
+    if src.sym(k) != t.sym(a + 1) { return (hidden, .Some(false)) }
+    if k + 1 == value.end && b == a + 2 { return (hidden, .Some(true)) }
+    if b <= a + 2 || src.sym(k + 1) != t.sym(a + 2) { return (hidden, .None) }
+    if t.sym(a + 2) == bandage.lex.LBRACE {
+        let env = hidden
+        for member in parts(t, pattern, a + 2) {
+            if member.end != member.at + 1 { return (hidden, .None) }
+            if t.sym(member.at) == bandage.lex.DOTDOT { continue }
+            if !t.is_word(member.at) || t.names.is_upper(t.sym(member.at)) { return (hidden, .None) }
+            env = r.bind(env, t.sym(member.at), field(src, value, k + 1, t.text(member.at)))
+        }
+        return (env, .Some(true))
+    }
+    if b != a + 5 || !t.is_word(a + 3) || t.sym(a + 4) != bandage.lex.RPAREN { return (hidden, .None) }
+    if t.text(a + 3) is "true" | "false" {
+        let .Some(v) = r.truth(c, value.inside(src, k + 1), depth + 1) else { return (hidden, .None) }
+        return (hidden, .Some(v == (t.text(a + 3) == "true")))
+    }
+    if t.names.is_upper(t.sym(a + 3)) { return (hidden, .None) }
+    let env = r.pattern(c, pattern.span(a + 3, a + 4), value.inside(src, k + 1), depth + 1)
+    (env, .Some(true))
+}
+
+/// A match may select a whole set of writes, or just a value used in one of them.
+fn Run.choose(mut r: Run, c: Source, s: Site, open: u32, emit: bool, depth: u32) -> Exit {
+    if !r.step(depth) { return Exit {} }
+    let t = c.read(s)
+    if emit { r.visit(c, s.span(s.at + 1, open), depth + 1) }
+    let value = r.origin(c, s.span(s.at + 1, open), depth + 1)
+    let end = t.partner(open)
+    let at = open + 1
+    let uncertain = false
+    while at < end && r.step(depth) {
+        let arrow = find(t, at, end, bandage.lex.FAT_ARROW)
+        if arrow == end { if emit { r.unknown = true }; return Exit {} }
+        let start = arrow + 1
+        let block = t.sym(start) == bandage.lex.LBRACE
+        let stop = if block { t.after(start) } else { find(t, start, end, bandage.lex.COMMA) }
+        let to = if block { stop } else { std.num.min(stop, end_of(t, start, stop)) }
+        let body = if block { s.inside(t, start) } else { s.span(start, to) }
+        let (env, matches) = r.arm(c, value, s.span(at, arrow), depth + 1)
+        at = if t.sym(to) == bandage.lex.COMMA { to + 1 } else { to }
+        if matches is .Some(false) { continue }
+        if matches is .None {
+            if !emit { return Exit { env: r.invalidate(c, s, depth), returned: may_return(t, s) } }
+            uncertain = true
+        }
+        body.env = env
+        let v = r.block(c, body, emit, depth + 1)
+        if !uncertain { return v }
+        if !r.unknown_iteration && (v.breaks || v.skips) { r.unknown = true }
+        if matches is .Some(true) { break }
+    }
+    Exit { env: r.invalidate(c, s, depth), returned: !emit && may_return(t, s) }
+}

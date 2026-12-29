@@ -1,0 +1,125 @@
+/// Only explicit writes use the compiler. Normal lint and previews need no toolchain.
+namespace bandage
+
+/// Check a disposable copy before touching any original, including when a fix needs an
+/// ownership or type judgment that the source scan cannot make.
+priv fn validate_edits(project: Opened, proposed: Map<str, str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Stop } {
+    let tmp = std.r#test.TempDir.with_prefix("bandage-fix")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let original: Vec<std.sys.Stat> = []
+    for rel in project.source.paths {
+        let file = std.path.join(project.root, rel)
+        original.push(std.sys.Fs.lstat(file)?)
+        let target = tmp.join(rel)?
+        let dir = try { std.path.parent(target)? } catch { NotFound { .. } => fail Stop { message: "invalid target $rel" } }
+        std.sys.Fs.make_dir_all(dir)?
+        if proposed.get_view(rel) is .Some(updated) {
+            std.sys.write_text(target, updated)?
+        } else {
+            let _ = std.sys.Fs.copy_file(file, target)?
+        }
+    }
+    let lock = std.path.join(project.root, "package.lock")
+    let locked = std.sys.Fs.exists(lock)?
+    if locked {
+        original.push(std.sys.Fs.lstat(lock)?)
+        let _ = std.sys.Fs.copy_file(lock, tmp.join("package.lock")?)?
+    }
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root
+    std.sys.arg(mut cmd, "check")
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) {
+        let why = if result.stderr != "" { result.stderr.clone() } else { result.stdout.clone() }
+        fail Stop { message: "No fixes written. The proposed workspace failed blood check.\n$why" }
+    }
+    // A save to another file can invalidate a type or ownership judgment too.
+    if bandage.source.list_paths(project.root)? != project.source.paths {
+        fail Stop { message: "No fixes written. The workspace changed during validation." }
+    }
+    if std.sys.Fs.exists(lock)? != locked || (locked && std.sys.Fs.lstat(lock)? != original[project.source.paths.len()]) {
+        fail Stop { message: "No fixes written. The lockfile changed during validation." }
+    }
+    for i in 0..project.source.paths.len() {
+        let rel = project.source.paths[i]
+        if std.sys.Fs.lstat(std.path.join(project.root, rel))? != original[i] {
+            fail Stop { message: "No fixes written. The file at $rel changed during validation." }
+        }
+    }
+}
+
+priv fn same_source(file: str, expected: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(file)?.kind is .File && std.sys.Fs.read_text(file)? == expected } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+}
+
+/// Stage privately and preserve the original file's permission bits across the rename.
+/// RenameOnly ensures a failed save still leaves the original available for rollback.
+priv fn replace_source(file: str, text: str) needs { std.os.Libc } fails { Stop } {
+    try { std.os.replace_file(file, text, .RenameOnly)? } catch {
+        std.os.Errno { code } => fail Stop { message: "Could not replace $file (errno $code)" }
+    }
+}
+
+priv fn commit_edits(project: Opened, changes: Vec<bandage.repairs.Change>, proposed: Map<str, str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    try { validate_edits(project, proposed)? } catch {
+        std.sys.IoError { kind, path } => fail Stop { message: "No fixes written. Could not validate with blood check ($path, $kind)." }
+        _ => ?
+    }
+    for change in changes {
+        if !same_source(std.path.join(project.root, change.path), change.source) {
+            fail Stop { message: "No fixes written. The file at ${change.path} changed since linting." }
+        }
+    }
+    let written: u64 = 0
+    try {
+        for change in changes {
+            let file = std.path.join(project.root, change.path)
+            if !same_source(file, change.source) { fail Stop { message: "$file changed since linting" } }
+            if proposed.get_view(change.path) is .Some(s) { replace_source(file, s)? }
+            written += 1
+        }
+    } catch { Stop { message, .. } => {
+        // Never overwrite a concurrent user edit, even while undoing a partial write.
+        let conflicts: Vec<str> = []
+        for i in 0..written {
+            let change = changes[i]
+            let file = std.path.join(project.root, change.path)
+            if proposed.get_view(change.path) is .Some(s) && same_source(file, s) {
+                try { replace_source(file, change.source)? } catch { Stop { .. } => conflicts.push(file.clone()) }
+            } else { conflicts.push(file.clone()) }
+        }
+        if conflicts.len() > 0 {
+            let paths = std.text.join(conflicts, ", ")
+            fail Stop { message: "$message. Could not restore $paths" }
+        }
+        fail Stop { message: message.clone() }
+    } }
+}
+
+/// The same in-memory update powers dry runs and fixes. Only touched files need re-lexing.
+fn apply_edits(project: Opened, mut p: bandage.project.Project, changes: Vec<bandage.repairs.Change>, write: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    let updated: Map<str, str> = Map.new()
+    let paths: Set<str> = Set.new()
+    for change in changes {
+        updated.insert(change.path.clone(), change.patch.after(change.source))
+        paths.insert(change.path.clone())
+    }
+    provide { bandage.source.OnDisk(project.root.clone()) } {
+        provide { bandage.source.Swapped(updated.clone()) } {
+            let _ = p.update(project.source, paths)
+        }
+    }
+    for file in p.files {
+        if paths.contains(file.path) && file.fault is .Some(err) {
+            fail Stop { message: "The proposed fix in ${file.path} did not parse. ${err.message}" }
+        }
+    }
+    if write { commit_edits(project, changes, updated)? }
+}

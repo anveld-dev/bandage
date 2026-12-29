@@ -1,0 +1,999 @@
+/// Control flow that cannot do what it says: an arm that repeats another, an assertion that always holds, an operator
+/// whose operand has left before it. Also a test and a search that take more words than they need.
+///
+/// One pass over the tokens finds where each of these may start. Only there a rule looks further, and never past the
+/// end of what it is about.
+namespace bandage.lint.flow
+
+/// How many tokens or groups one looks at for the end of a header or a guard, and how many types of a `match` one compares.
+/// Nobody writes as many.
+priv const FAR: u32 = 1000
+
+/// How many groups inside one another are looked into: of a pattern or an operand, and of the body of a loop.
+priv const DEEP: u32 = 8
+priv const NESTED: u64 = 64
+
+/// With more alternatives than this a `match` is looked up in a map.
+priv const FEW: u64 = 16
+
+priv const K_OP: u8 = 1
+priv const K_LET: u8 = 2
+priv const K_IF: u8 = 4
+priv const K_MATCH: u8 = 8
+priv const K_CATCH: u8 = 16
+priv const K_QUOTE: u8 = 32
+
+/// Classification table for symbols `0..127` (`127` is always `0` so clamping `min(sym, 127)` is branchless).
+priv const FLOW_KIND: [u8; 128] = flow_kind_table()
+
+priv fn flow_kind_table() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    t[bandage.lex.LT.to_u64()] = K_OP
+    t[bandage.lex.GT.to_u64()] = K_OP
+    t[bandage.lex.SHR.to_u64()] = K_OP
+    t[bandage.lex.AND.to_u64()] = K_OP
+    t[bandage.lex.OR.to_u64()] = K_OP
+    t[bandage.lex.PIPE.to_u64()] = K_OP
+    for k in bandage.lex.EQUAL..bandage.lex.SHL + 1 {
+        if k != bandage.lex.TILDE { t[k.to_u64()] = K_OP }
+    }
+    t[bandage.lex.LET.to_u64()] = K_LET
+    t[bandage.lex.IF.to_u64()] = K_IF
+    t[bandage.lex.MATCH.to_u64()] = K_MATCH
+    t[bandage.lex.CATCH.to_u64()] = K_CATCH
+    t[bandage.lex.QUOTE.to_u64()] = K_QUOTE
+    t
+}
+
+@inline(always)
+priv fn is_may_leave_tok(sym: u32) -> bool {
+    sym is bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.CONTINUE | bandage.lex.FAIL
+        | bandage.lex.ASSERT | bandage.lex.IF | bandage.lex.LPAREN | bandage.lex.LBRACE
+}
+
+@inline(always)
+priv fn may_leave_paren(tokens: [bandage.lex.Token], open: u64) -> bool {
+    open < tokens.len() && (tokens[open].sym == bandage.lex.LBRACE || (open + 1 < tokens.len() && is_may_leave_tok(tokens[open + 1].sym)))
+}
+
+@inline(always)
+priv fn may_start_right_diverge(tokens: [bandage.lex.Token], at: u64) -> bool {
+    match tokens[at].sym {
+        bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.CONTINUE | bandage.lex.FAIL | bandage.lex.LBRACE => true
+        bandage.lex.LPAREN => may_leave_paren(tokens, at)
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn maybe_search(tokens: [bandage.lex.Token], at: u64) -> bool {
+    let n = tokens.len()
+    if at + 4 >= n { return false }
+    let value = if tokens[at + 2].sym == bandage.lex.COLON { at + 5 } else { at + 3 }
+    if value + 1 >= n { return false }
+    let end = if tokens[value + 1].sym == bandage.lex.SEMI { value + 2 } else { value + 1 }
+    end < n && tokens[end].sym == bandage.lex.FOR
+}
+
+pub fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
+    // A file with a fault has no pairs, and without them no group has an end.
+    let tokens = c.t.tokens.view_of()
+    let pairs = c.t.pairs.view_of()
+    if pairs.len() != tokens.len() { return }
+    let repeats = c.enabled(.DuplicateMatchArm)
+    let wildcards = c.enabled(.WildcardEnumMatch) && !c.in_tests
+    let tests = c.enabled(.RedundantIsBeforeMatch)
+    let asserts = c.enabled(.IrrefutableLetAssert)
+    let operands = c.enabled(.DivergingBinaryOperand)
+    let searches = c.enabled(.ManualForElse) && !c.in_tests
+    let enabled: u8 = 0
+    if operands { enabled |= K_OP }
+    if asserts || searches { enabled |= K_LET }
+    if tests { enabled |= K_IF }
+    if repeats || wildcards { enabled |= K_MATCH }
+    if repeats { enabled |= K_CATCH }
+    if enabled == 0 { return }
+    enabled |= K_QUOTE
+    let f = Flow { c, tokens, pairs }
+    let seen = Seen { choices: [], owners: [], arms: [], first: Map.new() }
+    let groups: Vec<Group> = []
+    let n = tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let sym = tokens[i].sym
+        let k = FLOW_KIND[std.num.min(sym, 127).to_u64()]
+        if (k & enabled) == 0 {
+            i = i.wrapping_add(1)
+            continue
+        }
+        if k == K_OP {
+            if i > 0 {
+                let prev = tokens[i - 1].sym
+                let left_hit = prev == bandage.lex.RBRACE
+                    || (prev == bandage.lex.RPAREN && may_leave_paren(tokens, pairs[i - 1].to_u64()))
+                let right_hit = !left_hit
+                    && !(sym > bandage.lex.LT && sym <= bandage.lex.PIPE)
+                    && i + 1 < n
+                    && may_start_right_diverge(tokens, i + 1)
+                if left_hit || right_hit { operand(f, i.to_u32(), mut out) }
+            }
+        } else if k == K_LET {
+            let i32 = i.to_u32()
+            if i + 1 < n && tokens[i + 1].sym == bandage.lex.ASSERT && !tokens[i + 1].raw() {
+                if asserts { always_holds(f, i32, mut out) }
+            } else if searches && maybe_search(tokens, i) {
+                searched(f, i32, mut groups, mut out)
+            }
+        } else if k == K_IF {
+            if i + 2 < n && tokens[i + 2].sym == bandage.lex.IS && !tokens[i + 2].raw()
+                && tokens[i + 1].kind() is .Word && !tokens[i].raw() && (i == 0 || tokens[i - 1].sym != bandage.lex.DOT) {
+                tested_twice(f, i.to_u32(), mut out)
+            }
+        } else if k == K_MATCH {
+            matched(f, i.to_u32(), repeats, wildcards, mut seen, mut out)
+        } else if k == K_CATCH {
+            let i32 = i.to_u32()
+            if f.has_braces(i32) {
+                f.read_arms(i32 + 1, true, mut seen)
+                repeated(f, mut seen, mut out)
+            }
+        } else {
+            // Quoted code ends up in another place, where names and types mean something else.
+            let i32 = i.to_u32()
+            if f.has_braces(i32) { i = pairs[i + 1].to_u64() }
+        }
+        i = i.wrapping_add(1)
+    }
+}
+
+priv struct Flow { c: bandage.lint.Code, tokens: [bandage.lex.Token], pairs: [u32] }
+
+/// The symbol at `i`, but `NO_ID` for a name such as `r#match`, which is none of the language's words, and past the end.
+@inline(always)
+priv fn Flow.word(f: Flow, i: u32) -> u32 {
+    let idx = i.to_u64()
+    if idx >= f.tokens.len() { return bandage.lex.NO_ID }
+    let token = f.tokens[idx]
+    if token.raw() { bandage.lex.NO_ID } else { token.sym }
+}
+
+@inline(always)
+priv fn Flow.sym(f: Flow, i: u32) -> u32 {
+    let idx = i.to_u64()
+    if idx < f.tokens.len() { f.tokens[idx].sym } else { bandage.lex.BLANK }
+}
+
+@inline(always)
+priv fn Flow.kind(f: Flow, i: u32) -> bandage.lex.Kind {
+    let idx = i.to_u64()
+    if idx < f.tokens.len() { f.tokens[idx].kind() } else { .Punct }
+}
+
+@inline(always)
+priv fn Flow.is_word(f: Flow, i: u32) -> bool { f.kind(i) is .Word }
+
+@inline(always)
+priv fn Flow.starts_line(f: Flow, i: u32) -> bool {
+    let idx = i.to_u64()
+    idx >= f.tokens.len() || f.tokens[idx].newline()
+}
+
+@inline(always)
+priv fn Flow.partner(f: Flow, i: u32) -> u32 { f.pairs[i.to_u64()] }
+
+@inline(always)
+priv fn Flow.after(f: Flow, i: u32) -> u32 { f.pairs[i.to_u64()] + 1 }
+
+/// Whether the word at `i` is the language's, and not a member as in `x.match`.
+@inline(always)
+priv fn Flow.is_key(f: Flow, i: u32) -> bool { f.word(i) != bandage.lex.NO_ID && (i == 0 || f.word(i - 1) != bandage.lex.DOT) }
+
+/// Whether the word at `i` is the language's and has braces right after it.
+@inline(always)
+priv fn Flow.has_braces(f: Flow, i: u32) -> bool { f.word(i + 1) == bandage.lex.LBRACE && f.is_key(i) }
+
+@inline(always)
+priv fn Flow.is_upper(f: Flow, i: u32) -> bool {
+    let idx = i.to_u64()
+    idx < f.tokens.len() && f.tokens[idx].is_upper()
+}
+
+/// Past the token at `i`, with all of the group if it opens one.
+@inline(always)
+priv fn Flow.past(f: Flow, i: u32) -> u32 {
+    let idx = i.to_u64()
+    if idx < f.tokens.len() && bandage.lex.is_open(f.tokens[idx].sym) { f.pairs[idx] + 1 } else { i + 1 }
+}
+
+/// Whether the braces after the word at `i` are an expression's own, and not the body of what is around it.
+priv fn Flow.has_block(f: Flow, i: u32) -> bool {
+    f.word(i) is bandage.lex.CATCH | bandage.lex.TRY | bandage.lex.QUOTE | bandage.lex.FORK | bandage.lex.SCOPE && f.word(i + 1) == bandage.lex.LBRACE
+}
+
+/// The brace that opens the body of the `match`, `for`, `if` or `while` at `at`. Its header may have blocks too, as in
+/// `match if a { b } else { c } { .. }`.
+priv fn Flow.body(f: Flow, at: u32) -> Option<u32> {
+    let tokens = f.tokens
+    let pairs = f.pairs
+    let n = tokens.len()
+    let blocks: u32 = 0
+    let i = at + 1
+    for _ in 0..FAR {
+        let idx = i.to_u64()
+        if idx >= n { return .None }
+        let tok = tokens[idx]
+        let sym = if tok.raw() { bandage.lex.NO_ID } else { tok.sym }
+        match sym {
+            bandage.lex.LBRACE => {
+                if blocks == 0 && i > at + 1 { return .Some(i) }
+                blocks -= std.num.min(blocks, 1)
+            }
+            bandage.lex.IF | bandage.lex.MATCH | bandage.lex.LOOP | bandage.lex.FOR | bandage.lex.WHILE => { if f.is_key(i) { blocks += 1 } }
+            bandage.lex.ELSE => { if f.word(i + 1) == bandage.lex.LBRACE { blocks += 1 } }
+            bandage.lex.PROVIDE => { if f.is_key(i) && f.word(i + 1) == bandage.lex.LBRACE { blocks += 2 } }
+            bandage.lex.SEMI | bandage.lex.RBRACE | bandage.lex.RPAREN | bandage.lex.RBRACKET => return .None
+            _ => { if f.has_block(i) && f.is_key(i) { blocks += 1 } }
+        }
+        i = if bandage.lex.is_open(tok.sym) { pairs[idx] + 1 } else { i + 1 }
+    }
+    .None
+}
+
+// Patterns
+
+/// Past the dotted name at `at`. A dot on a new line starts another one.
+priv fn Flow.past_path(f: Flow, at: u32) -> u32 {
+    let i = at + 1
+    while f.word(i) == bandage.lex.DOT && !f.starts_line(i) && f.is_word(i + 1) { i += 2 }
+    i
+}
+
+/// Past one alternative of a pattern with what it holds, or `at` if there is none.
+priv fn Flow.past_choice(f: Flow, at: u32) -> u32 {
+    let sym = f.word(at)
+    if sym == bandage.lex.LPAREN { return f.after(at) }
+    if sym == bandage.lex.MINUS { return if f.kind(at + 1) is .Number { at + 2 } else { at } }
+    let name = if sym == bandage.lex.DOT { at + 1 } else { at }
+    if f.kind(name) is .Punct { return at }
+    if !f.is_word(name) { return if name == at { at + 1 } else { at } }
+    let end = f.past_path(name)
+    let end_sym = f.word(end)
+    let holds = end_sym == bandage.lex.LBRACE || (end_sym == bandage.lex.LPAREN && !f.starts_line(end))
+    if holds { f.after(end) } else { end }
+}
+
+/// Past the pattern at `at` with all its alternatives, or `at` if there is none.
+priv fn Flow.past_pattern(f: Flow, at: u32) -> u32 {
+    let i = at
+    loop {
+        let end = f.past_choice(i)
+        if end == i { return at }
+        if f.word(end) != bandage.lex.PIPE { return end }
+        i = end + 1
+    }
+}
+
+// Arms
+
+/// The pattern of an arm is `from..to`, right before the arrow or the `if` of a guard.
+@derive(Copy)
+priv struct Arm { from: u32, to: u32, arrow: u32 }
+
+/// The arm that starts at `at`, if one does.
+priv fn Flow.arm(f: Flow, at: u32) -> Option<Arm> {
+    let to = f.past_pattern(at)
+    if to == at { return .None }
+    let next_sym = f.word(to)
+    if next_sym == bandage.lex.FAT_ARROW { return .Some(Arm { from: at, to, arrow: to }) }
+    if next_sym != bandage.lex.IF { return .None }
+    let tokens = f.tokens
+    let pairs = f.pairs
+    let n = tokens.len()
+    let i = to + 1
+    for _ in 0..FAR {
+        let idx = i.to_u64()
+        if idx >= n { return .None }
+        let tok = tokens[idx]
+        let sym = if tok.raw() { bandage.lex.NO_ID } else { tok.sym }
+        if sym == bandage.lex.FAT_ARROW { return .Some(Arm { from: at, to, arrow: i }) }
+        if sym == bandage.lex.SEMI || bandage.lex.is_close(sym) { return .None }
+        i = if bandage.lex.is_open(tok.sym) { pairs[idx] + 1 } else { i + 1 }
+    }
+    .None
+}
+
+/// The arm after the one whose value starts at `from`. A comma or a new line may also be part of that value, so only
+/// what has an arrow counts.
+priv fn Flow.next_arm(f: Flow, from: u32, close: u32) -> Option<Arm> {
+    let tokens = f.tokens
+    let pairs = f.pairs
+    let i = if from < close {
+        let s = tokens[from.to_u64()].sym
+        if bandage.lex.is_open(s) { pairs[from.to_u64()] + 1 } else { from + 1 }
+    } else { close }
+    while i < close {
+        let idx = i.to_u64()
+        let tok = tokens[idx]
+        let sym = tok.sym
+        if sym == bandage.lex.FAT_ARROW { return .None }
+        if sym == bandage.lex.COMMA {
+            if i + 1 < close && f.arm(i + 1) is .Some(arm) { return .Some(arm) }
+            i = i.wrapping_add(1)
+            continue
+        }
+        if tok.newline() && (i == 0 || tokens[(i - 1).to_u64()].sym != bandage.lex.PIPE) {
+            if f.arm(i) is .Some(arm) { return .Some(arm) }
+        }
+        i = if bandage.lex.is_open(sym) { pairs[idx] + 1 } else { i.wrapping_add(1) }
+    }
+    .None
+}
+
+/// What an alternative is compared by. Those of which this says nothing are never the same as another.
+@derive(Copy, Eq, Hash)
+priv enum Shape {
+    Any
+    Bool
+    Number
+    Negative
+    /// A character that is not simply a number, or a text, by its symbol.
+    Quoted
+    /// A name on its own that is a constant, or an error that has no variants.
+    Alone
+    /// A variant by its symbol. The type is one of `Seen.owners`, counted from 1, or 0 where the pattern leaves it out.
+    Of { owner: u32 }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Key { shape: Shape, value: u64 }
+
+@derive(Copy)
+priv struct Choice { at: u32, key: Key }
+
+/// Where the alternatives of an arm without a guard end in `Seen.choices`, and whether those are all it has.
+@derive(Copy)
+priv struct Listed { end: u64, complete: bool }
+
+/// The tokens `from..to` of a type's name.
+@derive(Copy)
+priv struct Name { from: u32, to: u32 }
+
+/// The arms of one `match` or `catch`. The next one uses the same memory.
+priv struct Seen { choices: Vec<Choice>, owners: Vec<Name>, arms: Vec<Listed>, first: Map<Key, u64> }
+
+/// Reads the arms between the braces that open at `open`.
+priv fn Flow.read_arms(f: Flow, open: u32, catching: bool, mut seen: Seen) {
+    seen.choices.clear()
+    seen.owners.clear()
+    seen.arms.clear()
+    let close = f.partner(open)
+    let next = f.arm(open + 1)
+    while next is .Some(arm) {
+        let known = seen.choices.len()
+        let complete = f.read_choices(arm.from, arm.to, catching, 0, mut seen)
+        // A guard may turn the value down, so such an arm neither covers a pattern nor repeats one.
+        if arm.to != arm.arrow { seen.choices.truncate(known) }
+        else if seen.choices.len() > known { seen.arms.push(Listed { end: seen.choices.len(), complete }) }
+        next = f.next_arm(arm.arrow + 1, close)
+    }
+    if !catching { f.fill_owner(mut seen) }
+}
+
+/// `.Red` is the `Color.Red` of another arm if no arm names a second type.
+priv fn Flow.fill_owner(f: Flow, mut seen: Seen) {
+    let only: u32 = 0
+    for i in 0..seen.owners.len() {
+        if !f.is_upper(seen.owners[i].to - 1) { continue }
+        if only != 0 { return }
+        only = i.to_u32() + 1
+    }
+    if only == 0 { return }
+    for i in 0..seen.choices.len() {
+        if seen.choices[i].key.shape is .Of { owner: 0 } { seen.choices[i].key.shape = .Of { owner: only } }
+    }
+}
+
+/// Notes the alternatives in `from..to`, and answers whether each could be noted.
+priv fn Flow.read_choices(f: Flow, from: u32, to: u32, catching: bool, depth: u32, mut seen: Seen) -> bool {
+    let complete = true
+    let i = from
+    while i < to {
+        let end = f.past_choice(i)
+        if f.word(i) == bandage.lex.LPAREN {
+            // `(1 | 2)`, and neither `()` nor a tuple.
+            let is_group = depth < DEEP && end > i + 2 && f.past_pattern(i + 1) == end - 1
+            if !is_group || !f.read_choices(i + 1, end - 1, catching, depth + 1, mut seen) { complete = false }
+        } else if f.key(i, end, catching, mut seen) is .Some(key) { seen.choices.push(Choice { at: i, key }) } else { complete = false }
+        i = end + 1
+    }
+    complete
+}
+
+/// What the alternative `at..end` is compared by, if it takes the same values wherever it is written.
+priv fn Flow.key(f: Flow, at: u32, end: u32, catching: bool, mut seen: Seen) -> Option<Key> {
+    let t = f.c.t
+    let sym = f.word(at)
+    if sym == bandage.lex.NO_ID { return .None }
+    if sym == bandage.lex.MINUS {
+        let size = integer(t.text(at + 1)) ?? return .None
+        return .Some(Key { shape: if size == 0 { .Number } else { .Negative }, value: size })
+    }
+    match f.kind(at) {
+        .Number => return .Some(Key { shape: .Number, value: integer(t.text(at)) ?? return .None })
+        .Char => {
+            let text = t.text(at)
+            let is_plain = text.len() == 3 && text.byte(1) < 128
+            return .Some(if is_plain { Key { shape: .Number, value: text.byte(1).to_u64() } } else { Key { shape: .Quoted, value: sym.to_u64() } })
+        }
+        .Str => return .Some(Key { shape: .Quoted, value: sym.to_u64() })
+        _ => {}
+    }
+    let name = if sym == bandage.lex.DOT { at + 1 } else { at }
+    let to = f.past_path(name)
+    let value = f.sym(to - 1).to_u64()
+    if to > name + 1 {
+        let owner = f.owner(Name { from: name, to: to - 2 }, mut seen)
+        return if f.holds_nothing(to, end) { .Some(Key { shape: .Of { owner }, value }) } else { .None }
+    }
+    if !f.holds_nothing(to, end) { return .None }
+    if sym == bandage.lex.DOT { return if catching { .None } else { .Some(Key { shape: .Of { owner: 0 }, value }) } }
+    if sym == bandage.lex.BLANK { return .Some(Key { shape: .Any, value: 0 }) }
+    let text = t.text(at)
+    if text is "true" | "false" { return .Some(Key { shape: .Bool, value }) }
+    // Any other word in lower case is a name for whatever comes.
+    if !f.is_upper(at) { return .None }
+    .Some(Key { shape: if catching || text == std.text.upper(text) { .Alone } else { .Of { owner: 0 } }, value })
+}
+
+/// Whether a variant whose name ends before `at` says nothing of what it holds: `.A`, `.A {}` or `.A { .. }`.
+priv fn Flow.holds_nothing(f: Flow, at: u32, end: u32) -> bool {
+    at == end || (f.word(at) == bandage.lex.LBRACE && (end == at + 2 || (end == at + 3 && f.word(at + 1) == bandage.lex.DOTDOT)))
+}
+
+/// The place of the type in `Seen.owners`, counted from 1.
+priv fn Flow.owner(f: Flow, name: Name, mut seen: Seen) -> u32 {
+    let most = FAR.to_u64()
+    let i = if seen.owners.len() > most { seen.owners.len() - most } else { 0 }
+    while i < seen.owners.len() && !f.same_name(seen.owners[i], name) { i += 1 }
+    if i == seen.owners.len() { seen.owners.push(name) }
+    i.to_u32() + 1
+}
+
+priv fn Flow.same_name(f: Flow, a: Name, b: Name) -> bool {
+    if a.to - a.from != b.to - b.from { return false }
+    for i in 0..a.to - a.from { if f.sym(a.from + i) != f.sym(b.from + i) { return false } }
+    true
+}
+
+/// The tokens `from..to` as one word.
+priv fn Flow.spelled(f: Flow, from: u32, to: u32) -> str {
+    let out = std.text.Builder.new()
+    for i in from..to { out.push_str(f.c.t.text(i)) }
+    out.finish()
+}
+
+/// The value of a whole number, whatever it is written in. A float has none here, nor does a number of more than 64 bits.
+priv fn integer(text: view str) -> Option<u64> {
+    let bytes: [u8] = text
+    let base: u64 = if bytes.len() < 3 || bytes[0] != '0' { 10 } else { match bytes[1] { 'x' | 'X' => 16, 'b' | 'B' => 2, 'o' | 'O' => 8, _ => 10 } }
+    let start: u64 = if base == 10 { 0 } else { 2 }
+    let value: u64 = 0
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b == '_' { continue }
+        // The type, as in `7u8`.
+        if b is 'u' | 'i' { return if i > start { .Some(value) } else { .None } }
+        let digit: u64 = match b {
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => (b - '0').to_u64()
+            'a' | 'b' | 'c' | 'd' | 'e' | 'f' => (b - 'a').to_u64() + 10
+            'A' | 'B' | 'C' | 'D' | 'E' | 'F' => (b - 'A').to_u64() + 10
+            _ => return .None
+        }
+        if digit >= base || value > (std.u64.MAX - digit) / base { return .None }
+        value = value * base + digit
+    }
+    .Some(value)
+}
+
+priv fn matched(f: Flow, at: u32, repeats: bool, wildcards: bool, mut seen: Seen, mut out: Vec<bandage.lint.Hit>) {
+    if !f.is_key(at) { return }
+    let .Some(open) = f.body(at) else { return }
+    f.read_arms(open, false, mut seen)
+    if repeats { repeated(f, mut seen, mut out) }
+    if wildcards { wildcard(f, at, open, seen, mut out) }
+}
+
+/// The first of the alternatives before `i` that takes the same.
+priv fn Seen.before(mut seen: Seen, i: u64) -> Option<u64> {
+    let key = seen.choices[i].key
+    if seen.choices.len() <= FEW { return for k in 0..i { if seen.choices[k].key == key { break .Some(k) } } else { .None } }
+    let known = seen.first.lookup(key)
+    if known is .None { seen.first.insert(key, i) }
+    known
+}
+
+/// Reports each arm with an alternative that one before it covers.
+priv fn repeated(f: Flow, mut seen: Seen, mut out: Vec<bandage.lint.Hit>) {
+    if seen.choices.len() < 2 { return }
+    if seen.first.len() > 0 { seen.first.clear() }
+    let from: u64 = 0
+    for a in 0..seen.arms.len() {
+        let arm = seen.arms[a]
+        let found: Option<(u32, bool)> = .None
+        let has_new = false
+        for i in from..arm.end {
+            let .Some(k) = seen.before(i) else { has_new = true; continue }
+            if found is .None { found = .Some((seen.choices[i].at, k < from)) }
+        }
+        from = arm.end
+        let .Some((at, is_earlier)) = found else { continue }
+        let to = f.past_path(if f.word(at) is bandage.lex.DOT | bandage.lex.MINUS { at + 1 } else { at })
+        let pattern = f.spelled(at, to)
+        let message = if !is_earlier { "This arm lists `$pattern` twice. Remove one of them." }
+            else if has_new || !arm.complete { "An earlier arm already takes `$pattern`. Remove it from this one." }
+            else { "An earlier arm already takes `$pattern`, so this one never runs. Delete it, or put a guard on the first." }
+        f.c.flag(.DuplicateMatchArm, at, message, mut out)
+    }
+}
+
+// A wildcard over a protocol of the compiler
+
+/// The enums of which every `match` has to name all variants, so that a new one is not lost in a default.
+priv const PROTOCOLS: [str; 8] = [
+    "blood.query.ImplHead", "blood.query.TypesDemand", "blood.query.RootSpec", "blood.query.FaultStage",
+    "std.meta.ForSource", "std.meta.ListItem", "compiler.BirOpFamily", "compiler.BirMathOp",
+]
+
+/// Reports the `_` of the `match` at `at` if it is over one of these.
+priv fn wildcard(f: Flow, at: u32, open: u32, seen: Seen, mut out: Vec<bandage.lint.Hit>) {
+    let wild = for c in seen.choices { if c.key.shape is .Any { break c.at } } else { return }
+    let named: Option<Name> = for o in seen.owners { if f.is_upper(o.to - 1) { break .Some(o) } } else { f.type_of_param(at, open) }
+    let .Some(name) = named else { return }
+    let short = f.spelled(name.from, name.to)
+    let full = if f.is_upper(name.from) { "${f.namespace_at(at)}.$short" } else { short }
+    for p in PROTOCOLS {
+        if p == full { f.c.flag(.WildcardEnumMatch, wild, "This `_` also takes every variant that `$full` gets later. Name the ones that are left.", mut out) }
+    }
+}
+
+priv fn Flow.namespace_at(f: Flow, at: u32) -> str {
+    let .Some(item) = f.c.item_at(at) else { return "" }
+    std.text.join([f.c.t.names.text_of(s).to_owned() for s in f.c.parsed.namespaces[item.ns.to_u64()]], ".")
+}
+
+/// The type that the function around declares for the parameter which the `match` at `at` is about.
+priv fn Flow.type_of_param(f: Flow, at: u32, open: u32) -> Option<Name> {
+    let place = if f.word(at + 1) == bandage.lex.MOVE { at + 2 } else { at + 1 }
+    if place + 1 != open || !f.is_word(place) { return .None }
+    let func = for it in f.c.parsed.funcs { if it.body < at && at < it.to { break it } } else { return .None }
+    let place_sym = f.sym(place)
+    for i in func.name_to..func.body {
+        if f.sym(i) != place_sym || !f.is_word(i) || f.word(i + 1) != bandage.lex.COLON { continue }
+        // A local of that name hides the parameter.
+        for k in func.body..at { if f.word(k) == bandage.lex.LET && f.sym(k + 1) == place_sym { return .None } }
+        let from = if f.word(i + 2) is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.MOVE { i + 3 } else { i + 2 }
+        return if f.is_word(from) { .Some(Name { from, to: f.past_path(from) }) } else { .None }
+    }
+    .None
+}
+
+// `if x is .A { match x { .. } }`
+
+/// Reports the `if` at `at` if all it does is to match what it has just tested.
+priv fn tested_twice(f: Flow, at: u32, mut out: Vec<bandage.lint.Hit>) {
+    if !f.is_word(at + 1) || f.word(at + 2) != bandage.lex.IS { return }
+    let name = f.sym(at + 1)
+    let i = at + 3
+    // The end of the braces that are part of the pattern.
+    let inside: u32 = 0
+    for _ in 0..FAR {
+        let sym = f.word(i)
+        if f.is_word(i) {
+            // `x is .Some(x)` gives the name to something else.
+            if f.sym(i) == name && f.word(i - 1) != bandage.lex.DOT { return }
+        } else if sym == bandage.lex.LBRACE && i >= inside {
+            if f.is_rematch(i, name) {
+                f.c.flag(.RedundantIsBeforeMatch, at, "`${f.c.t.text(at + 1)}` is matched again right after this test. Bind what you need in the `if`, or keep only the `match`.", mut out)
+                return
+            }
+            // Fields, if the body or another alternative comes after them.
+            inside = f.after(i)
+            if !(f.word(inside) is bandage.lex.LBRACE | bandage.lex.PIPE) { return }
+        } else if f.kind(i) is .Punct && !is_in_pattern(sym) { return }
+        i += 1
+    }
+}
+
+priv fn is_in_pattern(sym: u32) -> bool {
+    sym is bandage.lex.DOT | bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.PIPE | bandage.lex.DOTDOT | bandage.lex.MINUS
+        | bandage.lex.LPAREN | bandage.lex.RPAREN | bandage.lex.LBRACE | bandage.lex.RBRACE
+}
+
+/// Whether the block at `open` is nothing but `match name { .. }`, and has no `else` after it.
+priv fn Flow.is_rematch(f: Flow, open: u32, name: u32) -> bool {
+    if f.word(open + 1) != bandage.lex.MATCH { return false }
+    let at = if f.word(open + 2) == bandage.lex.MOVE { open + 3 } else { open + 2 }
+    if f.sym(at) != name || !f.is_word(at) || f.word(at + 1) != bandage.lex.LBRACE { return false }
+    let end = f.after(at + 1)
+    if f.word(end) == bandage.lex.SEMI { end += 1 }
+    end == f.partner(open) && f.word(end + 1) != bandage.lex.ELSE
+}
+
+// `let assert x = ..`
+
+/// Reports the `let assert` at `at` if its pattern takes every value.
+priv fn always_holds(f: Flow, at: u32, mut out: Vec<bandage.lint.Hit>) {
+    let from = at + 2
+    // `let assert = 1` names a local.
+    if f.word(from) is bandage.lex.ASSIGN | bandage.lex.COLON | bandage.lex.SEMI { return }
+    let to = f.past_pattern(from)
+    if to == from || !(f.word(to) is bandage.lex.ASSIGN | bandage.lex.COLON) || !f.takes_all(from, to, 0) { return }
+    let message = "This pattern takes every value, so there is nothing to assert. Write a plain `let`."
+    // Between two lines there may be a comment, which a fix would take away.
+    if f.starts_line(at + 1) { f.c.flag(.IrrefutableLetAssert, at, message, mut out) } else { f.c.fix(.IrrefutableLetAssert, at, message, at, from, "let", mut out) }
+}
+
+/// Whether one of the alternatives in `from..to` takes every value.
+priv fn Flow.takes_all(f: Flow, from: u32, to: u32, depth: u32) -> bool {
+    if depth > DEEP { return false }
+    let i = from
+    while i < to {
+        let end = f.past_choice(i)
+        if f.is_open_choice(i, end, depth) { return true }
+        i = end + 1
+    }
+    false
+}
+
+priv fn Flow.is_open_choice(f: Flow, at: u32, end: u32, depth: u32) -> bool {
+    if f.word(at) == bandage.lex.LPAREN { return f.parts_take_all(at, depth) }
+    if !f.is_word(at) { return false }
+    let to = f.past_path(at)
+    if to < end { return f.is_only_shape(at, to) && f.parts_take_all(to, depth) }
+    if to > at + 1 || f.is_upper(at) { return false }
+    // A word in lower case is a new name, unless it is a constant's.
+    f.word(at) == bandage.lex.BLANK || (!(f.c.t.text(at) is "true" | "false") && !f.has_item(at, .Const, f.sym(at)))
+}
+
+/// Whether each part of the group at `open` takes every value: `(a, _)`, `{ x, y: _, .. }`.
+priv fn Flow.parts_take_all(f: Flow, open: u32, depth: u32) -> bool {
+    let close = f.partner(open)
+    let has_labels = f.word(open) == bandage.lex.LBRACE
+    let i = open + 1
+    while i < close {
+        if f.word(i) == bandage.lex.COMMA || (has_labels && f.word(i) == bandage.lex.DOTDOT) { i += 1; continue }
+        if has_labels {
+            if !f.is_word(i) { return false }
+            // A label alone is a new name.
+            if f.word(i + 1) != bandage.lex.COLON { i += 1; continue }
+            i += 2
+        }
+        let end = f.past_pattern(i)
+        if end == i || !f.takes_all(i, end, depth + 1) { return false }
+        i = end
+    }
+    true
+}
+
+/// Whether the name `from..to` is a struct's, or the only variant of an enum. Without a dot it could also be a variant's,
+/// so then this file has to say.
+priv fn Flow.is_only_shape(f: Flow, from: u32, to: u32) -> bool {
+    let name = f.sym(to - 1)
+    if to == from + 1 { return f.has_item(from, .Struct, name) }
+    if !f.is_upper(to - 1) { return false }
+    // Only types have variants, so after a namespace comes a type.
+    if !f.is_upper(to - 3) { return true }
+    if to != from + 3 { return false }
+    let .Some(owner) = f.find_item(from, .Enum, f.sym(from)) else { return false }
+    let variants = f.c.parsed.members_of(owner)
+    variants.len() == 1 && variants[0].name == name
+}
+
+priv fn Flow.has_item(f: Flow, at: u32, kind: bandage.syntax.ItemKind, name: u32) -> bool { f.find_item(at, kind, name) is .Some(_) }
+
+/// The item of this kind and name in the namespace that `at` is in, as far as this file has it.
+priv fn Flow.find_item(f: Flow, at: u32, kind: bandage.syntax.ItemKind, name: u32) -> Option<bandage.syntax.Item> {
+    let .Some(around) = f.c.item_at(at) else { return .None }
+    for item in f.c.parsed.items {
+        if item.kind == kind && item.ns == around.ns {
+            let path = f.c.parsed.path(item)
+            if path.len() == 1 && path[0] == name { return .Some(item) }
+        }
+    }
+    .None
+}
+
+// `n ?? (return 0) * unit`
+
+/// How tightly an operator binds, or 0 for anything else.
+priv fn level(sym: u32) -> u32 {
+    match sym {
+        bandage.lex.OR => 1
+        bandage.lex.AND => 2
+        bandage.lex.EQUAL | bandage.lex.UNEQUAL => 4
+        bandage.lex.LT | bandage.lex.LE | bandage.lex.GT | bandage.lex.GE => 5
+        _ => bandage.tokens.arithmetic_level(sym)
+    }
+}
+
+/// Reports the operator at `at` if a value on one of its sides never comes.
+priv fn operand(f: Flow, at: u32, mut out: Vec<bandage.lint.Hit>) {
+    let sym = f.word(at)
+    if at == 0 { return }
+    let t = f.c.t
+    if f.word(at - 1) is bandage.lex.RPAREN | bandage.lex.RBRACE {
+        let open = f.partner(at - 1)
+        if f.may_leave(open) && f.is_operator(at) && f.is_left_side(open, sym) && f.leaves(open, at, 0) {
+            let message = if f.word(open - 1) == bandage.lex.COALESCE { "`${t.text(at)}` binds tighter than the `??` before it, and its left side never has a value, so it never runs. Put the `??` in parentheses, as in `(a ?? return b) ${t.text(at)} c`." }
+                else { "The left side of this `${t.text(at)}` leaves before it has a value, so the operation never runs." }
+            f.c.flag(.DivergingBinaryOperand, at, message, mut out)
+            return
+        }
+    }
+    // The right side of `&&` and `||` may leave, and the others here can also end a type or the names of a closure.
+    if sym is bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE | bandage.lex.GT | bandage.lex.SHR { return }
+    let leaves = match f.word(at + 1) {
+        bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.CONTINUE => true
+        bandage.lex.FAIL => f.fails(at + 1)
+        bandage.lex.LPAREN | bandage.lex.LBRACE => f.may_leave(at + 1) && f.leaves(at + 1, f.after(at + 1), 0) && f.is_right_side(f.after(at + 1), sym)
+        _ => false
+    }
+    if leaves && f.is_operator(at) && f.ends_value(at - 1) {
+        f.c.flag(.DivergingBinaryOperand, at, "The right side of this `${t.text(at)}` leaves before it has a value, so the operation never runs.", mut out)
+    }
+}
+
+/// Whether the operator at `at` stands between two values: `x += 1` writes one, and a `-` or a bar may start a line of its own.
+priv fn Flow.is_operator(f: Flow, at: u32) -> bool {
+    f.word(at + 1) != bandage.lex.ASSIGN && !(f.word(at) is bandage.lex.MINUS | bandage.lex.PIPE && f.starts_line(at))
+}
+
+/// Whether the token at `at` can be the last of a value.
+priv fn Flow.ends_value(f: Flow, at: u32) -> bool {
+    match f.kind(at) {
+        .Punct => f.word(at) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE | bandage.lex.QUEST
+        .Word => !(f.word(at) is bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.IF | bandage.lex.WHILE | bandage.lex.MATCH | bandage.lex.IN | bandage.lex.IS | bandage.lex.ELSE | bandage.lex.MOVE)
+        _ => true
+    }
+}
+
+/// Whether the group at `open` is all that is left of an operator: no call, no body, and not the right side of another.
+priv fn Flow.is_left_side(f: Flow, open: u32, sym: u32) -> bool {
+    if open == 0 { return false }
+    let before = f.word(open - 1)
+    if level(before) != 0 { return level(before) < level(sym) && !(before is bandage.lex.GT | bandage.lex.SHR) }
+    match before {
+        bandage.lex.COALESCE | bandage.lex.ASSIGN | bandage.lex.FAT_ARROW | bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.SEMI
+        | bandage.lex.LPAREN | bandage.lex.LBRACE | bandage.lex.LBRACKET | bandage.lex.BANG => true
+        bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.IF | bandage.lex.WHILE | bandage.lex.MATCH | bandage.lex.IN =>
+            f.is_key(open - 1) && f.word(open) == bandage.lex.LPAREN
+        // `f(return)` is a call, but not with a line between.
+        _ => f.word(open) == bandage.lex.LPAREN && f.starts_line(open) && f.ends_value(open - 1)
+    }
+}
+
+/// Whether the group that ends before `after` is all that is right of an operator.
+priv fn Flow.is_right_side(f: Flow, after: u32, sym: u32) -> bool {
+    let next = f.word(after)
+    let is_new = f.starts_line(after)
+    match next {
+        bandage.lex.DOT => is_new && f.is_upper(after + 1)
+        bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LBRACE => is_new
+        bandage.lex.QUEST => false
+        _ => level(next) <= level(sym)
+    }
+}
+
+/// Whether what starts in the group at `open` could leave. Most are arguments or a sum, and end here.
+@inline
+priv fn Flow.may_leave(f: Flow, open: u32) -> bool {
+    f.word(open) == bandage.lex.LBRACE || f.word(open + 1) is bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.CONTINUE
+        | bandage.lex.FAIL | bandage.lex.ASSERT | bandage.lex.IF | bandage.lex.LPAREN | bandage.lex.LBRACE
+}
+
+/// Whether the `fail` at `at` has something to fail with, and is not a local.
+priv fn Flow.fails(f: Flow, at: u32) -> bool {
+    if f.starts_line(at + 1) { return false }
+    match f.word(at + 1) {
+        bandage.lex.LPAREN => true
+        bandage.lex.DOT => f.is_upper(at + 2)
+        bandage.lex.IS | bandage.lex.ELSE => false
+        _ => f.is_word(at + 1)
+    }
+}
+
+/// Whether the one expression in `from..to` leaves the function, the loop or the program on every way through it.
+priv fn Flow.leaves(f: Flow, from: u32, to: u32, depth: u32) -> bool {
+    if from >= to || depth > DEEP { return false }
+    match f.word(from) {
+        bandage.lex.RETURN | bandage.lex.BREAK => f.is_one(from, to)
+        bandage.lex.CONTINUE => from + 1 == to || (f.word(from + 1) == bandage.lex.LPAREN && f.after(from + 1) == to)
+        bandage.lex.FAIL => f.fails(from) && f.is_one(from, to)
+        bandage.lex.ASSERT => from + 2 == to && f.c.t.text(from + 1) == "false"
+        bandage.lex.LPAREN => f.after(from) == to && f.leaves(from + 1, to - 1, depth + 1)
+        bandage.lex.LBRACE => f.after(from) == to && f.block_leaves(from, depth + 1)
+        bandage.lex.IF => f.branches_leave(from, to, depth + 1)
+        _ => false
+    }
+}
+
+/// Whether no comma makes `from..to` several values.
+priv fn Flow.is_one(f: Flow, from: u32, to: u32) -> bool {
+    let i = from
+    while i < to {
+        if f.word(i) == bandage.lex.COMMA { return false }
+        i = f.past(i)
+    }
+    true
+}
+
+/// Whether the last statement of the block at `open` leaves.
+priv fn Flow.block_leaves(f: Flow, open: u32, depth: u32) -> bool {
+    let close = f.partner(open)
+    let last = open + 1
+    let i = open + 1
+    while i < close {
+        let sym = f.word(i)
+        // A closure.
+        if sym == bandage.lex.FAT_ARROW { return false }
+        if sym == bandage.lex.SEMI { if i + 1 < close { last = i + 1 } }
+        else if f.starts_line(i) && f.ends_value(i - 1) && !f.goes_on(i) { last = i }
+        i = f.past(i)
+    }
+    f.leaves(last, if f.word(close - 1) == bandage.lex.SEMI { close - 1 } else { close }, depth)
+}
+
+/// Whether the token at the start of a line belongs to the statement before it.
+priv fn Flow.goes_on(f: Flow, at: u32) -> bool {
+    let sym = f.word(at)
+    if sym == bandage.lex.DOT { return !f.is_upper(at + 1) }
+    level(sym) != 0 || sym is bandage.lex.IS | bandage.lex.ELSE | bandage.lex.COALESCE | bandage.lex.QUEST | bandage.lex.ASSIGN
+}
+
+/// Whether the `if` in `from..to` has an `else` and leaves in each of its blocks.
+priv fn Flow.branches_leave(f: Flow, from: u32, to: u32, depth: u32) -> bool {
+    let at = from
+    loop {
+        let .Some(open) = f.body(at) else { return false }
+        let end = f.after(open)
+        if !f.block_leaves(open, depth) || f.word(end) != bandage.lex.ELSE { return false }
+        at = end + 1
+        if f.word(at) == bandage.lex.LBRACE { return f.after(at) == to && f.block_leaves(at, depth) }
+        if f.word(at) != bandage.lex.IF { return false }
+    }
+}
+
+// `let found = false; for .. { if .. { found = true; break } }`
+
+/// What a `break` leaves: the loop that is looked at, or one inside it. In `Held` it is not known, or other code runs after it.
+@derive(Copy)
+priv enum Leaves { Search, Inner, Held }
+
+/// What a `break` leaves in a group inside this one. `apart` if the group does not simply run.
+@inline
+priv fn Leaves.inside(l: Leaves, apart: bool) -> Leaves { if apart && !(l is .Inner) { .Held } else { l } }
+
+/// A bracket inside the loop, by the token that closes it. `body` is the brace of the last loop met in it, and `held` the
+/// end of the last block in it that does not simply run.
+@derive(Copy)
+priv struct Group { close: u32, leaves: Leaves, body: u32 = 0, held: u32 = 0 }
+
+/// Takes note of what the word at `i` says of the blocks to come.
+priv fn Group.expect(mut g: Group, f: Flow, i: u32) {
+    if !f.is_key(i) { return }
+    let next = f.word(i + 1)
+    match f.word(i) {
+        bandage.lex.LOOP => g.body = if next == bandage.lex.LPAREN { f.after(i + 1) } else { i + 1 }
+        // What is deferred runs after the `break`, and could fail.
+        bandage.lex.DEFER => g.leaves = g.leaves.inside(true)
+        bandage.lex.ERRDEFER => { if next == bandage.lex.LBRACE { g.held = f.after(i + 1) } }
+        bandage.lex.PROVIDE => { if next == bandage.lex.LBRACE { g.held = f.after(i + 1) + 1 } }
+        _ => g.body = f.body(i) ?? 0
+    }
+}
+
+/// Reports the loop right after the `let` at `at` if it only turns the flag over and stops.
+priv fn searched(f: Flow, at: u32, mut groups: Vec<Group>, mut out: Vec<bandage.lint.Hit>) {
+    // `let found = false` or `let found: bool = false`.
+    let value = if f.word(at + 2) == bandage.lex.COLON { at + 5 } else { at + 3 }
+    let end = if f.word(value + 1) == bandage.lex.SEMI { value + 2 } else { value + 1 }
+    if f.word(end) != bandage.lex.FOR || f.word(value - 1) != bandage.lex.ASSIGN || !f.is_word(at + 1) || f.word(at + 1) == bandage.lex.BLANK { return }
+    let first = f.c.t.text(value)
+    let flipped: view str = match first { "false" => "true", "true" => "false", _ => return }
+    let .Some(open) = f.body(end) else { return }
+    let close = f.partner(open)
+    if f.word(close + 1) == bandage.lex.ELSE { return }
+    let flag = Flag { name: f.sym(at + 1), flipped }
+    for i in end..open { if flag.is_at(f, i) { return } }
+    if !flag.only_flips(f, open, mut groups) || flag.is_in_text(f, end, close) { return }
+    // A test may well be longer than it needs to be.
+    if f.c.item_at(at) is .Some(item) && item.kind is .Test { return }
+    let name = f.c.t.text(at + 1)
+    f.c.flag(.ManualForElse, end, "This loop looks for something and notes it in `$name`. Write `let $name = for .. { .. break $flipped } else { $first }`.", mut out)
+}
+
+/// The flag by its symbol, and the value that the loop is to give it.
+@derive(Copy)
+priv struct Flag { name: u32, flipped: view str }
+
+/// Whether the flag is read, written or hidden by another at `i`.
+@inline(always)
+priv fn Flag.is_at(g: Flag, f: Flow, i: u32) -> bool {
+    f.sym(i) == g.name && f.is_word(i) && f.sym(i - 1) != bandage.lex.DOT
+}
+
+/// Whether the body at `open` has the flag nowhere but in `found = true; break` at the end of a block, and leaves the loop
+/// nowhere else but by a `return`.
+priv fn Flag.only_flips(g: Flag, f: Flow, open: u32, mut groups: Vec<Group>) -> bool {
+    groups.clear()
+    groups.push(Group { close: f.partner(open), leaves: .Search })
+    let found = false
+    let i = open + 1
+    loop {
+        let last = groups.len() - 1
+        let Group { close, leaves, body, held } = groups[last]
+        if i == close {
+            if last == 0 { return found }
+            groups.truncate(last)
+            i += 1
+            continue
+        }
+        if g.is_at(f, i) {
+            if !(leaves is .Search) || !g.flips(f, i, close) { return false }
+            found = true
+            i = close
+            continue
+        }
+        let sym = f.word(i)
+        match sym {
+            bandage.lex.LBRACE | bandage.lex.LPAREN | bandage.lex.LBRACKET => {
+                if groups.len() >= NESTED { return false }
+                groups.push(Group { close: f.partner(i), leaves: if i == body { .Inner } else { leaves.inside(i < held || sym != bandage.lex.LBRACE) } })
+            }
+            bandage.lex.BREAK => { if !(leaves is .Inner) && f.is_key(i) { return false } }
+            bandage.lex.FOR | bandage.lex.WHILE | bandage.lex.LOOP | bandage.lex.DEFER | bandage.lex.ERRDEFER | bandage.lex.PROVIDE => groups[last].expect(f, i)
+            _ => { if f.runs_apart(i) { return false } }
+        }
+        i += 1
+    }
+}
+
+/// Whether the word at `i` starts something with a block that runs as a task, or that is only quoted.
+priv fn Flow.runs_apart(f: Flow, i: u32) -> bool {
+    if !f.is_word(i) || !f.is_key(i) { return false }
+    match f.word(i + 1) {
+        bandage.lex.LBRACE => f.word(i) is bandage.lex.FORK | bandage.lex.SCOPE | bandage.lex.QUOTE || f.c.t.text(i) is "all" | "race" | "race_ok"
+        bandage.lex.LPAREN => f.word(i) == bandage.lex.SCOPE || f.c.t.text(i) == "with_timeout"
+        _ => false
+    }
+}
+
+/// Whether `found = true` and a `break` are at `at`, and nothing is between them and the end of the block at `close`.
+priv fn Flag.flips(g: Flag, f: Flow, at: u32, close: u32) -> bool {
+    if !(f.word(at - 1) is bandage.lex.LBRACE | bandage.lex.SEMI) && !f.starts_line(at) { return false }
+    if f.word(at + 1) != bandage.lex.ASSIGN || f.c.t.text(at + 2) != g.flipped { return false }
+    let next = at + 3
+    if f.word(next) == bandage.lex.SEMI { next += 1 } else if !f.starts_line(next) { return false }
+    if f.word(next) != bandage.lex.BREAK { return false }
+    // `break ()` is the same.
+    next += if f.word(next + 1) == bandage.lex.LPAREN && f.word(next + 2) == bandage.lex.RPAREN { 3 } else { 1 }
+    if f.word(next) == bandage.lex.SEMI { next += 1 }
+    next == close
+}
+
+/// Whether a text between the tokens `from` and `to` has the flag in it, as in `"$found"`.
+priv fn Flag.is_in_text(g: Flag, f: Flow, from: u32, to: u32) -> bool {
+    let lexed = f.c.lexed
+    // The holes come in the order of the texts they are in.
+    let (at, end): (u64, u64) = (0, lexed.holes.len())
+    while at < end {
+        let mid = (at + end) / 2
+        if lexed.holes[mid].owner < from { at = mid + 1 } else { end = mid }
+    }
+    while at < lexed.holes.len() && lexed.holes[at].owner < to {
+        let hole = lexed.holes[at]
+        for i in hole.from..hole.to { if lexed.hole_tokens[i.to_u64()].sym == g.name { return true } }
+        at += 1
+    }
+    false
+}

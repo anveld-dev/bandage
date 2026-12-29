@@ -1,0 +1,382 @@
+namespace bandage.lint.locals
+
+/// `rule:line:name` for each finding in `src`, in the order of the lines.
+priv fn found(src: str) -> Vec<str> {
+    let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out) })
+    hits.sort_by { a, b => if a.line == b.line { a.message.cmp(b.message) } else { a.line.cmp(b.line) } }
+    ["${short(h.rule)}:${h.line}:${h.message.split("`")[1]}" for h in hits]
+}
+
+priv fn short(rule: bandage.rules.Rule) -> str {
+    match rule { .UnusedLocal => "local", .UnusedClosureParam => "input", .ShadowedParam => "param", _ => "other" }
+}
+
+/// `rule:name` for each finding in a function with the statements `body` and the parameters `p` and `q`.
+priv fn said(body: str) -> str {
+    let all = found("namespace app\nfn f(p: P, q: Q) -> u8 {\n$body\n}\nfn last() { let seen = 0 }\n")
+    // Code that does not parse has no findings, not even this one.
+    if all.len() == 0 || !all[all.len() - 1].ends_with(":seen") { return "no sense" }
+    let words: Vec<str> = []
+    for i in 0..all.len() - 1 { let parts = all[i].split(":"); words.push("${parts[0]}:${parts[2]}") }
+    std.text.join(words, " ")
+}
+
+/// Checks the findings in each of `cases`: the statements first, and then what is said of them.
+priv fn check(cases: [(str, str)]) {
+    let wrong = ["$body => ${said(body)}" for (body, want) in cases if said(body) != want]
+    assert wrong == []
+}
+
+test "local reads survive bucket collisions, shadowing and single-element groups" {
+    let lines: Vec<str> = ["namespace app", "fn f() {"]
+    for i in 0..600 { lines.push("let n$i = $i") }
+    lines.push("if yes { let n511 = 2; use((n511)) }")
+    for i in 0..600 {
+        if i == 511 { continue }
+        lines.push(if i % 2 == 0 { "use((n$i))" } else { "use([n$i])" })
+    }
+    lines.push("}")
+    assert found(std.text.join(lines, "\n")) == ["local:514:n511"]
+}
+
+test "a local that nothing reads" {
+    check([
+        ("let x = 1", "local:x"),
+        ("let x: u8 = 1\ng(x)", ""),
+        ("let x = 1; x", ""),
+        ("let x = 1\nreturn x", ""),
+        ("let _x = 1", ""),
+        ("let _ = g()", ""),
+        ("let r#match = 1", "local:match"),
+        ("let r#match = 1\ng(r#match)", ""),
+        ("let x: Map<str, Vec<u8>>= g()", "local:x"),
+        ("let x = 1\nlet y = x", "local:y"),
+        ("if p { let x = 1 }\ng(x)", "local:x"),
+        ("let x = 1\nlet x = 2\ng(x)", "local:x"),
+        ("let x = 1\nlet x = x + 1\ng(x)", ""),
+        ("let x = 1\nif p { let x = 2; g(x) }", "local:x"),
+        ("let x = 1\nif p { let x = 2; g(x) }\ng(x)", ""),
+        ("let x = 1\ndefer { g(x) }", ""),
+    ])
+    assert found("namespace app\nfn f() {\n    let a = 1\n\n    let b = 2\n}") == ["local:3:a", "local:5:b"]
+}
+
+test "a write is not a read" {
+    check([
+        ("let x = 1\nx = 2", "local:x"),
+        ("let x = 1\nx = x + 1", ""),
+        ("let x = 1\nx += 1", ""),
+        ("let x = g()\nx.a = 2\nx.a.b = 3", "local:x"),
+        ("let x = g()\nx.a.go()", ""),
+        ("let x = g()\nif x.a == 2 {}", ""),
+        ("let x = [1, 2]\nx[0] = 2", "local:x"),
+        ("let x: [u8; 2] = g()\nx[0] = 2", "local:x"),
+        ("let x: Vec<u8> = g()\nx[0] = 2", "local:x"),
+        ("let x = [1, 2]\nx[x.len() - 1] = 2", ""),
+        ("let x = [[1], [2]]\nx[0][0] = 2", ""),
+        // These may write to something else.
+        ("let x: [u8] = q.all()\nx[0] = 2", ""),
+        ("let x = q[1..3]\nx[0] = 2", ""),
+        ("let x = g()\nx.list[0] = 2", ""),
+        // A method may do something, and what it does to a list alone is said by another rule.
+        ("let x: Vec<u8> = []\nx.push(1)", ""),
+    ])
+    let hits = bandage.lint.sample("namespace app\nfn f() { let a = 1; let b = 2; b = 3 }", { c, mut out => scan(c, mut out) })
+    assert hits.len() == 2 && hits[0].message != hits[1].message
+}
+
+test "a name that is not the local" {
+    check([
+        ("let x = 1\ng(q.x)", "local:x"),
+        ("let x = 1\nq.x()", "local:x"),
+        ("let x = 1\ng(T { x: 2 })", "local:x"),
+        ("let x = 1\ng(x: 2)", "local:x"),
+        ("let x = 1\ng(T { x })", ""),
+        ("let x = 1\ng(T { y: x, ..q })", ""),
+        ("let x = 1\ng(T { ..x })", ""),
+        ("let x = 1\ng(q[x..x + 1])", ""),
+        ("let x = 1\ng(.x)", "local:x"),
+        ("let x = 1\n// x", "local:x"),
+    ])
+}
+
+test "names in strings" {
+    check([
+        (r##"let x = 1; g("$x")"##, ""),
+        (r##"let x = 1; g("a ${x} b")"##, ""),
+        (r##"let x = 1; g("$x.len")"##, ""),
+        (r##"let x = 1; g("${h("${x + 1}")}")"##, ""),
+        (r##"let x = 1; g("""
+            $x
+            """)"##, ""),
+        (r##"let x = 1; g("x")"##, "local:x"),
+        (r##"let x = 1; g("$$x")"##, "local:x"),
+        (r##"let x = 1; g("${q.x}")"##, "local:x"),
+        (r##"let x = 1; g(r"$x")"##, "local:x"),
+        (r##"let x = 1; g(b"$x")"##, "local:x"),
+        (r##"let x = 1; if p { let x = 2; g("$x") }"##, "local:x"),
+        (r##"g { a => "$a" }"##, ""),
+        (r##"g("$q", "$p"); let x = "$p"; let y = "$x""##, "local:y"),
+    ])
+}
+
+test "a value of more than one line" {
+    check([
+        ("let x = 1\nlet x = x\n    + x\ng(x)", ""),
+        ("let x = 1\nlet x = 2 +\n    x\ng(x)", ""),
+        ("let x = 1\nlet x = g()\n    .go(x)\ng(x)", ""),
+        ("let x = 1\nlet x = g()\n    ?? x\ng(x)", ""),
+        ("let x = 1\nlet x = if p { 1 }\n    else { x }\ng(x)", ""),
+        ("let x = 1\nlet x = match p\n{\n    1 => x\n    _ => 2\n}\ng(x)", ""),
+        ("let x = 1\nlet x = g(\n    1,\n    x,\n)\ng(x)", ""),
+        ("let x = 1\nlet x = A | B\n    | C | D\n    | x\ng(x)", ""),
+        ("let x = A\n    | B\n    | C\ng(x)", ""),
+        ("let x = g()\n.Some(x)", ""),
+        ("let x = g()\n(x, 1)", ""),
+        ("let x = 1; let x = 2; x", "local:x"),
+        ("let x = 1\nlet x = if p { 1 } else { 2 }\n{ g(x) }", "local:x"),
+        // A blank decides whether these begin a value, so both may be read.
+        ("let x = 1\nlet x = 2\n-x", ""),
+        ("let x = 1\nlet x = 2\n    - x\ng(x)", ""),
+        ("let x = 1\nlet x = 2\n    | x | y\ng(x)", ""),
+    ])
+}
+
+test "the state of a loop" {
+    check([
+        ("loop (i: u64 = 0) { if p { break }; continue(1) }", "local:i"),
+        ("loop (i: u64 = 0) { if i > 3 { break }; continue(i + 1) }", ""),
+        ("loop (i = 0, j = i) { g(j); continue(1, 2) }", ""),
+        ("loop (i = 0, j = 1, k = 2) { g(j) }", "local:i local:k"),
+        ("loop (i = 0) { i = 2 }", "local:i"),
+        ("loop (_i = 0) { break }", ""),
+        ("let i = 1\nloop (i = 0) { g(i) }", "local:i"),
+        ("let i = 1\nloop (i = i) { g(i) }", ""),
+        ("let i = 1\nloop (i = 0) { g(i) }\ng(i)", ""),
+        ("let i = 1\nloop { if i > 2 { break } }", ""),
+    ])
+}
+
+test "a name in a pattern may go unread" {
+    check([
+        ("for x in q {}", ""),
+        ("for (x, y) in q {}", ""),
+        ("for x in mut q { x = 1 }", ""),
+        ("if q is .Some(x) {}", ""),
+        ("let (x, y) = q", ""),
+        ("let P { a, b: c } = q", ""),
+        ("let .Some(x) = q else { return 1 }", ""),
+        ("let assert .Some(x) = q", ""),
+        ("match q { .A(x) => 1, y => 2 }", ""),
+        ("g([0 for x in q])", ""),
+        ("let a = g() catch { e => 1 }\ng(a)", ""),
+    ])
+}
+
+test "a name in a pattern hides a local" {
+    check([
+        ("let x = 1\nfor x in q { g(x) }", "local:x"),
+        ("let x = 1\nfor (i, x) in q { g(x) }", "local:x"),
+        ("let x = 1\nfor x in x { g(x) }", ""),
+        ("let x = 1\nfor y in q { g(x) }", ""),
+        ("let x = 1\nlet (x, y) = q\ng(x)", "local:x"),
+        ("let x = 1\nlet (x, y) = g(x)\ng(x)", ""),
+        ("let x = 1\nlet P { x } = q\ng(x)", "local:x"),
+        ("let x = 1\nlet P { x: y } = q\ng(x)", ""),
+        ("let x = 1\nlet .Some(x) = q else { return x }\ng(x)", ""),
+        ("let x = 1\nlet .Some(x) = q else { return 0 }\ng(x)", "local:x"),
+        ("let x = 1\ng([x for x in q])", "local:x"),
+        ("let x = 1\ng([0 for x in q if x > 1])", "local:x"),
+        ("let x = 1\ng([y for y in q if x > y])", ""),
+        ("let x = 1\ng([x + y for y in q])", ""),
+        ("let x = 1\ng([x for x in x])", ""),
+        ("let x = 1\ng([if x { 1 } else { 2 } for y in q])", ""),
+        ("let x = 1\nlet a = g() catch { x => x }\ng(a)", "local:x"),
+        ("let x = 1\nlet a = g() catch { e => x }\ng(a)", ""),
+        ("let x = 1\ntry { g() } catch { .A(x) => g(x), _ => 1 }", "local:x"),
+    ])
+}
+
+test "a name in an arm counts in that arm" {
+    check([
+        ("let x = 1\nmatch q { .A(x) => g(x), _ => 0 }", "local:x"),
+        ("let x = 1\nmatch q { .A(x) => 1, _ => x }", ""),
+        ("let x = 1\nmatch q { .A(y) if x > y => 1, _ => 0 }", ""),
+        ("let x = 1\nmatch q { .A(x) if x > 1 => 1, _ => 0 }", "local:x"),
+        ("let x = 1\nmatch q { .A(x) | .B(x) => g(x), _ => 0 }", "local:x"),
+        ("let x = 1\nmatch x { x => g(x) }", ""),
+        ("let x = 1\nmatch q { p.A { x, .. } => g(x), p.B => 2 }", "local:x"),
+        ("let x = 1\nmatch q {\n    .A(x) => g(x)\n    .B => 1\n    -1 => 2\n    (x, 3) => { g(x) }\n    \"a\" | \"b\" => 3\n}", "local:x"),
+        ("let x = 1\nmatch q {\n    .A(x) => g(x)\n    .B => x\n}", ""),
+        ("let x = 1\nmatch q {\n    .A(x) => 3\n        - x\n    _ => 1\n}", "local:x"),
+        ("let x = 1\nmatch q { .A => match p { x => x }, .B => 1 }", "local:x"),
+        ("let x = 1\nmatch q { .A => match p { x => 1 }, .B => x }", ""),
+    ])
+}
+
+test "a name after `is` counts where the test held" {
+    check([
+        ("let x = 1\nif q is .Some(x) { g(x) }", "local:x"),
+        ("let x = 1\nif q is .Some(x) { 1 } else { x }", ""),
+        ("let x = 1\nif q is .Some(x) && x > 1 {}", "local:x"),
+        ("let x = 1\nif q is .Some(x) || x > 1 {}", ""),
+        ("let x = 1\nif q is .Some(x)\n    && x > 1\n{ g(x) }", "local:x"),
+        ("let x = 1\nwhile q is .Some(x) { g(x) }", "local:x"),
+        ("let x = 1\nlet a = q is .Some(x) && x > 1\ng(a)", "local:x"),
+        ("let x = 1\nlet a = q is .Some(x)\ng(a, x)", ""),
+        ("let x = 1\nif q is P { x } && p { g(x) }", "local:x"),
+        ("let x = 1\nif q is P { g(x) }", ""),
+        ("let x = 1\nif q is .A(x) | .B(x) { g(x) }", "local:x"),
+        ("let x = 1\nif g(if p { 1 } else { 2 }) is .Some(x) { g(x) }", "local:x"),
+    ])
+}
+
+test "a parameter of a closure that nothing reads" {
+    check([
+        ("g { a => 1 }", "input:a"),
+        ("g { a, b => a }", "input:b"),
+        ("g { a, b: Vec<(u8, u8)> => 1 }", "input:a input:b"),
+        ("g { (a: u8, b: u8) -> u8 => b }", "input:a"),
+        ("g(p, { a => 1 })", "input:a"),
+        ("g(|a| 1)", "input:a"),
+        ("g(|a, b: u8| b, 2)", "input:a"),
+        ("g(p) |a: u8| 1", "input:a"),
+        ("g(|a| a, |b| a)", "input:b"),
+        ("g { _ => 1 }\ng { _a => 1 }\ng(|_| 1)\ng { => 1 }\ng(|| 1)", ""),
+        ("g { a => h { b => a + b } }", ""),
+        ("g { a => h { a => a } }", "input:a"),
+        ("g { a =>\n    let b = a\n    b\n}", ""),
+        ("let a = 1\ng { a => a }", "local:a"),
+        ("let a = 1\ng(|a| a)", "local:a"),
+        ("let a = 1\ng { b => a + b }", ""),
+        ("let a = 1\ng(|a| 2)\ng(a)", "input:a"),
+    ])
+}
+
+test "a closure may write to a parameter for its caller" {
+    check([
+        ("g { mut a => a = 1 }", ""),
+        ("g { mut a => a.b = 1 }", ""),
+        // The type of `g` may say that `a` is `mut`.
+        ("g { a => a.b = 1 }", ""),
+        ("g { move a => a.b = 1 }", "input:a"),
+        ("g { mut a => 1 }", "input:a"),
+    ])
+}
+
+test "what looks like a closure" {
+    check([
+        ("g(T { a: 1, b: 2 })", ""),
+        ("g(p | q, p | q)", ""),
+        ("if p | q == 1 { 1 } else { 2 }", ""),
+        ("let a = 1\nlet b = 2\ng(1 | a | b)", ""),
+        ("match p { a | b => 1 }", ""),
+        ("let a = p == 1 || q == 2\ng(a)", ""),
+    ])
+}
+
+test "a local that hides a parameter" {
+    check([
+        ("let p = 1\ng(p)", "param:p"),
+        ("let p = p.clone()\ng(p)", "param:p"),
+        ("let p = 1", "param:p local:p"),
+        ("let (p, a) = g()", "param:p"),
+        ("for q in p {}", "param:q"),
+        ("if p is .Some(q) {}", "param:q"),
+        ("match p { .A(q) | .B(q) => 1, .C(q) => 2 }", "param:q param:q"),
+        ("loop (q = 0) { g(q) }", "param:q"),
+        ("g([q for q in p if q])", "param:q"),
+        ("let .Some(q) = g() else { return 1 }", "param:q"),
+        ("g { p => p }\ng(|q| q)", ""),
+        ("let T { p: a } = g()\nlet _p = 2\np = 3\ng(T { q: 1 })", ""),
+    ])
+    let copied = bandage.lint.sample("namespace app\nfn f(p: P) { let p = p.clone(); g(p) }", { c, mut out => scan(c, mut out) })
+    assert copied.len() == 1 && copied[0].message.contains("copy")
+}
+
+test "the parameters are those of the same function" {
+    assert found("namespace app\nfn f(a: u8) -> u8 { a }\nfn g() -> u8 { let a = 1; a }") == []
+    assert found("namespace app\nfn f<X: ?Discard, R: a.Shown<X> + a.Filmed<Vec<X>>>(\n    move a: X\n    mut b: R\n) {\n    let a = b\n    let b = a\n    g(b)\n}") == ["param:6:a", "param:7:b"]
+    assert found("namespace app\nfn f(g: |u8, u8| -> u8, a: u8 = 2) -> u8 { let a = g(1, 2); a }") == ["param:2:a"]
+    assert found("namespace app\nprop \"p\"(a: u8, b: u8) where b > 1 { let a = 2; assert a > b }") == ["param:2:a"]
+}
+
+test "every kind of body is read" {
+    let src = """
+namespace app
+struct S { n: u8 }
+fn S.go(s: S) { let a = 1 }
+impl Show for S { fn show(s: S) -> str { let b = 1; "" } }
+const N: u8 = { let c = 1; 2 }
+const F: |u8| -> u8 = { d => 1 }
+test "a" { let e = 1 }
+"""
+    assert found(src) == ["local:3:a", "local:4:b", "local:5:c", "input:6:d", "local:7:e"]
+}
+
+test "words that are names as well" {
+    check([
+        ("let is = 1\nif is == 1 {}", ""),
+        ("let is = 1\ng(1, is)\ng(2)", ""),
+        ("let is = 1\nlet a = is\nlet b = a\ng(b)", ""),
+        ("let x = 1\nif is(x) { 1 }", ""),
+        ("let x = 1\nif !is(q, x) && is(x) { 1 }", ""),
+        ("let x = 1\ng()\nis(x)", ""),
+        ("let quote = q[0]\nif p == quote { return 1 }\n2", ""),
+        ("let quote = q[0]\nif p != quote || quote { return 1 }\n2", ""),
+        ("let catch = 1\nif catch { return 1 }\ng(catch)", ""),
+        ("let from = 1\nlet to = 2\ng(from..to)", ""),
+        ("let try = 1\nlet a = try\ng(a)", ""),
+        ("let is = 1\nlet quote = 1", "local:is local:quote"),
+    ])
+}
+
+test "a quote reads what it splices" {
+    check([
+        // A quote also writes to the builder that is called `b`.
+        (r##"let b = g(); let n = 1; let a = quote { fn go() { let z = ${n} } }; g(a)"##, ""),
+        (r##"let n = 1; let a = quote { $n }; g(a)"##, ""),
+        (r##"let n = 1; let a = quote { 2 }; g(a)"##, "local:n"),
+    ])
+}
+
+test "code that ends early or makes no sense" {
+    for body in [
+        "let", "let =", "let x", "let x =", "let x: =", "let x: u8", "let (", "let ()", "let (x", "let assert", "let .Some(x) =", "is", "is is is", "x is", "if", "if {", "if x is", "if x is {}", "if x is .A(", "match", "match {}", "match x { => }"
+        "match x { a }", "match x { a, b }", "match x { .A => }", "match x { a | }", "match x { a if => 1 }", "loop (", "loop ()", "loop () {}", "loop (x) {}", "loop (x = ) {}", "loop (= 1) {}", "loop (x = 1, ) {}", "for", "for x", "for x in", "for in {}"
+        "[for]", "[x for]", "[x for x in]", "[x for x in y if]", "{ => }", "{ a => }", "{ a, => }", "{ a: => }", "{ (a) -> }", "{ (a) -> => }", "|", "||", "| |", "|a", "|a|", "|a: |", "|a, |", "g() |a: u8|", "catch", "catch {}", "g() catch {"
+        "quote", "quote {}", "quote {", "x[", "x[0] =", "x.", "x. = 1", ".", "-", "=>", "..", "\"$${", "\"$${x", "}", ")", "] } )", "let x = -", "let x = |", "let x = {", "x = x = x", "<<<", ">>>", "let x = a<b<c", "\\", "@", "let x\n= 1\n= 2"
+    ] {
+        // Either it does not parse, or what comes after it is still read.
+        let all = found("namespace app\nfn f(x: u8) {\n$body\n}\nfn g(y: u8) { let y = 1 }")
+        assert all.len() == 0 || all[all.len() - 1].ends_with(":y")
+        let _ = found("namespace app\nfn f(x: u8) {\n$body")
+        let _ = found("namespace app\nconst A: u8 = $body")
+        let _ = found("namespace app\nfn f($body")
+    }
+}
+
+test "any one word may be missing" {
+    let words = r##"namespace app fn f < T : ?Copy > ( mut p : T , q : [u8] ) -> u8 { let x : u8 = if q is .Some ( y ) && y > 1 { 2 } else { x } ; loop ( i : u8 = 0 , j = i ) { match g ( ) { .A ( x ) | .B ( x ) if x > 1 => x , P { x , .. } => { a , mut b => a + "${b}" } , _ => 0 } ; let ( c , d ) = q else { return 1 } ; for z in [ e for e in q if e ] { x [ 1 ] = | w | w + c } } ; g ( ) catch { e => quote { $x } } }"##.split(" ")
+    let with_findings: u64 = 0
+    for skipped in 0..words.len() {
+        let rest = [words[i].clone() for i in 0..words.len() if i != skipped]
+        if found(std.text.join(rest, " ")).len() > 0 { with_findings += 1 }
+        let _ = found(std.text.join(rest, "\n"))
+        let _ = found(std.text.join(words[0..skipped].to_vec(), " "))
+    }
+    assert with_findings > 50
+}
+
+test "deep and long code" {
+    let depth: u64 = 3000
+    for (open, inside, close) in [
+        ("(", "x", ")"), ("[", "x", "]"), ("{ ", "x", " }"), ("if x { ", "x", " }"), ("g { a => ", "x + a", " }"), ("match x { a => ", "x + a", " }"), ("if x is .Some(a) { ", "x + a", " }")
+        ("let y = ", "x", ""), ("[a for a in ", "x", "]"), ("|a| a + ", "x", ""), ("x is a && ", "x", ""), ("if ", "x", " { 1 }"), ("- ", "x", ""), ("is ", "x", "")
+    ] {
+        let _ = found("namespace app\nfn f() {\nlet x = 1\n${std.text.repeat(open, depth)}$inside${std.text.repeat(close, depth)}\n}")
+    }
+    let lines: Vec<str> = []
+    for i in 0..depth { lines.push("let v$i = v${if i > 0 { i - 1 } else { 0 }}") }
+    assert found("namespace app\nfn f() {\n${std.text.join(lines, "\n")}\n}") == ["local:${depth + 2}:v${depth - 1}"]
+}

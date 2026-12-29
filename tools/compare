@@ -12,17 +12,21 @@ many files the largest has. A project that shows a difference is kept, and its p
 """
 import argparse, collections, concurrent.futures, json, os, pathlib, random, shutil, subprocess, sys, tempfile
 
-COMMANDS = [[], ["dead-code"], ["architecture"], ["duplication"], ["complexity"]]
+COMMANDS = [[], ["dead-code"], ["architecture"], ["duplication"], ["complexity"],
+            ["lint"], ["lint", "--dead"], ["lint", "--fix", "--dry-run"]]
 NAMES = ["new", "main", "parse", "len"]
 BROKEN = [b'"', b"{", b"}", b"(", b"${", b"'", b'"""', b"\xff\xfe", b"\r\n", b"\0", "é".encode(), b"\n// bandage-ignore-file\n"]
 COMMENTS = [b"// bandage-ignore-next-line", b"// bandage-ignore-next-line high-complexity -- x", b"// bandage-ignore-next-line nope",
             b"// bandage-ignore-file code-duplication, unused-function"]
-CONFIGS = ['ignore = ["**/a*"]\n', "[complexity]\nmax = 5\n", 'layers = ["std.sys", "std"]\n[rules]\nmissing-suppression-reason = "warn"\n']
+CONFIGS = ["closed_world = false\n", 'closed_world = false\n[rules]\nunused-export = "warn"\n',
+           'ignore = ["**/a*"]\n', "[complexity]\nmax = 5\n", 'layers = ["std.sys", "std"]\n[rules]\nmissing-suppression-reason = "warn"\n']
 
 def run(binary, args, cwd, threads=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "BANDAGE_"))}
     if threads: env["BLOOD_THREADS"] = str(threads)
     r = subprocess.run([binary, *args], cwd=cwd, capture_output=True, env=env)
+    if r.returncode not in (0, 1, 2):
+        raise RuntimeError(f"{binary} {args} exited with {r.returncode} in {cwd}\n{r.stderr.decode(errors='replace')}")
     return r.returncode, r.stdout, r.stderr
 
 def findings(binary, workspace):
@@ -76,11 +80,14 @@ def git(root, *args):
 
 def commit(root): git(root, "init", "-q", "-b", "main"); git(root, "add", "-A"); git(root, "commit", "-qm", "one")
 
+def sources(root):
+    return sorted(p for p in root.rglob("*") if p.suffix in (".blood", ".🩸")
+                  and p.name not in ("package.blood", "workspace.blood") and p.is_file())
+
 def edit(rng, root):
     """Commits the project, then changes, moves and deletes some of its files."""
     commit(root)
-    for path in sorted(root.rglob("*.blood")):
-        if path.name in ("package.blood", "workspace.blood"): continue
+    for path in sources(root):
         how = rng.random()
         if how < .08: path.unlink()
         elif how < .16: path.rename(path.with_name("moved_" + path.name))
@@ -88,11 +95,11 @@ def edit(rng, root):
 
 def change(rng, root):
     """Changes some of a committed project, up to nearly all of it, as people and tools do."""
-    paths = sorted(p for p in root.rglob("*.blood") if p.name not in ("package.blood", "workspace.blood"))
+    paths = sources(root)
     for _ in range(rng.choice([1, 1, 1, 2, 3, 8, 40, 700])):
         path, other, how = rng.choice(paths), rng.choice(paths), rng.random()
         text = other.read_bytes() if other.exists() else b""
-        if not path.exists() or how < .2: path.with_name(f"{rng.choice('0az')}{rng.randrange(9999)}_new.blood").write_bytes(text)
+        if not path.exists() or how < .2: path.with_name(f"{rng.choice('0az')}{rng.randrange(9999)}_new{path.suffix}").write_bytes(text)
         elif how < .35: path.unlink()
         elif how < .45: path.rename(path.with_name("moved_" + path.name))
         elif how < .55: path.write_bytes(text)
@@ -144,8 +151,8 @@ def main():
     args = ap.parse_args()
     old, new = args.old.resolve(), args.new.resolve()
     if args.random is None and args.audits is None: sys.exit(1 if report(old, new, args.workspace) else 0)
-    files = sorted(p for p in args.workspace.rglob("*.blood") if p.is_file() and p.name not in ("package.blood", "workspace.blood") and p.stat().st_size < 40000)
-    if not files: sys.exit(f"{args.workspace}: no .blood files")
+    files = [p for p in sources(args.workspace) if p.stat().st_size < 40000]
+    if not files: sys.exit(f"{args.workspace}: no .blood or .🩸 files")
     with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 4) // 4)) as pool:
         jobs = [pool.submit(differs, old, new, files, args.files, args.seed + i) for i in range(args.random or 0)]
         jobs += [pool.submit(audit_differs, old, new, files, args.seed + i) for i in range(args.audits or 0)]

@@ -1,0 +1,375 @@
+namespace bandage.lint.cloning
+
+priv const SHARED: str = "namespace app
+struct Row { text: str, n: u64, spot: Spot, at: Option<Spot>, rest: other.Thing }
+@derive(Copy) struct Spot { x: u64, y: u64 }
+@derive(Copy) struct Pair<T> { a: T, b: T }
+@derive(Copy) enum Mode { On, Off }
+struct Bare { x: u64 }
+struct Window { text: view str }
+fn peek(s: str) -> u64 { s.len() }
+fn weigh(row: Row, by: u64 = 1) -> u64 { row.n * by }
+fn see(spot: Spot, then: || -> ()) { then() }
+fn count(n: u64, then: || -> ()) { then() }
+fn both(names: Vec<str>, then: || -> ()) -> u64 { then(); names.len() }
+fn take(move s: str) {}
+fn grow(mut s: str) {}
+fn name_of(s: str) -> str { s.clone() }
+fn any_of<T>(x: T) {}
+fn window(s: str) -> Window { Window { text: s } }
+fn Row.size(r: Row, s: str) -> u64 { r.n + s.len() }
+fn run(row: Row, spot: Spot, names: Vec<str>, by_name: Map<str, Row>, move mine: str, mut list: Vec<str>, n: u64) {
+"
+
+priv fn hits_of(src: str, path: str = "main.blood") -> Vec<bandage.lint.Hit> {
+    let hits = bandage.lint.sample(src, { c, mut out => scan(c, mut out, mut Borrows {}) }, path)
+    // File-local fixtures have no workspace declarations to confirm a candidate.
+    [h.clone() for h in hits if !h.deferred || h.rule != bandage.rules.Rule.RedundantSelfCopy]
+}
+
+/// The rules that are found in order, with what is only advice and what can be fixed.
+priv fn said(src: str, path: str = "main.blood") -> str {
+    let all: Vec<str> = []
+    for h in hits_of(src, path) {
+        let note = if h.advisory { " advice" } else if h.edit is .Some(_) { " fix" } else { "" }
+        all.push("${h.rule.code()}$note")
+    }
+    std.text.join(all, ", ")
+}
+
+/// The bodies of `run` in which something else than `want` is found, with what that is.
+priv fn others(bodies: Vec<str>, want: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for body in bodies {
+        let got = said("$SHARED$body\n}\n")
+        if got != want { out.push("$body: $got") }
+    }
+    out
+}
+
+/// The tokens of the body after all fixes, with a space between.
+priv fn fixed(body: str) -> str {
+    let src = "$SHARED$body"
+    let hits = hits_of("$src\n}")
+    let names = bandage.lex.Names.new()
+    let from = bandage.lex.lex(SHARED, mut names).tokens.len()
+    let tokens = bandage.lex.lex(src, mut names).tokens
+    let words: Vec<str> = []
+    let i = from
+    while i < tokens.len() {
+        let next = i + 1
+        let word = names.text_of(tokens[i].sym).to_owned()
+        for h in hits {
+            if h.edit is .Some(e) && e.from.to_u64() == i { word = e.replacement.clone(); next = e.to.to_u64() }
+        }
+        if word != "" { words.push(word) }
+        i = next
+    }
+    std.text.join(words, " ")
+}
+
+test "a copy of what copies itself" {
+    let hit = "redundant-self-copy fix"
+    assert others([
+        "let a = spot.clone()", "let a = row.n.clone()", "let a = row.spot.x.clone()", "let a = row.at.clone()", "let k: u64 = 1; let a = k.clone()",
+        "let k = 'x'; let a = [k.clone()]", "for i in 0..9 { let a = i.clone() }", "return spot.clone()", "let m: Mode = .On; let a = m.clone()",
+        "let t: (u64, Mode) = (1, .On); let a = t.clone()", "let t: [Spot; 2] = [spot, spot]; let a = t.clone()", "let s = Spot { x: 1, y: 2 }; let a = (s.clone(), 1)",
+        "let a = { => spot.clone() }", "weigh(row, by: n.clone())", "let s: app.Spot = spot; let a = s.clone()",
+        // A number is read at once, so a later change does not matter.
+        "let k: u64 = 1; count(k.clone(), {}); k += 1",
+    ], hit) == []
+    assert fixed("let a = [row.spot.clone(), spot]") == "let a = [ row . spot , spot ]"
+    assert said("namespace app\ntest \"t\" { let n: u64 = 1; assert n.clone() == 1 }") == hit
+}
+
+test "a copy that may do something is no redundant one" {
+    assert others([
+        // Not marked as one that copies itself, or not known.
+        "let b = Bare { x: 1 }; let c = [b.clone(), b]", "let a = row.rest.clone()", "let a = unknown.clone()", "let p: Pair<str> = pair(); let a = [p.clone(), p]",
+        "let v: view u64 = n; let a = v.clone()", "let a = n.clone(2)", "let a = spot.x.y.clone()",
+        // The name means something else here.
+        "let spot = other.thing(); let a = spot.clone()", "if row.at is .Some(n) { let a = n.clone() }", "each { spot => keep(spot.clone()) }", "each(|spot| keep(spot.clone()))",
+        "match row { Row { n, .. } => keep(n.clone()) }",
+        // The copy keeps its value when the closure changes the name.
+        "let s = Spot { x: 1, y: 2 }; see(s.clone(), { => s.x = 2 })", "let k: u64 = 1; count(k.clone(), { => k += 1 })", "let s = spot; let r = see(s.clone(), {}); s = spot",
+        // A list over several lines, whose elements are texts.
+        "let a = [\n x.clone()\n for x in names\n if x != \"\"\n]",
+    ], "") == []
+    assert said("namespace app\nfn f<T>(x: T) { let a = x.clone() }\nfn g<Spot>(x: Spot) { let a = x.clone() }\n@derive(Copy) struct Spot { x: u64 }") == ""
+}
+
+test "a copy of a literal" {
+    let hit = "needless-clone fix"
+    assert others(["let a = \"x\".clone()", "let a = \"x$$$${n}\".clone()", "let a = r\"x\".clone()", "for i in names { take(\"x\".clone()) }"], hit) == []
+    assert said("namespace app\nconst NAME: str = \"x\".clone()\nstruct Row { text: str = \"y\".clone() }") == "$hit, $hit"
+    assert fixed("let a = (\"x\".clone(), \"y\")") == "let a = ( \"x\" , \"y\" )"
+    assert others(["let a = \"x$${n}\".clone()", "let a = \"x $$n\".clone()", "let a = b\"x\".clone()", "let a = 'x'.clone()", "let a = \"x.clone()\"", "// \"x\".clone()", "let a = \"x\".clone(1)"], "") == []
+}
+
+test "a copy of what is not used again" {
+    assert others([
+        "let a = [mine.clone()]", "let s = names.clone(); let a = Row { names: s.clone() }", "let s = \"x$$$${n}\"; return s.clone()", "let s = Bare { x: 1 }; list = (s.clone(), 1)",
+        "take(mine.clone())", "let s = row.text.clone(); take(move s.clone())", "let s = [\"x\"]; any_of(s.clone())", "for x in names { let s = x.clone(); list.push(s.clone()) }",
+        "let s: str = \"x\"; if n == 1 { list.push(s.clone()) }", "peek(mine.clone())", "let text = \"x\"; let a = Row { text: text.clone(), n: row.text.len() }",
+    ], "needless-clone fix") == []
+    assert fixed("let s = row.text.clone(); take(move s.clone())") == "let s = row . text . clone ( ) ; take ( move s )"
+}
+
+test "last-use edits cannot move a captured value out of a task" {
+    assert others([
+        "scope { let job = fork { take_all([mine.clone()]) } }",
+        "let pair = all { 42, [mine.clone()] }",
+        "let result = race { [mine.clone()], [] }",
+        "let result = race_ok { [mine.clone()], [] }",
+        "let result = with_timeout(wait(n)) { [mine.clone()] }",
+        "let outer = { => let _ = { => 42 }; [mine.clone()] }",
+    ], "") == []
+    assert others([
+        "scope { let values = [mine.clone()] }",
+        "scope { let job = fork { let local = \"x\"; [local.clone()] } }",
+    ], "needless-clone fix") == []
+}
+
+test "a copy of what may be used again" {
+    assert others([
+        // Also where it is easy to miss.
+        "let a = [mine.clone()]; peek(mine)", "peek(mine); let a = [mine.clone()]", "let a = [mine.clone()]; list.push(\"$$mine\")", "let a = [mine.clone()]; list.push(\"$${mine.len()}\")",
+        "let a = [mine.clone()]; list.push(\"$${name_of(\"$$mine\")}\")", "let a = [mine.clone()]; list.push(\"\"\"$$mine\"\"\")",
+        "let a = [mine.clone()]; let b = quote { $$mine }","let a = [mine.clone()]\nlet b:Option<u64>=.None\nif n == 1 { mine.push('x') }\nb = .Some(1)",
+        "let a = [mine.clone()]; let b = Row { text: mine }", "let a = [mine.clone()]; let mine = 1; let b = mine", "let s = Bare { x: 1 }; s.x = 2; let a = [s.clone()]",
+        // It would be taken on every turn, or by a closure that may run again.
+        "for i in 0..n { list.push(mine.clone()) }", "let s = \"x\"; while n > 1 { list.push(s.clone()) }", "let a = [mine.clone() for i in names]", "let a = { => mine.clone() }", "let a = |x| mine.clone()",
+        // Lent, not owned, or not known to be new.
+        "let s: view str = \"x\"; let a = [s.clone()]", "let s: [u8] = \"x\"; let a = [s.clone()]", "let s = row.text; let a = [s.clone()]", "let s = window(mine); let a = [s.clone()]", "let a = [names.clone()]",
+        // Blood wants `move` here, which no fix adds.
+        "let s = \"x\"; take(s.clone())",
+    ], "") == []
+    assert said("namespace app\nconst NAME: str = \"x\"\nfn f() -> str { NAME.clone() }\nfn g() -> str { name.clone() }") == ""
+}
+
+test "a copy for a function that borrows" {
+    assert others([
+        "peek(row.text.clone())", "let a = weigh(row.clone(), 2)", "weigh(by: 2, row: row.clone())", "row.size(row.text.clone())", "app.peek(row.text.clone())", "let a = name_of(row.text.clone())",
+        "if row.at is .Some(_) && peek(row.text.clone()) == 1 {}", "std.sys.Fs.write(row.text.clone(), \"x\")?", "let a = std.path.join(row.text.clone(), \"x\")", "if names.contains(row.text.clone()) {}",
+        "let s = row.text; peek(s.clone()); peek(s)",
+    ], "needless-clone advice") == []
+    assert others([
+        "let s = \"x\"; take(s.clone()); peek(s)", "grow(mut row.text.clone())", "any_of(row.text.clone())", "elsewhere(row.text.clone())", "names.keep(row.text.clone())", "peek(row.text.clone().custom())", "peek(1, row.text.clone())",
+        // What it answers with may still look at the text.
+        "let a = window(row.text.clone())",
+        // The closure changes what the function has.
+        "both(list.clone(), { => list.push(\"x\") })", "both(list.clone(), { => keep(move list) })",
+        // A task that outlives this has to own it.
+        "let t = fork { peek(row.text.clone()) }",
+        // Another function than the one above.
+        "let peek = { s => s }; peek(row.text.clone())", "other.peek(row.text.clone())",
+    ], "") == []
+    assert said("namespace a\nfn f(s: str) {}\nfn f(move s: str) {}\nfn g(r: str) { f(r.clone()) }") == ""
+}
+
+test "clone receivers and conditional loop values" {
+    assert others(["let n = row.text.clone().len()", "if row.text.clone().contains(mine) {}"], "needless-clone advice") == []
+    assert others([
+        "for i in 0..n { let a = if i == 0 { row.text.clone() } else { mine }; peek(a) }",
+        "for i in 0..n { let a: str = if i == 0 { mine } else { row.text.clone() }; peek(a) }",
+        "for i in 0..n { let a = if i > 0 { row.text.clone() } else { \"\" }; peek(a) }",
+        "for i in 0..n { let a = row.text.clone().len() }",
+    ], "clone-in-loop") == []
+    assert others([
+        "for i in 0..n { let a = if i == 0 { row.text.clone() } else { mine }; take(move a) }",
+        "for i in 0..n { let a = if i == 0 { row.text.clone() } else { mine }; grow(mut a) }",
+        "for i in 0..n { let a = if i == 0 { keep(row.text.clone()) } else { mine }; peek(a) }",
+        "for i in 0..n { let a = if i == 0 { row.text.clone() } else { make_text(i) }; peek(a) }",
+        "for i in 0..n { let a = if i > 0 { row.text.clone() } else { \"row $$i\" }; peek(a) }",
+        "for i in 0..n { let a = if i > 0 { [x for x in list] } else { list.clone() }; count(a.len(), {}) }",
+        "let n = row.rest.clone().len()",
+    ], "") == []
+}
+
+test "a copy on every turn" {
+    assert others([
+        "for i in 0..n { peek(row.text.clone()) }", "while n > 1 { weigh(row.clone()) }", "loop (i: u64 = 0) { if i > 9 { break }; peek(row.text.clone()); continue(i + 1) }", "let a = [peek(row.text.clone()) for i in names]",
+        "for i in 0..n { for x in names.clone() {} }", "for x in names { if x == row.text.clone() {} }", "for x in names { let s = row.text.clone(); if s.len() > 1 && s == x {} }", "for x in names { for y in names { peek(x.clone()) } }",
+        "for x in names { std.sys.Fs.write(row.text.clone(), x)? }", "for x in names { if x == \"\" { return }; peek(row.text.clone()) }", "for x in names { if n == 1 { peek(row.text.clone()) } else { return } }",
+        "for x in names { peek(row.text.clone()); assert false || n > 0 }",
+        "for x in names { peek(row.text.clone()); assert r#false }",
+        "for x in names { peek(row.text.clone()); if n > 0 { continue }; return }",
+        "for x in names { peek(row.text.clone()); if n > 0 { continue }; assert false }",
+    ], "clone-in-loop") == []
+    let hits = hits_of("$SHARED for i in 0..9 { peek(row.text.clone()) } }")
+    assert hits.len() == 1 && hits[0].rule is .CloneInLoop && !hits[0].advisory && hits[0].message.starts_with("`row.text` can be copied repeatedly")
+}
+
+test "reassigned values are still borrowed but do not have one loop-invariant origin" {
+    assert others([
+        "for x in names { both(list.clone(), {}) }\nlist = []",
+        "if n > 0 { list = [] }\nfor x in names { both(list.clone(), {}) }",
+        "for i in 0..n { for x in names { both(list.clone(), {}) }; list = [] }",
+    ], "needless-clone advice") == []
+}
+
+test "a copy in a loop that is another one each time, or made once" {
+    assert others([
+        "for x in names { if x == \"\" { peek(row.text.clone()); assert false } }",
+        "for x in names { if n > 2 { if n > 3 { peek(row.text.clone()) }\nassert false; } }",
+        "for x in names { peek(row.text.clone()); for y in names { continue }; break }",
+        "for x in names { if n > 0 { peek(row.text.clone()) } else { continue }; return }",
+        "for x in names { peek(row.text.clone()); let r#continue = 1; break }",
+        "for x in names { peek(row.text.clone()); let syntax = quote { continue }; return }",
+        "for x in names { peek(x.clone()) }", "for (x, y) in pairs(names) { peek(x.clone()) }", "while list.pop() is .Some(x) { peek(x.clone()) }", "while n > 1 { let s = row.text; peek(s.clone()); peek(s) }",
+        "for x in names { both(list.clone(), {}); list.push(x) }", "while list.pop() is .Some(_) { both(list.clone(), {}) }", "loop (s: str = \"x\") { peek(s.clone()); continue(name_of(s)) }",
+        "for x in names { return peek(row.text.clone()) }", "for x in names { if x == \"\" { peek(row.text.clone()); break } }", "for x in names { match x { \"a\" => return peek(row.text.clone()), _ => {} } }",
+    ], "needless-clone advice") == []
+    assert others([
+        "for x in names { list.push(row.text.clone()) }", "for x in names.clone() {}", "for x in names { let s = row.text.clone(); s.push('x') }", "for x in names { let s = row.text.clone(); list.push(s) }",
+        "for x in names { let a = { => row.text.clone() } }", "for x in names { let a = row.rest.clone(); if a.b.len() > 1 { keep(a.b) } }",
+    ], "") == []
+}
+
+test "a copy of a list that is emptied right after" {
+    let hit = "clone-then-clear"
+    assert others([
+        "let a = list.clone(); list.clear()", "let a = list.clone()\nlist = []", "keep(list.clone()); list.clear()", "let all: Vec<str> = [\"x\"]; let a = Row { names: all.clone() }; all = []; all.push(\"x\")",
+        "let all: Vec<str> = []; if all.len() == LIMIT {\n keep(all.clone())\n all.clear()\n}",
+    ], hit) == []
+    assert said("namespace app\nstruct Work { jobs: Vec<str> }\nfn Work.all(mut w: Work) -> Vec<str> {\n let a = w.jobs.clone()\n w.jobs = []\n a\n}") == hit
+    assert others([
+        "let a = list.clone(); peek(mine); list.clear()", "let a = list.clone(); names.clear()", "let a = list.clone(); list.push(\"x\")", "let a = list.clone(); list = [\"x\"]", "let a = list.clone(); list.clear(1)",
+        // The list is needed whole, or not always copied.
+        "let a = (list.clone(), list.len()); list.clear()", "let a = (list.clone(), \"$$list\"); list.clear()", "if n == 1 { let a = list.clone() }; list.clear()", "let a = if n == 1 { list.clone() } else { [] }; list.clear()",
+        "let a = keep(list.clone())?; list.clear()",
+        // `clear` may do anything here.
+        "let s = other.thing(); let a = s.clone(); s.clear()", "let s = Bare { x: 1 }; let a = s.clone(); s.clear()", "let list = list.clone(); list.clear()",
+    ], "") == []
+    assert said("namespace app\ntest \"t\" { let list = [\"x\"]; let a = list.clone(); list.clear() }") == ""
+    assert said("namespace app\nfn f(mut list: Vec<str>) { let a = list.clone(); list.clear() }", "tests/help.blood") == ""
+}
+
+test "a value that is copied out of a container to look at it" {
+    assert others([
+        "match by_name.get_cloned(\"x\") { .Some(r) => r.text.len(), .None => 0 }", "if names.get_cloned(n) is .Some(s) { peek(s) }", "let .Some(s) = names.get_cloned(0) else { return }; if s == \"x\" {}",
+        "if names.get_cloned(0) is Option.Some { value: s } { peek(s) }", "match by_name.get_cloned(mine) { .Some(r) if r.n > 1 => { peek(r.text) }, _ => 0 }",
+        "if by_name.get_cloned(\"x\") is .Some(r) && r.n > 1 { let a = r.spot }", "if names.get_cloned(n) is .Some(s) && list.contains(s) {}",
+    ], "needless-get-cloned fix") == []
+    assert fixed("if names.get_cloned(0) is .Some(s) { peek(s) }") == "if names . get_view ( 0 ) is . Some ( s ) { peek ( s ) }"
+    // The key would be gone before the view, so there is no fix.
+    assert others(["match by_name.get_cloned(name_of(mine)) { .Some(r) => r.n, .None => 0 }"], "needless-get-cloned") == []
+}
+
+test "a value that is copied out of a container for a reason" {
+    assert others([
+        // Kept, given away, changed, or maybe held by an answer.
+        "match by_name.get_cloned(\"x\") { .Some(r) => r, .None => row }", "match by_name.get_cloned(\"x\") { .Some(r) => r.text, .None => \"\" }", "if names.get_cloned(0) is .Some(s) { list.push(s) }",
+        "if names.get_cloned(0) is Option.Some { value: s } { list.push(s) }", "if names.get_cloned(0) is .Some(s) { s.push('x') }", "let .Some(s) = names.get_cloned(0) else { return }; let a = [s]",
+        "let .Some(s) = names.get_cloned(0) else { return }; let a = name_of(s)", "let a = names.get_cloned(0)", "while names.get_cloned(n) is .Some(_) {}", "match names.get_cloned(0) { .Some(s) => if row.at is .Some(p) { [s] } else { [] }, .None => [] }", "peek(names.get_cloned(0) ?? \"\")",
+        // The container changes meanwhile.
+        "if list.get_cloned(0) is .Some(s) { list.push(\"x\"); peek(s) }", "match list.get_cloned(0) { .Some(s) => { list = []; peek(s) }, .None => 0 }",
+        // What is in it copies itself, or is not known.
+        "let m: Map<str, Spot> = Map.new(); if m.get_cloned(\"x\") is .Some(s) { s.x == 1 }", "let m: Map<str, other.Thing> = Map.new(); if m.get_cloned(\"x\") is .Some(s) { s.x == 1 }",
+        "let v: Vec<u64> = []; if v.get_cloned(0) is .Some(k) { k == 1 }", "if other.get_cloned(0) is .Some(s) { peek(s) }", "if row.get_cloned(0) is .Some(s) { peek(s) }", "if names.get_cloned<u64>(0) is .Some(s) { peek(s) }",
+        "if names.get_cloned() is .Some(s) { peek(s) }",
+    ], "") == []
+    let use_it = "if names.get_cloned(0) is .Some(s) { s.len() }"
+    assert said("namespace app\ntest \"t\" { let names: Vec<str> = [\"x\"]; $use_it }") == ""
+    assert said("namespace app\nfn f(names: Vec<str>) { $use_it }", "app_tests.blood") == ""
+    assert said("namespace app\nfn f(names: Vec<str>) { $use_it }\nfn Vec.get_view(v: Vec<str>, at: u64) {}") == ""
+}
+
+test "code that is not finished" {
+    for part in [
+        ".clone()", "let = .clone()", "x.clone(", ".get_cloned(0)", "names.get_cloned(0) is", "match names.get_cloned(0)", "let .Some(s) = names.get_cloned(0)", "for x in", "for x in row.clone()", "while", "while row.clone() == {",
+        "match { => mine.clone() }", "loop ()", "is .Some()", "let a: Vec<", "let a: Vec<str", "|a, b mine.clone()", "catch { x => }", "{ a, => a.clone() }", "let a = mine.clone() = []", "1.clone()", "a.1.clone()", "..clone()",
+        "row.99999999999.clone()", "let a = mine\n.clone()\n.clone()", "peek(,row.clone(),)", "return", "row.clone() is", "fork",
+    ] {
+        for src in ["$SHARED$part}", "$SHARED$part", "namespace app\n$part", "namespace app\nfn f($part) {}", "namespace app\nstruct A { $part }\nfn f(a: A) { a.b.clone() }"] { assert hits_of(src).len() < 3 }
+    }
+    // A body that looks like the fields of a value.
+    assert said("namespace app\nfn f(mut n: u64) -> Row { x: n.clone() }\nfn g(mut n: u64) -> Row { n, m(n.clone()) }").starts_with("redundant-self-copy fix")
+    // Types that have each other.
+    assert said("namespace app\nstruct A { b: B }\nstruct B { a: A }\nfn f(a: A) { let x = a.b.a.b.clone() }") == ""
+}
+
+test "code that is nested deeply" {
+    let deep: u64 = 3000
+    for (open, close) in [("peek(", ")"), ("{ ", " }"), ("for x in names { ", " }"), ("{ x => ", " }"), ("[", "]"), ("match x { a => ", " }")] {
+        assert hits_of("$SHARED${std.text.repeat(open, deep)}row.text.clone()${std.text.repeat(close, deep)}\n}").len() < 2
+    }
+    assert said("namespace app\nfn f(row: ${std.text.repeat("Option<", deep)}str${std.text.repeat(">", deep)}) { row.clone() }") == ""
+}
+
+test "a default list value does not make a returned record borrow its argument" {
+    let code = "namespace app
+struct Owned {
+    words: Vec<str> = []
+    counts: Vec<u8>=[1, 2]
+}
+fn load(path: str) -> Result<Owned, str> { .Ok(Owned {}) }
+fn run(path: str) { let _ = load(path.clone()) }
+"
+    assert said(code) == "needless-clone advice"
+}
+
+test "a view inside a returned record can still borrow after a default list" {
+    let code = "namespace app
+struct Window {
+    rows: Vec<str> = []
+    name: view str
+}
+fn show(path: str) -> Window { Window { name: path } }
+fn run(path: str) { let _ = show(path.clone()) }
+"
+    assert said(code) == ""
+}
+
+test "reading a get_cloned payload need not mean its uses accept a view" {
+    let keep = """
+namespace app
+fn keep(mut out: Vec<str>, s: str) { out.push(s.clone()) }
+fn lookup(mut out: Vec<str>, m: Map<u32, str>, key: u32) {
+    let .Some(value) = m.get_cloned(key) else { return }
+    keep(mut out, value)
+}
+"""
+    assert said(keep) == "needless-get-cloned"
+    let slice = """
+namespace app
+fn size(xs: [u64]) -> u64 { xs.len() }
+fn read(m: Map<u32, Vec<u64>>, k: u32) -> u64 {
+    let .Some(xs) = m.get_cloned(k) else { return 0 }
+    size(xs)
+}
+"""
+    assert said(slice) == "needless-get-cloned"
+    let shadow = """
+namespace app
+fn Map.get_cloned(m: Map<u32, str>, k: u32) -> Option<str> { .None }
+fn read(m: Map<u32, str>, k: u32) {
+    if m.get_cloned(k) is .Some(v) { assert v.len() > 0 }
+}
+"""
+    assert said(shadow) == "needless-get-cloned"
+    let moved = """
+namespace app
+fn read(k: u32) {
+    let m: Map<u32, str> = Map.new()
+    let alias = m
+    let .Some(s) = alias.get_cloned(k) else { return }
+    let other = m
+    assert s.len() > 0
+}
+"""
+    assert said(moved) == ""
+}
+
+test "looking through a nested standard collection only suggests a borrow" {
+    let src = "namespace app
+fn inspect(s: str) { assert s.len() > 0 }
+fn read(maps: Map<u32, Map<u32, str>>, index: u64, key: u32) {
+    let .Some(name) = maps.values.get(index).get_cloned(key) else { return }
+    inspect(name)
+}"
+    assert said(src) == "needless-get-cloned"
+    assert said("namespace app\nfn read(maps: Vec<Map<u32, str>>, key: u32) fails { NotFound } { if maps.get(0)?.get_cloned(key) is .Some(s) { assert s.len() > 0 } }") == "needless-get-cloned"
+    assert said("namespace app\nfn read(maps: third.Map<u32, str>, key: u32) { if maps.get_cloned(key) is .Some(s) { assert s.len() > 0 } }") == ""
+    assert said("namespace app\nfn read(maps: Vec<Map<u32, str>>, key: u32) -> str fails { NotFound } { if maps.get(0)?.get_cloned(key) is .Some(s) { return s }; return \"\" }") == ""
+}

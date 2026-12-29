@@ -1,0 +1,905 @@
+/// Answers what the files left open about their functions, now that every name in the project can be looked up. A name
+/// that means nothing here, or more than one thing, may stand for whatever is listed.
+namespace bandage.check.effects
+
+/// A service or the type of a failure: the definition that its name leads to in the end, or if there is none its words in
+/// `Judge.words`. It `is_far` if it is of a package that is not in the project, and so none of the definitions here.
+@derive(Copy)
+struct Kind { node: u32 = bandage.lint.effects.NONE, path: bandage.lint.effects.Path = bandage.lint.effects.Path {}, is_far: bool = false }
+
+/// A function or operation that some value may have. Of an operation the signature is `from..to` of the words of its trait
+/// or impl, which are both 0 if that is not known.
+@derive(Copy)
+priv struct Method { node: u32, from: u32, to: u32 }
+
+/// Where a path leads.
+@derive(Copy)
+enum Target {
+    Item(u32)
+    /// A name after that of a type or service, which has no definition of its own.
+    Member(u32)
+    Variant
+    /// Something of a package that is not in the project.
+    Far
+    Unsure
+}
+
+/// Shared by every caller. The set of candidate methods depends on declarations
+/// and call sites across the whole workspace, regardless of how the files are divided.
+pub struct Catalog {
+    total: u64 = 0
+    /// Whether the project has the source of all it uses, so that a method that is not here is nowhere.
+    is_whole: bool
+    /// By name, for those that something is asked about.
+    methods: Map<u32, Vec<Method>>
+    /// The names of what derives write.
+    written: Set<u32>
+    /// By package, those whose values its code can have.
+    reaches: Vec<Vec<bool>>
+    /// Only these files contribute requirements through impls.
+    impl_files: Vec<u64> = []
+}
+
+/// Each group of callers has its own resolver and scratch space.
+struct Judge {
+    find: bandage.graph.Resolver
+    words: Vec<u32>
+    kinds: Vec<Kind>
+    /// What a function or a layer needs by its node, as a piece of `kinds`.
+    needs: Map<u32, Option<bandage.lint.effects.Span>>
+    /// What the operations of impls need, which no caller can see.
+    of_impls: bandage.lint.effects.Span
+    /// For the function at hand the bits of what the layers of a group stand in for.
+    given: Map<u32, u64>
+}
+
+/// The function at hand. `needs` and `fails` have what it lists.
+struct Case {
+    catalog: view Catalog
+    links: view bandage.lint.effects.Links
+    ids: view Vec<u32>
+    here: bandage.graph.Node
+    needs: Vec<Kind>
+    fails: Vec<Kind>
+    returns_result: bool
+    bounds_from: u32
+    bounds_to: u32
+}
+
+/// One layer of a `provide`, with what it stands in for. Nothing is known of what it gives if it is of a package that is not
+/// in the project.
+priv struct Part { layer: Kind, gives: Vec<Kind> }
+
+/// A batch needs enough calls to cover setting up a resolver and reading the impl requirements.
+priv const MIN_QUESTIONS: u64 = 1024
+
+/// The list of methods depends only on parsed files. Build it while the
+/// graph is linking names, then check the graph before using the list.
+pub fn prepare(p: bandage.project.Project, enabled: bool) -> Catalog {
+    let catalog = Catalog { is_whole: enabled, methods: Map.new(), written: Set.new(), reaches: [] }
+    if enabled {
+        catalog.reaches = reaches(p)
+        let total = catalog.read_methods(p)
+        catalog.total = total
+    }
+    catalog
+}
+
+pub fn Catalog.finish(mut c: Catalog, p: bandage.project.Project, g: bandage.graph.Graph) {
+    c.is_whole = c.is_whole && is_whole(p, g)
+}
+
+/// Report services and failures left unused after resolving calls across files.
+pub fn judge(p: bandage.project.Project, g: bandage.graph.Graph, catalog: Catalog, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
+    let total = catalog.total
+    // Most files have few unresolved calls. Divide up the questions, keeping
+    // each file intact and appending findings in input order.
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || total < 2 * MIN_QUESTIONS {
+        callers(p, g, catalog, 0, p.files.len(), mut sink)
+        return
+    }
+    let size = std.num.max(MIN_QUESTIONS, total / (width * 2))
+    let parts: Vec<(u64, u64)> = []
+    let (first, count) = (0u64, 0u64)
+    for i in 0..p.files.len() {
+        count += p.files[i].effects.asks.len()
+        if count >= size { parts.push((first, i + 1)); first = i + 1; count = 0 }
+    }
+    if first < p.files.len() { parts.push((first, p.files.len())) }
+    for some in move std.tasks.par_map_dynamic(parts.view_of(), 1, { part =>
+        let out = bandage.finding.Sink.new(p.config)
+        callers(p, g, catalog, part.0, part.1, mut out)
+        std.mem.take(mut out.out)
+    }) { sink.out.append_move(move some) }
+}
+
+priv fn callers(p: bandage.project.Project, g: bandage.graph.Graph, catalog: Catalog, first: u64, last: u64, mut sink: bandage.finding.Sink) {
+    let j = Judge { find: bandage.graph.Resolver.new(), words: [], kinds: [], needs: Map.new(), of_impls: bandage.lint.effects.Span {}, given: Map.new() }
+    j.read_impls(p, g, catalog.impl_files)
+    for i in first..last {
+        let links: view bandage.lint.effects.Links = p.files[i].effects
+        for o in links.open {
+            let here = g.nodes[(g.first[i] + o.item).to_u64()]
+            let ids: view Vec<u32> = p.ids[p.files[i].batch.to_u64()]
+            let (needs, fails) = j.unused(p, g, catalog, links, ids, o, here)
+            report(p, i, o, o.needs, needs, .UnusedNeeds, mut sink)
+            report(p, i, o, o.fails, fails, .UnusedFails, mut sink)
+        }
+    }
+}
+
+/// Reports the names in `list` with a bit in `bits` on the function header line `o.line`.
+priv fn report(p: bandage.project.Project, file: u64, o: bandage.lint.effects.Open, list: bandage.lint.effects.Span, bits: u64, rule: bandage.rules.Rule, mut sink: bandage.finding.Sink) {
+    if bits == 0 { return }
+    let f: view bandage.project.File = p.files[file]
+    let links: view bandage.lint.effects.Links = f.effects
+    let paths = links.paths_of(list)
+    let lines = o.lines_from + (if rule is .UnusedFails { o.needs.to - o.needs.from } else { 0 })
+    for i in 0..paths.len() {
+        if bits & bandage.lint.effects.bit_of(i) == 0 { continue }
+        let words = links.words_of(paths[i])
+        let name = p.names.text_of(p.ids[f.batch.to_u64()][words[words.len() - 1].to_u64()])
+        let message = if rule is .UnusedNeeds { bandage.lint.effects.unused_need(name) } else { bandage.lint.effects.unused_failure(name) }
+        let hit = bandage.lint.Hit {
+            rule, line: o.line, subject_line: links.entry_lines[lines.to_u64() + i]
+            name: f.parsed.full_name(p.names, f.parsed.items[o.item.to_u64()]), message, advisory: false, edit: .None
+        }
+        sink.lint(f.path, hit, 0, hit.message)
+    }
+}
+
+/// By package, itself, those it depends on and those that they do.
+priv fn reaches(p: bandage.project.Project) -> Vec<Vec<bool>> {
+    let out: Vec<Vec<bool>> = []
+    for i in 0..p.packages.len() {
+        let seen = Vec.filled(p.packages.len(), false)
+        let left: Vec<u32> = [i.to_u32()]
+        if p.package("std") is .Some(k) { left.push(k) }
+        for d in p.packages[i].manifest.test_deps { if p.package(d.name) is .Some(k) { left.push(k) } }
+        while left.try_pop() is .Some(k) {
+            if seen[k.to_u64()] { continue }
+            seen[k.to_u64()] = true
+            for d in p.packages[k.to_u64()].manifest.deps { if p.package(d.name) is .Some(other) { left.push(other) } }
+        }
+        out.push(move seen)
+    }
+    out
+}
+
+priv fn is_whole(p: bandage.project.Project, g: bandage.graph.Graph) -> bool {
+    if p.incomplete || !g.trie.has_root_child(bandage.lex.STD) { return false }
+    for f in p.files { if f.fault is .Some(_) { return false } }
+    for k in p.packages {
+        for d in k.manifest.deps { if p.package(d.name) is .None { return false } }
+        for d in k.manifest.test_deps { if p.package(d.name) is .None { return false } }
+    }
+    true
+}
+
+/// The bits of what the function lists and nothing in it uses.
+priv fn Judge.unused(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, catalog: Catalog, links: bandage.lint.effects.Links, ids: Vec<u32>, o: bandage.lint.effects.Open, here: bandage.graph.Node) -> (u64, u64) {
+    let of = Case {
+        catalog, links, ids, here
+        needs: j.listed(p, g, links, ids, o.needs, here)
+        fails: j.listed(p, g, links, ids, o.fails, here)
+        returns_result: returns_result(p, here)
+        bounds_from: o.bounds_from, bounds_to: o.bounds_to
+    }
+    let (needs, fails) = (o.open_needs, o.open_fails)
+    j.given.clear()
+    for i in 0..of.needs.len() { if needs & bandage.lint.effects.bit_of(i) != 0 && !j.is_judged(p, g, of.needs[i]) { needs &= ~bandage.lint.effects.bit_of(i) } }
+    for a in links.asks.view_of()[o.asks_from.to_u64()..o.asks_to.to_u64()] {
+        if needs | fails == 0 { break }
+        if a.about is .Provides {
+            let (used, raised) = j.provided(p, g, of, a.group, needs, fails & a.among)
+            needs &= ~used
+            fails &= ~raised
+        } else if a.about is .Tasks {
+            let among = needs & a.among
+            if among != 0 { among &= ~j.given(p, g, of, a.group) }
+            if among != 0 { needs &= ~j.std_item(p, g, "tasks", "Tasks", of.here, of.needs, among) }
+        } else if a.about is .Timeout {
+            let among = fails & a.among
+            if among != 0 { fails &= ~j.std_item(p, g, "tasks", "Timeout", of.here, of.fails, among) }
+        } else if a.about is .Calls | .Names {
+            let among = needs & a.among
+            if among != 0 { among &= ~j.given(p, g, of, a.group) }
+            if among != 0 { needs &= ~j.used_by(p, g, of, a, among) }
+        } else if fails & a.among != 0 { fails &= ~j.raised_by(p, g, of, a, fails & a.among) }
+    }
+    (needs, fails)
+}
+
+/// The bits in `among` of the listed item that is `std.area.name`.
+priv fn Judge.std_item(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, area: view str, name: view str, here: bandage.graph.Node, listed: Vec<Kind>, among: u64) -> u64 {
+    let .Some(n) = p.names.find(name) else { return 0 }
+    if p.names.find(area) is .Some(a) {
+        let path: Vec<u32> = [bandage.lex.STD, a, n]
+        return j.matching(j.kind(p, g, path.view_of(), here), listed, among)
+    }
+    let at = j.words.len().to_u32()
+    j.words.push(bandage.lex.STD)
+    j.words.push(n)
+    j.matching(Kind { path: bandage.lint.effects.Path { at, len: 2 }, is_far: true }, listed, among)
+}
+
+/// The unique trait bound of `param` on `of` that declares an operation named `name`, if any.
+priv fn Judge.bound_trait(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, param: u32, name: u32) -> Option<u32> {
+    let found = bandage.lint.effects.NONE
+    for b in of.links.bounds.view_of()[of.bounds_from.to_u64()..of.bounds_to.to_u64()] {
+        if of.ids[b.param.to_u64()] != param { continue }
+        let words = in_project(of.links, of.ids, b.trait_path)
+        let k = j.kind(p, g, words.view_of(), of.here)
+        if k.node == bandage.lint.effects.NONE { return .None }
+        let n = g.nodes[k.node.to_u64()]
+        if !(n.kind is .Trait) { return .None }
+        let sig = subject(p, n)
+        if operation(sig, operations(sig), name) is .Some(_) {
+            if found != bandage.lint.effects.NONE && found != k.node { return .None }
+            found = k.node
+        }
+    }
+    if found != bandage.lint.effects.NONE { .Some(found) } else { .None }
+}
+
+/// The words of a file as the project numbers them.
+fn in_project(links: bandage.lint.effects.Links, ids: Vec<u32>, path: bandage.lint.effects.Path) -> Vec<u32> { [ids[w.to_u64()] for w in links.words_of(path)] }
+
+priv fn Judge.listed(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, links: bandage.lint.effects.Links, ids: Vec<u32>, list: bandage.lint.effects.Span, here: bandage.graph.Node) -> Vec<Kind> {
+    [j.kind(p, g, in_project(links, ids, path).view_of(), here) for path in links.paths_of(list)]
+}
+
+/// Follows a name to what it stands for.
+fn Judge.kind(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], here: bandage.graph.Node) -> Kind {
+    let (path, from) = (words.to_vec(), here)
+    for _ in 0..8 {
+        let .Some(d) = j.find.exact(g, path.view_of(), from) else { break }
+        let n = g.nodes[d.to_u64()]
+        if !(n.kind is .Alias) { return Kind { node: d } }
+        path = stands_for(p, n)
+        from = n
+        if path.len() == 0 { return Kind {} }
+    }
+    let is_far = path.len() > 0 && !g.trie.has_root_child(path[0]) && (from.space == 0 || g.trie.find(from.space, path[0]) is .None)
+    let at = j.words.len().to_u32()
+    // An unknown name alone can only be one that `std` has for all.
+    if is_far && path.len() == 1 { j.words.push(bandage.lex.STD) }
+    j.words.append_copy(path)
+    Kind { path: bandage.lint.effects.Path { at, len: j.words.len().to_u32() - at }, is_far }
+}
+
+/// The path of the type that another name `n` is for, without what it is given.
+fn stands_for(p: bandage.project.Project, n: bandage.graph.Node) -> Vec<u32> {
+    let words = subject(p, n)
+    let i: u64 = 0
+    while i < words.len() && words[i] != bandage.lex.GT { i += 1 }
+    path_at(words, i + 1)
+}
+
+fn subject(p: bandage.project.Project, n: bandage.graph.Node) -> [u32] from { p } {
+    let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+    parsed.subject(parsed.items[n.item.to_u64()])
+}
+
+/// The words of the path at `at` of a type, past `view` and the like, or none if there is no path.
+fn path_at(words: [u32], at: u64) -> Vec<u32> {
+    let i = at
+    while i < words.len() && words[i] is bandage.lex.VIEW | bandage.lex.MUT | bandage.lex.MOVE { i += 1 }
+    let path: Vec<u32> = []
+    while i < words.len() && words[i] > bandage.lex.BLANK {
+        path.push(words[i])
+        if i + 2 >= words.len() || words[i + 1] != bandage.lex.DOT { break }
+        i += 2
+    }
+    path
+}
+
+/// Whether `a` is the same as `b`, if that is known.
+priv fn Judge.is_same(j: Judge, a: Kind, b: Kind) -> Option<bool> {
+    if a.node != bandage.lint.effects.NONE && b.node != bandage.lint.effects.NONE { return .Some(a.node == b.node) }
+    if a.node != bandage.lint.effects.NONE || b.node != bandage.lint.effects.NONE { return if (if a.node != bandage.lint.effects.NONE { b.is_far } else { a.is_far }) { .Some(false) } else { .None } }
+    if a.path.len == 0 || b.path.len == 0 { return .None }
+    let x = j.words.view_of()[a.path.at.to_u64()..(a.path.at + a.path.len).to_u64()]
+    let y = j.words.view_of()[b.path.at.to_u64()..(b.path.at + b.path.len).to_u64()]
+    if x[x.len() - 1] == y[y.len() - 1] { return .Some(true) }
+    if a.is_far && b.is_far && x[0] == bandage.lex.STD && y[0] == bandage.lex.STD { .Some(false) } else { .None }
+}
+
+/// The bits in `among` of what may be `k`, unless something listed certainly is.
+priv fn Judge.matching(j: Judge, k: Kind, listed: Vec<Kind>, among: u64) -> u64 {
+    let bits = j.certain(k, listed)
+    if bits != 0 { return bits & among }
+    for i in 0..listed.len() { if among & bandage.lint.effects.bit_of(i) != 0 && !(j.is_same(k, listed[i]) is .Some(false)) { bits |= bandage.lint.effects.bit_of(i) } }
+    bits
+}
+
+/// The same for what is certainly `k`.
+priv fn Judge.certain(j: Judge, k: Kind, listed: Vec<Kind>) -> u64 {
+    let bits: u64 = 0
+    for i in 0..listed.len() { if j.is_same(k, listed[i]) is .Some(true) { bits |= bandage.lint.effects.bit_of(i) } }
+    bits
+}
+
+/// The last word of what is not in the project.
+priv fn Judge.far_name(j: Judge, p: bandage.project.Project, k: Kind) -> view str { if k.path.len == 0 { "" } else { p.names.text_of(j.words[(k.path.at + k.path.len - 1).to_u64()]) } }
+
+/// The bits in `among` of what `std` calls one of `names`, which have a blank between them.
+priv fn Judge.named(j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, names: view str, listed: Vec<Kind>, among: u64) -> u64 {
+    if names == "?" { return among }
+    let bits: u64 = 0
+    for i in 0..listed.len() {
+        if among & bandage.lint.effects.bit_of(i) == 0 { continue }
+        let name = if listed[i].node != bandage.lint.effects.NONE { p.names.text_of(g.trie.sym[g.nodes[listed[i].node.to_u64()].at.to_u64()]) } else { j.far_name(p, listed[i]) }
+        if listed[i].node == bandage.lint.effects.NONE && !listed[i].is_far || bandage.lint.effects.has_name(names, name) { bits |= bandage.lint.effects.bit_of(i) }
+    }
+    bits
+}
+
+/// Whether it is a service that says when it is used: one with operations of its own, that are not those of C.
+priv fn Judge.is_judged(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, k: Kind) -> bool {
+    if k.node == bandage.lint.effects.NONE {
+        if !k.is_far || k.path.len != 3 { return false }
+        let at = k.path.at.to_u64()
+        return j.words[at] == bandage.lex.STD && bandage.lint.effects.is_std_service_name(p.names.text_of(j.words[at + 1]), p.names.text_of(j.words[at + 2]))
+    }
+    let n = g.nodes[k.node.to_u64()]
+    let links: view bandage.lint.effects.Links = p.files[n.file.to_u64()].effects
+    if !(n.kind is .Service) || !links.is_read || (links.of_item(n.item) is .Some(t) && t.is_extern) || operations(subject(p, n)) == 0 { return false }
+    for i in j.of_impls.from..j.of_impls.to { if !(j.is_same(j.kinds[i.to_u64()], k) is .Some(false)) { break false } } else { true }
+}
+
+/// Where the operations of a trait or service start, after its type parameters, or 0 if there are none.
+fn operations(words: [u32]) -> u64 {
+    for i in 0..words.len() { if words[i] == bandage.lex.GT { return if i + 1 < words.len() { i + 1 } else { 0 } } }
+    0
+}
+
+/// The next semicolon but for those in types like `[u8; 4]`, or the end. Other brackets need not have a partner in what is
+/// kept of a signature.
+fn next_semi(words: [u32], at: u64) -> u64 {
+    let depth: u32 = 0
+    for i in at..words.len() {
+        if words[i] == bandage.lex.LBRACKET { depth += 1 } else if words[i] == bandage.lex.RBRACKET { depth -= std.num.min(depth, 1) }
+        else if depth == 0 && words[i] == bandage.lex.SEMI { return i }
+    }
+    words.len()
+}
+
+/// The signature of the operation `name`, as `from..to` in the words of its trait, service or impl.
+fn operation(words: [u32], from: u64, name: u32) -> Option<(u64, u64)> {
+    let i = from
+    while i < words.len() {
+        let end = next_semi(words, i)
+        if words[i] == name { return .Some((i + 1, end)) }
+        i = end + 1
+    }
+    .None
+}
+
+@inline(always)
+fn depth_after(depth: u32, word: u32) -> u32 {
+    if word == bandage.lex.LT || bandage.lex.is_open(word) { depth + 1 }
+    else if word is bandage.lex.GT | bandage.lex.RBRACE | bandage.lex.RPAREN | bandage.lex.RBRACKET { depth - std.num.min(depth, 1) }
+    else { depth }
+}
+
+/// What the name after that of the type or service `of` is.
+fn Judge.member(j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: u32, name: u32) -> Target {
+    let n = g.nodes[of.to_u64()]
+    if g.trie.find(n.at, name) is .Some(at) && g.trie.first_def[at.to_u64()] != bandage.graph.NONE {
+        let d = g.trie.first_def[at.to_u64()]
+        return if g.trie.next_def[d.to_u64()] == bandage.graph.NONE { .Item(d) } else { .Unsure }
+    }
+    if n.kind is .Enum {
+        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+        for m in parsed.members_of(parsed.items[n.item.to_u64()]) { if m.name == name { return .Variant } }
+    }
+    .Member(of)
+}
+
+/// Where a path leads for code in `here`.
+fn Judge.target(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, words: [u32], here: bandage.graph.Node) -> Target {
+    if j.find.exact(g, words, here) is .Some(d) { return .Item(d) }
+    if words.len() > 1 {
+        let name = words[words.len() - 1]
+        let of = j.kind(p, g, words[..words.len() - 1], here)
+        if of.node != bandage.lint.effects.NONE {
+            let n = g.nodes[of.node.to_u64()]
+            if n.kind is .Const { return if j.owner(p, g, Typed { words: subject(p, n).to_vec(), at: n }, 0) is .Of(d) { j.member(p, g, d, name) } else { .Unsure } }
+            // It may have gone by another name.
+            return if n.kind is .Struct | .Enum | .Service | .Trait { j.member(p, g, of.node, name) } else { .Unsure }
+        }
+        if of.is_far { return .Far }
+    }
+    if !g.trie.has_root_child(words[0]) && (here.space == 0 || g.trie.find(here.space, words[0]) is .None) { .Far } else { .Unsure }
+}
+
+/// The bits in `among` of the services that the called or named function uses.
+priv fn Judge.used_by(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, a: bandage.lint.effects.Ask, among: u64) -> u64 {
+    let words = in_project(of.links, of.ids, a.path)
+    let name = words[words.len() - 1]
+    let to: Target = if !a.on_value { j.target(p, g, words.view_of(), of.here) } else {
+        match j.receiver(p, g, words.view_of(), of.here) {
+            .Plain => return 0
+            .Far(k) => {
+                let needs = j.far_needs(p, k, name)
+                if needs != "?" { return j.named(p, g, needs, of.needs, among) }
+                return j.used_by_any(p, g, name, .None, of, among)
+            }
+            .Of(d) => j.member(p, g, d, name)
+            .Param(sym) => {
+                // Trait ops cannot declare `needs`; any impl-side need is supplied where the type parameter is instantiated.
+                if j.bound_trait(p, g, of, sym, name) is .Some(_) { return 0 }
+                return j.used_by_any(p, g, name, .None, of, among)
+            }
+            .Unsure => return j.used_by_any(p, g, name, .None, of, among)
+        }
+    }
+    match to {
+        .Item(d) => match g.nodes[d.to_u64()].kind {
+            .Fn => j.used_in(p, g, d, of.needs, among)
+            .Service => j.matching(Kind { node: d }, of.needs, among)
+            _ => 0
+        }
+        .Member(d) => if g.nodes[d.to_u64()].kind is .Service {
+                let ops = subject(p, g.nodes[d.to_u64()])
+                // A derive may have written it.
+                if operation(ops, operations(ops), name) is .Some(_) { j.matching(Kind { node: d }, of.needs, among) } else { among }
+            } else if a.about is .Calls { j.used_by_any(p, g, name, .Some(d), of, among) } else { 0 }
+        .Variant => 0
+        .Far => j.used_far(p, g, words, a, of, among)
+        .Unsure => if a.may_be_value && words.len() == 1 { 0 } else { among }
+    }
+}
+
+/// The same for a function of a package that is not in the project.
+priv fn Judge.used_far(j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, words: Vec<u32>, a: bandage.lint.effects.Ask, of: Case, among: u64) -> u64 {
+    if words.len() == 1 && a.may_be_value { return 0 }
+    if words[0] != bandage.lex.STD { return if words.len() > 1 && is_plain_std(p, words[0]) { 0 } else { among } }
+    if words.len() < 3 { return if a.about is .Names { 0 } else { among } }
+    let text: Vec<view str> = [p.names.text_of(w) for w in words]
+    if bandage.lint.effects.is_std_service_name(text[1], text[2]) { return j.named(p, g, text[2], of.needs, among) | j.named(p, g, bandage.lint.effects.also_needed(text[text.len() - 1]), of.needs, among) }
+    j.named(p, g, bandage.lint.effects.std_needs(text[1], owner(text), text[text.len() - 1]), of.needs, among)
+}
+
+/// The type that has the function at the end of a path in `std`, or nothing if it has none.
+priv fn owner(text: Vec<view str>) -> view str { if text.len() > 3 { text[text.len() - 2] } else { "" } }
+
+/// Whether it is a type that `std` has the functions of, which need nothing.
+fn is_plain_std(p: bandage.project.Project, word: u32) -> bool { p.names.is_basic(word) || p.names.text_of(word) is "Vec" | "Map" | "Set" | "Option" | "Result" | "Box" | "str" }
+
+/// The same for whatever a value may have by that name, of the type `on` if that is known.
+priv fn Judge.used_by_any(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, name: u32, on: Option<u32>, of: Case, among: u64) -> u64 {
+    if of.catalog.written.contains(name) || !of.catalog.is_whole && !(on is .Some(d) && has_plain_derives(p, g.nodes[d.to_u64()])) && !bandage.lint.effects.is_harmless(p.names.text_of(name)) { return among }
+    // A name that nothing has is that of a field with a closure, or of what the compiler does itself.
+    let used: u64 = 0
+    for m in of.catalog.methods.lookup(name) ?? return 0 {
+        if used == among { break }
+        if g.nodes[m.node.to_u64()].kind is .Fn && of.catalog.may_call(p, g, m.node, on, of.here) { used |= j.used_in(p, g, m.node, of.needs, among & ~used) }
+    }
+    used
+}
+
+/// What the method `name` of the type `k` needs, which is of `std`.
+priv fn Judge.far_needs(j: Judge, p: bandage.project.Project, k: Kind, name: u32) -> view str {
+    let at = k.path.at.to_u64()
+    bandage.lint.effects.std_needs(p.names.text_of(j.words[at + 1]), j.far_name(p, k), p.names.text_of(name))
+}
+
+/// Whether all that derives write for the type is known to have no effects.
+priv fn has_plain_derives(p: bandage.project.Project, n: bandage.graph.Node) -> bool {
+    let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+    parsed.derives(parsed.items[n.item.to_u64()]).all({ d => p.names.text_of(d) is "Copy" | "Clone" | "Eq" | "Ord" | "Hash" | "Show" | "Default" | "Json" | "SoA" })
+}
+
+/// Whether the code in `here` can call the method `d` of some value, or of one of the type `on`.
+priv fn Catalog.may_call(j: Catalog, p: bandage.project.Project, g: bandage.graph.Graph, d: u32, on: Option<u32>, here: bandage.graph.Node) -> bool {
+    let n = g.nodes[d.to_u64()]
+    if !j.reaches[here.pkg.to_u64()][n.pkg.to_u64()] { return false }
+    if !(n.kind is .Fn) { return true }
+    let item = p.files[n.file.to_u64()].parsed.items[n.item.to_u64()]
+    if item.vis is .Priv && n.file != here.file { return false }
+    let path = p.files[n.file.to_u64()].parsed.path(item)
+    if path.len() < 2 { return false }
+    if on is .Some(t) { path[path.len() - 2] == g.trie.sym[g.nodes[t.to_u64()].at.to_u64()] } else { true }
+}
+
+/// The bits in `among` of what the function or layer `d` needs.
+priv fn Judge.used_in(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, d: u32, listed: Vec<Kind>, among: u64) -> u64 {
+    let needs = j.needs_of(p, g, d) ?? return among
+    let bits: u64 = 0
+    for i in needs.from..needs.to { bits |= j.matching(j.kinds[i.to_u64()], listed, among & ~bits) }
+    bits
+}
+
+/// What the function or layer `d` needs, in `kinds`. Nothing is known of one in a file that was not looked at.
+priv fn Judge.needs_of(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, d: u32) -> Option<bandage.lint.effects.Span> {
+    if j.needs.lookup(d) is .Some(known) { return known }
+    let n = g.nodes[d.to_u64()]
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    let known: Option<bandage.lint.effects.Span> = if !f.effects.is_read { .None } else {
+        let list = if f.effects.of_item(n.item) is .Some(t) { t.needs } else { bandage.lint.effects.Span {} }
+        let all: Vec<Kind> = []
+        let seen = Map.new<u32, bool>()
+        for k in j.listed(p, g, f.effects, p.ids[f.batch.to_u64()], list, n) { j.unbundle(p, g, k, 0, mut seen, mut all) }
+        let from = j.kinds.len().to_u32()
+        j.kinds.append_copy(all)
+        .Some(bandage.lint.effects.Span { from, to: j.kinds.len().to_u32() })
+    }
+    j.needs.insert(d, known)
+    known
+}
+
+/// Adds the service `k`, or if it is a bundle those that its layers stand in for.
+/// A shared sub-bundle contributes its requirements once per list. A revisit
+/// while expansion is still in progress (false) is a cycle, so keep an unknown.
+priv fn Judge.unbundle(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, k: Kind, depth: u32, mut seen: Map<u32, bool>, mut out: Vec<Kind>) {
+    if k.node == bandage.lint.effects.NONE { out.push(k); j.unbundle_far(p, k, mut out); return }
+    if !(g.nodes[k.node.to_u64()].kind is .Layer | .Bundle) { out.push(k); return }
+    if seen.lookup(k.node) is .Some(done) {
+        if !done { out.push(Kind {}) }
+        return
+    }
+    let n = g.nodes[k.node.to_u64()]
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    let .Some(t) = f.effects.of_item(n.item) else { out.push(Kind {}); return }
+    if depth > 8 { out.push(Kind {}); return }
+    seen.insert(k.node, false)
+    for part in j.listed(p, g, f.effects, p.ids[f.batch.to_u64()], t.gives, n) {
+        if t.is_bundle { j.unbundle(p, g, part, depth + 1, mut seen, mut out) } else { out.push(part) }
+    }
+    seen.insert(k.node, true)
+}
+
+/// Adds the services of the bundle `k`, if it is one of `std`.
+priv fn Judge.unbundle_far(mut j: Judge, p: bandage.project.Project, k: Kind, mut out: Vec<Kind>) {
+    if !k.is_far || k.path.len < 3 || j.words[k.path.at.to_u64()] != bandage.lex.STD { return }
+    let name = j.far_name(p, k)
+    if name is "SimHost" | "NetEnv" { out.push(Kind {}) }
+    if name != "Host" { return }
+    for sym in [p.names.find(service) for service in bandage.lint.effects.std_layer_gives("sys", "Host", "Host", false).split(" ")] {
+        // What no file has the name of is listed nowhere.
+        let .Some(sym) = sym else { continue }
+        out.push(Kind { path: bandage.lint.effects.Path { at: j.words.len().to_u32(), len: 2 }, is_far: true })
+        j.words.push(bandage.lex.STD)
+        j.words.push(sym)
+    }
+}
+
+/// The bits in `among` of the failures that the called function has, or that are named.
+priv fn Judge.raised_by(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, a: bandage.lint.effects.Ask, among: u64) -> u64 {
+    let words = in_project(of.links, of.ids, a.path)
+    let name = words[words.len() - 1]
+    if a.about is .Variant { return j.with_variant(p, g, name, of, among) }
+    if a.about is .Raises { return j.raised_type(p, g, words, of, among) }
+    let to: Target = if !a.on_value { j.target(p, g, words.view_of(), of.here) } else {
+        match j.receiver(p, g, words.view_of(), of.here) {
+            .Plain => return if a.about is .Fails { j.named(p, g, bandage.lint.effects.std_method_failures(p.names.text_of(name)), of.fails, among) } else { among }
+            .Of(d) => j.member(p, g, d, name)
+            .Param(sym) => if j.bound_trait(p, g, of, sym, name) is .Some(d) { j.member(p, g, d, name) } else { return j.raised_by_any(p, g, name, .None, of, a, among) }
+            .Far(_) | .Unsure => return j.raised_by_any(p, g, name, .None, of, a, among)
+        }
+    }
+    match to {
+        .Item(d) => {
+            let n = g.nodes[d.to_u64()]
+            if n.kind is .Fn { let sig = subject(p, n); j.raised_in(p, g, sig[std.num.min(sig.len(), 1)..], n, of, a, among) } else { among }
+        }
+        .Member(d) => {
+            let n = g.nodes[d.to_u64()]
+            if !(n.kind is .Service | .Trait) { return j.raised_by_any(p, g, name, .Some(d), of, a, among) }
+            let sig = subject(p, n)
+            if operation(sig, operations(sig), name) is .Some((from, to)) { j.raised_in(p, g, sig[from..to], n, of, a, among) } else { among }
+        }
+        .Far => j.raised_far(p, g, words, of, a, among)
+        .Variant | .Unsure => among
+    }
+}
+
+/// The same for a function of a package that is not in the project.
+priv fn Judge.raised_far(j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, words: Vec<u32>, of: Case, a: bandage.lint.effects.Ask, among: u64) -> u64 {
+    let text: Vec<view str> = [p.names.text_of(w) for w in words]
+    if a.about is .Unwraps { return among }
+    if a.about is .Returns { return if text.len() == 3 && words[0] == bandage.lex.STD && text[1] == "sys" && text[2] is "io" | "io_of" { j.named(p, g, "IoError", of.fails, among) } else { among } }
+    if text.len() == 2 && p.names.is_basic(words[0]) { return j.named(p, g, "Overflow DivByZero Malformed", of.fails, among) }
+    if text.len() < 3 || words[0] != bandage.lex.STD { return among }
+    let names: view str = if p.names.is_basic(words[1]) { "Overflow DivByZero Malformed" } else { bandage.lint.effects.std_failures(text[1], owner(text), text[text.len() - 1]) }
+    j.named(p, g, names, of.fails, among)
+}
+
+/// The same for whatever a value may have by that name, of the type `on` if that is known.
+priv fn Judge.raised_by_any(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, name: u32, on: Option<u32>, of: Case, a: bandage.lint.effects.Ask, among: u64) -> u64 {
+    if of.catalog.written.contains(name) || !of.catalog.is_whole && !(on is .Some(d) && has_plain_derives(p, g.nodes[d.to_u64()])) { return among }
+    let seen = false
+    let raised: u64 = 0
+    for m in of.catalog.methods.lookup(name) ?? return among {
+        if !of.catalog.may_call(p, g, m.node, on, of.here) { continue }
+        seen = true
+        let n = g.nodes[m.node.to_u64()]
+        let left = among & ~raised
+        if left == 0 { break }
+        if !(n.kind is .Fn) && m.to == 0 { return among }
+        let sig = if n.kind is .Impl { given(p, n) } else { subject(p, n) }
+        raised |= j.raised_in(p, g, if n.kind is .Fn { sig[std.num.min(sig.len(), 1)..] } else { sig[m.from.to_u64()..m.to.to_u64()] }, n, of, a, left)
+    }
+    // It may instead be a field with a closure, which can fail in any way.
+    if seen { raised } else { among }
+}
+
+priv fn given(p: bandage.project.Project, n: bandage.graph.Node) -> [u32] from { p } {
+    let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+    parsed.given(parsed.items[n.item.to_u64()])
+}
+
+/// Where the result and the failures of a signature start: after the arrow and after `fails`, or at its end without them.
+fn parts_of(sig: [u32]) -> (u64, u64) {
+    let arrow = sig.len()
+    let depth: u32 = 0
+    for i in 0..sig.len() {
+        if depth == 0 && sig[i] == bandage.lex.ARROW && arrow == sig.len() { arrow = i + 1 }
+        if depth == 0 && sig[i] == bandage.lex.FAILS && arrow < sig.len() { return (arrow, i + 1) }
+        depth = depth_after(depth, sig[i])
+    }
+    (arrow, sig.len() + 1)
+}
+
+priv fn returns_result(p: bandage.project.Project, n: bandage.graph.Node) -> bool {
+    let sig = subject(p, n)
+    let (arrow, _) = parts_of(sig)
+    arrow < sig.len() && last_of(path_at(sig, arrow)) == bandage.lex.RESULT
+}
+
+fn last_of(path: Vec<u32>) -> u32 { if path.len() == 0 { bandage.lex.BLANK } else { path[path.len() - 1] } }
+
+/// The bits in `among` of the failures in the signature `sig` of `n`: those it lists, or the one in the `Result` it returns.
+priv fn Judge.raised_in(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, sig: [u32], n: bandage.graph.Node, of: Case, a: bandage.lint.effects.Ask, among: u64) -> u64 {
+    let (arrow, fails) = parts_of(sig)
+    if arrow >= sig.len() && fails > sig.len() { return among }
+    if a.about is .Returns { return j.raised_at(p, g, sig, arrow, n, of, among) }
+    if a.about is .Unwraps {
+        let result = path_at(sig, arrow)
+        return if arrow < sig.len() && last_of(result) == bandage.lex.RESULT && !of.returns_result { j.raised_at(p, g, sig, next_of_list(sig, arrow + result.len() * 2), n, of, among) } else { among }
+    }
+    if fails == sig.len() { return if a.is_handed { among } else { 0 } }
+    if fails < sig.len() {
+        let bits: u64 = 0
+        let i = fails
+        while i < sig.len() {
+            bits |= j.raised_at(p, g, sig, i, n, of, among & ~bits)
+            i = next_of_list(sig, i)
+        }
+        return bits
+    }
+    let result = path_at(sig, arrow)
+    match last_of(result) {
+        // The `?` after an `Option` returns `.None`.
+        bandage.lex.OPTION => 0
+        bandage.lex.RESULT => if of.returns_result { 0 } else { j.raised_at(p, g, sig, next_of_list(sig, arrow + result.len() * 2), n, of, among) }
+        _ => among
+    }
+}
+
+/// Past the next comma that is in no brackets, or past the end.
+priv fn next_of_list(words: [u32], at: u64) -> u64 {
+    let i = at
+    let depth: u32 = 0
+    while i < words.len() && !(depth == 0 && words[i] == bandage.lex.COMMA) { depth = depth_after(depth, words[i]); i += 1 }
+    i + 1
+}
+
+/// The bits in `among` of the type at `at` in the signature `sig` of `n`. A type parameter can be any.
+priv fn Judge.raised_at(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, sig: [u32], at: u64, n: bandage.graph.Node, of: Case, among: u64) -> u64 {
+    let path = path_at(sig, at)
+    if path.len() == 0 { return among }
+    if path.len() == 1 { for w in sig { if w == bandage.lex.GT { break }; if w == path[0] { return among } } }
+    j.matching(j.kind(p, g, path.view_of(), n), of.fails, among)
+}
+
+/// The bits in `among` of the type that is raised by its own name or by that of a variant.
+priv fn Judge.raised_type(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, words: Vec<u32>, of: Case, among: u64) -> u64 {
+    let k = match j.target(p, g, words.view_of(), of.here) {
+        .Item(_) => j.kind(p, g, words.view_of(), of.here)
+        .Variant => j.kind(p, g, words.view_of()[..words.len() - 1], of.here)
+        .Far => {
+            let is_variant = words.len() > 1 && p.names.is_upper(words[words.len() - 2])
+            j.kind(p, g, words.view_of()[..if is_variant { words.len() - 1 } else { words.len() }], of.here)
+        }
+        .Member(_) | .Unsure => return among
+    }
+    if k.node != bandage.lint.effects.NONE && !(g.nodes[k.node.to_u64()].kind is .Struct | .Enum) { return among }
+    j.matching(k, of.fails, among)
+}
+
+/// The bits in `among` of the type with that variant, or if none has it for sure of all that may.
+priv fn Judge.with_variant(j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, name: u32, of: Case, among: u64) -> u64 {
+    let (sure, maybe): (u64, u64) = (0, 0)
+    for i in 0..of.fails.len() {
+        let d = of.fails[i].node
+        if d == bandage.lint.effects.NONE { maybe |= bandage.lint.effects.bit_of(i); continue }
+        let n = g.nodes[d.to_u64()]
+        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+        if n.kind is .Enum { for m in parsed.members_of(parsed.items[n.item.to_u64()]) { if m.name == name { sure |= bandage.lint.effects.bit_of(i) } } }
+        else if !(n.kind is .Struct) { maybe |= bandage.lint.effects.bit_of(i) }
+    }
+    among & (if sure != 0 { sure } else { maybe })
+}
+
+/// The bits of the services that the layers of `group` and of those around it stand in for.
+priv fn Judge.given(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, group: u32) -> u64 {
+    if group == bandage.lint.effects.NONE { return 0 }
+    if j.given.lookup(group) is .Some(known) { return known }
+    let bits = j.given(p, g, of, of.links.groups[group.to_u64()].around)
+    for one in j.parts(p, g, of, group) { bits |= j.bits_given(p, of, one) }
+    j.given.insert(group, bits)
+    bits
+}
+
+/// The layers of `group` one by one, also those of the bundles in it.
+priv fn Judge.parts(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, group: u32) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let seen = Map.new<u32, bool>()
+    let layers = of.links.paths_of(of.links.groups[group.to_u64()].layers)
+    for i in 0..layers.len() / 2 {
+        let layer = j.kind(p, g, in_project(of.links, of.ids, layers[i * 2 + 1]).view_of(), of.here)
+        if layers[i * 2].len == 0 { j.add_part(p, g, layer, 0, mut seen, mut out); continue }
+        out.push(Part { layer, gives: [j.kind(p, g, in_project(of.links, of.ids, layers[i * 2]).view_of(), of.here)] })
+    }
+    out
+}
+
+priv fn Judge.add_part(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, layer: Kind, depth: u32, mut seen: Map<u32, bool>, mut out: Vec<Part>) {
+    if layer.node == bandage.lint.effects.NONE { out.push(Part { layer, gives: [] }); return }
+    if seen.lookup(layer.node) is .Some(done) {
+        if !done { out.push(Part { layer: Kind {}, gives: [] }) }
+        return
+    }
+    let n = g.nodes[layer.node.to_u64()]
+    // The C functions of a service are there for all.
+    if n.kind is .Service { out.push(Part { layer, gives: [layer] }); return }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    let .Some(t) = f.effects.of_item(n.item) else { out.push(Part { layer: Kind {}, gives: [] }); return }
+    if depth > 8 { out.push(Part { layer: Kind {}, gives: [] }); return }
+    let gives = j.listed(p, g, f.effects, p.ids[f.batch.to_u64()], t.gives, n)
+    if !t.is_bundle { out.push(Part { layer, gives: move gives }); return }
+    seen.insert(layer.node, false)
+    for one in gives { j.add_part(p, g, one, depth + 1, mut seen, mut out) }
+    seen.insert(layer.node, true)
+}
+
+/// The bits of the services that a layer certainly stands in for.
+priv fn Judge.bits_given(j: Judge, p: bandage.project.Project, of: Case, one: Part) -> u64 {
+    let bits: u64 = 0
+    for k in one.gives { bits |= j.certain(k, of.needs) }
+    if one.gives.len() > 0 || !one.layer.is_far { return bits }
+    let names = j.far_layer(p, one.layer)
+    if names == "?" { return 0 }
+    for i in 0..of.needs.len() { if of.needs[i].is_far && bandage.lint.effects.has_name(names, j.far_name(p, of.needs[i])) { bits |= bandage.lint.effects.bit_of(i) } }
+    bits
+}
+
+/// What a layer of `std` stands in for when `std` is not in the project, by name.
+priv fn Judge.far_layer(j: Judge, p: bandage.project.Project, k: Kind) -> view str {
+    if k.path.len < 3 || j.words[k.path.at.to_u64()] != bandage.lex.STD { return "?" }
+    let at = k.path.at.to_u64()
+    bandage.lint.effects.std_layer_gives(p.names.text_of(j.words[at + 1]), p.names.text_of(j.words[at + 2]), j.far_name(p, k), k.path.len > 3)
+}
+
+/// What the layers of `group` use of what is listed, and how starting them may fail.
+priv fn Judge.provided(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, group: u32, needs: u64, fails: u64) -> (u64, u64) {
+    let around = j.given(p, g, of, of.links.groups[group.to_u64()].around)
+    let parts = j.parts(p, g, of, group)
+    // One that wraps another layer of the same service may get that from outside.
+    let beside: u64 = 0
+    for one in parts { beside |= j.bits_given(p, of, one) & ~j.wrapped_by(p, g, of, one.layer) }
+    let (used, raised): (u64, u64) = (0, 0)
+    for one in parts {
+        let (a, b) = j.asked_by_layer(p, g, of, one, around | beside)
+        used |= a & ~around
+        raised |= b
+    }
+    (used & needs, raised & fails)
+}
+
+/// The services that a layer needs and stands in for at once.
+priv fn Judge.wrapped_by(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, k: Kind) -> u64 {
+    if k.node == bandage.lint.effects.NONE { return if j.far_name(p, k) == "Overlay" { bandage.lint.effects.ALL } else { 0 } }
+    if g.nodes[k.node.to_u64()].kind is .Service { return 0 }
+    j.used_in(p, g, k.node, of.needs, bandage.lint.effects.ALL)
+}
+
+/// What a layer uses and how it fails. The bits in `held` are those that other layers stand in for.
+priv fn Judge.asked_by_layer(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, of: Case, one: Part, held: u64) -> (u64, u64) {
+    let k = one.layer
+    if k.node == bandage.lint.effects.NONE {
+        if !k.is_far || j.far_layer(p, k) == "?" { return (bandage.lint.effects.ALL, bandage.lint.effects.ALL) }
+        // None of the layers of `std` can fail, and few need another service.
+        let name = j.far_name(p, k)
+        let needs = if name == "Overlay" { j.named(p, g, "Env", of.needs, bandage.lint.effects.ALL) } else if name == "Live" && j.far_layer(p, k) == "Signals" { j.named(p, g, "Process", of.needs, bandage.lint.effects.ALL) } else { 0 }
+        return (needs & ~held, 0)
+    }
+    let n = g.nodes[k.node.to_u64()]
+    if n.kind is .Service { return (0, 0) }
+    let f: view bandage.project.File = p.files[n.file.to_u64()]
+    let .Some(t) = f.effects.of_item(n.item) else { return (bandage.lint.effects.ALL, bandage.lint.effects.ALL) }
+    let .Some(needs) = j.needs_of(p, g, k.node) else { return (bandage.lint.effects.ALL, bandage.lint.effects.ALL) }
+    let (used, raised): (u64, u64) = (0, 0)
+    for e in j.listed(p, g, f.effects, p.ids[f.batch.to_u64()], t.fails, n) { raised |= j.matching(e, of.fails, bandage.lint.effects.ALL) }
+    for i in needs.from..needs.to {
+        let own = j.certain(j.kinds[i.to_u64()], of.needs)
+        if own & held == 0 { used |= j.matching(j.kinds[i.to_u64()], of.needs, bandage.lint.effects.ALL) }
+    }
+    (used, raised)
+}
+
+/// Gather candidate methods once and count the questions to divide among workers.
+/// A plain name without a receiver resolves directly, never via the method list.
+priv fn Catalog.read_methods(mut j: Catalog, p: bandage.project.Project) -> u64 {
+    let wanted: Vec<bool> = Vec.filled(p.names.len(), false)
+    let total: u64 = 0
+    for i in 0..p.files.len() {
+        let f: view bandage.project.File = p.files[i]
+        total += f.effects.asks.len()
+        if f.effects.of_impls.from != f.effects.of_impls.to && f.parsed.items.len() != 0 { j.impl_files.push(i) }
+        let ids: view Vec<u32> = p.ids[f.batch.to_u64()]
+        if !f.effects.is_read {
+            for d in f.parsed.built.derivers { for w in d.outputs { j.note_written(p, w) } }
+            // Without the rules on dead code nobody asked what its derives write.
+            if !p.groups.contains(.Dead) && f.parsed.items.any({ i => i.kind is .Trait }) { j.is_whole = false }
+        }
+        for w in f.effects.writes { j.note_written(p, ids[w.to_u64()]) }
+        for a in f.effects.asks {
+            if a.path.len == 0 || (a.path.len == 1 && !a.on_value) { continue }
+            if a.about is .Calls | .Fails | .Returns | .Unwraps {
+                let last = f.effects.words[(a.path.at + a.path.len - 1).to_u64()]
+                wanted[ids[last.to_u64()].to_u64()] = true
+            }
+        }
+    }
+    let (first, _) = p.item_offsets()
+    for i in 0..p.files.len() {
+        let parsed: view bandage.syntax.Parsed = p.files[i].parsed
+        for k in 0..parsed.items.len() {
+            let item = parsed.items[k]
+            let node = first[i] + k.to_u32()
+            if item.kind is .Fn {
+                let path = parsed.path(item)
+                if path.len() > 0 && wanted[path[path.len() - 1].to_u64()] { j.add_method(path[path.len() - 1], Method { node, from: 0, to: 0 }) }
+            } else if item.kind is .Trait | .Impl {
+                for m in parsed.members_of(item) {
+                    if !wanted[m.name.to_u64()] { continue }
+                    let words = if item.kind is .Trait { parsed.subject(item) } else { parsed.given(item) }
+                    let (from, to) = operation(words, if item.kind is .Trait { operations(words) } else { operations_of_impl(words) }, m.name) ?? (0u64, 0u64)
+                    j.add_method(m.name, Method { node, from: from.to_u32(), to: to.to_u32() })
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Notes the name of the function in the text `sym`, which is like `"fn {T}.load"`.
+priv fn Catalog.note_written(mut j: Catalog, p: bandage.project.Project, sym: u32) {
+    let text: view str = p.names.text_of(sym)
+    if text.len() <= bandage.lex.OUTPUT.len() + 1 || !text.starts_with(bandage.lex.OUTPUT) { return }
+    if p.names.find(text[bandage.lex.OUTPUT.len()..text.len() - 1]) is .Some(name) { let _ = j.written.insert(name) }
+}
+
+/// Where the operations of an impl start: after its trait, its type parameters and the type it is for.
+priv fn operations_of_impl(words: [u32]) -> u64 { std.num.min(next_semi(words, next_semi(words, 0) + 1) + 1, words.len()) }
+
+priv fn Catalog.add_method(mut j: Catalog, name: u32, m: Method) {
+    let _ = j.methods.update_or_insert(name, { => [m] }, { mut methods => methods.push(m) })
+}
+
+/// Gathers what the operations of impls need.
+priv fn Judge.read_impls(mut j: Judge, p: bandage.project.Project, g: bandage.graph.Graph, files: Vec<u64>) {
+    let all: Vec<Kind> = []
+    let seen = Map.new<u32, bool>()
+    for i in files {
+        let f: view bandage.project.File = p.files[i]
+        for k in j.listed(p, g, f.effects, p.ids[f.batch.to_u64()], f.effects.of_impls, g.nodes[g.first[i].to_u64()]) { j.unbundle(p, g, k, 0, mut seen, mut all) }
+    }
+    j.of_impls = bandage.lint.effects.Span { from: j.kinds.len().to_u32(), to: (j.kinds.len() + all.len()).to_u32() }
+    j.kinds.append_copy(all)
+}

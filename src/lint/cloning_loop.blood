@@ -1,0 +1,505 @@
+/// Branch-assigned and indexed loop-invariant clone checks for `clone-in-loop`.
+namespace bandage.lint.cloning
+
+/// An indexed receiver `base[...]` ending at `close` (`]`), just before `.clone()`.
+@derive(Copy)
+priv struct IndexedPlace {
+    base: Place
+    open: u32
+    close: u32
+}
+
+/// Cross-file type evidence when a cloned value's type is not declared in this file.
+@derive(Copy)
+priv struct TypeRef {
+    start: u32
+    end: u32
+    origin: Origin
+}
+
+/// One unresolved cross-file call or method use gathered while inspecting a loop local.
+priv struct PendingUse {
+    line: u32
+    chain: u32
+    path: Vec<u32>
+    required: u32
+    method: bool
+}
+
+/// Parse `base[index]` immediately before the dot at `dot`, rejecting slices (`..`).
+priv fn indexed_place_before(t: bandage.tokens.Tokens, dot: u32) -> Option<IndexedPlace> {
+    if dot < 3 || t.sym(dot - 1) != bandage.lex.RBRACKET { return .None }
+    let close = dot - 1
+    let open = t.partner(close)
+    if open == 0 || open + 1 >= close || close - open > 64 { return .None }
+    for i in open + 1..close {
+        if t.sym(i) == bandage.lex.DOTDOT { return .None }
+    }
+    let .Some(base) = place_before(t, open) else { return .None }
+    .Some(IndexedPlace { base, open, close })
+}
+
+/// Whether the index expression inside `open + 1 .. close` is pure and loop-invariant
+/// with respect to the loop spanning `head..body_close`.
+priv fn Scan.index_is_invariant(s: Scan, open: u32, close: u32, site_group: u32, head: u32, body_close: u32) -> bool {
+    let t = s.c.t
+    for i in open + 1..close {
+        let sym = t.sym(i)
+        match t.kind(i) {
+            .Number => {}
+            .Punct => {
+                if !(sym is bandage.lex.PLUS | bandage.lex.MINUS | bandage.lex.STAR | bandage.lex.SLASH | bandage.lex.PERCENT
+                     | bandage.lex.AMP | bandage.lex.CARET | bandage.lex.TILDE | bandage.lex.SHL | bandage.lex.SHR
+                     | bandage.lex.LPAREN | bandage.lex.RPAREN | bandage.lex.LBRACKET | bandage.lex.RBRACKET | bandage.lex.DOT) {
+                    return false
+                }
+            }
+            .Word => {
+                if t.sym(i + 1) is bandage.lex.LPAREN | bandage.lex.LBRACE { return false }
+                if i > open + 1 && t.sym(i - 1) == bandage.lex.DOT { continue }
+                if t.tokens[i.to_u64()].is_upper() { continue }
+                if sym is bandage.lex.MUT | bandage.lex.MOVE | bandage.lex.LET | bandage.lex.IF | bandage.lex.ELSE
+                    | bandage.lex.MATCH | bandage.lex.TRY | bandage.lex.CATCH | bandage.lex.LOOP | bandage.lex.FOR
+                    | bandage.lex.WHILE | bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.CONTINUE | bandage.lex.FAIL | bandage.lex.FORK
+                    && is_keyword(t, i) { return false }
+                if !is_name(t, i) { return false }
+                let .Some(idx_w) = s.binder(sym, i) else { return false }
+                if !s.shares_closure(site_group, idx_w.group) { return false }
+                if !(idx_w.at < head || idx_w.at > body_close) { return false }
+                if s.is_disturbed_read(idx_w, head, body_close) { return false }
+            }
+            .Str | .Char => return false
+        }
+    }
+    true
+}
+
+/// Element type of an indexed container place (`Vec<T>`, `[T]`, `[T; N]`, `buf<T>`).
+priv fn Scan.element_type_of(s: Scan, base: Place) -> Type {
+    let t = s.c.t
+    let .At(at) = s.type_of(base, 0) else { return .Unknown }
+    let cur = at
+    if t.sym(cur) is bandage.lex.VIEW | bandage.lex.MUT { cur += 1 }
+    if t.sym(cur) == bandage.lex.LBRACKET { return .At(cur + 1) }
+    if !t.is_word(cur) { return .Unknown }
+    let end = t.path_end(cur)
+    if (t.sym(end) == bandage.lex.VEC || t.text(end) == "buf") && t.sym(end + 1) == bandage.lex.LT {
+        .At(end + 2)
+    } else {
+        .Unknown
+    }
+}
+
+/// Extract a non-generic cross-file type path from a written type, unwrapping `Option<T>`.
+priv fn Scan.type_ref_at(s: Scan, ty: Type) -> Option<TypeRef> {
+    let t = s.c.t
+    let .At(at) = ty else { return .None }
+    let cur = at
+    for _ in 0..4 {
+        if !t.is_word(cur) { break }
+        let outer = t.path_end(cur)
+        if t.sym(outer) == bandage.lex.OPTION && (outer == cur || t.sym(cur) == bandage.lex.STD) && t.sym(outer + 1) == bandage.lex.LT {
+            let inner = outer + 2
+            if t.is_word(inner) {
+                let inner_end = t.path_end(inner)
+                if t.sym(inner_end + 1) is bandage.lex.GT | bandage.lex.SHR { cur = inner; continue }
+            }
+        }
+        break
+    }
+    if !t.is_word(cur) || t.sym(cur) is bandage.lex.VIEW | bandage.lex.MUT { return .None }
+    let end = t.path_end(cur)
+    if s.own_type_end(cur, end) is .Some(_) { return .None }
+    if end == cur && t.names.is_basic(t.sym(cur)) { return .None }
+    if t.sym(end + 1) == bandage.lex.LT || !t.tokens[end.to_u64()].is_upper() { return .None }
+    let item = s.item_index_fast(cur)
+    if item >= s.c.parsed.items.len() || (end == cur && s.is_type_param(s.c.parsed.items[item], t.sym(cur))) { return .None }
+    .Some(TypeRef { start: cur, end, origin: .Named })
+}
+
+/// Extract cross-file type evidence for a plain place `place` bound to `w`.
+priv fn Scan.loop_type_ref(s: Scan, place: Place, w: Word, ty: Type) -> Option<TypeRef> {
+    if s.type_ref_at(ty) is .Some(tr) { return .Some(tr) }
+    if !(ty is .Unknown) || place.end != place.at + 1 { return .None }
+    let t = s.c.t
+    let src = w
+    for _ in 0..4 {
+        if !(src.role is .Let) || src.value >= src.value_to { break }
+        if ends_in(t, src.value, src.value_to) is .Some(m) && t.sym(m) == bandage.lex.CLONE && m == src.value + 2 && is_name(t, src.value) {
+            if s.binder(t.sym(src.value), src.value) is .Some(prev) { src = prev; continue }
+        }
+        break
+    }
+    if !(src.role is .Let) || src.value >= src.value_to || !t.is_word(src.value) { return .None }
+    if s.binder(t.sym(src.value), src.value) is .Some(_) { return .None }
+    let val_end = src.value_to
+    while val_end > src.value && t.sym(val_end - 1) == bandage.lex.QUEST { val_end -= 1 }
+    let end = t.path_end(src.value)
+    let after = end + 1
+    let origin = if after == val_end {
+        if !t.tokens[end.to_u64()].is_upper() { return .None }
+        Origin.Constant
+    } else if t.sym(after) == bandage.lex.LPAREN && t.after(after) == val_end {
+        Origin.Result
+    } else {
+        return .None
+    }
+    if t.sym(end + 1) == bandage.lex.LT { return .None }
+    let item = s.item_index_fast(src.value)
+    if item >= s.c.parsed.items.len() { return .None }
+    .Some(TypeRef { start: src.value, end, origin })
+}
+
+/// Additional owned enum variants and struct values permitted in a loop.
+fn Scan.owned_arm(s: Scan, open: u32) -> bool {
+    let t = s.c.t
+    let end = t.partner(open)
+    if end <= open + 1 { return false }
+    // Shorthand unit variant `.None` or shorthand struct variant `.Some { .. }`.
+    let cur = open + 1
+    if t.sym(cur) == bandage.lex.DOT {
+        if cur + 1 >= end || !t.is_word(cur + 1) || !t.tokens[(cur + 1).to_u64()].is_upper() { return false }
+        if cur + 2 == end { return true }
+        return cur + 2 < end && t.sym(cur + 2) == bandage.lex.LBRACE && t.after(cur + 2) == end
+    }
+    if !t.is_word(cur) { return false }
+    // Dotted path with optional `<...>` type arguments: `Option<T>.None` or `QueryRequest { .. }`.
+    let last_word = cur
+    let depth: u32 = 0
+    let i = cur
+    while i < end {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LBRACE && depth == 0 {
+            return t.after(i) == end && t.tokens[last_word.to_u64()].is_upper()
+        }
+        if sym == bandage.lex.LT { depth += 1; i += 1; continue }
+        if sym == bandage.lex.GT {
+            if depth == 0 { return false }
+            depth -= 1
+            i += 1
+            continue
+        }
+        if sym == bandage.lex.SHR {
+            if depth < 2 { return false }
+            depth -= 2
+            i += 1
+            continue
+        }
+        if depth > 0 {
+            if bandage.lex.is_open(sym) { i = t.after(i) } else { i += 1 }
+            continue
+        }
+        if t.is_word(i) { last_word = i; i += 1; continue }
+        if sym == bandage.lex.DOT { i += 1; continue }
+        return false
+    }
+    depth == 0 && t.tokens[last_word.to_u64()].is_upper()
+}
+
+/// Match `let v = <from..end>` or `let v = if ... { <from..end> } else { <arm> }`
+/// (or swapped arms) where `v` is declared inside loop `turn`.
+priv fn Scan.loop_binding(s: Scan, site: Site, from: u32, end: u32, turn: u32) -> Option<Word> {
+    let t = s.c.t
+    let group = s.groups[site.group.to_u64()]
+    let (stmt, start, to) = if t.sym(from - 1) is bandage.lex.ASSIGN | bandage.lex.GE {
+        let .Some((_, st)) = s.statement(site, from) else { return .None }
+        (st, from, end)
+    } else {
+        s.branch_initializer(group, from, end, true)?
+    }
+    if t.sym(stmt) != bandage.lex.LET { return .None }
+    let name = if t.sym(stmt + 1) == bandage.lex.MUT { stmt + 2 } else { stmt + 1 }
+    if !is_name(t, name) { return .None }
+    let body = s.groups[turn.to_u64()]
+    if name <= body.open || name >= body.close { return .None }
+    s.binding_at(name, start, to)
+}
+
+/// Whether `ty` is a known built-in type whose `is_reader` methods only borrow `self`.
+priv fn Scan.is_builtin_reader_type(s: Scan, ty: Type) -> bool {
+    match ty {
+        .Text | .List => true
+        .At(at) => {
+            let t = s.c.t
+            let cur = if t.sym(at) is bandage.lex.VIEW | bandage.lex.MUT { at + 1 } else { at }
+            if t.sym(cur) == bandage.lex.LBRACKET { return true }
+            if !t.is_word(cur) { return false }
+            let end = t.path_end(cur)
+            if s.own_type_end(cur, end) is .Some(_) { return false }
+            if end == cur && t.sym(cur) == bandage.lex.STR { return true }
+            if !(end == cur || (end == cur + 2 && t.sym(cur) == bandage.lex.STD)) { return false }
+            let esym = t.sym(end)
+            esym is bandage.lex.VEC | bandage.lex.OPTION
+                || t.text(end) is "Map" | "Set" | "OrderedMap" | "SecureMap" | "BTreeMap" | "VecDeque" | "Bytes" | "Builder"
+        }
+        _ => false
+    }
+}
+
+priv fn add_pending_use(mut reqs: Vec<PendingUse>, move item: PendingUse) -> bool {
+    for i in 0..reqs.len() {
+        if reqs[i].method == item.method && reqs[i].chain == item.chain && reqs[i].line == item.line && reqs[i].path == item.path {
+            reqs[i].required |= item.required
+            return true
+        }
+    }
+    if reqs.len() >= 32 { return false }
+    reqs.push(move item)
+    true
+}
+
+/// Inspect every use of loop local `v` in `v.from..v.to`. Returns `true` only if `v` has
+/// at least one use and every use is proven read-only locally or recorded as a cross-file
+/// `PendingUse` whose parameter slot must be a read-borrow.
+priv fn Scan.collect_loop_uses(s: Scan, v: Word, v_ty: Type, mut reqs: Vec<PendingUse>) -> bool {
+    let sh = s.slots[v.sym.to_u64() & s.slot_mask]
+    if (sh.meta & SLOT_COUNT_MASK) > MOST_USES { return false }
+    let t = s.c.t
+    let k = sh.head
+    let uses: u32 = 0
+    while k != NONE {
+        let u = s.words[k.to_u64()]
+        k = u.next
+        if u.sym != v.sym || u.role.binds() || u.at < v.from || u.at >= v.to { continue }
+        let .Some(bound) = s.binder(u.sym, u.at) else { return false }
+        if bound.at != v.at { continue }
+        if !s.shares_closure(u.group, v.group) || s.is_in_fork(u.group) { return false }
+        uses += 1
+        if u.role is .Shown { continue }
+        let before = t.sym(u.at - 1)
+        if before is bandage.lex.MUT | bandage.lex.MOVE { return false }
+        let (end, method) = s.path_after(u.at)
+        if t.sym(end) == bandage.lex.ASSIGN
+            || (t.sym(end + 1) == bandage.lex.ASSIGN && t.kind(end) is .Punct && !bandage.lex.is_close(t.sym(end)) && !t.starts_line(end)) {
+            return false
+        }
+        if method is .Some(mname) {
+            if t.sym(mname) == bandage.lex.CLONE && t.sym(mname + 1) == bandage.lex.LPAREN && t.partner(mname + 1) == mname + 2 {
+                continue
+            }
+            if t.sym(mname + 1) != bandage.lex.LPAREN { return false }
+            if s.callee(mname + 1) is .Some(callee) {
+                if callee.shift != 1 { return false }
+                let .Some(slot) = s.slot(callee, 0, NONE) else { return false }
+                if !(slot.role is .Param) || t.sym(slot.type_at) == bandage.lex.MUT { return false }
+                if !s.ends_borrow(t.after(callee.params), s.c.parsed.items[callee.item.to_u64()].to) { return false }
+                continue
+            }
+            if end == u.at + 1 && is_reader(t.text(mname)) && s.is_builtin_reader_type(v_ty) { continue }
+            let chain = s.c.input.call_at(mname) ?? NONE
+            if chain == NONE && (end != u.at + 1 || !s.same_receiver(u.at, mname)) { return false }
+            if !add_pending_use(mut reqs, move PendingUse { line: t.line(mname), chain, path: [t.sym(mname)], required: 1u32, method: true }) { return false }
+            continue
+        }
+        if end == u.at + 1 && (t.sym(end) is bandage.lex.EQUAL | bandage.lex.UNEQUAL || before is bandage.lex.EQUAL | bandage.lex.UNEQUAL) {
+            continue
+        }
+        if end > u.at + 1 && (t.text(end - 1) == "len" || s.class_of(s.type_in(v_ty, Place { at: u.at, end })) is .Copies) {
+            continue
+        }
+        if end != u.at + 1 { return false }
+        let open = s.groups[u.group.to_u64()].open
+        if t.sym(open) != bandage.lex.LPAREN || open == 0 || !t.is_word(open - 1) { return false }
+        let name = open - 1
+        if t.tokens[name.to_u64()].is_upper() { return false }
+        let .Some(arg) = s.argument(open, u.at, end) else { return false }
+        if arg.moves { return false }
+        if s.callee(open) is .Some(callee) {
+            if s.borrows(callee, arg, false) is .None { return false }
+            continue
+        }
+        if is_std_borrower(t, open) || s.builtin_borrows(open, arg) { continue }
+        if arg.label != NONE { return false }
+        let first = first_word(t, name)
+        let chained = first > 0 && t.sym(first - 1) == bandage.lex.DOT
+        let is_meth = chained || s.binder(t.sym(first), first) is .Some(_)
+        if is_meth && !chained && first == name { return false }
+        let shift: u32 = if is_meth { 1 } else { 0 }
+        let index = arg.index + shift
+        if index >= 32 { return false }
+        let path: Vec<u32> = []
+        let chain = NONE
+        let line = t.line(if is_meth { name } else { first })
+        if is_meth {
+            chain = s.c.input.call_at(name) ?? NONE
+            if chain == NONE {
+                if chained { if !s.unique_method_on_line(name) { return false } }
+                else if !s.same_receiver(first, name) { return false }
+            }
+            path.push(t.sym(name))
+        } else {
+            let at = first
+            while at <= name { path.push(t.sym(at)); at += 2 }
+        }
+        if !add_pending_use(mut reqs, move PendingUse { line, chain, path: move path, required: 1u32 << index, method: is_meth }) { return false }
+    }
+    uses > 0
+}
+
+/// Queue a cross-file `LoopCheck` into `b`.
+priv fn Scan.push_loop_check(s: Scan, at: u32, tref: Option<TypeRef>, reqs: Vec<PendingUse>,
+                             move message: str, mut cache: JudgeCache, mut b: Borrows) {
+    let t = s.c.t
+    let item = s.item_index_fast(at)
+    if item >= s.c.parsed.items.len() { return }
+    let owns = tref is .None
+    let type_from = b.loop_words.len().to_u32()
+    let type_origin = Origin.Named
+    if tref is .Some(tr) {
+        type_origin = tr.origin
+        let i = tr.start
+        while i <= tr.end { b.loop_words.push(t.sym(i)); i += 2 }
+    }
+    let type_to = b.loop_words.len().to_u32()
+    let req_from = b.loop_reqs.len().to_u32()
+    for req in reqs {
+        let word_from = b.loop_words.len().to_u32()
+        for sym in req.path { b.loop_words.push(sym) }
+        let word_to = b.loop_words.len().to_u32()
+        b.loop_reqs.push(LoopReq { line: req.line, chain: req.chain, word_from, word_to, required: req.required, method: req.method })
+    }
+    let req_to = b.loop_reqs.len().to_u32()
+    let hit = bandage.lint.Hit { rule: .CloneInLoop, line: t.line(at), name: cache.owner(s, at), message: move message, advisory: false, edit: .None }
+    b.loops.push(LoopCheck { item: item.to_u32(), owns, type_origin, type_from, type_to, req_from, req_to, steady: true, hit })
+}
+
+/// Textual rendering of a token range `from..to` for diagnostic messages.
+priv fn Scan.shown_range(s: Scan, from: u32, to: u32) -> str {
+    let out = ""
+    for i in from..to { out.push(s.c.t.text(i)) }
+    out
+}
+
+/// Check a plain place `.clone()` assigned to a loop local (directly or via `if/else`)
+/// when the existing file-local `only_read` path did not already emit or queue a finding.
+fn Scan.judge_loop_value(s: Scan, site: Site, place: Place, w: Word, ty: Type, class: Class, turn: u32,
+                         mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    if turn == NONE || turn == DEEP || !c.enabled(.CloneInLoop) || class is .Copies || is_view_binding(t, w) || s.is_in_fork(site.group) { return }
+    if !s.shares_closure(site.group, w.group) { return }
+    let .Some(v) = s.loop_binding(site, place.at, site.dot + 4, turn) else { return }
+    let eff_ty = if ty is .Unknown && t.sym(v.at + 1) == bandage.lex.COLON { Type.At(v.at + 2) } else { ty }
+    let eff_class = if !(class is .Unknown) { class } else { s.class_of(eff_ty) }
+    if eff_class is .Copies { return }
+    let tref: Option<TypeRef> = if eff_class is .Owns { .None } else if s.loop_type_ref(place, w, ty) is .Some(tr) {
+        .Some(tr)
+    } else {
+        s.type_ref_at(eff_ty)
+    }
+    if !(eff_class is .Owns) && tref is .None { return }
+    if !s.is_same_each_turn(site, place, w, turn) { return }
+    let reqs: Vec<PendingUse> = []
+    if !s.collect_loop_uses(v, eff_ty, mut reqs) { return }
+    let message = "`${s.shown(place)}` can be copied repeatedly in this loop. Copy it once before the loop, or read it without a copy."
+    if eff_class is .Owns && reqs.len() == 0 {
+        c.flag(.CloneInLoop, place.at, message, mut out)
+    } else {
+        s.push_loop_check(place.at, tref, reqs, move message, mut cache, mut b)
+    }
+}
+
+/// Check an indexed place `base[index].clone()` for `clone-in-loop`, either passed
+/// directly to a read-only consumer or bound to a loop local that is only read.
+fn Scan.judge_indexed_loop(s: Scan, site: Site, mut cache: JudgeCache, mut out: Vec<bandage.lint.Hit>, mut b: Borrows) {
+    let c = s.c
+    let t = c.t
+    if !c.enabled(.CloneInLoop) || t.partner(site.dot + 2) != site.dot + 3 || s.is_in_fork(site.group) { return }
+    let .Some(idx) = indexed_place_before(t, site.dot) else { return }
+    let .Some(w) = s.binder(t.sym(idx.base.at), idx.base.at) else { return }
+    let turn = s.around(site.group, idx.base.at, .Loop)
+    if turn == NONE || turn == DEEP || !s.shares_closure(site.group, w.group) { return }
+    let body = s.groups[turn.to_u64()]
+    let head = s.head_of(body)
+    if !s.is_same_each_turn(site, idx.base, w, turn) { return }
+    if !s.index_is_invariant(idx.open, idx.close, site.group, head, body.close) { return }
+    let from = idx.base.at
+    let end = site.dot + 4
+    let elem_ty = s.element_type_of(idx.base)
+    let elem_class = s.class_of(elem_ty)
+    if elem_class is .Copies { return }
+
+    // 1. Direct read-only use: borrowing call, comparison, `for` iterable, or cross-file call.
+    let group = s.groups[site.group.to_u64()]
+    let lent = s.lent_to(group.open, from, end)
+    let direct_read = lent is .Some(_) || t.sym(end) is bandage.lex.EQUAL | bandage.lex.UNEQUAL
+        || t.sym(from - 1) is bandage.lex.IN | bandage.lex.EQUAL | bandage.lex.UNEQUAL
+    if direct_read {
+        let eff_class = if !(elem_class is .Unknown) { elem_class }
+            else if lent is .Some(at) && at != group.open { s.class_at(at, 0) }
+            else { Class.Unknown }
+        if eff_class is .Copies { return }
+        if lent is .Some(_) {
+            let call = ReadCall { open: group.open }
+            if s.conflicts(w, first_word(t, group.open - 1), group.close, true, mut call, mut cache) { return }
+        }
+        let hint = if lent is .Some(_) { "The function it is passed to only borrows it, so pass it as it is." } else { "Copy it once before the loop, or read it without a copy." }
+        if eff_class is .Owns {
+            let shown = s.shown_range(from, idx.close + 1)
+            c.flag(.CloneInLoop, from, "`$shown` can be copied repeatedly in this loop. $hint", mut out)
+        } else if s.type_ref_at(elem_ty) is .Some(tr) {
+            let shown = s.shown_range(from, idx.close + 1)
+            s.push_loop_check(from, .Some(tr), [], "`$shown` can be copied repeatedly in this loop. $hint", mut cache, mut b)
+        }
+        return
+    }
+
+    // 2. Direct cross-file call argument `f(bases[i].clone())` or `x.m(bases[i].clone())`.
+    if t.sym(group.open) == bandage.lex.LPAREN && group.open > 0 && t.is_word(group.open - 1)
+        && !t.tokens[(group.open - 1).to_u64()].is_upper() && s.callee(group.open) is .None {
+        if s.argument(group.open, from, end) is .Some(arg) && !arg.moves && arg.label == NONE {
+            let name = group.open - 1
+            let first = first_word(t, name)
+            let chained = first > 0 && t.sym(first - 1) == bandage.lex.DOT
+            let is_meth = chained || s.binder(t.sym(first), first) is .Some(_)
+            if !(is_meth && !chained && first == name) {
+                let shift: u32 = if is_meth { 1 } else { 0 }
+                let index = arg.index + shift
+                let tref = if elem_class is .Owns { Option<TypeRef>.None } else { s.type_ref_at(elem_ty) }
+                if index < 32 && (elem_class is .Owns || tref is .Some(_)) {
+                    let scan_from = if chained { expr_start(t, first - 1, s.open) ?? NONE } else { first }
+                    if scan_from != NONE {
+                        let call = ReadCall { open: group.open, shift, required: 1u32 << index }
+                        if !s.conflicts(w, scan_from, group.close, true, mut call, mut cache) {
+                            let chain = if is_meth { s.c.input.call_at(name) ?? NONE } else { NONE }
+                            let ok_recv = !is_meth || chain != NONE || (if chained { s.unique_method_on_line(name) } else { s.same_receiver(first, name) })
+                            if ok_recv {
+                                let path: Vec<u32> = []
+                                if is_meth { path.push(t.sym(name)) } else {
+                                    let at = first
+                                    while at <= name { path.push(t.sym(at)); at += 2 }
+                                }
+                                let req = PendingUse { line: t.line(if is_meth { name } else { first }), chain, path: move path, required: call.required, method: is_meth }
+                                let shown = s.shown_range(from, idx.close + 1)
+                                let message = "`$shown` can be copied repeatedly in this loop. The function it is passed to only borrows it, so pass it as it is."
+                                s.push_loop_check(from, tref, [move req], move message, mut cache, mut b)
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Assigned to a loop local (directly or via `if/else`) whose uses only borrow it.
+    let .Some(v) = s.loop_binding(site, from, end, turn) else { return }
+    let eff_ty = if elem_ty is .Unknown && t.sym(v.at + 1) == bandage.lex.COLON { Type.At(v.at + 2) } else { elem_ty }
+    let eff_class = if !(elem_class is .Unknown) { elem_class } else { s.class_of(eff_ty) }
+    if eff_class is .Copies { return }
+    let tref: Option<TypeRef> = if eff_class is .Owns { .None } else if s.type_ref_at(elem_ty) is .Some(tr) {
+        .Some(tr)
+    } else {
+        s.type_ref_at(eff_ty)
+    }
+    if !(eff_class is .Owns) && tref is .None { return }
+    let reqs: Vec<PendingUse> = []
+    if !s.collect_loop_uses(v, eff_ty, mut reqs) { return }
+    let shown = s.shown_range(from, idx.close + 1)
+    let message = "`$shown` can be copied repeatedly in this loop. Copy it once before the loop, or read it without a copy."
+    if eff_class is .Owns && reqs.len() == 0 {
+        c.flag(.CloneInLoop, from, message, mut out)
+    } else {
+        s.push_loop_check(from, tref, reqs, move message, mut cache, mut b)
+    }
+}

@@ -1,0 +1,171 @@
+/// Calls into packages that a manifest asks for and that are not here. `TWO` is that of the receiver tests.
+namespace bandage.check
+
+/// Which of `A.go` and `B.go` nothing uses beside `uses`, in a package that asks for `pg`.
+fn idle_beside(uses: str, more: str, dep: str = "Dep { name: \"pg\", source: .Blood }") -> str {
+    let files = app("keep()\n$uses", "$TWO$more")
+    for f in mut files { if f.0 == "package.blood" { f.1 = "Package { name: \"app\", entry: \"app.main\", deps: [$dep] }" } }
+    let ids = "${found(files, [.Dead])}\n"
+    "${if ids.contains(".A.go\n") { "A" } else { "" }}${if ids.contains(".B.go\n") { "B" } else { "" }}"
+}
+
+test "a package that is not here gives only what goes in" {
+    for (uses, expected) in [
+        ("pg.connect(\"x\").go()", "AB")
+        ("let c = pg.connect(\"x\")?\nc.go()", "AB")
+        ("let c = pg.connect(pg.Config.from_url(\"x\")?)?\ndefer c.go()", "AB")
+        ("let c: pg.Pool = outside()\nc.go()", "AB")
+        ("pg\"select $${1}\".go()", "AB")
+        ("let rows = pg\"select 1\".query_as<B>()?\nfor r in rows { r.go() }", "A")
+        ("let rows = pg\"select 1\".query_as<Pair>()?\nrows.retain({ r => r.b.go() > 0 })", "A")
+        ("if pg.first<Pair>(\"x\")? is .Some(p) { p.many[0].go() }", "A")
+        ("let v: pg.View<B> = outside()\nv.at(1).go()", "A")
+        ("let p: pg.Pool = outside()\nlet turn = try { p.advance()? } catch { e => fail e }\nmatch turn { .Open(s) => { s.go(); keep_it(s) }, .Waiting(n) => n.go() }", "AB")
+        ("let img = pg.shrink(pg.Image { w: 1, bytes: text() }, SIZE)?\nimg.go()", "AB")
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, "\nconst SIZE: u32 = 1\nfn text() -> Vec<u8> { [] }"), expected) }
+}
+
+test "a package that is not here may give what was put in, and later code may tell what it gives" {
+    let more = "\ntrait Job { type Out; fn run(j: Self) -> Self.Out; }\nstruct Work { n: u64 }\nimpl Job for Work { type Out = A; fn run(j: Work) -> A { a() } }\nfn keep_a(x: A) {}"
+    for uses in [
+        "pg.wrap(a()).go()"
+        "pg.wrap(pg.Box { it: a() }).go()"
+        "pg.later({ => a() }).go()"
+        "let x = pg.decode(\"1\")?\nkeep_a(x)\nx.go()"
+        "let q = pg.queue(1)\nq.push(a())\nq.front().go()"
+        "let q = pg.queue(1)\nq.each { x => keep_a(x) }\nq.front().go()"
+        "let x: Option<A> = .None\nlet y = pg.decode(\"1\")?\nx = .Some(y)\ny.go()"
+        "let x = pg.decode(\"1\")?\nlet y = pg.wrap(x)\nkeep_a(x)\ny.go()"
+        "let m = std.sync.Mutex.new(a())\nstd.sync.Mutex.into_inner(move m).go()"
+        "let m = std.sync.Mutex.new(a())\npg.open(m).go()"
+        // Its code can call what `Work` has for a trait.
+        "pg.start<Work>(\"x\").go()"
+        // Packages of a workspace may know each other.
+        "gone.connect(\"x\").go()"
+    ] { std.test.assert_eq_str(uses, if idle_beside(uses, more).contains("A") { "A is said to be unused" } else { "" }, "") }
+    // Without a source it may be a member that was not found, which can know the types of the project.
+    std.test.assert_eq_str("no source", idle_beside("pg.connect(\"x\").go()", "", "Dep { name: \"pg\" }"), "")
+}
+
+test "what a name was needed for before it is passed on stays known" {
+    let more = "\nfn hand(x: u64) {}"
+    for (uses, expected) in [
+        ("let c = pg.connect(\"x\")?\nc.go()\nhand(c)", "AB")
+        ("let c = pg.connect(\"x\")?\nlet n = c.len()\nhand(c)\nc.go()", "AB")
+        // What it holds may have been told by `hand`.
+        ("let c = pg.connect(\"x\")?\nlet n = c.len()\nhand(c)\nc.front().go()", "")
+        ("let c = pg.connect(\"x\")?\nhand(c)\nc.go()", "")
+        // A name has one type, so what it gets later tells that as well.
+        ("let c = pg.connect(\"x\")?\nif yes { c = b() }\nc.go()", "A")
+    ] { std.test.assert_eq_str(uses, idle_beside(uses, more), expected) }
+}
+
+test "errors and results of the standard library are its own, with type arguments as well" {
+    for (uses, expected) in [
+        ("let x = std.json.decode<A>(text) catch { bad => fail bad.go() }", "AB")
+        ("match (try std.json.decode<Pair>(text)) { .Ok(_) => 1, .Err(bad) => bad.go() }", "AB")
+        ("let ok = (try std.num.parse_f64(text)).go()", "AB")
+        ("let s = std.text.strip_suffix(text, \"/\") ?? text\nlet end = std.text.find(s, \"/\") ?? 0\ns.go()", "AB")
+        ("let l = std.num.min(b(), b())\nl.go()", "A")
+        ("std.sync.Mutex.into_inner<B>(outside()).go()", "A")
+        ("let x = std.sync.Shared.with<Pair, B>(outside()) { p => p.b }\nx.go()", "A")
+        ("std.mem.replace<B>(mut it, b()).go()", "A")
+        ("if std.mem.replace<Option<B>>(mut it, .None) is .Some(x) { x.go() }", "A")
+    ] { std.test.assert_eq_str(uses, idle("let text = \"\"\n$uses", ""), expected) }
+    std.test.assert_eq_str("code can fail as it likes", idle("std.run<B>({ => fail a() }) catch { e => e.go() }", ""), "")
+}
+
+test "the second parameter tells what the first leaves open" {
+    let more = "\nstruct Page { n: u64 }\nfn Page.cut<T>(p: Page, move rows: Vec<T>) -> Vec<T> { rows }\nfn page() -> Page { outside() }"
+    for uses in ["for x in page().cut(list()) { x.go() }", "let p = page()\nlet found = [x.clone() for x in list()]\nlet shown = p.cut(move found)\nshown[0].go()"] {
+        std.test.assert_eq_str(uses, idle(uses, more), "A")
+    }
+    std.test.assert_eq_str("unknown", idle("for x in page().cut(outside()) { x.go() }", more), "")
+}
+
+test "a function of a service is no method of a value" {
+    let more = "\nservice Store { fn read(n: u64) -> u64; }\nfn Store.put(key: str, n: u64) -> u64 { n }"
+    let files = app("let _ = Store.read(1)\nlet m: Map<str, u64> = outside()\nlet _ = m.put(\"a\", 1)", more)
+    std.test.assert_eq_str("on a map", found_of("put", files), "unused-function:main.blood:app.Store.put")
+    std.test.assert_eq_str("by its name", found_of("put", app("let _ = Store.read(1)\nStore.put(\"a\", 1)", more)), "")
+    std.test.assert_eq_str("on something unknown", found_of("put", app("let _ = Store.read(1)\noutside().put(1)", more)), "unused-function:main.blood:app.Store.put")
+}
+
+test "a tagged string is what its tag makes" {
+    let more = "\nstruct Html { b: B }\nstruct Builder { n: u64 }\n@interpolator\nfn app.html.begin(holes: u64, size: u64) -> Builder { Builder { n: 0 } }\nfn Builder.finish(b: Builder) -> Html { outside() }"
+    for uses in ["app.html\"x\".b.go()", "let h = app.html\"x\"\nh.b.go()", "let all = [app.html\"$$n\" for n in numbers()]\nall[0].b.go()"] {
+        std.test.assert_eq_str(uses, idle(uses, more), "A")
+    }
+}
+
+test "a name bound in a parenthesis or an unwrapped closure keeps its type" {
+    for uses in [
+        "assert (maybe() is .Some(x)) && x.go() > 0"
+        "let n = std.sync.Mutex.with<B, u64>(outside(), { mut x: B => x.go() })"
+        "let x = a()\nassert (maybe() is .Some(x)) && x.go() > 0"
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), "A") }
+    let uses = "assert !(maybe() is .Some(x)) && x.go() > 0"
+    std.test.assert_eq_str(uses, if idle(uses, "").contains("A") { "A is said to be unused" } else { "" }, "")
+}
+
+test "a hole in a string of a hole sees the names around it unless one between hides them" {
+    for (uses, expected) in [
+        ("let x = b()\nlet s = \"$${say(\"$${x.go()}\")}\"", "A")
+        ("let xs = list()\nlet s = \"$${say(\"$${xs.any({ x => x.go() > 0 })}\")}\"", "A")
+        ("let x = b()\nlet s = \"$${[\"$${x.go()}\" for x in outside()]}\"", "")
+        ("let x = b()\nlet s = \"$${outside().map({ x => \"$${x.go()}\" })}\"", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, "\nfn say(s: str) -> str { s }"), expected) }
+}
+
+test "a closed SDK type is recognized only in a package that asks Blood for it" {
+    let enter = "let c = terminal.WakeChannel.open()?\nuse_channel(c)\nc.go()"
+    std.test.assert_eq_str("bundled", idle_beside(enter, "", "Dep { name: \"terminal\", source: .Blood }"), "AB")
+    std.test.assert_eq_str("path", idle_beside(enter, "", "Dep { name: \"terminal\", source: .Path { path: \"../terminal\" } }"), "")
+    let m = "\nnamespace terminal\nstruct WakeChannel { n: u64 }\nfn WakeChannel.open() -> app.B { app.b() }"
+    std.test.assert_eq_str("workspace", idle_beside("terminal.WakeChannel.open().go()", m, "Dep { name: \"terminal\", source: .Blood }"), "A")
+}
+
+test "a caught failure does not tell the type argument of the successful call" {
+    let stmt = "let next = try { x.more()? } catch { e => fail e }\nmatch next { .Done(val) => val.go(), _ => 1 }"
+    std.test.assert_eq_str("success", idle_beside("let x: pg.Stream = outside()\n$stmt", ""), "AB")
+    std.test.assert_eq_str("generic catch", idle("(std.json.decode(\"1\") catch { _ => b() }).go()", ""), "")
+}
+
+test "a channel gives its element, also in a nested match" {
+    let more = "enum Work { Item { value: B }, Stop }"
+    let feed = "while (try jobs.recv()).ok() is .Some(job) { match job { .Item { value } => value.go(), .Stop => 0 } }"
+    std.test.assert_eq_str("channel", idle("let jobs: std.sync.Channel<Work> = outside()\n$feed", more), "A")
+    std.test.assert_eq_str("untyped", idle("let jobs = outside()\n$feed", more), "")
+    std.test.assert_eq_str("receiver", idle("let s: std.sync.Receiver<B> = outside()\ns.recv()?.go()", more), "A")
+}
+
+test "the key and value passed to a map callback are different arguments" {
+    let m = "let m: Map<A, B> = outside()"
+    std.test.assert_eq_str("key", idle("$m\nm.for_each { k, v => k.go() }", ""), "B")
+    std.test.assert_eq_str("value", idle("$m\nm.for_each_mut { k, mut v => v.go() }", ""), "A")
+}
+
+test "the second argument goes into a type of a package that is not here as well" {
+    for uses in ["let w = pg.With.new(200, b())\nw.body.go()", "let w = pg.With.new(200, b()).with_status(201)\nw.body.go()", "let one = b()\nlet w = pg.With.new(200, one)\nw.body.go()"] {
+        std.test.assert_eq_str(uses, idle_beside(uses, ""), "")
+    }
+    std.test.assert_eq_str("numbers", idle_beside("let w = pg.With.new(200, 5 * 4)\nw.body.go()", ""), "AB")
+}
+
+const FROM_STORE: [str; 4] = ["store.REX.go()", "store.Kind.REX.go()", "let h: store.Holder = unknown()\nh.b.go()", "let h = store.Holder.new()\nh.b.go()"]
+
+test "a package of the workspace that is missing may use the types of others" {
+    for uses in FROM_STORE {
+        std.test.assert_eq_str(uses, idle_beside(uses, "", "Dep { name: \"store\", source: .Path { path: \"../store\" } }"), "")
+        // Code from elsewhere cannot know those.
+        std.test.assert_eq_str(uses, idle_beside(uses, "", "Dep { name: \"store\", source: .Blood }"), "AB")
+    }
+}
+
+test "a file that cannot be read may define what a path starts from" {
+    for uses in FROM_STORE {
+        let files = app("keep()\n$uses", TWO)
+        files.push(("store.blood", "pub const REX: app.B = app.b()\nfn broken( {"))
+        assert !found(files, [.Dead]).contains(".go")
+    }
+}

@@ -1,0 +1,42 @@
+namespace bandage.live
+
+test "overflow annotations follow changes to a helper in a different file" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\" }")
+            ("main.blood", "namespace app\n@cold @overflow(wrap)\npriv fn wrap(n: u64) -> u64 { read(n) }")
+            ("lib.blood", "namespace app\nfn read(n: u64) -> u64 { n }")
+        ]
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())? }
+        let seen: Vec<bool> = []
+        for prefix in ["@inline(always) ", "", "@inline ", "@inline(never) "] {
+            put(mut files, "lib.blood", "namespace app\n${prefix}fn read(n: u64) -> u64 { n + 1 }")
+            l.named.insert("lib.blood")
+            let report = told_live(mut l, files)
+            assert report == told_afresh(files)
+            seen.push(report.contains("redundant-overflow-wrap"))
+        }
+        assert seen == [false, true, false, true]
+    }
+}
+
+test "collection receiver lints change when a sibling field type is edited" {
+    provide { std.tasks.PoolTasks } {
+        let head = "namespace app\nstruct Custom {}\nstruct Batch { values: "
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\" }")
+            ("lib.blood", "$head Custom }")
+            ("main.blood", "namespace app\nfn read(move b: Batch) {\nlet Batch { values: v } = move b\nv.reverse()\nloop { let _ = v.pop() ?? break }\n}")
+        ]
+        let l = provide { bandage.source.Held(files.clone()) } { Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())? }
+        let seen: Vec<bool> = []
+        for ty in ["Vec<u64>", "Custom", "Vec<u64>"] {
+            put(mut files, "lib.blood", "$head$ty }")
+            l.named.insert("lib.blood")
+            let told = told_live(mut l, files)
+            assert told == told_afresh(files)
+            seen.push(told.contains("reverse-pop-drain"))
+        }
+        assert seen == [true, false, true]
+    }
+}

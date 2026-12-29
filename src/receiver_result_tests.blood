@@ -1,0 +1,207 @@
+/// Types that a declaration tells: of what an operation returns, of what a variant holds and of built-in values.
+namespace bandage.check
+
+test "a service or trait operation returns the type that its declaration says" {
+    let more = """
+        service Store<T> {
+            fn first() -> A
+            fn get(id: u64) -> B fails { Bad }
+            fn list(from: u64) -> Vec<B> requires from > 0;
+            fn any() -> T;
+            fn later() -> Option<B>;
+        }
+        trait Made { fn made(n: u64) -> Self; fn b_of(x: Self) -> B { b() } }
+        """
+    for (uses, expected) in [
+        ("Store.first().go()", "B")
+        ("let x = Store.get(1)?\nx.go()", "A")
+        ("let x = Store.get(1) ?? b()\nx.go()", "A")
+        ("Store.list(1)[0].go()", "A")
+        ("if Store.later() is .Some(x) { x.go() }", "A")
+        ("Made.b_of(outside()).go()", "A")
+        // Any type may stand for these.
+        ("Store.any().go()", "")
+        ("Made.made(1).go()", "")
+        ("Store.missing().go()", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+}
+
+test "attributes in a variant come before the name or the type of what it holds" {
+    let more = """
+        enum Told { Named { @meta.Ids(role: "x", of: [1, 2]) it: B, @plain other: A }, Bare(@meta.Id("n") B, A), No }
+        fn told() -> Told { outside() }
+        """
+    for (uses, expected) in [
+        ("match told() { .Named { it, .. } => it.go(), _ => 0 }", "A")
+        ("match told() { .Named { other, .. } => other.go(), _ => 0 }", "B")
+        ("match told() { .Bare(x, _) => x.go(), _ => 0 }", "A")
+        ("match told() { .Bare(_, x) => x.go(), _ => 0 }", "B")
+        ("match told() { .Named { gone, .. } => gone.go(), _ => 0 }", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+}
+
+test "a literal of a variant is of its enum" {
+    let more = "enum Told { Named { n: u64 }, No }\nfn Told.go(t: Told) -> u64 { 0 }"
+    let uses = "let x = Told.Named { n: 1 }\nx.go()"
+    std.test.assert_eq_str("variant", idle(uses, more), "AB")
+    std.test.assert_eq_str("option", idle("if maybe() is .Some { value: x } { x.go() }", ""), "A")
+}
+
+test "what is left of a call that can fail is what it returns" {
+    std.test.assert_eq_str("default", idle("let x = hard() ?? b()\nx.go()", ""), "A")
+    // The default is for the failure, so the option stays.
+    std.test.assert_eq_str("option", idle("let m = hard_maybe() ?? .None\nif m is .Some(x) { x.go() }", ""), "B")
+    std.test.assert_eq_str("not what is in it", idle("let x = hard_maybe() ?? outside()\nx.go()", ""), "AB")
+    // It is not certain that a call fails which only passes on what a closure may fail with.
+    let more = "fn tried<T, E>(x: T, f: |u64| -> u64 fails E) -> Option<T> fails E { .None }"
+    std.test.assert_eq_str("passed on", idle("let x = tried(b(), { n => n }) ?? outside()\nx.go()", more), "")
+}
+
+/// Which `len` or `trim` nothing uses, with a `std` as small as it can be.
+fn idle_std(uses: str) -> str {
+    let files = app(uses, """
+        struct Row { n: u64 }
+        fn Row.len(r: Row) -> Row { r }
+        fn Row.spin(r: Row) -> u64 { r.n }
+        fn Row.trim(r: Row) -> Row { r }
+        fn row() -> Row { Row { n: 1 } }
+        fn keep() { let _ = row() }
+        """)
+    files.push(("extra.blood", """
+        namespace std
+        pub struct Vec<T> { items: buf<T> }
+        pub fn Vec.get<T>(v: Vec<T>, i: u64) -> T fails { NotFound } { v.items.get(i) }
+        pub fn std.buf.get<T>(b: buf<T>, i: u64) -> T { outside() }
+        pub fn std.slice.first_of<T>(xs: [T]) -> T { outside() }
+        pub fn std.text.trim(s: str) -> str { s }
+        pub fn std.text.split(s: str, by: str) -> Vec<str> { [] }
+        pub fn std.u64.spin(x: u64) -> u64 { x }
+        pub fn std.u8.spin(x: u8) -> u8 { x }
+        """))
+    std.text.join([id.clone() for id in found(files, [.Dead]).split("\n") if id.contains(".spin") || id.contains("Row.")], " ")
+}
+
+test "methods of built-in values are found in std" {
+    let row = "unused-function:main.blood:app.Row."
+    let u8s = "unused-function:extra.blood:std.u8.spin"
+    for (uses, expected) in [
+        ("keep()\nlet xs: Vec<u64> = outside()\nlet x = xs.get(0) ?? 1\nx.spin()", "$u8s ${row}len ${row}spin ${row}trim")
+        ("keep()\nlet xs: buf<Row> = outside()\nxs.get(0).spin()", "$u8s unused-function:extra.blood:std.u64.spin ${row}len ${row}trim")
+        ("keep()\nlet xs: Vec<Row> = outside()\nxs.first_of().spin()", "$u8s unused-function:extra.blood:std.u64.spin ${row}len ${row}trim")
+        ("keep()\nlet s: str = outside()\nlet n = s.trim().len\nn.spin()", "$u8s ${row}len ${row}spin ${row}trim")
+    ] {
+        let told = idle_std(uses)
+        for part in expected.split(" ") { std.test.assert_msg(told.contains(part), "$uses: no $part in $told") }
+        std.test.assert_eq_str(uses, "${told.split(" ").len()}", "${expected.split(" ").len()}")
+    }
+}
+
+test "without std its types stay apart from those of the project" {
+    for (uses, expected) in [
+        ("let v: std.json.Value = outside()\nmatch v { .Object { keys, .. } => keys.go(), _ => 0 }", "AB")
+        ("let v: std.sys.Output = outside()\nv.stdout.go()", "AB")
+        ("let words = std.text.split(\"a b\", \" \")\nwords[0].go()", "AB")
+        // An argument can be a type of the project, and a method can return one of its own arguments.
+        ("let v: std.Box<B> = outside()\nv.it.go()", "")
+        ("let v: std.json.Value = outside()\nv.read(outside()).go()", "")
+        ("std.text.unheard(outside()).go()", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), expected) }
+}
+
+test "a direct call of `std.test.fail_msg` becomes an assert" {
+    let std_test = """
+        namespace std
+        pub service std.test.Asserts { fn expect(ok: bool); }
+        pub fn std.test.fail_msg(label: str) { let _ = std.test.fail_msg_tag(label) }
+        pub fn std.test.fail_msg_tag(label: str) -> str { label }
+        """
+    let files = app("std.test.fail_msg(\"no\")", "")
+    files.push(("extra.blood", std_test.clone()))
+    std.test.assert_eq_str("replaced", found_of("fail_msg", files), "unused-function:extra.blood:std.test.fail_msg")
+    std.test.assert_eq_str("tag called", found_of("fail_msg_tag", files), "")
+    std.test.assert_eq_str("assert service", found_of("Asserts", files), "")
+    let value = app("let f = std.test.fail_msg\nf(\"no\")", "")
+    value.push(("extra.blood", std_test))
+    std.test.assert_eq_str("as a value", found_of("fail_msg", value), "")
+    let plain = app("std.test.fail_msg(\"no\")", "")
+    plain.push(("extra.blood", "namespace std\npub fn std.test.fail_msg(label: str) { let _ = label }"))
+    std.test.assert_eq_str("without the tag", found_of("fail_msg", plain), "")
+}
+
+test "a method called on the result of try keeps the standard implementation live" {
+    for issuer in ["(try read())", "(try { read()? })"] {
+        let files = app("let _ = $issuer.is_err()", "struct Bad {}\nfn read() -> u64 fails { Bad } { 1 }")
+        files.push(("result.blood", """
+            namespace std
+            pub enum std.Result<T, E> { Ok { value: T }, Err { error: E } }
+            pub fn std.Result.is_err<T, E>(r: Result<T, E>) -> bool { false }
+            """))
+        std.test.assert_eq_str(issuer, found_of("std.Result.is_err", files), "")
+    }
+}
+
+test "deriving a bundle uses both the trait and its members" {
+    let more = """
+        trait Shown {}
+        trait Ranked {}
+        @deriver(expand_derives: [Shown, app.Ranked])
+        trait Both {}
+        @derive(Both)
+        struct Config {}
+        """
+    let files = app("let _ = Config {}", more)
+    std.test.assert_eq_str("bundle", found_of("app.Both", files), "")
+    std.test.assert_eq_str("first", found_of("app.Shown", files), "")
+    std.test.assert_eq_str("second", found_of("app.Ranked", files), "")
+    std.test.assert_eq_str("unused bundle", found_of("app.Both", app("", more)), "unused-type:main.blood:app.Both")
+    let direct = app("let _ = Config {}", more.replace("Config {}", "Config { keep: Both }"))
+    std.test.assert_eq_str("explicit", found_of("app.Both", direct), "")
+}
+
+test "a derive with an unknown bundle member or unrelated attribute keeps the original reference" {
+    for attrs in [
+        "@deriver(expand_derives: [Shown, foreign.Hidden])"
+        "@other(expand_derives: [Shown]) @deriver(placeholder)"
+        "@deriver(placeholder(expand_derives: [Shown]))"
+    ] {
+        let more = "trait Shown {}\n$attrs trait Both {}\n@derive(Both) struct Config {}"
+        let files = app("let _ = Config {}", more)
+        std.test.assert_eq_str(attrs, found_of("app.Both", files), "")
+    }
+}
+
+test "a nested derive bundle retains both bundle names and the leaf traits" {
+    let more = """
+        trait Shown {}
+        @deriver(expand_derives: [Shown]) trait Inner {}
+        @deriver(expand_derives: [app.Inner]) trait Outer {}
+        @derive(Outer)
+        struct Config {}
+        """
+    let files = app("let _ = Config {}", more)
+    std.test.assert_eq_str("outer", found_of("app.Outer", files), "")
+    std.test.assert_eq_str("inner", found_of("app.Inner", files), "")
+    std.test.assert_eq_str("leaf", found_of("app.Shown", files), "")
+}
+
+test "match takes the tuple before the arms, including when a new statement follows" {
+    check_idle([
+        ("let m = match (maybe(), hard_maybe()?) { (.Some(x), .Some(y)) => x.go(), _ => 0 }\n.Some(m)", "A")
+        ("let m = match (maybe(), hard_maybe()?) { (.Some(x), .Some(y)) => y.go(), _ => 0 }\n.Some(m)", "B")
+        ("match hard() ?? return { x => x.go() }", "A")
+        ("match hard_maybe() ?? return { .Some(x) => x.go(), _ => 0 }", "B")
+        ("match unknown() ?? return { x => x.go() }", "")
+    ])
+}
+
+test "a pipe callback without a return type still gives each parameter its own type" {
+    let more = """
+        fn apply(n: u8, f: |B, A|) { f(b(), a()) }
+        fn run_void(f: |u64|) { f(0).go() }
+        """
+    check_idle([
+        ("apply(1, |x, _| { x.go() })", "A")
+        ("apply(1, |_, y| { y.go() })", "B")
+        ("run_void(|_| {})", "")
+    ], more)
+}

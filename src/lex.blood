@@ -6,22 +6,25 @@ namespace bandage.lex
 pub struct Names {
     /// A spelling's id is its position here: a `Map` keeps its keys in the order they came.
     priv ids: Map<str, ()>
-    /// The last spelling of up to 8 bytes met for each slot, packed into a number, and its id. Most tokens
-    /// are short and seen before, so this answers nearly all of them without hashing a string.
+    /// Direct cache of spellings up to 8 bytes (packed little-endian, last byte non-zero).
+    /// Split from `short_id` so the 32 KiB key array fits in L1 data cache.
     priv short: Vec<u64>
     priv short_id: Vec<u32>
     /// The names merged in, each in the share its hash picks. Their ids follow, one from each share in turn.
     pub shares: Vec<Map<str, ()>>
+    /// A symbol keeps its spelling within this table. Another table can give the same id to a different word.
+    priv basics: Vec<bool> = []
 }
 
 /// The symbol of a spelling that was not kept.
 pub const NO_ID: u32 = 0xFFFF_FFFF
 
-priv const SLOTS: u64 = 4096
+priv const SHORT_SLOTS: u64 = 4096
+priv const SHORT_SHIFT: u64 = 52
 
 /// The spellings the analyses ask about by constant. Position is the id; `lex_tests` holds each
 /// constant below to its spelling.
-priv const SEED: [str; 106] = [
+priv const SEED: [str; 140] = [
     ".", ",", ";", ":", "{", "}", "(", ")", "[", "]",
     "<", ">", ">>", "=>", "->", "=", "@", "?", "??", "&&",
     "||", "|", "..", "!", "_", "namespace", "priv", "pub", "fn", "struct",
@@ -33,6 +36,11 @@ priv const SEED: [str; 106] = [
     "Default", "Eq", "Ord", "Hash", "Show", "intrinsic", "break", "continue",
     "interior_mut", "begin", "lit", "val", "finish", "==", "!=",
     "+", "-", "*", "/", "%", "&", "^", "~", "<=", ">=", "<<",
+    "quote",
+    "push", "push_str", "push_byte", "push_char", "push_line", "push_u64", "push_i64", "append_copy", "append_move", "is_null", "Vec", "\"\"",
+    "str", "view", "Some", "Ok", "Option", "Result", "new", "with_capacity", "clone",
+    "0", "1", "2", "3", "4", "5", "6", "7", "assert",
+    "fork", "scope", "fail",
 ]
 
 pub const DOT: u32 = 0
@@ -89,11 +97,16 @@ pub const TRAIT: u32 = 51
 pub const IMPL: u32 = 52
 pub const TYPE: u32 = 53
 pub const LINEAR: u32 = 54
+pub const DEFER: u32 = 55
 pub const COPY: u32 = 56
+pub const ERRDEFER: u32 = 57
 pub const SHAREABLE: u32 = 58
 pub const BUNDLE: u32 = 59
+pub const DEFAULT: u32 = 60
 pub const PROP: u32 = 61
+pub const TRY: u32 = 62
 pub const PROVIDE: u32 = 63
+pub const REQUIRES: u32 = 64
 pub const ENSURES: u32 = 65
 pub const MOVE: u32 = 66
 pub const MUT: u32 = 67
@@ -114,6 +127,7 @@ pub const D_ORD: u32 = 82
 pub const D_HASH: u32 = 83
 pub const D_SHOW: u32 = 84
 pub const BREAK: u32 = 86
+pub const CONTINUE: u32 = 87
 pub const INTERIOR_MUT: u32 = 88
 pub const BEGIN: u32 = 89
 pub const LIT: u32 = 90
@@ -132,45 +146,102 @@ pub const TILDE: u32 = 102
 pub const LE: u32 = 103
 pub const GE: u32 = 104
 pub const SHL: u32 = 105
+pub const QUOTE: u32 = 106
+priv const PUSH: u32 = 107
+priv const APPEND_MOVE: u32 = 115
+pub const IS_NULL: u32 = 116
+pub const VEC: u32 = 117
+/// A string with nothing in it, which every lexer keeps.
+pub const EMPTY: u32 = 118
+pub const STR: u32 = 119
+pub const VIEW: u32 = 120
+pub const SOME: u32 = 121
+pub const OK: u32 = 122
+pub const OPTION: u32 = 123
+pub const RESULT: u32 = 124
+pub const NEW: u32 = 125
+pub const WITH_CAPACITY: u32 = 126
+pub const CLONE: u32 = 127
+/// The first part of a tuple, as in `pair.0`. The next seven follow.
+pub const FIRST: u32 = 128
+pub const LAST: u32 = 135
+pub const ASSERT: u32 = 136
+pub const FORK: u32 = 137
+pub const SCOPE: u32 = 138
+pub const FAIL: u32 = 139
+
+/// Whether it is the name of a method that only adds to a list or a text.
+@inline(always)
+pub fn is_adder(sym: u32) -> bool { sym >= PUSH && sym <= APPEND_MOVE }
 
 /// How many names every table starts with.
-pub const SEEDS: u64 = 106
+pub const SEEDS: u64 = 140
 
 pub fn Names.new() -> Names {
-    let names = Names { ids: Map.with_capacity(256), short: Vec.filled(SLOTS, 0), short_id: Vec.filled(SLOTS, NO_ID), shares: [] }
+    let names = Names { ids: Map.with_capacity(256), short: Vec.filled(SHORT_SLOTS, 0), short_id: Vec.filled(SHORT_SLOTS, 0), shares: [] }
     for s in SEED { let _ = names.intern(s) }
     names
 }
 
-pub fn Names.intern(mut names: Names, s: view str) -> u32 {
-    let bytes: [u8] = s
-    if bytes.len() == 0 || bytes.len() > 8 || bytes[0] == 0 { return names.ids.ensure_str(s, ()).to_u32() }
-    let packed: u64 = 0
-    for b in bytes { packed = (packed << 8) | b.to_u64() }
-    names.intern_short(packed, s, 0, s.len(), true)
+@inline(always)
+@overflow(wrap)
+priv fn pack_short_le(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 8 { return std.bytes.load_u64_le(bytes, 0) }
+    if n >= 4 {
+        let off = n - 4
+        return std.bytes.load_u32_le(bytes, 0).to_u64() | (std.bytes.load_u32_le(bytes, off).to_u64() << (off << 3))
+    }
+    if n >= 2 {
+        let lo = std.bytes.load_u16_le(bytes, 0).to_u64()
+        return if n == 3 { lo | (bytes[2].to_u64() << 16) } else { lo }
+    }
+    bytes[0].to_u64()
 }
 
-/// The id of the spelling at `from..to`, whose bytes are `packed`. With `add` false, one that is new stays unknown.
+pub fn Names.intern(mut names: Names, s: view str) -> u32 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0 || n > 8 || bytes[n - 1] == 0 { return names.record(s) }
+    names.intern_short(pack_short_le(bytes), s, 0, n, true)
+}
+
+/// Classify each spelling once, including names interned outside the lexer.
+@inline
+priv fn Names.record(mut names: Names, s: view str) -> u32 {
+    let id = names.ids.ensure_str(s, ())
+    if id == names.basics.len() { names.basics.push(is_basic_type(s)) }
+    id.to_u32()
+}
+
+/// The id of the spelling at `from..to`, whose bytes are packed little-endian into `packed` (`packed != 0`).
+/// With `add` false, one that is new stays unknown.
 @inline(always)
 @overflow(wrap)
 priv fn Names.intern_short(mut names: Names, packed: u64, src: view str, from: u64, to: u64, add: bool) -> u32 {
-    let slot = (packed * 0x9E37_79B9_7F4A_7C15) >> 52
-    let known = names.short_id[slot]
-    if names.short[slot] == packed && (known != NO_ID || !add) { return known }
+    let slot = (packed * 0x9E37_79B9_7F4A_7C15) >> SHORT_SHIFT
+    if names.short[slot] == packed {
+        let known = names.short_id[slot]
+        if known != NO_ID || !add { return known }
+    }
     names.intern_short_miss(slot, packed, src[from..to], add)
 }
 
+@cold
 priv fn Names.intern_short_miss(mut names: Names, slot: u64, packed: u64, s: view str, add: bool) -> u32 {
-    let id = if add { names.ids.ensure_str(s, ()).to_u32() } else { names.find(s) ?? NO_ID }
+    let id = if add { names.record(s) } else { names.find_view(s) ?? NO_ID }
     names.short[slot] = packed
     names.short_id[slot] = id
     id
 }
 
-pub fn Names.find(names: Names, s: str) -> Option<u32> {
+pub fn Names.find(names: Names, s: str) -> Option<u32> { names.find_view(s) }
+
+@inline
+priv fn Names.find_view(names: Names, s: view str) -> Option<u32> {
     match names.ids.index_of_str_opt(s) {
         .Some(id) => .Some(id.to_u32())
-        .None => names.find_merged(s)
+        .None => names.find_merged_view(s)
     }
 }
 
@@ -184,24 +255,33 @@ pub fn Names.merged(move shares: Vec<Map<str, ()>>) -> Names {
 /// A short text hashes to little more than its bytes, so the product spreads them.
 pub fn share_of(s: view str, shares: u64) -> u64 { (s.hash().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % shares }
 
-priv fn Names.find_merged(names: Names, s: str) -> Option<u32> {
-    if names.shares.len() == 0 { return .None }
-    let share = share_of(s, names.shares.len())
+priv fn Names.find_merged_view(names: Names, s: view str) -> Option<u32> {
+    let n = names.shares.len()
+    if n == 0 { return .None }
+    let share = share_of(s, n)
     let .Some(place) = names.shares[share].index_of_str_opt(s) else { return .None }
-    .Some((names.ids.len() + place * names.shares.len() + share).to_u32())
+    .Some((names.ids.len() + place * n + share).to_u32())
 }
 
 /// The names stored directly in `ids`, in id order.
 pub fn Names.ids_view(names: Names) -> [str] from { names } { names.ids.keys_view() }
 
 /// Empty for an id that no name has.
+@inline
 pub fn Names.text_of(names: Names, id: u32) -> view str {
     let own: [str] = names.ids.keys_view()
-    if id.to_u64() < own.len() { return own[id.to_u64()] }
-    if names.shares.len() == 0 { return "" }
-    let at = id.to_u64() - own.len()
-    let share: [str] = names.shares[at % names.shares.len()].keys_view()
-    if at / names.shares.len() < share.len() { share[at / names.shares.len()] } else { "" }
+    let idx = id.to_u64()
+    if idx < own.len() { return own[idx] }
+    names.text_of_shared(idx - own.len())
+}
+
+@cold
+priv fn Names.text_of_shared(names: Names, at: u64) -> view str {
+    let n = names.shares.len()
+    if n == 0 { return "" }
+    let share: [str] = names.shares[at % n].keys_view()
+    let row = at / n
+    if row < share.len() { share[row] } else { "" }
 }
 
 /// Whether the name starts like a type.
@@ -210,7 +290,20 @@ pub fn Names.is_upper(names: Names, id: u32) -> bool {
     text.len() > 0 && text[0] >= 'A' && text[0] <= 'Z'
 }
 
-/// One more than the highest id.
+/// Merged ids live in the shares, outside the lexer table.
+@inline(always)
+pub fn Names.is_basic(names: Names, id: u32) -> bool {
+    if id.to_u64() < names.basics.len() { names.basics[id.to_u64()] } else { is_basic_type(names.text_of(id)) }
+}
+
+/// How many spellings there are. A smaller share can grow without changing the range of ids.
+pub fn Names.count(names: Names) -> u64 {
+    let total = names.ids.len()
+    for s in names.shares { total += s.len() }
+    total
+}
+
+/// Space needed to index by id, including gaps between shares.
 pub fn Names.len(names: Names) -> u64 {
     let most: u64 = 0
     for s in names.shares { most = std.num.max(most, s.len()) }
@@ -222,7 +315,7 @@ pub enum Kind { Word, Number, Str, Char, Punct }
 
 /// There are tens of millions of these in memory at once, so a token is two words: its text's symbol,
 /// and its line, two flags and its kind in one number.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Token { pub sym: u32, priv bits: u32 }
 
 @inline(always)
@@ -234,6 +327,13 @@ priv fn Token.new(kind: Kind, newline: bool, raw: bool, sym: u32, line: u32) -> 
 /// A word that starts with an upper letter is told by a kind of its own, which leaves more bits for the line.
 priv const UPPER: u32 = 5
 
+/// A name that starts with the byte `first`, given pre-shifted `line_bits = (line << 5) | (newline ? 16 : 0)`.
+@inline(always)
+priv fn Token.word_bits(first: u8, line_bits: u32, sym: u32) -> Token {
+    let bits = if first >= 'A' && first <= 'Z' { line_bits | UPPER } else { line_bits }
+    Token { sym, bits }
+}
+
 /// A name that starts with the byte `first`.
 @inline(always)
 priv fn Token.word(first: u8, newline: bool, raw: bool, sym: u32, line: u32) -> Token {
@@ -244,6 +344,7 @@ priv fn Token.word(first: u8, newline: bool, raw: bool, sym: u32, line: u32) -> 
 
 /// Any token, which begins at `i`. The name in `r#name` starts with its third byte.
 @inline(always)
+@overflow(trap)
 priv fn Token.at(bytes: [u8], i: u64, kind: Kind, newline: bool, raw: bool, sym: u32, line: u32) -> Token {
     if raw { return Token.word(byte_or_zero(bytes, i + 2), newline, raw, sym, line) }
     Token.new(kind, newline, kind is .Str && i > 0 && is_word_byte(bytes[i - 1]), sym, line)
@@ -268,12 +369,65 @@ pub fn Token.raw(t: Token) -> bool { t.bits & 8 != 0 && !(t.kind() is .Str) }
 @inline(always)
 pub fn Token.is_tagged(t: Token) -> bool { t.bits & 15 == 10 }
 
+/// Whether it is a type that is there without a declaration, as `u32`, `f32x4` or `str`.
+pub fn is_basic_type(text: view str) -> bool {
+    if text.len() > 1 && text.byte(1) >= '0' && text.byte(1) <= '9' { return text.byte(0) is 'u' | 'i' | 'f' }
+    text is "bool" | "char" | "str" | "usize" | "isize" | "bf16"
+}
+
 /// It is a name that starts like a type's or a variant's. `Names.is_upper` says the same, but has to find the text.
 @inline(always)
 pub fn Token.is_upper(t: Token) -> bool { t.bits & 7 == UPPER }
 
 /// How many lines further on a token ends than it starts. Only strings go over several.
 pub fn lines_in(text: view str) -> u32 { breaks(text, 0, text.len()) }
+
+/// Tokens of a possible derive helper. Keep the symbols together for renumbering. The five flag
+/// bits leave three bits for the distance in lines from the previous token. Seven means to read
+/// the absolute line from `jumps`, including on a long gap before the first token.
+@derive(Eq)
+pub struct Fragment { pub words: Vec<u32>, priv flags: Vec<u8>, priv jumps: Vec<u32> }
+
+pub fn Fragment.of(tokens: [Token]) -> Fragment {
+    let words: Vec<u32> = Vec.with_capacity(tokens.len())
+    let flags: Vec<u8> = Vec.with_capacity(tokens.len())
+    let jumps: Vec<u32> = []
+    let last: u32 = 0
+    for t in tokens {
+        words.push(t.sym)
+        let step = t.line().wrapping_sub(last)
+        if step >= 7 { jumps.push(t.line()) }
+        flags.push(((std.num.min(step, 7) << 5) | (t.bits & 31)).to_u8())
+        last = t.line()
+    }
+    Fragment { words, flags, jumps }
+}
+
+/// Rebuild the bracket index only for helpers the deriver reaches. A complete function has
+/// balanced brackets. While a bracket is open, its slot links to the enclosing one.
+pub fn Fragment.read(f: Fragment) -> (Vec<Token>, Vec<u32>) {
+    let n = f.words.len()
+    let tokens: Vec<Token> = Vec.with_capacity(n)
+    let pairs: Vec<u32> = Vec.with_capacity(n)
+    let line: u32 = 0
+    let jump: u64 = 0
+    let open = NO_ID
+    for i in 0..n {
+        let sym = f.words[i]
+        let flag = f.flags[i].to_u32()
+        let step = flag >> 5
+        if step == 7 { line = f.jumps[jump]; jump += 1 } else { line += step }
+        tokens.push(Token { sym, bits: (line << 5) | (flag & 31) })
+        if is_open(sym) { pairs.push(open); open = i.to_u32() }
+        else if is_close(sym) {
+            let at = open.to_u64()
+            pairs.push(open)
+            open = pairs[at]
+            pairs[at] = i.to_u32()
+        } else { pairs.push(i.to_u32()) }
+    }
+    (tokens, pairs)
+}
 
 /// A token that stands on another line than the one before it, and whether it is the first there: a string of
 /// several lines may end before it.
@@ -314,7 +468,7 @@ pub struct Comment { pub line: u32, pub lo: u32, pub hi: u32, pub doc: bool }
 /// The tokens of one `$name` or `${..}`, `from..to` in `Lexed.hole_tokens`. `owner` is the index of
 /// the outermost string token holding it.
 @derive(Copy)
-pub struct Hole { pub owner: u32, pub from: u32, pub to: u32 }
+pub struct Hole { pub owner: u32, pub from: u32, pub to: u32, pub nested: bool }
 
 pub struct Fault { pub line: u32, pub message: str }
 
@@ -341,15 +495,15 @@ priv struct Bad { at: u64, message: str }
 @derive(Copy, Eq)
 pub enum Keep {
     All
-    /// Words, strings that are a word, and the names of tests.
+    /// Words, the types of numbers, strings that are a word, and the names of tests.
     DeadNames
-    /// Words.
+    /// Words and the types of numbers.
     CodeNames
     /// Words that have an id already, as all that mean something to the parser do.
     Keywords
 }
 
-priv struct Side { comments: Vec<Comment>, holes: Vec<Hole>, hole_tokens: Vec<Token>, spelled: Vec<u32>, turns: Vec<Turn>, partner: Vec<u32>, open: Vec<u32>, skip_stack: Vec<u8>, bracket_fault: Option<Fault>, keep: Keep, shallow: bool, keep_enums: bool }
+priv struct Side { comments: Vec<Comment>, holes: Vec<Hole>, hole_tokens: Vec<Token>, spelled: Vec<u32>, turns: Vec<Turn>, partner: Vec<u32>, open: Vec<u64>, skip_stack: Vec<u8>, bracket_fault: Option<Fault>, keep: Keep, shallow: bool, keep_enums: bool, hole_depth: u32 = 0 }
 
 @derive(Copy)
 priv enum Stop { EndOfFile, ClosingBrace }
@@ -367,8 +521,9 @@ priv fn breaks(bytes: [u8], from: u64, to: u64) -> u32 { std.bytes.count_byte(by
 /// Reads a whole file. A problem ends the tokens where it was met and is described in `fault`.
 pub fn lex(src: str, mut names: Names) -> Lexed { lex_keeping(src, mut names, .All) }
 
-pub fn lex_keeping(src: str, mut names: Names, keep: Keep) -> Lexed {
-    lex_inner(src, mut names, keep, false, false)
+/// Callers that only need the literal spellings can skip the line index for duplicate ranges.
+pub fn lex_keeping(src: str, mut names: Names, keep: Keep, keep_turns: bool = true) -> Lexed {
+    lex_inner(src, mut names, keep, false, false, keep_turns)
 }
 
 /// Lexes only top-level declarations, validating brace bodies without storing their tokens. Falls back to
@@ -394,20 +549,29 @@ pub fn code_start(src: str) -> u64 {
     if at + 1 < bytes.len() && bytes[at] == '#' && bytes[at + 1] == '!' { std.bytes.find_byte2(bytes, at + 2, bytes.len(), '\n', '\r') } else { at }
 }
 
-priv fn lex_inner(src: str, mut names: Names, keep: Keep, shallow: bool, keep_enums: bool) -> Lexed {
+priv fn lex_inner(src: str, mut names: Names, keep: Keep, shallow: bool, keep_enums: bool, keep_turns: bool = true) -> Lexed {
     let bytes: [u8] = src
     let cap = if shallow { 64 } else { bytes.len() / 4 + 8 }
-    let turns: Vec<Turn> = if keep is .All {
+    let turns: Vec<Turn> = if keep_turns && keep is .All {
         let t: Vec<Turn> = Vec.with_capacity(bytes.len() / 32 + 1)
         t.push(Turn { at: 0, bits: 3 })
         t
     } else { [] }
-    let side = Side { comments: [], holes: [], hole_tokens: [], spelled: [], turns, partner: Vec.with_capacity(cap), open: [], skip_stack: [], bracket_fault: .None, keep, shallow, keep_enums }
+    let open_cap = if shallow { 8 } else { 32 }
+    let side = Side { comments: [], holes: [], hole_tokens: [], spelled: [], turns, partner: Vec.with_capacity(cap), open: Vec.with_capacity(open_cap), skip_stack: [], bracket_fault: .None, keep, shallow, keep_enums }
     let tokens: Vec<Token> = Vec.with_capacity(cap)
     let start = code_start(src)
     let fault: Option<Fault> = .None
     let lines: u32 = 1
-    try { lines = run(src, start, 1, .EndOfFile, .None, mut tokens, mut side, mut names)?.1 } catch {
+    try {
+        lines = if shallow {
+            run_shallow(src, start, 1, mut tokens, mut side, mut names)?.1
+        } else if keep is .All && keep_turns {
+            run_top_all_turned(src, start, 1, mut tokens, mut side, mut names)?.1
+        } else {
+            run_top_plain(src, start, 1, mut tokens, mut side, mut names)?.1
+        }
+    } catch {
         Bad { at, message } => {
             fault = .Some(Fault { line: 1 + breaks(bytes, 0, at), message })
             lines = 1 + breaks(bytes, 0, bytes.len())
@@ -416,7 +580,10 @@ priv fn lex_inner(src: str, mut names: Names, keep: Keep, shallow: bool, keep_en
     let Side { comments, holes, hole_tokens, spelled, turns, partner, open, bracket_fault, .. } = move side
     if fault is .None {
         if bracket_fault is .Some(f) { fault = .Some(f.clone()) }
-        else if open.len() > 0 { fault = .Some(Fault { line: tokens[open[open.len() - 1].to_u64()].line(), message: "unclosed bracket" }) }
+        else if open.len() > 0 {
+            let from = open[open.len() - 1] & 0xFFFF_FFFF
+            fault = .Some(Fault { line: tokens[from].line(), message: "unclosed bracket" })
+        }
     }
     if fault is .Some(_) { partner = [] }
     // What was noted after the last token is about none.
@@ -441,7 +608,7 @@ priv struct Cursor {
 
 priv const ALL: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-@inline(always)
+@cold
 priv fn Cursor.new(bytes: [u8], at: u64) -> Cursor {
     let c = Cursor.block(bytes, at & (ALL - 63))
     c.skip(at)
@@ -468,21 +635,23 @@ priv fn Cursor.skip(mut c: Cursor, at: u64) {
     c.breaks &= rest
 }
 
-/// The offset of the next token, or one past the end, and how many line breaks come before it.
+/// The bit offset within the current block, byte offset of the next token (or `bytes.len()`), and line breaks before it.
 @inline(always)
 @overflow(wrap)
-priv fn Cursor.next(mut c: Cursor, bytes: [u8]) -> (u64, u32) {
+priv fn Cursor.next_bit(mut c: Cursor, bytes: [u8]) -> (u64, u64, u32) {
     let lines: u32 = 0
-    if c.starts == 0 { let (more, ended) = c.refill(bytes); lines = more; if ended { return (bytes.len(), lines) } }
+    if c.starts == 0 { let (more, ended) = c.refill(bytes); lines = more; if ended { return (0, bytes.len(), lines) } }
     let bit = c.starts.trailing_zeros()
-    let before = c.breaks & ((1 << bit) - 1)
+    let keep = ALL << bit
+    let before = c.breaks & (keep ^ ALL)
     c.starts &= c.starts - 1
-    if before != 0 { c.breaks ^= before; lines += before.popcount().to_u32() }
-    (c.base + bit, lines)
+    c.breaks &= keep
+    lines += before.popcount().to_u32()
+    (bit, c.base + bit, lines)
 }
 
 /// Goes on to the next bytes with a token in them. Answers the line breaks passed, and whether there are none.
-@inline(always)
+@inline(never)
 @overflow(wrap)
 priv fn Cursor.refill(mut c: Cursor, bytes: [u8]) -> (u32, bool) {
     let lines: u32 = 0
@@ -494,24 +663,23 @@ priv fn Cursor.refill(mut c: Cursor, bytes: [u8]) -> (u32, bool) {
     (lines, false)
 }
 
-/// Where the word at `at` ends, `at` being what `next` answered last. The word may go on if that `is_past`.
-@inline(always)
-@overflow(wrap)
-priv fn Cursor.word_end(c: Cursor, at: u64) -> u64 { at + ((c.word >> (at - c.base)) ^ ALL).trailing_zeros() }
-
-/// Where the word at `at` ends.
-@inline(always)
-priv fn Cursor.whole_word(c: Cursor, bytes: [u8], at: u64) -> u64 {
-    let end = c.word_end(at)
-    if c.is_past(end) { word_end(bytes, end) } else { end }
+/// Finishes a word that reached the end of the current 64-byte block, advancing `c` past it.
+@cold
+priv fn Cursor.finish_word(mut c: Cursor, bytes: [u8]) -> u64 {
+    loop {
+        if c.base + 64 >= bytes.len() { c.starts = 0; c.breaks = 0; return bytes.len() }
+        c = Cursor.block(bytes, c.base + 64)
+        let more = (c.word ^ ALL).trailing_zeros()
+        if more < 64 {
+            let next = c.base + more
+            c.skip(next)
+            return next
+        }
+    }
 }
 
-/// Whether `at` is past the bytes the cursor has bits for.
 @inline(always)
-@overflow(wrap)
-priv fn Cursor.is_past(c: Cursor, at: u64) -> bool { at - c.base >= 64 }
-
-@inline(always)
+@overflow(trap)
 priv fn Cursor.block(bytes: [u8], base: u64) -> Cursor {
     let whole = base + 64 <= bytes.len()
     let (word, blank, breaks) = marks(if whole { std.simd.u8x32.load(bytes, base) } else { tail(bytes, base) })
@@ -521,6 +689,7 @@ priv fn Cursor.block(bytes: [u8], base: u64) -> Cursor {
 }
 
 /// The last bytes of a source, and blanks after them.
+@cold
 priv fn tail(bytes: [u8], at: u64) -> simd<u8, 32> { std.simd.u8x32.load_tail(bytes, std.num.min(at, bytes.len()), ' ') }
 
 /// Which bytes are part of a word, blank, and line breaks.
@@ -537,36 +706,47 @@ priv fn marks(v: simd<u8, 32>) -> (u64, u64, u64) {
 @inline(always)
 priv fn has(v: simd<u8, 32>, byte: u8) -> simd<bool, 32> { v == std.simd.u8x32.splat(byte) }
 
-/// What the byte `b` starts: the symbol of a mark, or one of the three below.
+/// Byte dispatch class:
+/// - `0`: plain ASCII word start (`a-z` except `r,b,c`, `A-Z`, `_`; no `b1` lookahead).
+/// - `1..106`: unconditional single-byte punctuation (symbol is `class` directly; no `b1` lookahead; `DOT=0` is pairable).
+/// - `106`: string/raw-word prefix letter (`r`, `b`, `c`).
+/// - `107`: ASCII digit (`0..9`).
+/// - `108`: everything else (`"`, `'`, non-ASCII word bytes `>= 128`, `$`, `#`, invalid bytes).
+/// - `128..255`: pairable punctuation (single-byte symbol is `class & 0x7F`).
+priv const CLS_LETTER: u8 = 0
+priv const CLS_PREFIX: u8 = 106
+priv const CLS_DIGIT: u8 = 107
+priv const CLS_OTHER: u8 = 108
+
 priv fn class(b: u8) -> u8 {
     let mark = match b {
-        '.' => DOT, ',' => COMMA, ';' => SEMI, ':' => COLON, '=' => ASSIGN
+        '.' => DOT | 128, ',' => COMMA, ';' => SEMI, ':' => COLON, '=' => ASSIGN | 128
         '{' => LBRACE, '}' => RBRACE, '(' => LPAREN, ')' => RPAREN, '[' => LBRACKET, ']' => RBRACKET
-        '<' => LT, '>' => GT, '@' => AT, '?' => QUEST, '|' => PIPE, '!' => BANG
-        '+' => PLUS, '-' => MINUS, '*' => STAR, '/' => SLASH, '%' => PERCENT, '&' => AMP, '^' => CARET, '~' => TILDE
-        _ => OTHER.to_u32()
+        '<' => LT | 128, '>' => GT | 128, '@' => AT | 128, '?' => QUEST | 128, '|' => PIPE | 128, '!' => BANG | 128
+        '+' => PLUS, '-' => MINUS | 128, '*' => STAR, '/' => SLASH | 128, '%' => PERCENT, '&' => AMP | 128, '^' => CARET, '~' => TILDE
+        _ => CLS_OTHER.to_u32()
     }
-    if b is 'r' | 'b' | 'c' { PREFIX } else if b < 128 && is_word_byte(b) && !is_digit(b) { LETTER } else { mark.to_u8() }
+    if b is 'r' | 'b' | 'c' { CLS_PREFIX }
+    else if is_digit(b) { CLS_DIGIT }
+    else if b < 128 && is_word_byte(b) { CLS_LETTER }
+    else { mark.to_u8() }
 }
-
-priv const LETTER: u8 = 253
-/// A letter that may open a string too, as in `r"`.
-priv const PREFIX: u8 = 254
-/// Everything that takes a closer look.
-priv const OTHER: u8 = 255
 
 /// `class` of every byte.
 priv const CLASS: [u8; 256] = classes()
 
 priv fn classes() -> [u8; 256] {
-    let out: [u8; 256] = [OTHER; 256]
+    let out: [u8; 256] = [CLS_OTHER; 256]
     for b in 0..256 { out[b] = class(b.to_u8()) }
     out
 }
 
-/// First and second byte that may extend a single-byte mark into a multi-byte operator or comment (`0xFF` = none).
+/// First and second byte that may extend a single-byte mark into a multi-byte operator or comment (`0xFF` = none),
+/// together with their seeded 2-byte symbol (`0xFF` = special handling for `..`/`...`, `//`, `@#`).
 priv const PAIR_A: [u8; 256] = pair_a_table()
 priv const PAIR_B: [u8; 256] = pair_b_table()
+priv const PAIR_A_SYM: [u8; 256] = pair_a_sym_table()
+priv const PAIR_B_SYM: [u8; 256] = pair_b_sym_table()
 
 priv fn pair_a(b: u8) -> u8 {
     match b {
@@ -590,6 +770,29 @@ priv fn pair_b(b: u8) -> u8 {
     }
 }
 
+priv fn pair_a_sym(b: u8) -> u8 {
+    match b {
+        '=' => EQUAL.to_u8()
+        '<' => LE.to_u8()
+        '>' => GE.to_u8()
+        '!' => UNEQUAL.to_u8()
+        '-' => ARROW.to_u8()
+        '&' => AND.to_u8()
+        '|' => OR.to_u8()
+        '?' => COALESCE.to_u8()
+        _ => 0xFF
+    }
+}
+
+priv fn pair_b_sym(b: u8) -> u8 {
+    match b {
+        '=' => FAT_ARROW.to_u8()
+        '>' => SHR.to_u8()
+        '<' => SHL.to_u8()
+        _ => 0xFF
+    }
+}
+
 priv fn pair_a_table() -> [u8; 256] {
     let out: [u8; 256] = [0xFF; 256]
     for b in 0..256 { out[b] = pair_a(b.to_u8()) }
@@ -602,86 +805,189 @@ priv fn pair_b_table() -> [u8; 256] {
     out
 }
 
-/// Whether `b`, of this class and with `b1` after it, is a mark by itself.
+priv fn pair_a_sym_table() -> [u8; 256] {
+    let out: [u8; 256] = [0xFF; 256]
+    for b in 0..256 { out[b] = pair_a_sym(b.to_u8()) }
+    out
+}
+
+priv fn pair_b_sym_table() -> [u8; 256] {
+    let out: [u8; 256] = [0xFF; 256]
+    for b in 0..256 { out[b] = pair_b_sym(b.to_u8()) }
+    out
+}
+
+/// Whether `sym` opens a body that a shallow lexer does not look into.
 @inline(always)
-priv fn is_mark(class: u8, b: u8, b1: u8) -> bool {
-    class < LETTER && b1 != PAIR_A[b.to_u64()] && b1 != PAIR_B[b.to_u64()]
+priv fn can_skip_lbrace(side: Side, out: Vec<Token>) -> bool {
+    side.open.len() == 0 && !(side.keep_enums && is_enum_header(out))
 }
 
 @inline(always)
-priv fn is_comment(b: u8, b1: u8) -> bool { b == '/' && b1 == '/' }
-
-/// Whether `b` opens a body that a shallow lexer does not look into.
-@inline(always)
-priv fn can_skip(shallow: bool, b: u8, side: Side, out: Vec<Token>) -> bool {
-    shallow && b == '{' && side.open.len() == 0 && !(side.keep_enums && is_enum_header(out))
+priv fn is_plain_prefix(bytes: [u8], at: u64) -> bool {
+    let b1 = byte_or_zero(bytes, at)
+    b1 != '"' && b1 != '#'
 }
 
-/// Whether `b` ends the hole that is lexed, in which `depth` braces are open.
-@inline(always)
-priv fn closes_hole(stop: Stop, b: u8, depth: u64) -> bool { b == '}' && depth == 0 && stop is .ClosingBrace }
+priv fn run_top_all_turned(src: view str, at: u64, first: u32, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
+    run_core(src, at, first, .EndOfFile, .None, true, false, true, true, .All, mut out, mut side, mut names)?
+}
 
-/// Whether a word starts with a byte of this class, and not a string or a raw word.
-@inline(always)
-priv fn is_plain_word(class: u8, b1: u8) -> bool { class == LETTER || (class == PREFIX && b1 != '"' && b1 != '#') }
+priv fn run_top_plain(src: view str, at: u64, first: u32, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
+    let add = !(side.keep is .Keywords)
+    run_core(src, at, first, .EndOfFile, .None, true, false, false, add, side.keep, mut out, mut side, mut names)?
+}
+
+priv fn run_shallow(src: view str, at: u64, first: u32, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
+    let add = !(side.keep is .Keywords)
+    run_core(src, at, first, .EndOfFile, .None, true, true, false, add, side.keep, mut out, mut side, mut names)?
+}
+
+priv fn run_hole(src: view str, at: u64, first: u32, owner: u32, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
+    let add = !(side.keep is .Keywords)
+    run_core(src, at, first, .ClosingBrace, .Some(owner), false, false, false, add, side.keep, mut out, mut side, mut names)?
+}
 
 /// Lexes from `at`, which is on line `first`, until `stop`. Answers the offset after the last byte read, and
-/// its line.
+/// its line. Specialized by the thin wrappers above so top-level full lexing pays no hole, shallow, or turn checks.
+@inline(always)
 @overflow(wrap)
-priv fn run(src: str, at: u64, first: u32, stop: Stop, owner: Option<u32>, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
+priv fn run_core(src: view str, at: u64, first: u32, stop: Stop, owner: Option<u32>, top: bool, shallow: bool, turned: bool, add: bool, keep: Keep, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
     let bytes: [u8] = src
     let end = bytes.len()
-    let line = first
-    let newline = true
+    let line_bits: u32 = (first << 5) | 16
     let depth: u64 = 0
     let prev = NO_ID
-    let top = owner is .None
-    let shallow = top && side.shallow
-    let turned = top && side.keep is .All
     let cursor = Cursor.first(bytes, at)
     loop {
-        let (i, lines) = cursor.next(bytes)
-        if lines != 0 { newline = true; line += lines; side.turn(turned, out.len(), line, true) }
+        let (bit, i, lines) = cursor.next_bit(bytes)
+        if lines != 0 {
+            line_bits = (line_bits + (lines << 5)) | 16
+            if turned { side.turn_unchecked(out.len(), line_bits >> 5, true) }
+        }
         if i >= end { break }
         let b = bytes[i]
-        let b1 = byte_or_zero(bytes, i + 1)
         let class = CLASS[b.to_u64()]
-        // Where to go on when that is not at the next bit. The jump there is in one place for all, because the
-        // compiler makes a slower loop with two copies of it.
-        let next = i
-        if is_mark(class, b, b1) && !can_skip(shallow, b, side, out) {
-            if closes_hole(stop, b, depth) { return (i + 1, line) }
-            depth = next_depth(depth, b)
-            prev = class.to_u32()
-            push_punct(top, prev, newline, line, mut out, mut side)
-            newline = false
+        if class == CLS_LETTER || (class == CLS_PREFIX && is_plain_prefix(bytes, i + 1)) {
+            let len = ((cursor.word >> bit) ^ ALL).trailing_zeros()
+            let word_len = if bit + len < 64 { len } else { cursor.finish_word(bytes) - i }
+            prev = read_word_len(src, bytes, i, word_len, add, keep, mut names)
+            push_other(top, Token.word_bits(b, line_bits, prev), mut out, mut side)
+            line_bits &= 0xFFFF_FFEF
             continue
-        } else if is_plain_word(class, b1) {
-            next = cursor.whole_word(bytes, i)
-            prev = read_word(src, bytes, i, next, side.keep, mut names)
-            push_other(top, Token.word(b, newline, false, prev, line), mut out, mut side)
-            newline = false
-            if !cursor.is_past(next) { continue }
-        } else if b == '{' {
-            let (after, end_line) = skip_top_brace(src, i, line, newline, mut out, mut side, mut names)?
-            prev = RBRACE
-            next = after
-            line = end_line
-            newline = false
-        } else if is_comment(b, b1) {
-            next = read_comment(bytes, i, line, mut side)
-        } else {
+        }
+        if class < CLS_PREFIX {
+            let sym = class.to_u32()
+            if sym >= LBRACE && sym <= RBRACKET {
+                if shallow && sym == LBRACE && can_skip_lbrace(side, out) {
+                    let (after, end_line) = skip_top_brace(src, i, line_bits >> 5, (line_bits & 16) != 0, mut out, mut side, mut names)?
+                    prev = RBRACE
+                    line_bits = end_line << 5
+                    cursor.jump(bytes, after)
+                    continue
+                }
+                if !top {
+                    if sym == RBRACE && depth == 0 && stop is .ClosingBrace { return (i + 1, line_bits >> 5) }
+                    if sym == LBRACE { depth += 1 } else if sym == RBRACE { depth -= std.num.min(depth, 1) }
+                }
+                prev = sym
+                push_bracket(top, sym, line_bits, mut out, mut side)
+            } else {
+                prev = sym
+                push_other(top, Token { sym, bits: line_bits | 4 }, mut out, mut side)
+            }
+            line_bits &= 0xFFFF_FFEF
+            continue
+        }
+        let next: u64 = 0
+        if class >= 128 {
+            let b1 = byte_or_zero(bytes, i + 1)
+            let pa = PAIR_A[b.to_u64()]
+            if b1 != pa && b1 != PAIR_B[b.to_u64()] {
+                prev = (class & 0x7F).to_u32()
+                push_other(top, Token { sym: prev, bits: line_bits | 4 }, mut out, mut side)
+                line_bits &= 0xFFFF_FFEF
+                continue
+            }
+            if b == '/' && b1 == '/' {
+                next = read_comment(bytes, i, line_bits >> 5, mut side)
+            } else {
+                let psym: u32 = if b1 == pa {
+                    let s = PAIR_A_SYM[b.to_u64()]
+                    if s < 255 { s.to_u32() } else if b == '.' && byte_or_zero(bytes, i + 2) != '.' { DOTDOT } else { NO_ID }
+                } else {
+                    let s = PAIR_B_SYM[b.to_u64()]
+                    if s < 255 { s.to_u32() } else { NO_ID }
+                }
+                if psym != NO_ID {
+                    prev = psym
+                    push_other(top, Token { sym: psym, bits: line_bits | 4 }, mut out, mut side)
+                    line_bits &= 0xFFFF_FFEF
+                    next = i + 2
+                }
+            }
+        } else if class == CLS_DIGIT {
+            let len = ((cursor.word >> bit) ^ ALL).trailing_zeros()
+            if bit + len < 64 {
+                let hi = i + len
+                let after_b = byte_or_zero(bytes, hi)
+                if after_b != '.' && after_b != '+' && after_b != '-' {
+                    let sym = if len == 1 && b <= '7' && (keep is .All || (keep is .DeadNames && prev == DOT)) {
+                        FIRST + (b - '0').to_u32()
+                    } else {
+                        number_sym(src, bytes, i, hi, prev, keep, out, mut names)
+                    }
+                    push_other(top, Token { sym, bits: line_bits | 1 }, mut out, mut side)
+                    prev = sym
+                    line_bits &= 0xFFFF_FFEF
+                    continue
+                }
+            }
+        }
+        if next == 0 {
+            let line = line_bits >> 5
             let ((kind, raw, sym, inside), after) = read_token(src, i, line, owner ?? out.len().to_u32(), prev, mut side, mut names)?
-            push_other(top, Token.at(bytes, i, kind, newline, raw, sym, line), mut out, mut side)
-            if inside != 0 { line = side.line_after(turned, out.len(), line, inside) }
+            // The width in simd<T, N> identifies its methods. Keep the same symbol in
+            // a dead-code scan as in a full one, without interning other numeric literals.
+            if prev == COMMA && kind is .Number && keep is .DeadNames && is_simd_width(out, names) {
+                sym = names.intern(src[i..after])
+            } else if prev == DOT && kind is .Number && keep is .DeadNames && after == i + 1 && b < '8' {
+                // Which part of a tuple is meant tells the type of what is called on it.
+                sym = FIRST + (b - '0').to_u32()
+            }
+            push_other(top, Token.at(bytes, i, kind, (line_bits & 16) != 0, raw, sym, line), mut out, mut side)
+            if inside != 0 {
+                line_bits = (line_bits + (inside << 5)) & 0xFFFF_FFEF
+                if turned { side.turn_unchecked(out.len(), line_bits >> 5, false) }
+            } else {
+                line_bits &= 0xFFFF_FFEF
+            }
             prev = sym
             next = after
-            newline = false
         }
         cursor.jump(bytes, next)
     }
     if stop is .ClosingBrace { fail Bad { at, message: "unclosed `$${` in a string" } }
-    (end, line)
+    (end, line_bits >> 5)
+}
+
+@inline(always)
+priv fn is_simd_width(out: Vec<Token>, names: Names) -> bool {
+    out.len() >= 4 && out[out.len() - 3].sym == LT && names.text_of(out[out.len() - 4].sym) == "simd"
+}
+
+@overflow(wrap)
+priv fn number_sym(src: view str, bytes: [u8], from: u64, to: u64, prev: u32, keep: Keep, out: Vec<Token>, mut names: Names) -> u32 {
+    if keep is .Keywords { return NO_ID }
+    let len = to - from
+    let type_from = if len >= 3 && is_digit(bytes[to - 1]) { number_type(bytes, from, to) } else { to }
+    let typed = if type_from < to { read_word(src, bytes, type_from, to, true, keep, mut names) } else { NO_ID }
+    if keep is .All { return read_word(src, bytes, from, to, true, keep, mut names) }
+    if keep is .DeadNames {
+        if prev == COMMA && is_simd_width(out, names) { return read_word(src, bytes, from, to, true, keep, mut names) }
+        if prev == DOT && len == 1 && bytes[from] < '8' { return FIRST + (bytes[from] - '0').to_u32() }
+    }
+    typed
 }
 
 @inline(always)
@@ -702,20 +1008,11 @@ priv fn is_enum_header(out: Vec<Token>) -> bool {
     false
 }
 
-/// The line on which a string that starts on `line` ends, `inside` line breaks later. Token `at` comes after it.
-@inline(always)
-@overflow(wrap)
-priv fn Side.line_after(mut s: Side, turned: bool, at: u64, line: u32, inside: u32) -> u32 {
-    if inside != 0 { s.turn(turned, at, line + inside, false) }
-    line + inside
-}
-
 /// Notes that the next token, number `at`, is on another line than the last. Comments may come between them, and
-/// then the last line noted is the one. Without `turned` nobody asks.
+/// then the last line noted is the one.
 @inline(always)
 @overflow(wrap)
-priv fn Side.turn(mut s: Side, turned: bool, at: u64, line: u32, starts: bool) {
-    if !turned { return }
+priv fn Side.turn_unchecked(mut s: Side, at: u64, line: u32, starts: bool) {
     let last = s.turns.len() - 1
     let turn = Turn { at: at.to_u32(), bits: (line << 1) | (if starts { 1 } else { 0 }) }
     if s.turns[last].at == turn.at { s.turns[last] = turn } else { s.turns.push(turn) }
@@ -728,55 +1025,105 @@ priv fn push_other(top: bool, tok: Token, mut out: Vec<Token>, mut side: Side) {
 }
 
 @inline(always)
-priv fn push_punct(top: bool, sym: u32, newline: bool, line: u32, mut out: Vec<Token>, mut side: Side) {
+priv fn push_bracket(top: bool, sym: u32, line_bits: u32, mut out: Vec<Token>, mut side: Side) {
     let idx = out.len().to_u32()
-    out.push(Token.new(.Punct, newline, false, sym, line))
+    out.push(Token { sym, bits: line_bits | 4 })
     if !top { return }
-    side.partner.push(idx)
-    if sym >= LBRACE && sym <= RBRACKET { pair_bracket(sym, idx, line, out, mut side) }
-}
-
-@inline(always)
-priv fn pair_bracket(sym: u32, idx: u32, line: u32, tokens: Vec<Token>, mut side: Side) {
-    if (sym & 1) == 0 { side.open.push(idx); return }
-    if side.bracket_fault is .Some(_) { return }
-    let .Some(from) = side.open.try_pop() else {
-        side.bracket_fault = .Some(Fault { line, message: "closing bracket with nothing open" })
+    if (sym & 1) == 0 {
+        side.partner.push(idx)
+        side.open.push((sym.to_u64() << 32) | idx.to_u64())
         return
     }
-    let start = tokens[from.to_u64()]
-    if start.sym + 1 != sym {
-        side.bracket_fault = .Some(Fault { line: start.line(), message: "unclosed bracket" })
+    if side.bracket_fault is .Some(_) {
+        side.partner.push(idx)
         return
     }
-    side.partner[idx.to_u64()] = from
+    let .Some(entry) = side.open.try_pop() else {
+        side.partner.push(idx)
+        set_bracket_fault(line_bits >> 5, "closing bracket with nothing open", mut side)
+        return
+    }
+    let from = (entry & 0xFFFF_FFFF).to_u32()
+    if (entry >> 32).to_u32() + 1 != sym {
+        side.partner.push(idx)
+        set_bracket_fault(out[from.to_u64()].line(), "unclosed bracket", mut side)
+        return
+    }
+    side.partner.push(from)
     side.partner[from.to_u64()] = idx
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn next_depth(depth: u64, b: u8) -> u64 {
-    if b == '{' { depth + 1 } else if b == '}' { depth - std.num.min(depth, 1) } else { depth }
+@cold
+priv fn set_bracket_fault(line: u32, message: str, mut side: Side) {
+    side.bracket_fault = .Some(Fault { line, message: message.clone() })
 }
+
+priv const MASK8: [u64; 9] = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_00FF,
+    0x0000_0000_0000_FFFF,
+    0x0000_0000_00FF_FFFF,
+    0x0000_0000_FFFF_FFFF,
+    0x0000_00FF_FFFF_FFFF,
+    0x0000_FFFF_FFFF_FFFF,
+    0x00FF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+]
 
 /// The id of a word, or `NO_ID` when only words with an id are kept and it has none.
 priv fn Names.word(mut names: Names, s: view str, keep: Keep) -> u32 {
-    if keep is .Keywords { names.find(s) ?? NO_ID } else { names.intern(s) }
+    if keep is .Keywords { names.find_view(s) ?? NO_ID } else { names.intern(s) }
 }
 
 /// The symbol of the word at `from..to`.
 @inline(always)
 @overflow(wrap)
-priv fn read_word(src: str, bytes: [u8], from: u64, to: u64, keep: Keep, mut names: Names) -> u32 {
-    if to - from > 8 || from + 8 > bytes.len() { return names.word(src[from..to], keep) }
-    let packed = std.bytes.load_u64_le(bytes, from).swap_bytes() >> (64 - 8 * (to - from))
-    names.intern_short(packed, src, from, to, !(keep is .Keywords))
+priv fn read_word(src: view str, bytes: [u8], from: u64, to: u64, add: bool, keep: Keep, mut names: Names) -> u32 {
+    read_word_len(src, bytes, from, to - from, add, keep, mut names)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_word_len(src: view str, bytes: [u8], from: u64, len: u64, add: bool, keep: Keep, mut names: Names) -> u32 {
+    let end = bytes.len()
+    if len <= 8 && end >= 8 && from <= end - 8 {
+        let packed = std.bytes.load_u64_le(bytes, from) & MASK8[len]
+        return names.intern_short(packed, src, from, from + len, add)
+    }
+    names.word(src[from..from + len], keep)
 }
 
 /// The kind of the token at `at`, whether it is raw, its symbol, newlines inside it, and the offset after it.
 /// A string's holes belong to the token `holder`. `before` is the symbol of the token before it.
-priv fn read_token(src: str, at: u64, line: u32, holder: u32, before: u32, mut side: Side, mut names: Names) -> ((Kind, bool, u32, u32), u64) fails { Bad } {
+priv fn read_token(src: view str, at: u64, line: u32, holder: u32, before: u32, mut side: Side, mut names: Names) -> ((Kind, bool, u32, u32), u64) fails { Bad } {
     let bytes: [u8] = src
+    let b = bytes[at]
+    if b == '"' {
+        let end = bytes.len()
+        let block = at + 2 < end && bytes[at + 1] == '"' && bytes[at + 2] == '"'
+        if !block {
+            if at + 1 < end && bytes[at + 1] == '"' {
+                return ((.Str, false, EMPTY, 0), at + 2)
+            }
+            if at + 33 <= end {
+                let v = std.simd.u8x32.load(bytes, at + 1)
+                let m = ((v == std.simd.u8x32.splat('"')) | (v == std.simd.u8x32.splat('\\')) | (v == std.simd.u8x32.splat('$')) | (v == std.simd.u8x32.splat('\n'))).bitmask()
+                if m != 0 {
+                    let hit = at + 1 + m.trailing_zeros().to_u64()
+                    if bytes[hit] == '"' {
+                        let hi = hit + 1
+                        let sym = str_symbol(src[at..hi], 0, before, mut side, mut names)
+                        return ((.Str, false, sym, 0), hi)
+                    }
+                }
+            }
+        }
+        let hi = if block { scan_text(src, at + 3, line, 3, .Some(holder), mut side, mut names)? }
+                 else { scan_text(src, at + 1, line, 1, .Some(holder), mut side, mut names)? }
+        let inside = breaks(bytes, at, hi)
+        let sym = str_symbol(src[at..hi], inside, before, mut side, mut names)
+        return ((.Str, false, sym, inside), hi)
+    }
     let kind = kind_at(bytes, at)
     if kind is .Punct {
         let (psym, plen) = punct_sym(bytes, at)
@@ -801,20 +1148,52 @@ priv fn read_token(src: str, at: u64, line: u32, holder: u32, before: u32, mut s
             inside = breaks(bytes, at, hi)
             str_symbol(src[name_at..hi], inside, before, mut side, mut names)
         }
-        .Char | .Number => if side.keep is .All { names.intern(src[name_at..hi]) } else { NO_ID }
+        .Char => if side.keep is .All { names.intern(src[at..hi]) } else { NO_ID }
+        .Number => {
+            // A dead-code scan needs no more of a number than its type.
+            let from = if side.keep is .Keywords { hi } else { number_type(bytes, at, hi) }
+            let typed = if from < hi { names.intern(src[from..hi]) } else { NO_ID }
+            if side.keep is .All { names.intern(src[at..hi]) } else { typed }
+        }
         .Punct => NO_ID
     }
     ((kind, raw, sym, inside), hi)
 }
 
+/// How the string begins that names a function which a derive writes below the type that has it.
+pub const OUTPUT: str = "\"fn {T}."
+
+/// A named output adds a separate definition. An impl belongs to its
+/// existing target and does not keep that target live on its own.
+pub fn item_output(text: view str) -> bool {
+    text.len() > 5 && text.contains("{") && (text.starts_with("\"fn ") || text.starts_with("\"struct ") ||
+        text.starts_with("\"enum ") || text.starts_with("\"const ") || text.starts_with("\"layer "))
+}
+
 /// The symbol of a string, which is noted when it spells a word: a derive writes code from such strings.
 priv fn str_symbol(text: view str, inside: u32, before: u32, mut side: Side, mut names: Names) -> u32 {
-    let is_word = side.keep is .All | .DeadNames && text.len() > 2 && is_all_word(text[1..text.len() - 1])
+    let bytes: [u8] = text
+    if bytes.len() == 2 { return EMPTY }
+    let inner = bytes[1..bytes.len() - 1]
+    let is_word = side.keep is .All | .DeadNames && bytes.len() > 2 && is_all_word(inner)
     let names_test = side.keep is .DeadNames && before is TEST | PROP
-    if !(side.keep is .All) && !is_word && !names_test && inside == 0 { return NO_ID }
+    // A name can be assembled inside a match arm or returned by a helper.
+    let is_path = side.keep is .DeadNames && !is_word && is_template(inner)
+    let is_output = side.keep is .DeadNames && item_output(text)
+    if !(side.keep is .All) && !is_word && !names_test && !is_path && !is_output && inside == 0 { return NO_ID }
     let sym = names.intern(text)
     if is_word { side.spelled.push(sym) }
     sym
+}
+
+/// A path or an interpolated name such as `"app.Row"`, `"$name.load"` or `"${op}"`.
+priv fn is_template(bytes: [u8]) -> bool {
+    let path = false
+    for b in bytes {
+        if b is '.' | '$' { path = true }
+        else if !is_word_byte(b) && !(b is '{' | '}') { return false }
+    }
+    path
 }
 
 priv fn is_all_word(bytes: [u8]) -> bool { for b in bytes { if !is_word_byte(b) { break false } } else { true } }
@@ -853,6 +1232,27 @@ priv fn scan_number(bytes: [u8], at: u64) -> u64 {
     i
 }
 
+/// Where the type begins at the end of the number `at..to`, as in `0xFFu8` or `1.5f32`, or `to` if it has none.
+priv fn number_type(bytes: [u8], at: u64, to: u64) -> u64 {
+    let from = to
+    while from > at && is_digit(bytes[from - 1]) { from -= 1 }
+    if from == to || from <= at + 1 { return to }
+    from -= 1
+    let is_hex = bytes[at] == '0' && (bytes[at + 1] == 'x' || bytes[at + 1] == 'X')
+    if bytes[from] == 'u' || bytes[from] == 'i' || (bytes[from] == 'f' && !is_hex) { from } else { to }
+}
+
+/// The symbol of the type that a number says at its end, by its own symbol: the whole text, or in a dead-code scan just the type.
+pub fn Names.type_of_number(names: Names, sym: u32) -> Option<u32> {
+    if sym == NO_ID { return .None }
+    let text = names.text_of(sym)
+    let bytes: [u8] = text
+    if bytes.len() == 0 { return .None }
+    if !is_digit(bytes[0]) { return .Some(sym) }
+    let from = number_type(bytes, 0, bytes.len())
+    if from == bytes.len() { .None } else { names.find_view(text[from..]) }
+}
+
 priv fn scan_char(bytes: [u8], at: u64) -> u64 fails { Bad } {
     let i = at + 1
     while i < bytes.len() && bytes[i] != '\n' {
@@ -878,7 +1278,7 @@ priv fn raw_quote(bytes: [u8], at: u64) -> u64 {
     if i < bytes.len() && bytes[i] == '"' { i } else { 0 }
 }
 
-priv fn scan_string(src: str, at: u64, line: u32, owner: u32, mut side: Side, mut names: Names) -> u64 fails { Bad } {
+priv fn scan_string(src: view str, at: u64, line: u32, owner: u32, mut side: Side, mut names: Names) -> u64 fails { Bad } {
     let bytes: [u8] = src
     let b = bytes[at]
     if b == 'r' { return scan_raw(bytes, at)? }
@@ -905,7 +1305,7 @@ priv fn scan_raw(bytes: [u8], at: u64) -> u64 fails { Bad } {
 }
 
 /// Text from line `first` up to `quotes` closing quotes. `owner` is `.None` for byte and C strings, which have no holes.
-priv fn scan_text(src: str, at: u64, first: u32, quotes: u64, owner: Option<u32>, mut side: Side, mut names: Names) -> u64 fails { Bad } {
+priv fn scan_text(src: view str, at: u64, first: u32, quotes: u64, owner: Option<u32>, mut side: Side, mut names: Names) -> u64 fails { Bad } {
     let bytes: [u8] = src
     let end = bytes.len()
     let i = at
@@ -932,7 +1332,29 @@ priv fn scan_text(src: str, at: u64, first: u32, quotes: u64, owner: Option<u32>
     fail Bad { at, message: "unclosed string" }
 }
 
-priv fn scan_hole(src: str, bytes: [u8], at: u64, first: u32, counted: u64, owner: u32, mut side: Side, mut names: Names) -> (u64, u32, u64) fails { Bad } {
+priv fn may_bind(tokens: [Token]) -> bool {
+    for t in tokens {
+        if t.sym is LET | FOR | FN | LOOP | FAT_ARROW | PIPE | IS | ASSIGN | CATCH | MATCH { return true }
+    }
+    false
+}
+
+/// The compiler also limits interpolation nesting. Both the regular and
+/// shallow readers recurse into strings inside braced holes.
+pub const MAX_HOLE_DEPTH: u32 = 128
+
+priv fn scan_hole(src: view str, bytes: [u8], at: u64, first: u32, counted: u64, owner: u32, mut side: Side, mut names: Names) -> (u64, u32, u64) fails { Bad } {
+    let braced = bytes[at + 1] == '{'
+    if braced {
+        if side.hole_depth >= MAX_HOLE_DEPTH { fail Bad { at, message: "string interpolation nesting exceeds maximum parser depth" } }
+        side.hole_depth += 1
+    }
+    let result = read_hole(src, bytes, at, first, counted, owner, mut side, mut names)?
+    if braced { side.hole_depth -= 1 }
+    result
+}
+
+priv fn read_hole(src: view str, bytes: [u8], at: u64, first: u32, counted: u64, owner: u32, mut side: Side, mut names: Names) -> (u64, u32, u64) fails { Bad } {
     let next = bytes[at + 1]
     if next == '$' { return (at + 2, first, counted) }
     if owner == NO_ID {
@@ -943,18 +1365,26 @@ priv fn scan_hole(src: str, bytes: [u8], at: u64, first: u32, counted: u64, owne
     if next == '{' {
         let found: Vec<Token> = []
         let spelled = side.spelled.len()
-        let (hi, last) = run(src, at + 2, line, .ClosingBrace, .Some(owner), mut found, mut side, mut names)?
+        let nested = side.holes.len()
+        let (hi, last) = run_hole(src, at + 2, line, owner, mut found, mut side, mut names)?
+        // An inner interpolation can see the outer bindings unless the enclosing expression
+        // could shadow them. Keep the flag once any intervening expression can bind a name.
+        if nested < side.holes.len() && may_bind(found) {
+            for i in nested..side.holes.len() { side.holes[i].nested = true }
+        }
         // No derive writes code from a string in a hole.
         side.spelled.truncate(spelled)
         add_hole(mut side, owner, found)
         return (hi, last, hi)
     }
-    if is_word_byte(next) && !is_digit(next) {
-        let hi = word_end(bytes, at + 1)
+    // A name is ASCII, so `$name…` ends before the dots. Elsewhere in code nothing else can follow one.
+    if next < 128 && is_word_byte(next) && !is_digit(next) {
+        let hi = at + 2
+        while hi < bytes.len() && bytes[hi] < 128 && is_word_byte(bytes[hi]) { hi += 1 }
         let token = Token.word(next, false, false, names.word(src[at + 1..hi], side.keep), line)
         let from = side.hole_tokens.len().to_u32()
         side.hole_tokens.push(token)
-        side.holes.push(Hole { owner, from, to: from + 1 })
+        side.holes.push(Hole { owner, from, to: from + 1, nested: false })
         return (hi, line, at)
     }
     (at + 1, line, at)
@@ -963,7 +1393,7 @@ priv fn scan_hole(src: str, bytes: [u8], at: u64, first: u32, counted: u64, owne
 priv fn add_hole(mut side: Side, owner: u32, found: Vec<Token>) {
     let from = side.hole_tokens.len().to_u32()
     side.hole_tokens.append_copy(found)
-    side.holes.push(Hole { owner, from, to: side.hole_tokens.len().to_u32() })
+    side.holes.push(Hole { owner, from, to: side.hole_tokens.len().to_u32(), nested: false })
 }
 
 /// Seeded symbol (or `NO_ID` to intern) and length of the punctuation at `at`, or `(NO_ID, 0)` if none.
@@ -976,7 +1406,7 @@ priv fn punct_sym(bytes: [u8], at: u64) -> (u32, u64) {
     let two = two_byte_punct(b, n)
     if two != NO_ID { return (two, 2) }
     let c = CLASS[b.to_u64()]
-    if c < LETTER { (c.to_u32(), 1) } else if b == '$' { (NO_ID, 1) } else { (NO_ID, 0) }
+    if c > 0 && c < CLS_PREFIX { (c.to_u32(), 1) } else if c >= 128 { ((c & 0x7F).to_u32(), 1) } else if b == '$' { (NO_ID, 1) } else { (NO_ID, 0) }
 }
 
 @inline(always)
@@ -1011,7 +1441,7 @@ priv const SKIP_HI: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ]
 
-priv fn skip_top_brace(src: str, at: u64, first: u32, newline: bool, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
+priv fn skip_top_brace(src: view str, at: u64, first: u32, newline: bool, mut out: Vec<Token>, mut side: Side, mut names: Names) -> (u64, u32) fails { Bad } {
     let close_at = skip_braced(src, at, true, mut side, mut names)?
     let close_line = first + breaks(src, at, close_at)
     let open_idx = out.len().to_u32()
@@ -1024,7 +1454,7 @@ priv fn skip_top_brace(src: str, at: u64, first: u32, newline: bool, mut out: Ve
 
 /// Scans past a balanced `{ ... }` span starting at `at`. With `strict` true (a body), every bracket kind
 /// must pair; with `strict` false (a string hole), only nested braces are counted.
-priv fn skip_braced(src: str, at: u64, strict: bool, mut side: Side, mut names: Names) -> u64 fails { Bad } {
+priv fn skip_braced(src: view str, at: u64, strict: bool, mut side: Side, mut names: Names) -> u64 fails { Bad } {
     let bytes: [u8] = src
     let end = bytes.len()
     let base = side.skip_stack.len()
@@ -1051,7 +1481,7 @@ priv fn pop_want(mut stack: Vec<u8>, base: u64, b: u8, at: u64) fails { Bad } {
     if b != want { stack.truncate(base); fail Bad { at, message: "" } }
 }
 
-priv fn skip_special(src: str, bytes: [u8], at: u64, i: u64, mut side: Side, mut names: Names) -> u64 fails { Bad } {
+priv fn skip_special(src: view str, bytes: [u8], at: u64, i: u64, mut side: Side, mut names: Names) -> u64 fails { Bad } {
     let b = bytes[i]
     if b == '/' {
         return if i + 1 < bytes.len() && bytes[i + 1] == '/' { std.bytes.find_byte2(bytes, i + 2, bytes.len(), '\n', '\r') } else { i + 1 }

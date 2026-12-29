@@ -21,7 +21,7 @@ pub fn over_limit(lexed: bandage.lex.Lexed, parsed: bandage.syntax.Parsed, names
 }
 
 /// `ns.f`, or for an operation the name of what holds it and its own.
-priv fn function_name(parsed: bandage.syntax.Parsed, names: bandage.lex.Names, func: bandage.syntax.Func, own: u32) -> str {
+pub fn function_name(parsed: bandage.syntax.Parsed, names: bandage.lex.Names, func: bandage.syntax.Func, own: u32) -> str {
     let item: view bandage.syntax.Item = parsed.items[func.item.to_u64()]
     if item.kind is .Fn { return parsed.full_name(names, item) }
     let tail = names.text_of(own)

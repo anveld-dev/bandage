@@ -1,0 +1,91 @@
+namespace bandage.check
+
+test "type arguments of a call follow the first argument, including mutable fields" {
+    let more = "fn one<T>(x: T) -> T { x }\nfn head<T>(xs: Vec<T>) -> T { xs[0] }"
+    for body in [
+        "let x = b()\none(x).go()"
+        "let p = pair()\none(p.b).go()"
+        "let p = pair()\nhead(p.many).go()"
+        "let p = pair()\nif std.Option.take(mut p.maybe) is .Some(x) { x.go() }"
+        "let p = pair()\none(p.many.pop()?).go()"
+    ] { std.test.assert_eq_str(body, idle(body, more), "A") }
+    std.test.assert_eq_str("unknown result", idle("let x = b()\nunknown(x).go()", more), "")
+    std.test.assert_eq_str("an unknown call as an argument", idle("let p = pair()\none(unknown(p.many)).go()", more), "")
+    std.test.assert_eq_str("an unknown call as an argument", idle("let p = pair()\none(p.many.unknown()?).go()", more), "")
+}
+
+test "a callback in the last argument of a free function can take a value of a declared type" {
+    let more = "fn look(a: u64, b: B -> u64) -> u64 { b(outside()) }\nfn check_b(b: (B) -> u64) -> u64 { b(outside()) }\nfn on<T>(x: T, f: T -> u64) -> u64 { f(x) }"
+    for body in [
+        "look(1, { x => x.go() })"
+        "app.look(1) { x => x.go() }"
+        "check_b({ x => x.go() })"
+        "let held = b()\non(held, { x => x.go() })"
+    ] { std.test.assert_eq_str(body, idle(body, more), "A") }
+    std.test.assert_eq_str("unresolved", idle("not_here(1, { x => x.go() })", more), "")
+}
+
+test "collection, text and byte operations keep the types of elements and results" {
+    for body in [
+        "let m: Map<str, B> = outside()\nif m.lookup(key) is .Some(x) { x.go() }"
+        "let m: Map<B, A> = outside()\nfor x in m.keys_view() { x.go() }"
+        "let m: Map<A, B> = outside()\nfor x in m.values() { x.go() }"
+        "let ys: Vec<B> = outside()\nys.view_of()[0].go()"
+        "let ys: Vec<B> = outside()\nif ys.try_pop() is .Some(x) { x.go() }"
+        "let s: Set<B> = outside()\nfor x in s.items() { x.go() }"
+        "let s: Shared<B> = outside()\ns.with { x => x.go() }"
+    ] { std.test.assert_eq_str(body, idle(body, ""), "A") }
+    for body in [
+        "let s: str = outside()\ns.trim().go()"
+        "let s = std.text.trim(input)\ns.go()"
+        "for part in std.text.split(input, delim) { part.go() }"
+        "let bytes = std.bytes.Bytes.new()\nbytes.view_of().go()"
+        "let b = std.text.Builder.new()\nb.finish().go()"
+    ] { std.test.assert_eq_str(body, idle(body, ""), "AB") }
+    let more = "struct Map { x: B }\nfn Map.get(m: Map) -> B { m.x }"
+    std.test.assert_eq_str("local Map", idle("let m: Map = outside()\nm.get().go()", more), "A")
+}
+
+test "fields with an attribute after an initializer still supply their types" {
+    let more = "struct Holder { enabled: bool = true\n@skip(show: false) pub item: B = b() }"
+    std.test.assert_eq_str("field", idle("let h: Holder = outside()\nh.item.clone().go()", more), "A")
+}
+
+test "explicit method arguments propagate into calls and simple nested strings" {
+    let more = """
+        struct Shelf {}
+        fn Shelf.take<T>(s: Shelf) -> T { outside() }
+        fn Shelf.first<T>(s: Shelf) -> Option<T> { outside() }
+        fn shelf() -> Shelf { Shelf {} }
+        """
+    for uses in [
+        "shelf().take<B>().go()"
+        "let s = shelf()\nlet x = s.first<B>() ?? b()\nx.go()"
+        "let x = shelf().take<B>()\nlet _ = \"$${if yes { \"$${x.go()}\" } else { \"\" }}\""
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "A") }
+    std.test.assert_eq_str("unknown", idle("outside().take<B>().go()", more), "")
+    std.test.assert_eq_str("shadow", idle("let x = a()\nlet _ = \"$${if yes { let x = outside(); \"$${x.go()}\" } else { \"\" }}\"", more), "")
+}
+
+test "functions passed as parameters and stored in fields return their declared types" {
+    for more in [
+        "fn read(cb: (u64) -> B) { cb(1).go() }"
+        "fn read(cb: fn(u64) -> B) { let x = cb(1)\nx.go() }"
+        "fn read<T>(cb: (move T) -> B) { cb(outside()).go() }"
+        "struct Holder { callback: fn(u64) -> B }\nfn read(h: Holder) { h.callback(0).go() }"
+        "fn read(cb: (u64) -> B) { let copied = cb\ncopied(1).go() }"
+    ] { std.test.assert_eq_str(more, idle("read(outside())", more), "A") }
+    // Only a trait operation can be called on a type parameter.
+    let bounded = "trait Goes { fn go(x: Self) -> u64 }\nfn read<T: Goes>(cb: (B) -> T) { cb(b()).go() }"
+    std.test.assert_eq_str("trait operation", idle("read(outside())", bounded), "AB")
+    for more in [
+        "type Alias = B\nfn read(cb: (B) -> Alias) { cb(b()).go() }"
+        "fn read(cb: B) { cb(1).go() }"
+        "fn read(cb: (B) -> B) { let cb = outside()\ncb(1).go() }"
+    ] { std.test.assert_eq_str(more, idle("read(outside())", more), "") }
+}
+
+test "try blocks preserve their successful value through result patterns" {
+    let call = "let r = try { hard()? }\nlet got = match move r { .Ok(x) => move x, .Err(e) => fail e }\ngot.go()"
+    std.test.assert_eq_str("success", idle(call, ""), "A")
+}

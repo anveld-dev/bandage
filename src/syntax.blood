@@ -21,32 +21,84 @@ pub fn ItemKind.noun(k: ItemKind) -> str {
     }
 }
 
+@inline(always)
 pub fn ItemKind.is_type(k: ItemKind) -> bool { k is .Struct | .Enum | .Alias | .Trait }
 
 @derive(Copy, Eq)
 pub enum Vis { Pub, Bare, Priv }
 
-/// A struct's field, an enum's variant, or a function of a trait or an impl. `at` is its token.
+/// A struct's field, an enum's variant, or a function of a trait or an impl. `at` is its token, and `is_plain` a field
+/// with a list or a text in it that does nothing by itself.
 @derive(Copy)
-pub struct Member { pub name: u32, pub at: u32, pub line: u32 }
+pub struct Member { pub name: u32, pub at: u32, pub line: u32, pub is_plain: bool }
+
+/// A trait promises the functions in `outputs`. Its implementation is named by `path`.
+@derive(Eq)
+pub struct Deriver { pub item: u32, pub path: Vec<u32>, pub outputs: Vec<u32>, pub uses: Vec<Vec<u32>> }
+
+/// Only the facts we need after the file's tokens have been discarded.
+@derive(Eq)
+pub struct Builders { pub derivers: Vec<Deriver> = [], pub bodies: Vec<BuilderText> = [] }
+
+/// A possible builder, before the calls from the deriver are known.
+@derive(Eq)
+pub struct BuilderText { pub item: u32, pub params: u32, pub open: u32, pub writes: bool, pub text: bandage.lex.Fragment }
+
+pub fn BuilderText.read(b: BuilderText) -> BuilderBody {
+    let (tokens, pairs) = b.text.read()
+    BuilderBody { params: b.params, open: b.open, tokens: move tokens, pairs: move pairs }
+}
+
+/// Only functions that work with derive metadata are needed once the project is linked.
+/// All token positions in a body are relative to the `fn` keyword.
+@derive(Eq)
+pub struct BuilderBody {
+    pub params: u32
+    pub open: u32
+    pub tokens: Vec<bandage.lex.Token>
+    pub pairs: Vec<u32>
+}
+
+pub fn BuilderBody.source(b: BuilderBody, names: bandage.lex.Names) -> bandage.tokens.Tokens from { b, names } {
+    bandage.tokens.Tokens { tokens: b.tokens, pairs: b.pairs, names }
+}
 
 /// A dotted run of names, which starts at `from` in `Parsed.chain_syms` and ends where the next one starts.
-/// A large project has millions, so the rest is one number: the line, times 8.
+/// A large project has millions, so most of the rest is one number: the line, times 16.
 @derive(Copy)
-pub struct Chain { priv from: u32, priv bits: u32 }
+pub struct Chain {
+    priv from: u32
+    priv bits: u32
+    /// How its last word is called, or `bandage.calls.NONE`. Without, that is no method unless a type is before it:
+    /// `x.size` is a field, where `T.size` may be a function.
+    pub calls: u16
+    /// A quote can place this reference in a package that sees different methods.
+    pub quoted: bool = false
+    /// A name in a derive list may expand into other traits.
+    pub deriving: bool = false
+    /// What it is called on, as a number in `Parsed.values`: the value before its dot, or the one its first word stands for.
+    pub value: u32 = bandage.values.UNKNOWN
+}
 
-pub fn Chain.line(c: Chain) -> u32 { c.bits >> 3 }
+@inline(always)
+pub fn Chain.line(c: Chain) -> u32 { c.bits >> 4 }
 
 /// It is `.name`, which follows a value or stands for a variant and so cannot be looked up by path.
+@inline(always)
 pub fn Chain.leading(c: Chain) -> bool { c.bits & 2 != 0 }
 
 /// The first word may be a local or a parameter: somewhere the item writes it as a label, or alone and not to call it.
 /// What binds a name does one of the two.
+@inline(always)
 pub fn Chain.bound(c: Chain) -> bool { c.bits & 1 != 0 }
 
 /// The first word may be a type parameter or a local, and so no type of the project: the item declares it in `<..>`, or
 /// with `let`.
+@inline(always)
 pub fn Chain.shadowed(c: Chain) -> bool { c.bits & 4 != 0 }
+
+/// Set where `calls` has something.
+priv const CALLED: u32 = 8
 
 /// Token positions are indices into the file's `Lexed.tokens`; every range excludes its end. The lines
 /// are here because the tokens are gone by the time most files are reported on.
@@ -54,6 +106,8 @@ pub fn Chain.shadowed(c: Chain) -> bool { c.bits & 4 != 0 }
 pub struct Item {
     pub kind: ItemKind
     pub vis: Vis
+    /// For a function of a type: the calls it takes, as `bandage.calls` has them.
+    pub takes: u16
     /// Index into `Parsed.namespaces`.
     pub ns: u32
     /// Where its words start in `Parsed.item_words`, and where each kind of them ends. A list of its own for each
@@ -78,6 +132,7 @@ pub struct Item {
 }
 
 /// The name as written, one symbol per segment. Empty for an impl; the quoted name for a test.
+@inline(always)
 pub fn Parsed.path(p: Parsed, i: Item) -> [u32] from { p } { p.item_words.view_of()[i.words_from.to_u64()..i.path_to.to_u64()] }
 
 /// The namespace and the name. Empty for an impl or a test.
@@ -86,10 +141,21 @@ pub fn Parsed.full_name(p: Parsed, names: bandage.lex.Names, item: Item) -> str 
     let path = p.path(item)
     let first = path[0]
     let relative = path.len() == 1 || names.is_upper(first) || p.has_type(item.ns, first)
-    let words: Vec<str> = []
-    if relative { for s in p.namespaces[item.ns.to_u64()] { words.push(names.text_of(s).to_owned()) } }
-    for s in path { words.push(names.text_of(s).to_owned()) }
-    std.text.join(words, ".")
+    let out = std.text.Builder.new()
+    let sep = false
+    if relative {
+        for s in p.namespaces[item.ns.to_u64()] {
+            if sep { out.push_str(".") }
+            out.push_str(names.text_of(s))
+            sep = true
+        }
+    }
+    for s in path {
+        if sep { out.push_str(".") }
+        out.push_str(names.text_of(s))
+        sep = true
+    }
+    out.finish()
 }
 
 priv fn Parsed.has_type(p: Parsed, ns: u32, sym: u32) -> bool {
@@ -98,14 +164,64 @@ priv fn Parsed.has_type(p: Parsed, ns: u32, sym: u32) -> bool {
 }
 
 /// Attribute names.
+@inline(always)
 pub fn Parsed.attrs(p: Parsed, i: Item) -> [u32] from { p } { p.item_words.view_of()[i.path_to.to_u64()..i.attrs_to.to_u64()] }
 
 /// The last word of each `@derive` argument.
+@inline(always)
 pub fn Parsed.derives(p: Parsed, i: Item) -> [u32] from { p } { p.item_words.view_of()[i.attrs_to.to_u64()..i.derives_to.to_u64()] }
 
-/// An impl's `for` type.
-pub fn Parsed.subject(p: Parsed, i: Item) -> [u32] from { p } { p.item_words.view_of()[i.derives_to.to_u64()..i.subject_to.to_u64()] }
+/// Packed signatures begin with `<>` even when there are no type parameters.
+@inline(always)
+pub fn has_type_params(words: [u32]) -> bool {
+    words.len() > 1 && words[0] == bandage.lex.LT && words[1] != bandage.lex.GT
+}
 
+/// The path of an impl's `for` type. For a function, `bandage.calls.Taken.first` or a blank followed by
+/// what `bandage.values.push_signature` has. For a struct its type parameters and fields, for
+/// an enum those and its variants, for a const its type and for a refined type its base.
+@inline(always)
+pub fn Parsed.subject(p: Parsed, i: Item) -> [u32] from { p } {
+    let start = i.derives_to.to_u64()
+    if i.kind is .Impl { return p.prefix(i) }
+    if i.kind is .Trait { start += 1 + (NONE - p.item_words[start]).to_u64() }
+    p.item_words.view_of()[start..i.subject_to.to_u64()]
+}
+
+/// Trait name, impl parameters and subject, then its operations, each ending in a semicolon.
+/// Kept only for dead-code analysis.
+@inline(always)
+pub fn Parsed.given(p: Parsed, i: Item) -> [u32] from { p } {
+    let start = i.derives_to.to_u64()
+    p.item_words.view_of()[start + 1 + (NONE - p.item_words[start]).to_u64()..i.subject_to.to_u64()]
+}
+
+/// Trait paths in `@deriver(expand_derives: [...])`, each terminated by a semicolon.
+@inline(always)
+pub fn Parsed.bundle(p: Parsed, i: Item) -> [u32] from { p } {
+    if i.kind is .Trait { p.prefix(i) } else { p.item_words.view_of()[0..0] }
+}
+
+/// A trait keeps its bundle before its operations and an impl keeps its subject there. Their lengths are stored
+/// down from `NONE`, outside the range of name IDs, so that packing a file cannot renumber them.
+@inline(always)
+priv fn Parsed.prefix(p: Parsed, i: Item) -> [u32] from { p } {
+    let start = i.derives_to.to_u64()
+    p.item_words.view_of()[start + 1..start + 1 + (NONE - p.item_words[start]).to_u64()]
+}
+
+/// Whether the function that is the item `i` uses its parameter `sym`.
+pub fn Parsed.uses_param(p: Parsed, i: u32, sym: u32) -> bool {
+    let (lo, hi): (u64, u64) = (0, p.named.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.named[mid].0 < i { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < p.named.len() && p.named[lo].0 == i { if p.named[lo].1 == sym { return true }; lo += 1 }
+    false
+}
+
+@inline(always)
 pub fn Parsed.members_of(p: Parsed, i: Item) -> [Member] from { p } { p.members.view_of()[i.members_from.to_u64()..i.members_to.to_u64()] }
 
 /// A function with a body: a top-level one, or an operation of an impl, trait, service or layer.
@@ -115,16 +231,22 @@ pub struct Func { pub item: u32, pub name_at: u32, pub name_to: u32, pub from: u
 /// The chains of a file as they are kept, in half the memory: one after the other, the items in their order.
 pub struct Refs {
     /// Each chain's `bits` with an extra low bit for more than one word. Like symbols,
-    /// these fit in half a word in most files (up to line 4095).
+    /// these fit in half a word in most files (up to line 2047).
     priv heads: bandage.symbols.Symbols
+    /// Extra flags only in files with quotes or derives. All 27 line bits belong to the lexer.
+    priv roles: Vec<u8>
     /// The words of each, by the numbers of the task that read the file. Several are followed by a semicolon.
     priv words: bandage.symbols.Symbols
-    /// By item: where the words of its chains start.
-    priv starts: Vec<u32>
+    /// The calls of each that has some.
+    priv calls: Vec<u16>
+    /// What each of those is called on.
+    priv values: Vec<u32>
+    /// By item: where the words and the calls of its chains start.
+    priv starts: Vec<(u32, u32)>
 }
 
 pub fn Refs.with_capacity(items: u64, chains: u64, words: u64) -> Refs {
-    Refs { heads: bandage.symbols.Symbols.with_capacity(chains), words: bandage.symbols.Symbols.with_capacity(words), starts: Vec.with_capacity(items) }
+    Refs { roles: [], heads: bandage.symbols.Symbols.with_capacity(chains), words: bandage.symbols.Symbols.with_capacity(words), calls: Vec.with_capacity(chains / 4), values: Vec.with_capacity(chains / 4), starts: Vec.with_capacity(items) }
 }
 
 /// How many chains there are.
@@ -133,11 +255,11 @@ pub fn Refs.len(r: Refs) -> u64 { r.heads.len() }
 /// Keeps the items and their names, and nothing of what they use.
 pub fn Parsed.only_items(move p: Parsed) -> Parsed {
     let Parsed { namespaces, items, item_words, .. } = move p
-    Parsed { namespaces, items: items.view_of().to_vec(), item_words: item_words.view_of().to_vec(), members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: [], made: [], fault: .None }
+    Parsed { namespaces, items: items.view_of().to_vec(), item_words: item_words.view_of().to_vec(), members: [], funcs: [], chains: [], chain_syms: [], named: [], built: Builders {}, emitted: Entries { entries: [], words: [] }, values: bandage.values.Values.new(), refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: [], made: [], quotes: false, fault: .None }
 }
 
 pub fn Parsed.empty() -> Parsed {
-    Parsed { namespaces: [], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: [], made: [], fault: .None }
+    Parsed { namespaces: [], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], named: [], built: Builders {}, emitted: Entries { entries: [], words: [] }, values: bandage.values.Values.new(), refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled: [], made: [], quotes: false, fault: .None }
 }
 
 /// Moves the chains to `refs`.
@@ -146,16 +268,26 @@ pub fn Parsed.pack(mut p: Parsed)
     // Each chain of several words has one more, for its end.
     let extra = p.chain_syms.len() - p.chains.len()
     let refs = Refs.with_capacity(p.items.len(), p.chains.len(), p.chain_syms.len() + extra)
+
     for item in p.items {
-        refs.starts.push(refs.words.len().to_u32())
+        refs.starts.push((refs.words.len().to_u32(), refs.calls.len().to_u32()))
         for c in item.chains_from.to_u64()..item.chains_to.to_u64() {
             let words = p.words(c)
             for w in words { refs.words.push(w) }
             if words.len() > 1 { refs.words.push(bandage.lex.SEMI) }
-            refs.heads.push((p.chains[c].bits << 1) | (if words.len() > 1 { 1 } else { 0 }))
+            if p.chains[c].quoted || p.chains[c].deriving {
+                if refs.roles.len() == 0 { refs.roles = Vec.filled(p.chains.len(), 0u8) }
+                refs.roles[c] = (if p.chains[c].quoted { 1u8 } else { 0u8 }) | (if p.chains[c].deriving { 2u8 } else { 0u8 })
+            }
+            let calls = p.chains[c].calls
+            if calls != bandage.calls.NONE { refs.calls.push(calls); refs.values.push(p.chains[c].value) }
+            let bits = p.chains[c].bits | (if calls != bandage.calls.NONE { CALLED } else { 0 })
+            refs.heads.push((bits << 1) | (if words.len() > 1 { 1 } else { 0 }))
         }
     }
+    p.values.keep_receivers(mut refs.values)
     p.refs = move refs
+    p.named = []
     p.chains = []
     p.chain_syms = []
 }
@@ -176,7 +308,8 @@ priv fn Parsed.is_tiled(p: Parsed) -> bool {
 @inline
 pub fn Parsed.each_chain(p: Parsed, i: u64, ids: Vec<u32>, mut words: Vec<u32>, body: (Chain, [u32]) -> ()) {
     let item = p.items[i]
-    let from = p.refs.starts[i].to_u64()
+    let (first_word, first_calls) = p.refs.starts[i]
+    let (from, next_calls) = (first_word.to_u64(), first_calls.to_u64())
     for c in item.chains_from.to_u64()..item.chains_to.to_u64() {
         let head = p.refs.heads.at(c)
         let first = ids[p.refs.words.at(from).to_u64()]
@@ -196,7 +329,9 @@ pub fn Parsed.each_chain(p: Parsed, i: u64, ids: Vec<u32>, mut words: Vec<u32>, 
             at += 1
             words.view_of()
         }
-        body(Chain { from: from.to_u32(), bits: head >> 1 }, slice)
+        let (calls, value) = if (head >> 1) & CALLED == 0 { (bandage.calls.NONE, bandage.values.UNKNOWN) } else { next_calls += 1; (p.refs.calls[next_calls - 1], p.refs.values[next_calls - 1]) }
+        let flags = if p.refs.roles.len() == 0 { 0u8 } else { p.refs.roles[c] }
+        body(Chain { from: from.to_u32(), bits: head >> 1, calls, value, quoted: flags & 1 != 0, deriving: flags & 2 != 0 }, slice)
         from = at
     }
 }
@@ -207,6 +342,22 @@ pub fn Parsed.words(p: Parsed, i: u64) -> [u32] from { p } {
     p.chain_syms.view_of()[p.chains[i].from.to_u64()..end]
 }
 
+/// A service's operation parameters, the enum an attribute declares, or the fields a plan copies into it.
+/// The words of each entry are kept together so a rebuild never has to reopen the source file.
+@derive(Copy, Eq)
+pub struct Entry { pub item: u32, pub start: u32, pub end: u32 }
+
+pub struct Entries { pub entries: Vec<Entry>, pub words: Vec<u32> }
+
+@inline(always)
+pub fn Entries.get(e: Entries, x: Entry) -> [u32] from { e } { e.words.view_of()[x.start.to_u64()..x.end.to_u64()] }
+
+pub fn Entries.add(mut e: Entries, item: u32, words: [u32]) {
+    let start = e.words.len().to_u32()
+    for w in words { e.words.push(w) }
+    e.entries.push(Entry { item, start, end: e.words.len().to_u32() })
+}
+
 pub struct Parsed {
     pub namespaces: Vec<Vec<u32>>
     pub items: Vec<Item>
@@ -214,8 +365,17 @@ pub struct Parsed {
     pub item_words: Vec<u32>
     pub members: Vec<Member>
     pub funcs: Vec<Func>
+    /// Items callable by `blood bench`. Retain these even when the token stream is discarded.
+    pub benches: Vec<u32> = []
     /// What each item names. A name it writes twice is here once, where it came first.
     pub chains: Vec<Chain>
+    /// The parameters that functions with a body use, each after its item, in the order of those. No chain has them.
+    priv named: Vec<(u32, u32)>
+    /// Derivers and the functions they can emit.
+    pub built: Builders
+    pub emitted: Entries
+    /// Where the values come from that methods are called on.
+    pub values: bandage.values.Values
     pub chain_syms: Vec<u32>
     /// They are here, and no longer there, once `pack` was called.
     pub refs: Refs
@@ -225,6 +385,8 @@ pub struct Parsed {
     pub spelled: Vec<u32>
     /// The variants that code makes, by name.
     pub made: Vec<Made>
+    /// It has a `quote { .. }`, whose code ends up in other files.
+    pub quotes: bool
     pub fault: Option<bandage.lex.Fault>
 }
 
@@ -289,7 +451,12 @@ pub struct Said {
     pub wanted: Wanted
     pub need_members: bool
     pub need_funcs: bool
+    pub keep_lint_calls: bool = false
+    /// The method token and the chain it calls, in token order. Lint uses these
+    /// while reading this file. Multiple sites may share one reachability edge.
+    pub calls: Vec<(u32, u32)> = []
     /// The last dotted chain has a name like a variant's after a dot. Most have methods and fields there.
+    priv deriving: bool = false
     priv has_upper: bool
     /// By symbol: eight times the number of the last item that wrote it alone or as a label, with `CHAINED` if that
     /// gave a chain, `BOUND` if it may have bound the name, and `SHADOWED` if it declares a type parameter of that name.
@@ -306,14 +473,25 @@ pub struct Said {
     priv spelled_seen: Vec<u32>
     /// Reusable per-item attribute/derive and enclosing-bracket scratch buffers.
     priv attrs: Vec<u32>
+    priv bundle: Vec<u32>
     priv derives: Vec<u32>
     priv opens: Vec<Open>
+    priv hole_partner: Vec<u32>
+    priv next_hole: u64
+    priv scope: bandage.values.Scope
+    priv hole: bandage.values.Scope
+    /// The expression in a string may give a name to something.
+    priv binds_in_hole: bool
+    /// The names that may be bound between a string and the holes nested in it.
+    priv rebound: Vec<u32>
+    /// What the chain at hand goes on from.
+    priv value: u32
 }
 
 pub fn Said.new(wanted: Wanted) -> Said {
     Said {
         wanted, need_members: true, need_funcs: true, has_upper: false, alone: [], item: 0, from: 0
-        longer: Vec.filled(LONGER, NONE), file: 0, made: [], spelled_seen: [], attrs: [], derives: [], opens: []
+        longer: Vec.filled(LONGER, NONE), file: 0, made: [], spelled_seen: [], attrs: [], derives: [], bundle: [], opens: [], hole_partner: [], next_hole: 0, scope: bandage.values.Scope.new(), hole: bandage.values.Scope.new(), binds_in_hole: false, rebound: [], value: bandage.values.UNKNOWN
     }
 }
 
@@ -321,10 +499,14 @@ priv const LONGER: u64 = 1024
 priv const CHAINED: u32 = 1
 priv const BOUND: u32 = 2
 priv const SHADOWED: u32 = 4
+/// A parameter, where the body of its function is read: no item can be meant there.
+priv const PARAM: u32 = 8
 
 pub fn parse(lexed: bandage.lex.Lexed, names: bandage.lex.Names, mut said: Said) -> Parsed
     requires is_in_order(lexed.holes) {
     said.file += 1
+    said.calls.clear()
+    said.next_hole = 0
     let need = names.len()
     if !(said.wanted is .Nothing) && said.alone.len() < need {
         said.alone.reserve(need - said.alone.len())
@@ -351,10 +533,23 @@ pub fn parse(lexed: bandage.lex.Lexed, names: bandage.lex.Names, mut said: Said)
             }
         }
     }
-    let out = Parsed { namespaces: [[]], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled, made: [], fault: .None }
     if lexed.fault is .Some(f) {
-        out.fault = .Some(f.clone())
-        return out
+        return Parsed { namespaces: [[]], items: [], item_words: [], members: [], funcs: [], chains: [], chain_syms: [], named: [], built: Builders {}, emitted: Entries { entries: [], words: [] }, values: bandage.values.Values.new(), refs: Refs.with_capacity(0, 0, 0), field_reads: [], spelled, made: [], quotes: false, fault: .Some(f.clone()) }
+    }
+    let n = lexed.tokens.len()
+    let has_many = n >= 32
+    let want_chains = has_many && !(said.wanted is .Nothing)
+    let out = Parsed {
+        namespaces: [[]]
+        items: if has_many { Vec.with_capacity(n / 64 + 4) } else { [] }
+        item_words: if has_many { Vec.with_capacity(n / 8 + 8) } else { [] }
+        members: if has_many && said.need_members { Vec.with_capacity(n / 64 + 4) } else { [] }
+        funcs: if has_many && said.need_funcs { Vec.with_capacity(n / 64 + 4) } else { [] }
+        chains: if want_chains { Vec.with_capacity(n / 4 + 8) } else { [] }
+        chain_syms: if want_chains { Vec.with_capacity(n / 3 + 8) } else { [] }
+        named: [], built: Builders {}, emitted: Entries { entries: [], words: [] }
+        values: bandage.values.Values.new(), refs: Refs.with_capacity(0, 0, 0)
+        field_reads: [], spelled, made: [], quotes: false, fault: .None
     }
     let r = Reader { lexed, names }
     let i: u32 = 0
@@ -370,8 +565,16 @@ pub fn Parsed.mark_used(p: Parsed, mut used: Vec<bool>)
     requires p.chains.len() == 0 {
     for path in p.namespaces { mark_syms(path, mut used) }
     mark_syms(p.item_words, mut used)
+    mark_syms(p.emitted.words, mut used)
+    for d in p.built.derivers {
+        mark_syms(d.path, mut used)
+        mark_syms(d.outputs, mut used)
+        for path in d.uses { mark_syms(path, mut used) }
+    }
+    for body in p.built.bodies { mark_syms(body.text.words, mut used) }
     for m in p.members { used[m.name.to_u64()] = true }
     for i in 0..p.refs.words.len() { used[p.refs.words.at(i).to_u64()] = true }
+    mark_syms(p.values.words, mut used)
     mark_syms(p.field_reads, mut used)
     mark_syms(p.spelled, mut used)
     for m in p.made { used[m.of.to_u64()] = true; used[m.name.to_u64()] = true }
@@ -379,14 +582,28 @@ pub fn Parsed.mark_used(p: Parsed, mut used: Vec<bool>)
 
 @inline
 priv fn mark_syms(syms: Vec<u32>, mut used: Vec<bool>) {
-    for s in syms { if s < used.len().to_u32() { used[s.to_u64()] = true } }
+    let lim = used.len().to_u32()
+    for s in syms {
+        if s < lim {
+            let idx = s.to_u64()
+            if !used[idx] { used[idx] = true }
+        }
+    }
 }
 
 /// Replaces every name the file still refers to using `own`, but for those in `refs`.
 pub fn Parsed.remap(mut p: Parsed, own: [u32]) {
     for path in mut p.namespaces { remap_syms(mut path, own) }
     remap_syms(mut p.item_words, own)
+    remap_syms(mut p.emitted.words, own)
+    for d in mut p.built.derivers {
+        remap_syms(mut d.path, own)
+        remap_syms(mut d.outputs, own)
+        for path in mut d.uses { remap_syms(mut path, own) }
+    }
+    for body in mut p.built.bodies { remap_syms(mut body.text.words, own) }
     for m in mut p.members { m.name = own[m.name.to_u64()] }
+    remap_syms(mut p.values.words, own)
     remap_syms(mut p.field_reads, own)
     remap_syms(mut p.spelled, own)
     for m in mut p.made { m.of = own[m.of.to_u64()]; m.name = own[m.name.to_u64()] }
@@ -428,10 +645,14 @@ priv fn read_item(r: Reader, mut out: Parsed, mut said: Said, start: u32) -> u32
         out.namespaces.push(move path)
         return end
     }
-    said.attrs.clear()
-    said.derives.clear()
     let i = start
-    while r.sym(i) == bandage.lex.AT { i = read_attr(r, i, mut said.attrs, mut said.derives) }
+    let has_attrs = r.sym(i) == bandage.lex.AT
+    if has_attrs {
+        said.attrs.clear()
+        said.derives.clear()
+        said.bundle.clear()
+        while r.sym(i) == bandage.lex.AT { i = read_attr(r, i, mut said.attrs, mut said.derives, mut said.bundle) }
+    }
     let vis: Vis = .Bare
     loop {
         match r.sym(i) {
@@ -458,7 +679,7 @@ priv fn read_item(r: Reader, mut out: Parsed, mut said: Said, start: u32) -> u32
     }
     let .Some(k) = kind else { return recover(r, mut out, i) }
     let item = Item {
-        kind: k, vis, ns: (out.namespaces.len() - 1).to_u32(), words_from: out.item_words.len().to_u32(), path_to: 0, attrs_to: 0, derives_to: 0, subject_to: 0
+        kind: k, vis, takes: bandage.calls.ANY, ns: (out.namespaces.len() - 1).to_u32(), words_from: out.item_words.len().to_u32(), path_to: 0, attrs_to: 0, derives_to: 0, subject_to: 0
         members_from: out.members.len().to_u32(), members_to: 0, from: start, to: i, name_at: i + 1, line: 0, end_line: 0
         chains_from: out.chains.len().to_u32(), chains_to: 0
     }
@@ -476,11 +697,17 @@ priv fn read_item(r: Reader, mut out: Parsed, mut said: Said, start: u32) -> u32
         name_to = end
     }
     item.path_to = out.item_words.len().to_u32()
-    if said.attrs.len() > 0 { out.item_words.append_copy(said.attrs) }
+    if has_attrs && said.attrs.len() > 0 { out.item_words.append_copy(said.attrs) }
     item.attrs_to = out.item_words.len().to_u32()
-    if said.derives.len() > 0 { out.item_words.append_copy(said.derives) }
+    if has_attrs && said.derives.len() > 0 { out.item_words.append_copy(said.derives) }
     item.derives_to = out.item_words.len().to_u32()
-    item.to = std.num.min(read_rest(r, mut out, mut item, said.need_members, said.need_funcs, name_to), r.len())
+    // Only a trait has room for a bundle, before its type parameters and operations.
+    if item.kind is .Trait {
+        let blen = if has_attrs { said.bundle.len() } else { 0 }
+        out.item_words.push(NONE - blen.to_u32())
+        if blen > 0 { out.item_words.append_copy(said.bundle) }
+    }
+    item.to = std.num.min(read_rest(r, mut out, mut item, said.wanted is .All, said.need_members, said.need_funcs, name_to), r.len())
     item.subject_to = out.item_words.len().to_u32()
     item.members_to = out.members.len().to_u32()
     if !(said.wanted is .Nothing) { collect(r, mut out, mut said, item, name_to) }
@@ -534,12 +761,13 @@ priv fn skip_path(r: Reader, at: u32) -> (u32, u32) {
     (last, i)
 }
 
-priv fn read_attr(r: Reader, at: u32, mut attrs: Vec<u32>, mut derives: Vec<u32>) -> u32 {
+priv fn read_attr(r: Reader, at: u32, mut attrs: Vec<u32>, mut derives: Vec<u32>, mut bundle: Vec<u32>) -> u32 {
     let (name, end) = skip_path(r, at + 1)
     if end == at + 1 { return at + 1 }
     attrs.push(name)
     if r.sym(end) != bandage.lex.LPAREN || r.newline(end) { return end }
     let close = r.lexed.partner[end.to_u64()]
+    if name == bandage.lex.DERIVER && end == at + 2 && close > end { read_bundle(r, end + 1, close, mut bundle) }
     if name == bandage.lex.DERIVE {
         for i in end + 1..close {
             let next = r.sym(i + 1)
@@ -547,6 +775,26 @@ priv fn read_attr(r: Reader, at: u32, mut attrs: Vec<u32>, mut derives: Vec<u32>
         }
     }
     close + 1
+}
+
+/// The list is small. For anything other than simple paths, keep the original reference.
+priv fn read_bundle(r: Reader, from: u32, to: u32, mut words: Vec<u32>) {
+    let first = words.len()
+    let at = from
+    while at < to {
+        if bandage.lex.is_open(r.sym(at)) { at = r.after(at); continue }
+        if !(r.is_word(at) && r.sym(at + 1) == bandage.lex.COLON && r.sym(at + 2) == bandage.lex.LBRACKET &&
+            r.names.text_of(r.word(at)) == "expand_derives") { at += 1; continue }
+        let i = at + 3
+        let end = r.after(at + 2) - 1
+        while i < end {
+            let next = push_path(r, i, mut words)
+            if next == i { words.truncate(first); return }
+            words.push(bandage.lex.SEMI)
+            i = if r.sym(next) == bandage.lex.COMMA { next + 1 } else { next }
+        }
+        return
+    }
 }
 
 /// The last word of a derive's path, or `FOREIGN` when the path leads outside `std`: `my.Show` says
@@ -558,40 +806,114 @@ priv fn derive_name(r: Reader, last: u32) -> u32 {
 }
 
 /// Everything after the name. Records members and function bodies; answers the item's end.
-priv fn read_rest(r: Reader, mut out: Parsed, mut item: Item, need_members: bool, need_funcs: bool, at: u32) -> u32 {
+priv fn read_rest(r: Reader, mut out: Parsed, mut item: Item, is_all: bool, need_members: bool, need_funcs: bool, at: u32) -> u32 {
     let index = out.items.len().to_u32()
     match item.kind {
-        .Const | .Alias | .Bundle => return value_end(r, at)
-        .Struct | .Enum => return read_type_body(r, mut out, item.kind, need_members, at)
-        .Fn | .Test => return read_fn_body(r, mut out, item, index, need_funcs, at)
+        .Const => { let end = value_end(r, at); if is_all { read_const_type(r, mut out.item_words, at, end) }; return end }
+        .Alias => { let end = value_end(r, at); if is_all { read_alias_type(r, mut out.item_words, at, end) }; return end }
+        .Bundle => return value_end(r, at)
+        .Struct | .Enum => return read_type_body(r, mut out, item.kind, is_all, need_members, at)
+        .Fn => { read_taken(r, mut out.item_words, mut item, is_all, at); return read_fn_body(r, mut out, item, index, need_funcs, at) }
+        .Test => return read_fn_body(r, mut out, item, index, need_funcs, at)
         .Trait | .Service | .Layer | .Impl => {}
     }
     if item.kind is .Layer && r.sym(at) == bandage.lex.ASSIGN { return value_end(r, at) }
     let (open, body) = header_end(r, at)
-    if item.kind is .Impl { read_impl_subject(r, mut out.item_words, at, open) }
+    if item.kind is .Impl {
+        let count = out.item_words.len()
+        out.item_words.push(NONE)
+        read_impl_subject(r, mut out.item_words, at, open)
+        out.item_words[count] = NONE - (out.item_words.len() - count - 1).to_u32()
+    }
     if !body { return open }
     let end = r.after(open)
+    if is_all && item.kind is .Trait | .Service {
+        let code = bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: end }
+        let _ = bandage.values.push_params(code, at, mut out.item_words)
+        bandage.values.push_operations(code, open, mut out.item_words)
+    }
+    if is_all && item.kind is .Impl { read_given(r, mut out.item_words, at, open, end) }
     let named = need_members && (item.kind is .Impl | .Trait)
     if named || need_funcs { read_operations(r, mut out, index, named, need_funcs, open + 1, end - 1) }
     end
 }
 
-priv fn read_type_body(r: Reader, mut out: Parsed, kind: ItemKind, need_members: bool, at: u32) -> u32 {
+priv fn read_type_body(r: Reader, mut out: Parsed, kind: ItemKind, is_all: bool, need_members: bool, at: u32) -> u32 {
     let (open, body) = header_end(r, at)
+    if is_all { let _ = bandage.values.push_params(bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: open }, at, mut out.item_words) }
     if !body { return open }
     let end = r.after(open)
+    if is_all && kind is .Enum { bandage.values.push_variants(bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: end }, open, mut out.item_words) }
+    if is_all && kind is .Struct { bandage.values.push_fields(bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: end }, open, mut out.item_words) }
     if !need_members { return end }
     if kind is .Struct { read_fields(r, open + 1, end - 1, mut out.members) }
     else { read_variants(r, open + 1, end - 1, mut out.members) }
     end
 }
 
+/// Which calls a function of a type takes.
+priv fn read_taken(r: Reader, mut item_words: Vec<u32>, mut item: Item, is_all: bool, at: u32) {
+    if item.path_to - item.words_from < 2 {
+        if is_all { item_words.push(bandage.lex.BLANK); bandage.values.push_signature(bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: r.len() }, at, mut item_words) }
+        return
+    }
+    let t = bandage.calls.taken(r.lexed.tokens, r.lexed.partner, after_generics(r, at).to_u64(), item_words[(item.path_to - 2).to_u64()])
+    item.takes = t.calls
+    item_words.push(t.first ?? bandage.lex.BLANK)
+    if is_all { bandage.values.push_signature(bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: r.len() }, at, mut item_words) }
+}
+
+/// Adds what is between the colon at `at` and the value of a const.
+priv fn read_const_type(r: Reader, mut item_words: Vec<u32>, at: u32, end: u32) {
+    if r.sym(at) != bandage.lex.COLON { return }
+    let code = bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: end }
+    bandage.values.push_type(code, at + 1, code.type_end(at + 1, end), mut item_words)
+}
+
+/// Adds the type parameters of `type Id<T> = Of<T> where ..` and the type it stands for.
+priv fn read_alias_type(r: Reader, mut item_words: Vec<u32>, at: u32, end: u32) {
+    let code = bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: end }
+    let i = bandage.values.push_params(code, at, mut item_words)
+    if r.sym(i) != bandage.lex.ASSIGN { return }
+    let to = i + 1
+    while to < end && !(r.is_word(to) && r.names.text_of(r.word(to)) == "where") { to = if bandage.lex.is_open(r.lexed.tokens[to.to_u64()].sym) { r.after(to) } else { to + 1 } }
+    bandage.values.push_type(code, i + 1, std.num.min(to, end), mut item_words)
+}
+
 priv fn read_fn_body(r: Reader, mut out: Parsed, item: Item, index: u32, need_funcs: bool, at: u32) -> u32 {
     let (open, body) = header_end(r, at)
     if !body { return open }
     let end = r.after(open)
+    if item.kind is .Fn && !(item.vis is .Priv) && r.sym(at) == bandage.lex.LPAREN && r.sym(at + 1) == bandage.lex.MUT
+        && r.names.text_of(r.word(at - 1)).starts_with("bench_")
+        && bench_signature(r, out.namespaces[item.ns.to_u64()].view_of(), at, open) {
+        out.benches.push(index)
+    }
     if need_funcs && item.kind is .Fn { out.funcs.push(Func { item: index, name_at: item.name_at, name_to: at, from: item.name_at - 1, body: open, to: end }) }
     end
+}
+
+/// Blood 0.0.26 discovers a non-generic function taking a single mutable
+/// std.perf.Bencher and returning u64, without services, errors or preconditions.
+priv fn bench_signature(r: Reader, ns: [u32], at: u32, open: u32) -> bool {
+    if r.sym(at) != bandage.lex.LPAREN || r.sym(at + 1) != bandage.lex.MUT
+        || !r.is_word(at + 2) || r.sym(at + 3) != bandage.lex.COLON { return false }
+    let (ty, end) = read_path(r, at + 4)
+    if ty.len() == 0 || ty.len() > 3 || r.names.text_of(ty[ty.len() - 1]) != "Bencher" { return false }
+    // Allow the relative spellings within std and std.perf, but not a local lookalike.
+    if ty.len() == 3 {
+        if ty[0] != bandage.lex.STD || r.names.text_of(ty[1]) != "perf" { return false }
+    } else {
+        if ns.len() + ty.len() != 3 || ns[0] != bandage.lex.STD { return false }
+        if r.names.text_of(if ty.len() == 1 { ns[1] } else { ty[0] }) != "perf" { return false }
+    }
+    let close = if r.sym(end) == bandage.lex.COMMA { end + 1 } else { end }
+    if r.sym(close) != bandage.lex.RPAREN || r.sym(close + 1) != bandage.lex.ARROW
+        || !r.is_word(close + 2) || r.names.text_of(r.word(close + 2)) != "u64" { return false }
+    for i in close + 3..open {
+        if r.sym(i) is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.REQUIRES { return false }
+    }
+    true
 }
 
 priv fn read_impl_subject(r: Reader, mut item_words: Vec<u32>, first: u32, open: u32) {
@@ -608,7 +930,7 @@ priv fn read_operations(r: Reader, mut out: Parsed, index: u32, named: bool, nee
     while i < to {
         if r.sym(i) == bandage.lex.FN && r.is_word(i + 1) {
             let (_, name_to) = skip_path(r, i + 1)
-            if named { out.members.push(Member { name: r.word(name_to - 1), at: name_to - 1, line: r.line(i) }) }
+            if named { out.members.push(Member { name: r.word(name_to - 1), at: name_to - 1, line: r.line(i), is_plain: false }) }
             let (stop, has_body) = header_end(r, name_to)
             if has_body {
                 if need_funcs { out.funcs.push(Func { item: index, name_at: i + 1, name_to, from: i, body: stop, to: r.after(stop) }) }
@@ -620,28 +942,43 @@ priv fn read_operations(r: Reader, mut out: Parsed, index: u32, named: bool, nee
 
 /// Walks a signature to the brace opening its body, or to where a bodiless one ends.
 priv fn header_end(r: Reader, at: u32) -> (u32, bool) {
-    let i = after_generics(r, at)
-    while i < r.len() {
-        let s = r.sym(i)
-        // `requires if x { true } else { false } { .. }`, `requires x is .A { n } | .B { n } { .. }`: no declaration
-        // starts with what follows these braces, on their line or the next, so they are not the body.
-        if s == bandage.lex.LBRACE && r.sym(r.after(i)) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE {
-            i = r.after(i)
-            continue
+    let tokens = r.lexed.tokens.view_of()
+    let partner = r.lexed.partner.view_of()
+    let len = tokens.len()
+    let start = at.to_u64()
+    let i = if start < len && tokens[start].sym == bandage.lex.LT && !tokens[start].raw() { after_generics(r, at).to_u64() } else { start }
+    while i < len {
+        let t = tokens[i]
+        if t.raw() { i += 1; continue }
+        let s = t.sym
+        if s == bandage.lex.LBRACE {
+            let after = partner[i] + 1
+            if r.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE {
+                i = after.to_u64()
+                continue
+            }
+            return (i.to_u32(), true)
         }
-        if s == bandage.lex.LBRACE { return (i, true) }
-        if s == bandage.lex.SEMI || s == bandage.lex.RBRACE { return (i, false) }
+        if s == bandage.lex.SEMI || s == bandage.lex.RBRACE { return (i.to_u32(), false) }
         if s == bandage.lex.ASSIGN {
-            if r.sym(i + 1) != bandage.lex.AT { return (i + 2, false) }
-            let (_, end) = skip_path(r, i + 2)
+            let i32 = i.to_u32()
+            if r.sym(i32 + 1) != bandage.lex.AT { return (i32 + 2, false) }
+            let (_, end) = skip_path(r, i32 + 2)
             return (if r.sym(end) == bandage.lex.LPAREN { r.after(end) } else { end }, false)
         }
-        if i > at && r.newline(i) && starts_item(r, i) { return (i, false) }
-        let clause = s is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM | bandage.lex.ENSURES | bandage.lex.PROVIDE
-        if clause && r.sym(i + 1) == bandage.lex.LBRACE { i = r.after(i + 1); continue }
-        i = if bandage.lex.is_open(r.lexed.tokens[i.to_u64()].sym) { r.after(i) } else { i + 1 }
+        if i > start && t.newline() && starts_item(r, i.to_u32()) { return (i.to_u32(), false) }
+        if s == bandage.lex.LPAREN || s == bandage.lex.LBRACKET {
+            i = partner[i].to_u64() + 1
+            continue
+        }
+        if s is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM | bandage.lex.ENSURES | bandage.lex.PROVIDE
+            && i + 1 < len && tokens[i + 1].sym == bandage.lex.LBRACE {
+            i = partner[i + 1].to_u64() + 1
+            continue
+        }
+        i += 1
     }
-    (i, false)
+    (i.to_u32(), false)
 }
 
 /// Past `<T = u64, ..>`, when it opens at `at`.
@@ -701,15 +1038,25 @@ priv fn value_end(r: Reader, at: u32) -> u32 {
 }
 
 priv fn read_fields(r: Reader, from: u32, to: u32, mut members: Vec<Member>) {
-    let i = from
-    while i < to {
-        if r.sym(i) == bandage.lex.AT { i = skip_attr(r, i); continue }
-        if r.is_word(i) && r.sym(i + 1) == bandage.lex.COLON {
-            members.push(Member { name: r.word(i), at: i, line: r.line(i) })
+    let tok = bandage.tokens.Tokens.of(r.lexed, r.names)
+    let tokens = r.lexed.tokens.view_of()
+    let partner = r.lexed.partner.view_of()
+    let len = tokens.len()
+    let i = from.to_u64()
+    let end = std.num.min(to.to_u64(), len)
+    while i < end {
+        let t = tokens[i]
+        if t.sym == bandage.lex.AT && !t.raw() { i = skip_attr(r, i.to_u32()).to_u64(); continue }
+        if t.kind() is .Word && i + 1 < len && tokens[i + 1].sym == bandage.lex.COLON && !tokens[i + 1].raw() {
+            let is_plain = if i + 2 < len {
+                let ty = tokens[i + 2].sym
+                ty == bandage.lex.STR || ((ty == bandage.lex.VEC || ty == bandage.lex.STD) && tok.past_plain((i + 2).to_u32()) is .Some(_))
+            } else { false }
+            members.push(Member { name: t.sym, at: i.to_u32(), line: t.line(), is_plain })
             i += 2
             continue
         }
-        i = if bandage.lex.is_open(r.lexed.tokens[i.to_u64()].sym) { r.after(i) } else { i + 1 }
+        i = if bandage.lex.is_open(t.sym) { partner[i].to_u64() + 1 } else { i + 1 }
     }
 }
 
@@ -721,7 +1068,7 @@ priv fn read_variants(r: Reader, from: u32, to: u32, mut members: Vec<Member>) {
         if s == bandage.lex.AT { i = skip_attr(r, i); fresh = true; continue }
         if s == bandage.lex.COMMA || s == bandage.lex.SEMI { fresh = true; i += 1; continue }
         if (s == bandage.lex.PRIV || s == bandage.lex.PUB) && r.is_word(i + 1) && !r.newline(i + 1) { fresh = true; i += 1; continue }
-        if r.is_word(i) && (fresh || r.newline(i)) { members.push(Member { name: r.word(i), at: i, line: r.line(i) }) }
+        if r.is_word(i) && (fresh || r.newline(i)) { members.push(Member { name: r.word(i), at: i, line: r.line(i), is_plain: false }) }
         fresh = false
         i = if bandage.lex.is_open(r.lexed.tokens[i.to_u64()].sym) { r.after(i) } else { i + 1 }
     }
@@ -732,59 +1079,631 @@ priv fn skip_attr(r: Reader, at: u32) -> u32 {
     if r.sym(end) == bandage.lex.LPAREN && !r.newline(end) { r.after(end) } else if end > at { end } else { at + 1 }
 }
 
+/// A field name and its separator need at least two tokens between the brackets.
+@inline(always)
+priv fn Said.note_open(mut s: Said, at: u32, close: u32) {
+    if close <= at || close - at < 3 { return }
+    while s.opens.len() > 0 && s.opens[s.opens.len() - 1].close < at { let _ = s.opens.try_pop() }
+    s.opens.push(Open { at, close, dist: 0 })
+}
+
 /// Every reference an item makes, in its tokens and in the holes of its strings.
 priv fn collect(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to: u32) {
     said.item += 1
     said.from = item.chains_from
     said.opens.clear()
+    said.binds_in_hole = false
+    said.deriving = false
+    if said.wanted is .All { collect_all(r, mut out, mut said, item, name_to) }
+    else { collect_uses(r, mut out, mut said, item, name_to) }
+}
+
+/// Fast specialized collector for `Wanted.Uses` (no scope, value tracking, basic types, or field reads).
+priv fn collect_uses(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to: u32) {
     let tokens = r.lexed.tokens.view_of()[..item.to.to_u64()]
-    let is_all = said.wanted is .All
-    let check_braces = is_all && !(item.kind is .Struct | .Enum)
+    let partner = r.lexed.partner.view_of()
+    let len = tokens.len()
     let next_member = item.members_from
-    let i = item.from
-    while i < item.to {
-        if i == item.name_at && !(item.kind is .Impl) { i = name_to; continue }
-        if next_member < item.members_to && out.members[next_member.to_u64()].at == i {
+    let next_member_at: u32 = if next_member < item.members_to { out.members[next_member.to_u64()].at } else { NONE }
+    let stop_name: u32 = if item.kind is .Impl { NONE } else { item.name_at }
+    let body = if item.kind is .Fn && r.sym(item.to - 1) == bandage.lex.RBRACE { partner[(item.to - 1).to_u64()] } else { NONE }
+    let i = item.from.to_u64()
+    let derived_to: u32 = 0
+    while i < len {
+        let i32 = i.to_u32()
+        if derived_to != 0 && i32 >= derived_to { said.deriving = false; derived_to = 0 }
+        if i32 == body { note_values(r, mut said, name_to); body = NONE }
+        if i32 == stop_name { i = name_to.to_u64(); continue }
+        if i32 == next_member_at {
             next_member += 1
+            next_member_at = if next_member < item.members_to { out.members[next_member.to_u64()].at } else { NONE }
             i += 1
             continue
         }
-        let t = tokens[i.to_u64()]
-        if t.sym == bandage.lex.LET && r.is_upper(i + 1) && r.sym(i + 2) is bandage.lex.ASSIGN | bandage.lex.COLON { said.shadow(r.word(i + 1)) }
-        if t.kind() is .Word || t.sym == bandage.lex.DOT {
-            let next = chain_at(tokens, i.to_u64(), mut out, mut said).to_u32()
-            if next > i + 1 && is_all && said.has_upper { note_made(r, mut out, mut said, item, i, next) }
-            i = next
+        let t = tokens[i]
+        if t.kind() is .Word {
+            let sym = t.sym
+            if sym == bandage.lex.LET && !t.raw() && is_local_name(r, i32, mut said) { i += 2; continue }
+            said.value = bandage.values.UNKNOWN
+            i = chain_at(tokens, partner, i, false, mut out, mut said)
             continue
         }
-        if t.sym == bandage.lex.LT { note_params(r, mut said, i, name_to) }
-        if check_braces && bandage.lex.is_open(t.sym) { note_open_brace(r, mut out, mut said.opens, i, t.sym) }
+        let sym = t.sym
+        if sym == bandage.lex.DOT {
+            said.value = bandage.values.UNKNOWN
+            i = chain_at(tokens, partner, i, false, mut out, mut said)
+            continue
+        }
+        if sym == bandage.lex.AT {
+            if i32 < item.name_at && starts_derive(r, i32) {
+                derived_to = r.after(i32 + 2)
+                said.deriving = i32 < derived_to
+            }
+            if has_choice(r, i32) { i = r.after(i32 + 2).to_u64(); continue }
+        } else if sym == bandage.lex.LT {
+            if i32 == name_to || (i32 >= 2 && tokens[i - 2].sym == bandage.lex.FN && !tokens[i - 2].raw()) {
+                note_params(r, mut said, i32, name_to)
+            }
+        }
         i += 1
     }
-    collect_holes(r, mut out, mut said, item)
-    for k in item.chains_from.to_u64()..out.chains.len() {
-        out.chains[k].bits |= chain_bits(said.noted(out.chain_syms[out.chains[k].from.to_u64()]))
+    finish_chains(r, mut out, mut said, item, false)
+}
+
+/// Specialized collector for `Wanted.All` (lint and dead-code), with single-word fast path inlined.
+priv fn collect_all(r: Reader, mut out: Parsed, mut said: Said, item: Item, name_to: u32) {
+    let tokens = r.lexed.tokens.view_of()[..item.to.to_u64()]
+    let partner = r.lexed.partner.view_of()
+    let len = tokens.len()
+    let check_braces = !(item.kind is .Struct | .Enum)
+    let next_member = item.members_from
+    let next_member_at: u32 = if next_member < item.members_to { out.members[next_member.to_u64()].at } else { NONE }
+    let stop_name: u32 = if item.kind is .Impl { NONE } else { item.name_at }
+    let body = if item.kind is .Fn && r.sym(item.to - 1) == bandage.lex.RBRACE { partner[(item.to - 1).to_u64()] } else { NONE }
+    let code = bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner, names: r.names, to: item.to }
+    said.scope.enter(code, item.from, name_to, r.names.len(), mut out.values)
+    let i = item.from.to_u64()
+    let derived_to: u32 = NONE
+    let types_to: u32 = 0
+    let next_stop = min4(body, stop_name, next_member_at, derived_to)
+    while i < len {
+        let i32 = i.to_u32()
+        if i32 >= next_stop {
+            if i32 >= derived_to { said.deriving = false; derived_to = NONE }
+            if i32 >= body {
+                if i32 == body { note_values(r, mut said, name_to) }
+                body = NONE
+            }
+            if i32 >= stop_name {
+                let hit = i32 == stop_name
+                stop_name = NONE
+                if hit {
+                    i = name_to.to_u64()
+                    next_stop = min4(body, stop_name, next_member_at, derived_to)
+                    continue
+                }
+            }
+            if i32 >= next_member_at {
+                if i32 == next_member_at {
+                    next_member += 1
+                    next_member_at = if next_member < item.members_to { out.members[next_member.to_u64()].at } else { NONE }
+                    next_stop = min4(body, stop_name, next_member_at, derived_to)
+                    i += 1
+                    continue
+                }
+                next_member_at = NONE
+            }
+            next_stop = min4(body, stop_name, next_member_at, derived_to)
+        }
+        let t = tokens[i]
+        if t.sym == bandage.lex.AT && t.kind() is .Punct {
+            if i32 < item.name_at && starts_derive(r, i32) {
+                let d = r.after(i32 + 2)
+                if i32 < d {
+                    derived_to = d
+                    said.deriving = true
+                    if d < next_stop { next_stop = d }
+                }
+            }
+            if has_choice(r, i32) { i = r.after(i32 + 2).to_u64(); continue }
+            if !said.scope.is_quiet(i32) {
+                said.scope.leave(code, i32, mut out.values)
+                said.scope.split(code, i32, mut out.values)
+            }
+            i += 1
+            continue
+        }
+        let quiet = true
+        if !said.scope.is_quiet(i32) {
+            said.scope.leave(code, i32, mut out.values)
+            said.scope.split(code, i32, mut out.values)
+            quiet = said.scope.is_quiet(i32)
+        }
+        match t.kind() {
+            .Word => {
+                let sym = t.sym
+                if sym.to_u64() < bandage.lex.SEEDS {
+                    if !t.raw() {
+                        if sym <= bandage.lex.RETURN {
+                            match sym {
+                                bandage.lex.FN => { types_to = parameters_end(r, i32) }
+                                bandage.lex.LET => { said.scope.expect(code, i32, mut out.values); quiet = false }
+                                bandage.lex.IF | bandage.lex.MATCH => {
+                                    said.scope.enter_value(code, i32, mut out.values)
+                                    said.scope.expect(code, i32, mut out.values)
+                                    quiet = false
+                                }
+                                bandage.lex.FOR => {
+                                    if !quiet { said.scope.enter_value(code, i32, mut out.values) }
+                                    said.scope.expect(code, i32, mut out.values)
+                                    quiet = false
+                                }
+                                bandage.lex.WHILE => { if !quiet { said.scope.enter_value(code, i32, mut out.values) } }
+                                bandage.lex.LOOP => { said.scope.enter_value(code, i32, mut out.values); quiet = false }
+                                bandage.lex.RETURN => { said.scope.note_exit(code, i32) }
+                                _ => {}
+                            }
+                            if sym == bandage.lex.LET && is_local_name(r, i32, mut said) { i += 2; continue }
+                            if sym >= bandage.lex.NAMESPACE && sym != bandage.lex.TEST && sym != bandage.lex.PUB {
+                                // Reserved keyword: chain_at always returns i + 1 and Scope.before is always (UNKNOWN, false).
+                                if sym != bandage.lex.MATCH {
+                                    let skip_else = sym == bandage.lex.ELSE && quiet && i + 1 < len && tokens[i + 1].sym == bandage.lex.LBRACE
+                                        && !leads_on_at(tokens, partner[i + 1].to_u64() + 1)
+                                    if !skip_else && (!quiet || follow_word_trigger(tokens, partner, i + 1, false)) {
+                                        said.scope.follow(code, i32, i32 + 1, mut out.values)
+                                    }
+                                }
+                                i += 1
+                                continue
+                            }
+                        } else if sym == bandage.lex.TRY {
+                            if !quiet { said.scope.enter_value(code, i32, mut out.values) }
+                            if i + 1 < len && tokens[i + 1].sym == bandage.lex.LBRACE {
+                                let bad_hole = r.lexed.holes.len() > 0 && has_fallible_hole(r.lexed, r.names, i32 + 2, partner[i + 1])
+                                said.scope.open_try(code, i32, r.names, bad_hole)
+                                quiet = false
+                            }
+                        } else if sym == bandage.lex.PROVIDE {
+                            said.scope.enter_value(code, i32, mut out.values)
+                            quiet = false
+                        } else if sym >= bandage.lex.FORK {
+                            if sym == bandage.lex.FAIL { said.scope.note_exit(code, i32) }
+                            else if !quiet { said.scope.enter_value(code, i32, mut out.values) }
+                        }
+                    } else if sym >= bandage.lex.FORK {
+                        if sym == bandage.lex.FAIL { said.scope.note_exit(code, i32) }
+                        else if !quiet { said.scope.enter_value(code, i32, mut out.values) }
+                    } else if sym == bandage.lex.RETURN {
+                        said.scope.note_exit(code, i32)
+                    }
+                }
+                if !t.is_upper() && (sym == bandage.lex.STR || sym.to_u64() >= bandage.lex.SEEDS)
+                    && i > 0 && prev_can_type(tokens[i - 1])
+                    && !(i + 1 < len && (tokens[i + 1].sym is bandage.lex.DOT | bandage.lex.LPAREN) && !tokens[i + 1].raw())
+                    && r.names.is_basic(sym) && is_type_at(r, item, i32, types_to) {
+                    i += 1
+                    continue
+                }
+                // Fast path: check if this word starts a dotted chain or tagged string.
+                let has_dot = i + 2 < len && tokens[i + 1].sym == bandage.lex.DOT && tokens[i + 2].kind() is .Word
+                    && !(tokens[i + 1].newline() && tokens[i + 2].is_upper())
+                if !has_dot && !is_tag(tokens, i) {
+                    let (value, local) = if may_have_before_word(tokens, i, t) {
+                        said.scope.before(code, i32, mut out.values)
+                    } else {
+                        (bandage.values.UNKNOWN, false)
+                    }
+                    said.value = value
+                    let next_u = if sym == bandage.lex.PUB && i + 1 < len && tokens[i + 1].kind() is .Word {
+                        i + 1
+                    } else {
+                        if sym >= bandage.lex.IS && sym < bandage.lex.DERIVE { said.label(sym) }
+                        if i > 0 && tokens[i - 1].sym == bandage.lex.FN && tokens[i - 1].kind() is .Word {
+                            i + 1
+                        } else {
+                            let before = out.chains.len()
+                            let n = word_alone(tokens, i, t, local, mut out, mut said)
+                            if out.quotes && out.chains.len() > before && said.scope.in_quote(i32) {
+                                for k in before..out.chains.len() { out.chains[k].quoted = true }
+                            }
+                            n
+                        }
+                    }
+                    if next_u == i + 1 {
+                        let skip_kw = !t.raw() && (sym is bandage.lex.ASSERT | bandage.lex.DEFER | bandage.lex.ERRDEFER | bandage.lex.TRY | bandage.lex.MATCH
+                            || (sym == bandage.lex.CATCH && quiet && i + 1 < len && tokens[i + 1].sym == bandage.lex.LBRACE && !leads_on_at(tokens, partner[i + 1].to_u64() + 1)))
+                        if !skip_kw && (!quiet || follow_word_trigger(tokens, partner, next_u, t.is_upper())) {
+                            said.scope.follow(code, i32, next_u.to_u32(), mut out.values)
+                        }
+                    }
+                    i = next_u
+                    continue
+                }
+                i = collect_dotted_all(r, code, tokens, partner, item, i32, false, quiet, mut out, mut said).to_u64()
+            }
+            .Punct => {
+                let sym = t.sym
+                if sym == bandage.lex.DOT {
+                    i = collect_dotted_all(r, code, tokens, partner, item, i32, true, quiet, mut out, mut said).to_u64()
+                    continue
+                }
+                if sym <= bandage.lex.QUEST {
+                    if sym == bandage.lex.LPAREN {
+                        if said.scope.in_quote(i32) && i > 0 && tokens[i - 1].kind() is .Punct && r.names.text_of(code.key(i32 - 1)) == "$$" {
+                            said.scope.splice(code, i32)
+                        }
+                        if !quiet || paren_can_be_receiver(tokens, partner, i, t) {
+                            said.scope.enter_value(code, i32, mut out.values)
+                        }
+                        if check_braces { said.note_open(i32, partner[i]) }
+                    } else if sym == bandage.lex.LBRACE {
+                        if !quiet { said.scope.enter_value(code, i32, mut out.values) }
+                        if i > 1 && tokens[i - 1].sym == bandage.lex.QUOTE && !tokens[i - 1].raw() && !is_condition(code.key(i32 - 2)) {
+                            said.scope.quote(code, i32)
+                        }
+                        if check_braces {
+                            let close = partner[i]
+                            while said.opens.len() > 0 && said.opens[said.opens.len() - 1].close < i32 { let _ = said.opens.try_pop() }
+                            if i > 1 && tokens[i - 1].sym == bandage.lex.QUOTE && !tokens[i - 1].raw() && !is_condition(r.sym(i32 - 2)) { out.quotes = true }
+                            if i > 0 && !t.newline() && close > i32 + 1 {
+                                let prev = tokens[i - 1]
+                                if prev.is_upper() || prev.sym is bandage.lex.GT | bandage.lex.SHR {
+                                    note_field_reads(r, mut out, mut said.opens, i32)
+                                }
+                            }
+                            if close > i32 && close - i32 >= 3 { said.opens.push(Open { at: i32, close, dist: 0 }) }
+                        }
+                    } else if sym == bandage.lex.LBRACKET {
+                        if !quiet || !bracket_is_index(tokens, i, t) {
+                            said.scope.enter_value(code, i32, mut out.values)
+                        }
+                        if check_braces { said.note_open(i32, partner[i]) }
+                    } else if sym == bandage.lex.LT {
+                        if i32 == name_to || (i32 >= 2 && tokens[i - 2].sym == bandage.lex.FN && !tokens[i - 2].raw()) {
+                            note_params(r, mut said, i32, name_to)
+                        }
+                    } else if sym == bandage.lex.ASSIGN {
+                        if assign_can_expect(tokens, i) { said.scope.expect(code, i32, mut out.values) }
+                    } else if sym == bandage.lex.FAT_ARROW {
+                        said.scope.expect(code, i32, mut out.values)
+                    } else if sym == bandage.lex.QUEST {
+                        said.scope.note_exit(code, i32)
+                    }
+                }
+                i += 1
+            }
+            .Str => {
+                if !quiet || leads_on_at(tokens, i + 1) { said.scope.follow(code, i32, i32 + 1, mut out.values) }
+                i += 1
+            }
+            .Number | .Char => {
+                if !quiet || leads_on_at(tokens, i + 1) { said.scope.follow_number(code, i32, mut out.values) }
+                i += 1
+            }
+        }
+    }
+    finish_chains(r, mut out, mut said, item, true)
+}
+
+@inline(always)
+priv fn min4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    std.num.min(std.num.min(a, b), std.num.min(c, d))
+}
+
+@inline(always)
+priv fn prev_can_type(prev: bandage.lex.Token) -> bool {
+    !prev.raw() && prev.sym is bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LT | bandage.lex.ARROW | bandage.lex.FOR
+}
+
+@inline(always)
+priv fn bracket_is_index(tokens: [bandage.lex.Token], i: u64, t: bandage.lex.Token) -> bool {
+    if i == 0 || t.newline() { return false }
+    let prev = tokens[i - 1]
+    if prev.kind() is .Word {
+        return prev.sym.to_u64() >= bandage.lex.SEEDS || prev.raw()
+    }
+    prev.sym is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.QUEST
+}
+
+@inline(always)
+priv fn assign_can_expect(tokens: [bandage.lex.Token], i: u64) -> bool {
+    if i < 2 { return false }
+    let p1 = tokens[i - 1]
+    if !(p1.kind() is .Word) || p1.is_upper() { return false }
+    if p1.newline() { return true }
+    let p2 = tokens[i - 2]
+    !p2.raw() && p2.sym is bandage.lex.LPAREN | bandage.lex.COMMA | bandage.lex.LBRACE | bandage.lex.SEMI | bandage.lex.FAT_ARROW
+}
+
+@inline(always)
+priv fn may_have_before_word(tokens: [bandage.lex.Token], idx: u64, t: bandage.lex.Token) -> bool {
+    if t.is_upper() {
+        return idx + 2 < tokens.len() && tokens[idx + 1].sym == bandage.lex.DOT && tokens[idx + 2].kind() is .Word
+            && !(idx + 3 < tokens.len() && tokens[idx + 3].sym == bandage.lex.DOT)
+    }
+    if !t.raw() && t.sym >= bandage.lex.NAMESPACE && t.sym < bandage.lex.DERIVE
+        && !(t.sym is bandage.lex.TEST | bandage.lex.PUB) && !(t.sym >= bandage.lex.IS && t.sym < bandage.lex.MOVE) {
+        return false
+    }
+    true
+}
+
+/// Record a dotted chain, tagged string, or leading-dot reference in `Wanted.All` mode.
+priv fn collect_dotted_all(r: Reader, code: bandage.values.Code, tokens: [bandage.lex.Token], partner: [u32], item: Item, i: u32, leading: bool, quiet: bool, mut out: Parsed, mut said: Said) -> u32 {
+    let idx = i.to_u64()
+    let t = tokens[idx]
+    let (value, local) = if leading || may_have_before_word(tokens, idx, t) {
+        said.scope.before(code, i, mut out.values)
+    } else {
+        (bandage.values.UNKNOWN, false)
+    }
+    said.value = value
+    let before = out.chains.len()
+    let next = chain_at(tokens, partner, idx, local, mut out, mut said).to_u32()
+    if out.quotes && out.chains.len() > before && said.scope.in_quote(i) { for k in before..out.chains.len() { out.chains[k].quoted = true } }
+    let next_u = next.to_u64()
+    if !quiet || (if leading { follow_trigger_at(tokens, next_u) } else { follow_word_trigger(tokens, partner, next_u, tokens[next_u - 1].is_upper()) }) {
+        said.scope.follow(code, i, next, mut out.values)
+    }
+    if next > i + 1 && said.has_upper { note_made(r, mut out, mut said, item, i, next) }
+    next
+}
+
+@inline(always)
+priv fn leads_on_at(tokens: [bandage.lex.Token], idx: u64) -> bool {
+    if idx >= tokens.len() { return false }
+    let t = tokens[idx]
+    !t.raw() && t.sym is bandage.lex.DOT | bandage.lex.QUEST | bandage.lex.LBRACKET | bandage.lex.IS | bandage.lex.CATCH
+}
+
+@inline(always)
+priv fn follow_trigger_at(tokens: [bandage.lex.Token], idx: u64) -> bool {
+    if idx >= tokens.len() { return false }
+    let t = tokens[idx]
+    if t.is_tagged() { return true }
+    !t.raw() && t.sym is bandage.lex.DOT | bandage.lex.LBRACE | bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LT | bandage.lex.QUEST | bandage.lex.IS | bandage.lex.CATCH
+}
+
+/// Fast pre-filter for `bandage.calls.starts_closure` on a known `LBRACE` at `at`.
+@inline(always)
+priv fn brace_may_start_closure(tokens: [bandage.lex.Token], at: u64) -> bool {
+    let len = tokens.len()
+    if at + 1 >= len { return false }
+    let t1 = tokens[at + 1]
+    if t1.sym is bandage.lex.FAT_ARROW | bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.COLON | bandage.lex.COMMA { return true }
+    if !(t1.kind() is .Word) { return false }
+    if at + 2 >= len { return false }
+    let t2 = tokens[at + 2]
+    if t2.sym is bandage.lex.FAT_ARROW | bandage.lex.COLON | bandage.lex.COMMA { return true }
+    if t2.sym is bandage.lex.LPAREN | bandage.lex.LBRACKET { return t1.sym == bandage.lex.MUT }
+    if !(t2.kind() is .Word) { return false }
+    if at + 3 >= len { return false }
+    let t3 = tokens[at + 3]
+    if t3.sym is bandage.lex.FAT_ARROW | bandage.lex.COLON | bandage.lex.COMMA || t3.kind() is .Word { return true }
+    if t3.sym is bandage.lex.LPAREN | bandage.lex.LBRACKET { return t2.sym == bandage.lex.MUT }
+    false
+}
+
+@inline(always)
+priv fn follow_word_trigger(tokens: [bandage.lex.Token], partner: [u32], idx: u64, prev_is_upper: bool) -> bool {
+    if idx >= tokens.len() { return false }
+    let t = tokens[idx]
+    if t.is_tagged() { return true }
+    if t.raw() { return false }
+    let sym = t.sym
+    if sym == bandage.lex.LBRACE {
+        if t.newline() { return false }
+        if prev_is_upper && leads_on_at(tokens, partner[idx].to_u64() + 1) { return true }
+        return brace_may_start_closure(tokens, idx)
+    }
+    sym is bandage.lex.DOT | bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.LT | bandage.lex.QUEST | bandage.lex.IS | bandage.lex.CATCH
+}
+
+@inline(always)
+priv fn paren_can_be_receiver(tokens: [bandage.lex.Token], partner: [u32], i: u64, t: bandage.lex.Token) -> bool {
+    if i > 0 && !t.newline() && tokens[i - 1].sym.to_u64() >= bandage.lex.SEEDS { return false }
+    leads_on_at(tokens, partner[i].to_u64() + 1)
+}
+
+@inline(always)
+priv fn starts_derive(r: Reader, i: u32) -> bool {
+    r.sym(i) == bandage.lex.AT && r.sym(i + 1) == bandage.lex.DERIVE && r.sym(i + 2) == bandage.lex.LPAREN
+}
+
+/// Whether a local declaration can skip the name and keep the initializer.
+@inline
+priv fn is_local_name(r: Reader, i: u32, mut said: Said) -> bool {
+    if !r.is_word(i + 1) || !(r.sym(i + 2) is bandage.lex.ASSIGN | bandage.lex.COLON) { return false }
+    if r.is_upper(i + 1) { said.shadow(r.word(i + 1)); return false }
+    said.label(r.word(i + 1))
+    true
+}
+
+priv fn finish_chains(r: Reader, mut out: Parsed, mut said: Said, item: Item, is_all: bool) {
+    said.deriving = false
+    let before = out.chains.len()
+    if said.next_hole < r.lexed.holes.len() && r.lexed.holes[said.next_hole].owner < item.to {
+        collect_holes(r, mut out, mut said, item)
+    }
+    if said.scope.has_quote() { for k in before..out.chains.len() { out.chains[k].quoted = true } }
+    let start = item.chains_from.to_u64()
+    let end = out.chains.len()
+    if start >= end { return }
+    let syms = out.chain_syms.view_of()
+    let alone = said.alone.view_of()
+    let item_id = said.item
+    let binds_in_hole = said.binds_in_hole
+    for k in start..end {
+        let x = out.chains[k]
+        let sym = syms[x.from.to_u64()]
+        let at = alone[sym.to_u64()]
+        if at >> 4 == item_id && at & 6 != 0 {
+            let noted = at & 15
+            x.bits |= ((noted & 2) >> 1) | (noted & 4)
+            // `limit.to_f32()` can be a call on a const, also where the item has `limit` alone or as a label. A name with a capital
+            // letter needs no value for that, and one that is a local somewhere may be that.
+            if is_all && noted & BOUND != 0 && x.calls != bandage.calls.NONE && x.value == bandage.values.UNKNOWN && !x.leading() && !binds_in_hole
+                && !r.names.is_upper(sym) && !said.scope.names_value(sym) { x.value = out.values.path(sym) }
+            out.chains[k] = x
+        }
     }
 }
 
-priv fn note_open_brace(r: Reader, mut out: Parsed, mut opens: Vec<Open>, i: u32, sym: u32) {
-    while opens.len() > 0 && opens[opens.len() - 1].close < i { let _ = opens.try_pop() }
-    if sym == bandage.lex.LBRACE { note_field_reads(r, mut out, mut opens, i) }
-    opens.push(Open { at: i, close: r.lexed.partner[i.to_u64()], dist: 0 })
+/// The index after the parameters of the function that the `fn` at `at` declares, or 0 if that begins a type.
+priv fn parameters_end(r: Reader, at: u32) -> u32 {
+    if !r.is_word(at + 1) { return 0 }
+    let i = at + 2
+    while r.sym(i) == bandage.lex.DOT { i += 2 }
+    let open = if r.sym(i) == bandage.lex.LT { after_generics(r, i) } else { i }
+    if r.sym(open) == bandage.lex.LPAREN { r.after(open) } else { 0 }
+}
+
+/// Whether the word at `i` stands alone where only a type can, so that `ok: bool` is no use of a function `sql.bool`. The
+/// parameters of a function end before `types_to`. A label in a call looks the same as one of those but may have a function.
+@inline
+priv fn is_type_at(r: Reader, item: Item, i: u32, types_to: u32) -> bool {
+    if r.sym(i + 1) is bandage.lex.DOT | bandage.lex.LPAREN { return false }
+    if i == 0 { return false }
+    let prev = r.sym(i - 1)
+    let at = if prev is bandage.lex.LPAREN | bandage.lex.LBRACKET | bandage.lex.COMMA { outermost(r, i) } else { i }
+    if at < 4 { return false }
+    let before = if at == i { prev } else { r.sym(at - 1) }
+    match before {
+        bandage.lex.ARROW => true
+        bandage.lex.LT => at == i && bandage.calls.after_types(r.lexed.tokens.view_of(), (i - 1).to_u64()) >= i.to_u64()
+        bandage.lex.FOR => at == i && item.kind is .Impl
+        bandage.lex.COLON => i < types_to || item.kind is .Struct | .Enum || r.sym(at - 3) == bandage.lex.LET || (r.sym(at - 3) == bandage.lex.MUT && r.sym(at - 4) == bandage.lex.LET)
+        // What a variant holds: `Bool(bool)`.
+        _ => item.kind is .Enum && at < i && r.is_upper(at - 1)
+    }
+}
+
+/// Where the outermost tuple or list begins that the word at `i` is in, as in `-> (u64, [bool])`, or `i`.
+priv fn outermost(r: Reader, i: u32) -> u32 {
+    let start = i
+    let at = i
+    let is_apart = false
+    while at > 0 && i - at < MOST_PARTS {
+        let k = r.sym(at - 1)
+        if k is bandage.lex.LPAREN | bandage.lex.LBRACKET { at -= 1; start = at; is_apart = false }
+        else if k == bandage.lex.COMMA { at -= 1; is_apart = true }
+        // Another part before the comma.
+        else if is_apart && k is bandage.lex.RPAREN | bandage.lex.RBRACKET { at = r.lexed.partner[(at - 1).to_u64()] }
+        else if is_apart && (k is bandage.lex.DOT | bandage.lex.LT | bandage.lex.GT || r.is_word(at - 1)) { at -= 1 }
+        else { break }
+    }
+    start
+}
+
+/// More tokens than a tuple of types has.
+priv const MOST_PARTS: u32 = 32
+
+/// Whether the attribute at `at` has a choice in its brackets and no name, as `@overflow(wrap)`.
+@inline(always)
+priv fn has_choice(r: Reader, at: u32) -> bool {
+    r.is_word(at + 1) && r.sym(at + 2) == bandage.lex.LPAREN && r.names.text_of(r.word(at + 1)) is "overflow" | "inline"
+}
+
+/// Start a pattern or initializer and handle tokens outside a chain that affect its type (used for string holes).
+@inline
+priv fn note_scope(code: bandage.values.Code, i: u32, names: bandage.lex.Names, mut scope: bandage.values.Scope, mut values: bandage.values.Values) {
+    let idx = i.to_u64()
+    let t = code.tokens[idx]
+    let quiet = true
+    if !scope.is_quiet(i) {
+        scope.leave(code, i, mut values)
+        scope.split(code, i, mut values)
+        quiet = scope.is_quiet(i)
+    }
+    let kind = t.kind()
+    if kind is .Word {
+        if t.sym.to_u64() >= bandage.lex.SEEDS { return }
+        match t.sym {
+            bandage.lex.LET => { if !t.raw() { scope.expect(code, i, mut values) } }
+            bandage.lex.IF | bandage.lex.MATCH => {
+                if !t.raw() {
+                    scope.enter_value(code, i, mut values)
+                    scope.expect(code, i, mut values)
+                }
+            }
+            bandage.lex.FOR => {
+                if !t.raw() {
+                    if !quiet { scope.enter_value(code, i, mut values) }
+                    scope.expect(code, i, mut values)
+                }
+            }
+            bandage.lex.WHILE | bandage.lex.TRY => { if !t.raw() && !quiet { scope.enter_value(code, i, mut values) } }
+            bandage.lex.LOOP | bandage.lex.PROVIDE => { if !t.raw() { scope.enter_value(code, i, mut values) } }
+            bandage.lex.FORK | bandage.lex.SCOPE => { if !quiet { scope.enter_value(code, i, mut values) } }
+            bandage.lex.RETURN | bandage.lex.FAIL => { scope.note_exit(code, i) }
+            _ => {}
+        }
+        return
+    }
+    if kind is .Punct {
+        if t.sym > bandage.lex.QUEST { return }
+        match t.sym {
+            bandage.lex.LBRACE => {
+                if !quiet { scope.enter_value(code, i, mut values) }
+                if i > 1 && code.key(i - 1) == bandage.lex.QUOTE && !is_condition(code.key(i - 2)) { scope.quote(code, i) }
+            }
+            bandage.lex.LPAREN => {
+                if scope.in_quote(i) && i > 0 && code.tokens[idx - 1].kind() is .Punct && names.text_of(code.key(i - 1)) == "$$" {
+                    scope.splice(code, i)
+                }
+                if !quiet || paren_can_be_receiver(code.tokens[..code.to.to_u64()], code.partner, idx, t) {
+                    scope.enter_value(code, i, mut values)
+                }
+            }
+            bandage.lex.LBRACKET => { scope.enter_value(code, i, mut values) }
+            bandage.lex.FAT_ARROW | bandage.lex.ASSIGN => { scope.expect(code, i, mut values) }
+            bandage.lex.QUEST => { scope.note_exit(code, i) }
+            _ => {}
+        }
+        return
+    }
+    if kind is .Str {
+        if !quiet || follow_trigger_at(code.tokens[..code.to.to_u64()], idx + 1) { scope.follow(code, i, i + 1, mut values) }
+    } else if !quiet || leads_on_at(code.tokens[..code.to.to_u64()], idx + 1) {
+        scope.follow_number(code, i, mut values)
+    }
+}
+
+/// Record a reference, its receiver and any struct or variant it constructs.
+/// Whether a word after `sym` is a local of that name, as in `if quote {` or `b == quote {`.
+@inline(always)
+priv fn is_condition(sym: u32) -> bool {
+    sym is bandage.lex.IF | bandage.lex.WHILE | bandage.lex.MATCH | bandage.lex.IN | bandage.lex.AND | bandage.lex.OR | bandage.lex.BANG
+        | bandage.lex.EQUAL | bandage.lex.UNEQUAL | bandage.lex.DOT
 }
 
 priv fn collect_holes(r: Reader, mut out: Parsed, mut said: Said, item: Item) {
     let lexed = r.lexed
-    let h = first_hole(lexed.holes, item.from)
-    while h < lexed.holes.len() && lexed.holes[h].owner < item.to {
-        let hole = lexed.holes[h]
+    let holes = lexed.holes.view_of()
+    let h = said.next_hole
+    while h < holes.len() && holes[h].owner < item.from { h += 1 }
+    // Those in the strings of a hole come right before it.
+    let group = h
+    while h < holes.len() && holes[h].owner < item.to {
+        let hole = holes[h]
+        if h == group {
+            said.rebound.clear()
+            while said.wanted is .All && group < holes.len() && holes[group].nested { group += 1 }
+            for k in h..group + 1 {
+                if group == h || k >= holes.len() { break }
+                let (from, to) = (holes[k].from.to_u64(), holes[k].to.to_u64())
+                if to > from + 1 { bandage.values.note_binders(lexed.hole_tokens.view_of()[from..to], mut said.rebound) }
+            }
+            group += 1
+        }
         if !(item.kind is .Test && hole.owner == item.name_at) {
             let inner = lexed.hole_tokens.view_of()[hole.from.to_u64()..hole.to.to_u64()]
-            hole_chains(inner, mut out, mut said)
-            if said.wanted is .All { note_made_in_hole(inner, mut out, mut said, item) }
+            hole_chains(inner, hole, r.names, mut out, mut said)
+            if said.wanted is .All && inner.len() >= 2 { note_made_in_hole(inner, mut out, mut said, item) }
         }
         h += 1
     }
+    said.next_hole = h
 }
 
 /// Notes each variant that the chain `from..to` may make.
@@ -828,10 +1747,6 @@ priv fn Said.makes(mut s: Said, mut out: Parsed, m: Made) {
     out.made.push(m)
 }
 
-/// What `Chain` holds of the notes on a first word.
-@inline(always)
-priv fn chain_bits(noted: u32) -> u32 { (if noted & BOUND != 0 { 1 } else { 0 }) | (if noted & SHADOWED != 0 { 4 } else { 0 }) }
-
 /// Notes the names that the `<..>` opening at `at` declares, if it does: after the item's name or `impl`, or after the
 /// name of an operation. A comma or a new line separates them.
 priv fn note_params(r: Reader, mut said: Said, at: u32, name_to: u32) {
@@ -846,7 +1761,33 @@ priv fn note_params(r: Reader, mut said: Said, at: u32, name_to: u32) {
     }
 }
 
-priv fn first_hole(holes: Vec<bandage.lex.Hole>, owner: u32) -> u64 {
+/// Notes the parameters of the function whose name ends before `at`.
+priv fn note_values(r: Reader, mut said: Said, at: u32) {
+    let tokens = r.lexed.tokens.view_of()
+    let partner = r.lexed.partner.view_of()
+    let open = if at.to_u64() < tokens.len() && tokens[at.to_u64()].sym == bandage.lex.LT && !tokens[at.to_u64()].raw() { after_generics(r, at) } else { at }
+    let open_u = open.to_u64()
+    if open_u >= tokens.len() || tokens[open_u].sym != bandage.lex.LPAREN { return }
+    let close = partner[open_u].to_u64()
+    let ts = if close < tokens.len() { tokens[..close + 1] } else { tokens }
+    let stamp = said.item << 4
+    let i = open_u + 1
+    while i < close {
+        let t = ts[i]
+        if t.kind() is .Word && i + 1 < ts.len() && ts[i + 1].sym == bandage.lex.COLON {
+            let idx = t.sym.to_u64()
+            let prev = said.alone[idx]
+            let noted = if prev >> 4 == said.item { prev & 15 } else { 0 }
+            let next_val = stamp | noted | PARAM
+            if prev != next_val { said.alone[idx] = next_val }
+            i += 2
+            continue
+        }
+        i = if bandage.lex.is_open(t.sym) { partner[i].to_u64() + 1 } else { i + 1 }
+    }
+}
+
+pub fn first_hole(holes: Vec<bandage.lex.Hole>, owner: u32) -> u64 {
     let lo: u64 = 0
     let hi = holes.len()
     while lo < hi {
@@ -856,15 +1797,68 @@ priv fn first_hole(holes: Vec<bandage.lex.Hole>, owner: u32) -> u64 {
     lo
 }
 
-priv fn hole_chains(tokens: [bandage.lex.Token], mut out: Parsed, mut said: Said) {
+/// Whether any string interpolation in `from..to` may propagate or raise a failure of its own.
+priv fn has_fallible_hole(lexed: bandage.lex.Lexed, names: bandage.lex.Names, from: u32, to: u32) -> bool {
+    let h = first_hole(lexed.holes, from)
+    while h < lexed.holes.len() && lexed.holes[h].owner < to {
+        let hole = lexed.holes[h]
+        for k in hole.from.to_u64()..hole.to.to_u64() {
+            let tok = lexed.hole_tokens[k]
+            if !tok.raw() && (tok.sym is bandage.lex.QUEST | bandage.lex.TRY | bandage.lex.CATCH | bandage.lex.FAT_ARROW | bandage.lex.PIPE
+                || (tok.kind() is .Word && !tok.is_upper() && names.text_of(tok.sym) == "fail")) { return true }
+        }
+        h += 1
+    }
+    false
+}
+
+priv fn hole_chains(tokens: [bandage.lex.Token], hole: bandage.lex.Hole, names: bandage.lex.Names, mut out: Parsed, mut said: Said) {
     let i: u64 = 0
-    while i < tokens.len() { i = chain_at(tokens, i, mut out, mut said) }
-    if !(said.wanted is .All) { return }
-    // Holes have no bracket partners, so any label or shorthand in braces counts as a read.
-    for k in 1..tokens.len() {
-        let opened = punct_at(tokens, k - 1, bandage.lex.LBRACE) || punct_at(tokens, k - 1, bandage.lex.COMMA)
-        let closed = punct_at(tokens, k + 1, bandage.lex.COLON) || punct_at(tokens, k + 1, bandage.lex.COMMA) || punct_at(tokens, k + 1, bandage.lex.RBRACE)
-        if tokens[k].kind() is .Word && opened && closed { out.field_reads.push(tokens[k].sym) }
+    let partner = std.mem.take(mut said.hole_partner)
+    partner.clear()
+    // A nested hole records the index of the outermost string. The intervening expression can
+    // shadow a local we might otherwise use to infer a receiver: see `Said.rebound`.
+    let is_followed = said.wanted is .All && !said.scope.has_quote() && bandage.values.partners(tokens, mut partner)
+    let code = bandage.values.Code { tokens, partner: partner.view_of(), names, to: tokens.len().to_u32() }
+    if is_followed { said.hole.enter_hole(code, said.scope, hole.owner, said.rebound.view_of()[..if hole.nested { said.rebound.len() } else { 0 }], mut out.values) }
+    while i < tokens.len() {
+        let i32 = i.to_u32()
+        let t = tokens[i]
+        if is_followed {
+            note_scope(code, i32, names, mut said.hole, mut out.values)
+            if !t.raw() && t.sym == bandage.lex.TRY && punct_at(tokens, i + 1, bandage.lex.LBRACE) {
+                said.hole.open_try(code, i32, names, false)
+            }
+        }
+        // Whatever hides a local in between is a local as well.
+        let (value, local) = if is_followed {
+            if t.sym == bandage.lex.DOT || (t.kind() is .Word && may_have_before_word(tokens, i, t)) {
+                said.hole.before(code, i32, mut out.values)
+            } else {
+                (bandage.values.UNKNOWN, false)
+            }
+        } else {
+            (bandage.values.UNKNOWN, said.wanted is .All && hole.nested && !said.scope.has_quote() && t.kind() is .Word && said.scope.is_local(t.sym, hole.owner))
+        }
+        said.value = value
+        let next = chain_at(tokens, [], i, local, mut out, mut said)
+        if is_followed && (t.kind() is .Word || t.sym == bandage.lex.DOT) && !punct_at(tokens, i + 1, bandage.lex.COLON) {
+            if !said.hole.is_quiet(i32) || follow_trigger_at(tokens, next) {
+                said.hole.follow(code, i32, next.to_u32(), mut out.values)
+            }
+        }
+        i = next
+    }
+    said.hole_partner = move partner
+    said.binds_in_hole = said.binds_in_hole || !is_followed || said.hole.is_binding()
+    if !(said.wanted is .All) || tokens.len() < 3 { return }
+    // Count labels and shorthand fields as reads even in a hole we couldn't follow.
+    for k in 1..tokens.len() - 1 {
+        if !(tokens[k].kind() is .Word) { continue }
+        let prev = tokens[k - 1].sym
+        if prev != bandage.lex.LBRACE && prev != bandage.lex.COMMA { continue }
+        let next_s = tokens[k + 1].sym
+        if next_s is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.RBRACE { out.field_reads.push(tokens[k].sym) }
     }
 }
 
@@ -878,30 +1872,173 @@ priv fn is_reserved(t: bandage.lex.Token) -> bool {
 }
 
 /// Records the chain starting at `i`, if one does, and answers where to look next.
-priv fn chain_at(tokens: [bandage.lex.Token], i: u64, mut out: Parsed, mut said: Said) -> u64 {
-    let leading = punct_at(tokens, i, bandage.lex.DOT)
+@inline
+priv fn chain_at(tokens: [bandage.lex.Token], partner: [u32], i: u64, local: bool, mut out: Parsed, mut said: Said) -> u64 {
+    let len = tokens.len()
+    let t = tokens[i]
+    let leading = t.sym == bandage.lex.DOT
     let j = if leading { i + 1 } else { i }
-    if j >= tokens.len() || !(tokens[j].kind() is .Word) { return i + 1 }
+    if j >= len || !(tokens[j].kind() is .Word) { return i + 1 }
     if !leading {
-        let t = tokens[i]
         if is_reserved(t) { return i + 1 }
-        if t.sym == bandage.lex.PUB && i + 1 < tokens.len() && tokens[i + 1].kind() is .Word { return i + 1 }
+        if t.sym == bandage.lex.PUB && i + 1 < len && tokens[i + 1].kind() is .Word { return i + 1 }
         // In `x is (1, _)` and `x is .None` the word names nothing.
         if t.sym >= bandage.lex.IS && t.sym < bandage.lex.DERIVE { said.label(t.sym) }
         // The name an `fn` declares is no use of it.
-        if i > 0 && tokens[i - 1].kind() is .Word && tokens[i - 1].sym == bandage.lex.FN { return i + 1 }
+        if i > 0 && tokens[i - 1].sym == bandage.lex.FN && tokens[i - 1].kind() is .Word { return i + 1 }
         // Most chains are one word, and `Said` knows those by their symbol.
-        if !(punct_at(tokens, i + 1, bandage.lex.DOT) && i + 2 < tokens.len() && tokens[i + 2].kind() is .Word) && !is_tag(tokens, i) {
-            // Before a colon it is a label: a field, a parameter, an argument name.
-            if punct_at(tokens, i + 1, bandage.lex.COLON) { said.label(t.sym); return i + 2 }
-            if !said.again_alone(t.sym, is_called(tokens, i)) {
-                out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: t.line() << 3 })
-                out.chain_syms.push(t.sym)
+        let has_dot = i + 2 < len && tokens[i + 1].sym == bandage.lex.DOT && tokens[i + 2].kind() is .Word
+            && !(tokens[i + 1].newline() && tokens[i + 2].is_upper())
+        if !has_dot && !is_tag(tokens, i) {
+            return word_alone(tokens, i, t, local, mut out, mut said)
+        }
+        if has_dot {
+            let noted = said.noted(t.sym)
+            if local || (!out.quotes && noted & PARAM != 0) {
+                let end = i + 2
+                let all_lower = !tokens[end].is_upper()
+                if all_lower {
+                    while end + 2 < len && tokens[end + 1].sym == bandage.lex.DOT && tokens[end + 2].kind() is .Word
+                        && !(tokens[end + 1].newline() && tokens[end + 2].is_upper()) {
+                        end += 2
+                        if tokens[end].is_upper() { all_lower = false; break }
+                    }
+                }
+                if all_lower && !is_tag(tokens, end) {
+                    if noted & (PARAM | CHAINED) == PARAM {
+                        said.alone[t.sym.to_u64()] = (said.item << 4) | noted | CHAINED
+                        out.named.push((out.items.len().to_u32(), t.sym))
+                    }
+                    return dotted_of_value(tokens, partner, i + 2, end + 1, mut out, mut said)
+                }
             }
-            return i + 1
         }
     }
-    dotted_at(tokens, j, leading, mut out, mut said)
+    dotted_at(tokens, partner, j, leading, false, mut out, mut said)
+}
+
+@inline(always)
+priv fn word_alone(tokens: [bandage.lex.Token], i: u64, t: bandage.lex.Token, local: bool, mut out: Parsed, mut said: Said) -> u64 {
+    // Before a colon it is a label: a field, a parameter, an argument name.
+    if punct_at(tokens, i + 1, bandage.lex.COLON) { said.label(t.sym); return i + 2 }
+    let sym = t.sym
+    let idx = sym.to_u64()
+    let prev = said.alone[idx]
+    let stamp = said.item << 4
+    let noted = if prev >> 4 == said.item { prev & 15 } else { 0 }
+    if local {
+        // A name in a grouped pattern still marks a possible binding for the rest of the item.
+        // Without this, a use after the narrower, known scope can look like an absent package.
+        let next_val = stamp | noted | BOUND | (if noted & PARAM != 0 { CHAINED } else { 0 })
+        if noted & (PARAM | CHAINED) == PARAM { out.named.push((out.items.len().to_u32(), sym)) }
+        if prev != next_val { said.alone[idx] = next_val }
+        return i + 1
+    }
+    if noted & PARAM != 0 && !out.quotes {
+        if noted & CHAINED == 0 {
+            said.alone[idx] = stamp | noted | CHAINED
+            out.named.push((out.items.len().to_u32(), sym))
+        }
+        return i + 1
+    }
+    let called = is_called(tokens, i)
+    if said.deriving {
+        out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: t.line() << 4, calls: bandage.calls.NONE, deriving: true })
+        if sym == bandage.lex.D_COPY { out.chain_syms.push(bandage.lex.STD) }
+        out.chain_syms.push(sym)
+    } else {
+        let next_val = stamp | noted | CHAINED | (if called { 0 } else { BOUND })
+        if prev != next_val { said.alone[idx] = next_val }
+        if noted & CHAINED == 0 {
+            out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: t.line() << 4, calls: bandage.calls.NONE, deriving: false })
+            out.chain_syms.push(sym)
+        }
+    }
+    i + 1
+}
+
+/// Fast path for `bandage.calls.made`, handling non-calls and simple 0/1-arg calls inline.
+@inline(always)
+priv fn fast_calls_made(tokens: [bandage.lex.Token], partner: [u32], from: u64, to: u64, leading: bool) -> u16 {
+    let len = tokens.len()
+    if to >= len { return bandage.calls.NONE }
+    let t = tokens[to]
+    if t.newline() { return bandage.calls.NONE }
+    let sym = t.sym
+    if !(sym is bandage.lex.LPAREN | bandage.lex.LT | bandage.lex.LBRACE) { return bandage.calls.NONE }
+    if !leading && sym == bandage.lex.LPAREN && to < partner.len() {
+        let close = partner[to].to_u64()
+        if close == to + 1 {
+            if close + 1 >= len || tokens[close + 1].sym != bandage.lex.LBRACE || tokens[close + 1].newline() { return 1u16 }
+        } else if close == to + 2 && tokens[to + 1].sym > bandage.lex.DOTDOT {
+            if close + 1 >= len || tokens[close + 1].sym != bandage.lex.LBRACE || tokens[close + 1].newline() { return 2u16 }
+        }
+    }
+    bandage.calls.made(tokens, partner, from, to, leading)
+}
+
+/// Fast path for a lowercase member/method chain on a known local or parameter (`x.a` or `x.a.b()`).
+priv fn dotted_of_value(tokens: [bandage.lex.Token], partner: [u32], at: u64, j: u64, mut out: Parsed, mut said: Said) -> u64 {
+    said.has_upper = false
+    let calls = fast_calls_made(tokens, partner, at, j, false)
+    let val = if calls != bandage.calls.NONE { said.value } else { bandage.values.UNKNOWN }
+    if j == at + 1 {
+        let w0 = tokens[at].sym
+        let h: u32 = (((val << 1) | 1u32) ^ w0).wrapping_mul(0x9E37_79B1)
+        let slot = (h >> 22).to_u64()
+        let n_chains = out.chains.len()
+        if !said.deriving {
+            let old = said.longer[slot].to_u64()
+            if old >= said.from.to_u64() && old < n_chains {
+                let oc = out.chains[old]
+                if oc.leading() && oc.value == val && calls & ~oc.calls == 0 {
+                    let old_from = oc.from.to_u64()
+                    let old_end = if old + 1 < n_chains { out.chains[old + 1].from.to_u64() } else { out.chain_syms.len() }
+                    if old_end - old_from == 1 && out.chain_syms[old_from] == w0 {
+                        let repeated = !(said.keep_lint_calls && fast_has_copy_arg(tokens, partner, j))
+                        if repeated {
+                            if said.keep_lint_calls && partner.len() != 0 && val != bandage.values.UNKNOWN {
+                                said.calls.push(((j - 1).to_u32(), old.to_u32()))
+                            }
+                            return j
+                        }
+                        let idx = n_chains.to_u32()
+                        out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: (tokens[at].line() << 4) | 2, calls, value: val, deriving: false })
+                        out.chain_syms.push(w0)
+                        if said.keep_lint_calls && partner.len() != 0 && val != bandage.values.UNKNOWN {
+                            said.calls.push(((j - 1).to_u32(), idx))
+                        }
+                        return j
+                    }
+                }
+            }
+        }
+        let idx = n_chains.to_u32()
+        out.chains.push(Chain { from: out.chain_syms.len().to_u32(), bits: (tokens[at].line() << 4) | 2, calls, value: val, deriving: said.deriving })
+        out.chain_syms.push(w0)
+        if !said.deriving { said.longer[slot] = idx }
+        if said.keep_lint_calls && partner.len() != 0 && val != bandage.values.UNKNOWN {
+            said.calls.push(((j - 1).to_u32(), idx))
+        }
+        return j
+    }
+    let from = out.chain_syms.len()
+    out.chains.push(Chain { from: from.to_u32(), bits: (tokens[at].line() << 4) | 2, calls, value: val, deriving: said.deriving })
+    let k = at
+    while k < j {
+        out.chain_syms.push(tokens[k].sym)
+        k += 2
+    }
+    let prior = if said.deriving { NONE } else { said.previous(out) }
+    let repeated = prior != NONE && !(said.keep_lint_calls && fast_has_copy_arg(tokens, partner, j))
+    if said.keep_lint_calls && partner.len() != 0 && val != bandage.values.UNKNOWN {
+        said.calls.push(((j - 1).to_u32(), if repeated { prior } else { (out.chains.len() - 1).to_u32() }))
+    }
+    if repeated {
+        out.chain_syms.truncate(from)
+        out.chains.truncate(out.chains.len() - 1)
+    }
+    j
 }
 
 /// `@inline(always)` calls nothing.
@@ -910,25 +2047,72 @@ priv fn is_called(tokens: [bandage.lex.Token], i: u64) -> bool {
     punct_at(tokens, i + 1, bandage.lex.LPAREN) && !(i > 0 && tokens[i - 1].sym == bandage.lex.AT)
 }
 
-/// Records the words with dots between them from `at` on.
-priv fn dotted_at(tokens: [bandage.lex.Token], at: u64, leading: bool, mut out: Parsed, mut said: Said) -> u64 {
+/// Records the words with dots between them from `at` on. `of_value` says of a dot before them that a value is before it.
+priv fn dotted_at(tokens: [bandage.lex.Token], partner: [u32], at: u64, leading: bool, of_value: bool, mut out: Parsed, mut said: Said) -> u64 {
+    let len = tokens.len()
     let j = at
     let from = out.chain_syms.len()
     let has_upper = leading && tokens[j].is_upper()
-    out.chains.push(Chain { from: from.to_u32(), bits: (tokens[j].line() << 3) | (if leading { 2 } else { 0 }) })
+    // In `Box<u64>.make` the name is that of a function of `Box`.
+    let of_type: Option<(u64, u64)> = if leading && !of_value && at >= 2 && tokens[at - 2].sym is bandage.lex.GT | bandage.lex.SHR {
+        bandage.calls.type_before(tokens, at - 1)
+    } else { .None }
+    if of_type is .Some((first, end)) { for k in first..end { if tokens[k].kind() is .Word { out.chain_syms.push(tokens[k].sym) } } }
+    let follows = leading && of_type is .None
+    let line_bits = (tokens[j].line() << 4) | (if follows { 2 } else { 0 })
     out.chain_syms.push(tokens[j].sym)
     j += 1
-    while punct_at(tokens, j, bandage.lex.DOT) && j + 1 < tokens.len() && tokens[j + 1].kind() is .Word {
+    while j + 1 < len && tokens[j].sym == bandage.lex.DOT && tokens[j + 1].kind() is .Word && !(tokens[j].newline() && tokens[j + 1].is_upper()) {
         out.chain_syms.push(tokens[j + 1].sym)
         has_upper = has_upper || tokens[j + 1].is_upper()
         j += 2
     }
     said.has_upper = has_upper
     let is_tagged = !leading && is_tag(tokens, j - 1)
-    if is_tagged { out.chain_syms.push(bandage.lex.BEGIN) }
-    if said.again(out) { out.chain_syms.truncate(from); out.chains.truncate(out.chains.len() - 1) }
-    if is_tagged { for sym in [bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { call_on_it(sym, tokens[j].line(), mut out, mut said) } }
+    let builder = bandage.values.UNKNOWN
+    if is_tagged {
+        out.chain_syms.push(bandage.lex.BEGIN)
+        builder = out.values.builder(out.chain_syms.view_of()[from..out.chain_syms.len()])
+    }
+    let calls = if is_tagged { bandage.calls.ANY } else { fast_calls_made(tokens, partner, at, j, follows && !of_value) }
+    let val = if !is_tagged && of_type is .None && calls != bandage.calls.NONE { said.value } else { bandage.values.UNKNOWN }
+    let last_idx = out.chains.len()
+    out.chains.push(Chain { from: from.to_u32(), bits: line_bits, calls, value: val, deriving: said.deriving })
+    let prior = if said.deriving { NONE } else { said.previous(out) }
+    let repeated = prior != NONE && !(said.keep_lint_calls && fast_has_copy_arg(tokens, partner, j))
+    // Interpolation holes have their own token numbers and no partner table here.
+    if said.keep_lint_calls && partner.len() != 0 && !is_tagged && val != bandage.values.UNKNOWN {
+        said.calls.push(((j - 1).to_u32(), if repeated { prior } else { last_idx.to_u32() }))
+    }
+    if repeated {
+        out.chain_syms.truncate(from)
+        out.chains.truncate(last_idx)
+    }
+    if is_tagged { for sym in [bandage.lex.LIT, bandage.lex.VAL, bandage.lex.FINISH] { call_on_it(sym, tokens[j].line(), builder, mut out, mut said) } }
     j
+}
+
+/// Reachability needs only one edge for repeated calls. A copy lint also
+/// needs the line of each call to resolve the receiver and its parameters.
+@inline(always)
+priv fn fast_has_copy_arg(tokens: [bandage.lex.Token], partner: [u32], open: u64) -> bool {
+    // The tokens can stop at the end of this item. Partners span the file.
+    if open >= tokens.len() || open >= partner.len() || tokens[open].sym != bandage.lex.LPAREN { return false }
+    let close = partner[open].to_u64()
+    if close <= open + 2 || close >= tokens.len() || close >= partner.len() { return false }
+    has_copy_argument(tokens, partner, open + 1, close)
+}
+
+priv fn has_copy_argument(tokens: [bandage.lex.Token], partner: [u32], start: u64, close: u64) -> bool {
+    let ts = tokens[..close]
+    let ps = partner[..close]
+    let i = start
+    while i < close {
+        let sym = ts[i].sym
+        if sym == bandage.lex.CLONE && ts[i - 1].sym == bandage.lex.DOT { return true }
+        i = if bandage.lex.is_open(sym) { ps[i].to_u64() + 1 } else { i + 1 }
+    }
+    false
 }
 
 /// Whether the word at `i` is the end of the name before a string, as in `sql"..$x"`: that calls `sql.begin`, and `lit`,
@@ -941,74 +2125,113 @@ priv fn is_tag(tokens: [bandage.lex.Token], i: u64) -> bool {
 }
 
 /// Records `.name`.
-priv fn call_on_it(name: u32, line: u32, mut out: Parsed, mut said: Said) {
+priv fn call_on_it(name: u32, line: u32, builder: u32, mut out: Parsed, mut said: Said) {
     let from = out.chain_syms.len()
-    out.chains.push(Chain { from: from.to_u32(), bits: (line << 3) | 2 })
+    out.chains.push(Chain { from: from.to_u32(), bits: (line << 4) | 2, calls: bandage.calls.interpolation(name), value: builder })
     out.chain_syms.push(name)
-    if said.again(out) { out.chain_syms.truncate(from); out.chains.truncate(out.chains.len() - 1) }
+    if said.previous(out) != NONE { out.chain_syms.truncate(from); out.chains.truncate(out.chains.len() - 1) }
 }
 
-/// What the current item has noted of a word: any of `CHAINED`, `BOUND` and `SHADOWED`.
+/// What the current item has noted of a word: any of `CHAINED`, `BOUND`, `SHADOWED` and `PARAM`.
 @inline(always)
 priv fn Said.noted(s: Said, sym: u32) -> u32 {
     let at = s.alone[sym.to_u64()]
-    if at >> 3 == s.item { at & 7 } else { 0 }
+    if at >> 4 == s.item { at & 15 } else { 0 }
 }
 
 @inline(always)
-priv fn Said.label(mut s: Said, sym: u32) { s.alone[sym.to_u64()] = (s.item << 3) | s.noted(sym) | BOUND }
-
-@inline(always)
-priv fn Said.shadow(mut s: Said, sym: u32) { s.alone[sym.to_u64()] = (s.item << 3) | s.noted(sym) | SHADOWED }
-
-/// Notes a word that is a chain by itself, and answers whether the item already has it. A name is never bound where
-/// it is called.
-@inline(always)
-priv fn Said.again_alone(mut s: Said, sym: u32, called: bool) -> bool {
-    let before = s.noted(sym)
-    s.alone[sym.to_u64()] = (s.item << 3) | before | CHAINED | (if called { 0 } else { BOUND })
-    before & CHAINED != 0
+priv fn Said.label(mut s: Said, sym: u32) {
+    let idx = sym.to_u64()
+    let prev = s.alone[idx]
+    let noted = if prev >> 4 == s.item { prev & 15 } else { 0 }
+    let next_val = (s.item << 4) | noted | BOUND
+    if prev != next_val { s.alone[idx] = next_val }
 }
 
-/// Notes the last chain, a longer or leading one, and answers whether the item already had it.
-priv fn Said.again(mut s: Said, out: Parsed) -> bool {
-    let last = out.chains.len() - 1
-    let leading = out.chains[last].leading()
-    let words = out.words(last)
-    let h: u32 = if leading { 1 } else { 0 }
-    for w in words { h = (h ^ w).wrapping_mul(0x9E37_79B1) }
+@inline(always)
+priv fn Said.shadow(mut s: Said, sym: u32) {
+    let idx = sym.to_u64()
+    let prev = s.alone[idx]
+    let noted = if prev >> 4 == s.item { prev & 15 } else { 0 }
+    let next_val = (s.item << 4) | noted | SHADOWED
+    if prev != next_val { s.alone[idx] = next_val }
+}
+
+/// Returns the chain already representing this call, or records it and returns NONE.
+@inline(always)
+priv fn Said.previous(mut s: Said, out: Parsed) -> u32 {
+    let chains = out.chains.view_of()
+    let syms = out.chain_syms.view_of()
+    let last = chains.len() - 1
+    let lc = chains[last]
+    let leading = lc.leading()
+    let from = lc.from.to_u64()
+    let end = syms.len()
+    let wlen = end - from
+    let h: u32 = (lc.value << 1) | (if leading { 1 } else { 0 })
+    for k in from..end { h = (h ^ syms[k]).wrapping_mul(0x9E37_79B1) }
     let slot = (h >> 22).to_u64()
     // What stands there may be left from another item or file, so it is compared word by word.
     let old = s.longer[slot].to_u64()
-    if old >= s.from.to_u64() && old < last && out.chains[old].leading() == leading && out.words(old) == words { return true }
+    if old >= s.from.to_u64() && old < last {
+        let oc = chains[old]
+        if oc.leading() == leading && oc.value == lc.value && lc.calls & ~oc.calls == 0 {
+            let of = oc.from.to_u64()
+            let oe = chains[old + 1].from.to_u64()
+            if oe - of == wlen {
+                let same = if wlen == 1 {
+                    syms[of] == syms[from]
+                } else if wlen == 2 {
+                    syms[of] == syms[from] && syms[of + 1] == syms[from + 1]
+                } else {
+                    for k in 0..wlen { if syms[of + k] != syms[from + k] { break false } } else { true }
+                }
+                if same { return old.to_u32() }
+            }
+        }
+    }
     s.longer[slot] = last.to_u32()
-    false
+    NONE
 }
 
 /// `Path { a, b: x }`: shorthand names always, and labels when the braces are a pattern.
 priv fn note_field_reads(r: Reader, mut out: Parsed, mut opens: Vec<Open>, open: u32) {
     if open == 0 || r.newline(open) { return }
-    let head = before_generics(r, open)
+    let tokens = r.lexed.tokens.view_of()
+    let partner = r.lexed.partner.view_of()
+    let open_u = open.to_u64()
+    let head = if tokens[open_u - 1].is_upper() { open } else { before_generics(r, open) }
     if head == 0 || !r.is_upper(head - 1) { return }
-    let close = r.lexed.partner[open.to_u64()]
+    let close = partner[open_u].to_u64()
+    if close <= open_u + 1 || close >= tokens.len() { return }
+    let ts = tokens[..close + 1]
     let pattern: Option<bool> = .None
-    let i = open + 1
+    let i = open_u + 1
     while i < close {
-        if r.is_word(i) {
-            let next = r.sym(i + 1)
-            let before = r.sym(i - 1)
-            let begins = before == bandage.lex.LBRACE || before == bandage.lex.COMMA || r.newline(i)
-            let shorthand = begins && (next == bandage.lex.COMMA || next == bandage.lex.RBRACE || r.newline(i + 1))
-            if shorthand { out.field_reads.push(r.word(i)) }
-            else if next == bandage.lex.COLON {
+        let t = ts[i]
+        if t.kind() is .Word {
+            let tn = ts[i + 1]
+            let next = if tn.raw() { NONE } else { tn.sym }
+            if next == bandage.lex.COLON {
                 let p = match pattern {
                     .Some(v) => v
                     .None => { let v = is_pattern(r, mut opens, open); pattern = .Some(v); v }
                 }
-                if p { out.field_reads.push(r.word(i)) }
+                if p { out.field_reads.push(t.sym) }
+                i += 2
+                continue
             }
+            if next == bandage.lex.COMMA || next == bandage.lex.RBRACE || tn.newline() {
+                let tb = ts[i - 1]
+                let before = if tb.raw() { NONE } else { tb.sym }
+                if before == bandage.lex.LBRACE || before == bandage.lex.COMMA || t.newline() {
+                    out.field_reads.push(t.sym)
+                }
+            }
+            i += 1
+            continue
         }
-        i = if bandage.lex.is_open(r.lexed.tokens[i.to_u64()].sym) { r.after(i) } else { i + 1 }
+        i = if bandage.lex.is_open(t.sym) { partner[i].to_u64() + 1 } else { i + 1 }
     }
 }
 
@@ -1049,4 +2272,17 @@ priv fn is_pattern(r: Reader, mut opens: Vec<Open>, open: u32) -> bool {
     if here == 2 { return true }
     if here == 0 || opens.len() == 0 { return false }
     pattern_dist(r, mut opens, opens.len() - 1) <= 7
+}
+
+/// Adds what `Parsed.given` has of the impl whose header is `at..open`.
+priv fn read_given(r: Reader, mut item_words: Vec<u32>, at: u32, open: u32, end: u32) {
+    let code = bandage.values.Code { tokens: r.lexed.tokens.view_of(), partner: r.lexed.partner.view_of(), names: r.names, to: end }
+    let _ = push_path(r, after_generics(r, at), mut item_words)
+    item_words.push(bandage.lex.SEMI)
+    let _ = bandage.values.push_params(code, at, mut item_words)
+    let i = at
+    while i < open && r.sym(i) != bandage.lex.FOR { i += 1 }
+    bandage.values.push_type(code, std.num.min(i + 1, open), open, mut item_words)
+    item_words.push(bandage.lex.SEMI)
+    bandage.values.push_operations(code, open, mut item_words)
 }

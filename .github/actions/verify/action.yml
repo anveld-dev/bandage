@@ -1,6 +1,11 @@
 name: Build and test
 description: Install Blood, check and test the code, and leave a release build in ./bandage
 
+inputs:
+  profile:
+    description: Whether to build with a profile of bandage at work on Blood's source, as for a release
+    default: "false"
+
 runs:
   using: composite
   steps:
@@ -10,6 +15,11 @@ runs:
       run: |
         sudo apt-get update -q
         sudo apt-get install -yq --no-install-recommends clang lld
+
+    - name: Install what profiles need
+      if: runner.os == 'Linux' && inputs.profile == 'true'
+      shell: bash
+      run: sudo apt-get install -yq --no-install-recommends llvm libclang-rt-18-dev
 
     - name: Install Blood
       shell: bash
@@ -37,12 +47,24 @@ runs:
       run: blood test
 
     - name: Build
+      if: inputs.profile != 'true'
       shell: bash
       run: blood build --release
 
+    # What follows tests this build, so what is released is what was tested.
+    - name: Build with a profile
+      if: inputs.profile == 'true'
+      shell: bash
+      run: |
+        BLOOD_VERSION=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)
+        git -c advice.detachedHead=false clone -q --depth 1 --branch "v$BLOOD_VERSION" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood-source"
+        tools/pgo "$RUNNER_TEMP/blood-source"
+
     - name: Test the binary
       shell: bash
-      run: tools/cli-test
+      run: |
+        tools/cli-test
+        tools/lint-test
 
     - name: Run bandage on itself
       shell: bash

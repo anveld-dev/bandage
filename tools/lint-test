@@ -1,0 +1,1282 @@
+#!/usr/bin/env python3
+"""Exercise the installed lint interface in disposable projects.
+
+Run tools/lint-test after building ./bandage. Add --oracle to compare the
+ordinary rules, target selectors and cross-file copies with blood lint.
+"""
+import argparse
+import json
+import os
+import re
+import stat
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = 'Package { name: "app", entry: "app.main" }\n'
+
+
+def pinned_toolchain():
+    manifest = ROOT / "package.blood"
+    if not manifest.is_file():
+        return None
+    match = re.search(r'(?m)^\s*toolchain:\s*"([^"]+)"', manifest.read_text(encoding="utf-8"))
+    return match.group(1) if match else None
+
+
+PINNED_TOOLCHAIN = pinned_toolchain()
+
+
+def tool_env(env=None):
+    """Ensure disposable temp projects inherit the repo's pinned Blood toolchain."""
+    merged = dict(os.environ if env is None else env)
+    if not merged.get("BLOOD_TOOLCHAIN") and PINNED_TOOLCHAIN:
+        merged["BLOOD_TOOLCHAIN"] = PINNED_TOOLCHAIN
+    return merged
+
+# Each example is a whole program, with the shared namespace added by project().
+CASES = {
+    "assertless_test": """\
+pub fn main() -> u8 { 3 }
+test \"passes\" { let _ = main() }""",
+    "bare_interp_access": """\
+fn name(xs: Vec<u8>) -> str { \"$xs[0]\" }
+pub fn main() { assert name([4]).len() > 0 }""",
+    "blocking_sleep_in_task": """\
+pub fn main() { provide { std.sys.Host, std.tasks.PoolTasks } { scope { std.time.sleep(std.time.millis(1)) } } }""",
+    "bool_param_flag": """\
+pub fn choose(a: bool, b: bool, c: bool) -> u8 { if a && b && c { 1 } else { 0 } }
+pub fn main() -> u8 { choose(false,true,false) }""",
+    "checked_arith_in_wrap_helper": """\
+@inline
+fn nxt(x: u8) -> u8 { x + 1 }
+@overflow(wrap)
+fn calc(x: u8) -> u8 { nxt(x) }
+pub fn main() -> u8 { calc(3) }""",
+    "clone_in_loop": """\
+fn accept(input: str) -> u64 { input.len() }
+fn count(input: str) -> u64 {
+    let total: u64 = 0
+    for _ in 0..10 { total += accept(input.clone()) }
+    total
+}
+pub fn main() { assert count(\"x\") == 10 }""",
+    "clone_then_clear": """\
+fn copy(mut v: Vec<u8>) -> Vec<u8> {
+    let result = v.clone()
+    v.clear()
+    result
+}
+pub fn main() { let q: Vec<u8> = [1]; assert copy(mut q).len() == 1 }""",
+    "conditional_assert": """\
+pub fn main() -> u8 { 3 }
+test \"conditional\" { if main() == 2 { assert main() == 2 } }""",
+    "dead_provide_arena": """\
+fn hello() -> u8 { provide { std.mem.Arena } { 7 } }
+pub fn main() -> u8 { hello() }""",
+    "discarded_allocating_call": """\
+fn format(x: u8) { let _ = \"value = $x\" }
+pub fn main() { format(43) }""",
+    "diverging_binary_operand": """\
+fn read(n: Option<u8>, rate: u8) -> u8 { n ?? (return 2) * rate }
+pub fn main() -> u8 { read(.Some(1), 2) }""",
+    "duplicate_match_arm": 'pub fn main() -> u8 { match 1u8 { 1 | 1 => 1, _ => 2 } }',
+    "eager_front_compact": """\
+fn drop_head(mut buf: std.bytes.Bytes, used: u64) {
+    let count = buf.len() - used
+    buf.copy_within(0,used,count)
+    buf.truncate(count)
+}
+pub fn main() { let data = std.bytes.Bytes.zeroed(8); drop_head(mut data, 2); assert data.len() == 6 }""",
+    "empty_catch_swallow": """\
+@derive(Copy)
+struct SaveError {}
+fn save() fails { SaveError } { fail SaveError {} }
+pub fn main() { try { save()? } catch { _ => () } }""",
+    "irrefutable_let_assert": 'pub fn main() -> u8 { let assert n = 4u8; n }',
+    "large_copy_struct": """\
+@derive(Copy)
+struct Wide { words: [u64; 16] }
+pub fn main() { let s = Wide { words: [0; 16] }; assert s.words[0] == 0 }""",
+    "loop_transient_buffer": """\
+fn total(n: u64) -> u64 {
+    let sum: u64 = 0
+    for _ in 0..n {
+        let buf = std.bytes.Bytes.zeroed(128)
+        sum += buf.len()
+    }
+    sum
+}
+pub fn main() { assert total(2) == 256 }""",
+    "manual_for_else": """\
+fn has(n: u64) -> bool {
+    let found = false
+    for i in 0..10 { if i == n { found = true; break } }
+    found
+}
+pub fn main() { assert has(2) }""",
+    "map_double_probe": """\
+fn lookup(m: Map<u8,u8>, k: u8) -> u8 {
+    if m.contains(k) { m.get(k) ?? 0 } else { 0 }
+}
+pub fn main() -> u8 { lookup(Map.new<u8,u8>(), 0) }""",
+    "needless_clone": """\
+fn size(move s: str) -> u64 { s.len() }
+pub fn main() { let s = \"example\"; assert size(move s.clone()) == 7 }""",
+    "needless_get_cloned": """\
+fn first(v: Vec<str>) -> u64 { match v.get_cloned(0) { .Some(s) => s.len(), .None => 0 } }
+pub fn main() { assert first([\"abc\"]) == 3 }""",
+    "redundant_is_before_match": """\
+fn value(v: Option<u8>) -> u8 {
+    if v is .Some { match v { .Some(x) => { return x }, .None => { return 0 } } }
+    0
+}
+pub fn main() -> u8 { value(.Some(3)) }""",
+    "redundant_overflow_wrap": """\
+@overflow(wrap)
+fn bigger(x: u8) -> bool { x > 10 }
+pub fn main() { assert bigger(11) }""",
+    "redundant_self_copy": """\
+pub fn main() -> u8 {
+    let n: u8 = 4
+    n.clone()
+}""",
+    "remove_front_in_loop": """\
+pub fn main() { let v: Vec<u8> = [2]; while v.len() > 0 { let _ = v.remove(0) ?? 0 } }""",
+    "reverse_pop_drain": """\
+fn drain(mut input: Vec<u8>) -> u8 fails { std.NotFound } {
+    let out: u8 = 0
+    input.reverse()
+    while input.len() > 0 { out += input.pop()? }
+    out
+}
+pub fn main() -> u8 fails { std.NotFound } { let v: Vec<u8> = [1,2]; drain(mut v)? }""",
+    "shadowed_param": """\
+fn bits(n: u8) -> u8 { let n = n + 1; n }
+pub fn main() -> u8 { bits(3) }""",
+    "silent_catch": """\
+@derive(Copy)
+struct LoadError {}
+fn load() -> u8 fails { LoadError } { fail LoadError {} }
+pub fn main() -> u8 { try { load()? } catch { _ => 7 } }""",
+    "silent_try_discard": """\
+@derive(Copy)
+struct SaveError {}
+fn save() fails { SaveError } { fail SaveError {} }
+pub fn main() { let _ = try save() }""",
+    "sleep_in_test": """\
+pub fn main() {}
+test \"wait\" { provide { std.sys.Host } { std.time.sleep(std.time.millis(2)) }; assert true }""",
+    "swappable_str_params": """\
+fn concat(a: str, b: str, c: str, d: str) -> str { \"${a}${b}${c}${d}\" }
+pub fn main() { assert concat(\"a\",\"b\",\"c\",\"d\") == \"abcd\" }""",
+    "unchecked_hash_mul": """\
+fn mix(x: u32) -> u32 { (x ^ (x >> 5u32)) * 374761393u32 }
+pub fn main() { let _ = mix(1) }""",
+    "unmarked_copy": """\
+struct Row { id: u8 }
+pub fn main() -> u8 { Row { id: 4 }.id }""",
+    "unsafe_text_push_byte": """\
+fn send(b: u8) -> str {
+    let out = \"\"
+    std.text.push_byte(mut out, b)
+    out
+}
+pub fn main() { assert send(32).len() == 1 }""",
+    "unused_closure_param": """\
+fn apply(f: u8 -> u8) -> u8 { f(2) }
+pub fn main() -> u8 { apply({ unused => 7 }) }""",
+    "unused_fails": """\
+@derive(Copy)
+struct Bad {}
+fn lookup() -> u8 fails { Bad } { 3 }
+pub fn main() -> u8 { try { lookup()? } catch { Bad {} => 5 } }""",
+    "unused_local": """\
+pub fn main() -> u8 {
+    let count: u8 = 17
+    0
+}""",
+    "unused_needs": """\
+fn calc(n: u8) -> u8 needs { std.sys.Clock } { n + 1 }
+pub fn main() -> u8 { provide { std.sys.Host } { calc(3) } }""",
+    "unused_pure_result": """\
+fn plus(n: u8) -> u8 { n + 1 }
+pub fn main() { plus(4); () }""",
+    "unwired_export": """\
+pub fn main() {}
+pub fn next() -> u8 { 3 }
+test \"checks value\" { assert next() == 3 }""",
+    "while_push_grow": """\
+pub fn main() { let v: Vec<u8> = []; while v.len() < 30 { v.push(1) }; assert v.len() == 30 }""",
+    "todo_left_in_prod": """\
+@todo(\"b1234\") fn wip(x: u64) -> u64 { x }
+pub fn main() { assert wip(3) == 3 }""",
+}
+
+CLEAN = {
+    "intentional-catch": """\
+@derive(Copy)
+struct LoadError {}
+fn load() -> u8 fails { LoadError } { fail LoadError {} }
+pub fn main() -> u8 { try { load()? } catch { LoadError {} => 7 } }""",
+    "fixed-interp": """\
+pub fn main() {
+    let row = (1u8, 2u8)
+    assert \"${row.0}\" == \"1\"
+}""",
+    "pure-intentional": """\
+fn plus(n: u8) -> u8 { n + 1 }
+pub fn main() { let _ = plus(4) }""",
+    "good-test": """\
+pub fn main() -> u8 { 3 }
+test \"value\" { assert main() == 3 }""",
+    "live-control": """\
+pub fn main() { let xs: Vec<str> = [\"ok\"]; let first = xs[0]; assert first == \"ok\"; xs.clear() }""",
+}
+
+REPAIRS = ("irrefutable_let_assert", "redundant_self_copy", "needless_clone", "needless_get_cloned", "dead_provide_arena")
+
+
+def project(root, body):
+    root.mkdir(exist_ok=True)
+    (root / "package.blood").write_text(APP)
+    main = root / "main.blood"
+    main.write_text("namespace app\n" + body + "\n")
+    return main
+
+
+def run(root, *args, code=0, env=None):
+    result = subprocess.run(args, cwd=root, text=True, capture_output=True, timeout=90, env=tool_env(env))
+    if result.returncode != code:
+        raise AssertionError(f"{root.name} {args}: expected exit {code}, got {result.returncode}\n"
+                             f"{result.stderr[:900]}\n{result.stdout[:900]}")
+    return result.stdout
+
+
+def lint(root, *args, code=0):
+    return json.loads(run(root, exe, "lint", "--json", *args, code=code))
+
+
+def rules(doc):
+    return {f["rule"] for f in doc["findings"]}
+
+
+def compiler(root, *args):
+    check = subprocess.run(["blood", "lint", "--json", *args], cwd=root, capture_output=True,
+                           text=True, timeout=90, env=tool_env())
+    assert check.returncode in (0, 1), (root, args, check.stderr, check.stdout[:800])
+    return json.loads(check.stdout)
+
+
+def same_copies(root):
+    """Count repeated reports on the same line. A change in the rule matters too."""
+    relevant = {"clone_in_loop", "needless_clone", "redundant_self_copy", "unmarked_copy"}
+    result = compiler(root)
+    assert "findings" in result, (root, result.get("diagnostics", result))
+    want = sorted((f["span"]["file"], f["span"]["line"], f["rule"]) for f in
+                  result["findings"] if f["rule"] in relevant)
+    got = sorted((f["path"], f["line"], f["rule"].replace("-", "_")) for f in
+                 lint(root, "--fail-on", "never")["findings"] if f["rule"].replace("-", "_") in relevant)
+    assert want and got == want, (root, want, got)
+
+
+def check_rules(base, oracle):
+    missing = []
+    for name, body in CASES.items():
+        root = base / name
+        project(root, body)
+        expected = "test-only-definition" if name == "unwired_export" else name.replace("_", "-")
+        if oracle and name != "todo_left_in_prod":
+            result = compiler(root)
+            assert rules(result) == {name}, (name, result)
+        for command, args in [("lint", ["lint"]), ("default", [])]:
+            doc = json.loads(run(root, exe, *args, "--format", "json", "--fail-on", "never"))
+            if expected not in rules(doc):
+                missing.append((command, name, sorted(rules(doc))))
+        assert expected in run(root, exe, "explain", name), name
+    for name, body in CLEAN.items():
+        root = base / name
+        project(root, body)
+        assert not rules(lint(root)), name
+    assert not missing, f"missing findings (command, expected, observed): {missing}"
+    print(f"lint, default scan and explain cover {len(CASES)} general rules and {len(CLEAN)} clean controls")
+
+
+# Exercises policy rules where they normally run. No Blood installation or compiler checkout required.
+POLICY = {
+    "pkg/sql/api.blood": """namespace sql
+pub struct OpenOpts { text: str }
+pub enum SqlError { Busy, Other }
+pub struct SqlRow {}
+pub fn of_text() {}
+pub fn make_row() -> SqlRow { SqlRow {} }
+pub fn parse_fail() fails { SqlError } { fail SqlError.Busy }
+pub fn to_str_view() {}
+pub fn load_u32() {}
+""",
+    "pkg/http/user.blood": """namespace http
+pub fn raw() needs { std.os.Libc } { let _ = std.os.getpid() }
+""",
+    "pkg/data/derive.blood": """namespace data
+fn gen() {}
+@deriver(gen, outputs: ["struct {T}Kind"])
+pub trait Named {}
+""",
+    "std/box.blood": """namespace std.boxes
+pub struct Box<Item> { value: Item }
+""",
+    "compiler/query.blood": """namespace blood.query
+enum ImplHead { Bool, Str, Unit }
+fn score(h: ImplHead) -> u8 { match h { .Bool => 1, _ => 2 } }
+""",
+    "compiler/features.blood": """namespace blood
+enum Feature { Other, Specific }
+fn lost() -> Feature { Feature.Other }
+""",
+    "compiler/hash.blood": """namespace app
+const TAG: str = "blood.bandage.v1"
+fn key(mut items: Vec<u8>, name: str) -> blood.Hash {
+    items.sort()
+    let text = std.text.Builder.new()
+    text.push_str(name)
+    let _ = blood.zero_hash()
+    let _ = std.hash.blake3(items)
+    blood.digest(TAG, items)
+}
+fn short(h: blood.Hash) -> str { compiler.hash_hex(h, 16) }
+fn pack(x: Option<str>, mut out: Vec<u8>) { if x is .Some(v) { bind.Pack.pack(v, mut out) } }
+""",
+    "pkg/core/hash.blood": """namespace core
+const KEY_DOMAIN: str = "blood.bandage.v1"
+""",
+}
+
+REPO_RULES = {
+    "ambient-libc", "banned-knob-name", "derive-output-concat", "endian-suffix-missing",
+    "error-other-variant", "feature-other", "lex-banned-suffix", "lex-make-constructor",
+    "lex-of-prefix", "lex-stutter-error", "lex-stutter-type", "multi-letter-generic",
+    "retired-std-alias", "wildcard-enum-match",
+}
+KEY_RULES = {"cache-key-" + code for code in (
+    "domain-literal", "duplicate-domain", "push-str-in-hash", "raw-blake3", "silent-some-pack",
+    "sort-in-hash", "truncated-digest", "zero-hash-in-hash",
+)}
+
+
+def check_scoped(root):
+    project(root, "pub fn main() {}")
+    for name, body in POLICY.items():
+        path = root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(body)
+    report = lint(root, "--fail-on", "never")
+    actual = rules(report)
+    assert actual & REPO_RULES == REPO_RULES and not actual & KEY_RULES, (REPO_RULES - actual, actual)
+    policy = root / "blood-lint.json"
+    policy.write_text('{"cache_keys":true}')
+    doc = lint(root, "--fail-on", "never")
+    assert rules(doc) & KEY_RULES == KEY_RULES, (KEY_RULES - rules(doc), rules(doc))
+    assert {f["path"] for f in doc["findings"] if f["rule"] == "cache-key-duplicate-domain"} == {
+        "compiler/hash.blood", "pkg/core/hash.blood",
+    }
+    plain = json.loads(run(root, exe, "--format", "json", "--fail-on", "never"))
+    assert REPO_RULES | KEY_RULES <= rules(plain), (REPO_RULES | KEY_RULES) - rules(plain)
+    for name in REPO_RULES | KEY_RULES:
+        assert name in run(root, exe, "explain", name.replace("-", "_")), name
+    (root / "pkg/core/hash.blood").unlink()
+    assert "cache-key-duplicate-domain" not in rules(lint(root, "--fail-on", "never"))
+    (root / "custom.blood").write_text("namespace custom\npub struct OpenOpts { text: str }\n")
+    assert not rules(lint(root, "custom.blood"))
+    policy.write_text('{"lexicon":true}')
+    assert rules(lint(root, "custom.blood", "--fail-on", "never")) == {"banned-knob-name"}
+    print("22 repository policies, directory limits, opt-ins and cross-file duplicates passed")
+
+
+def check_qualified(root, oracle=False):
+    root.mkdir()
+    (root / "workspace.blood").write_text('Workspace { members: ["first", "second"] }\n')
+    for name in ("first", "second"):
+        member = root / name
+        member.mkdir()
+        (member / "package.blood").write_text(f'Package {{ name: "{name}", version: "1.0.0" }}\n')
+        visibility = "pub" if name == "first" else "priv"
+        (member / "helpers.blood").write_text(f"""namespace common
+priv fn double(n: u64) -> u64 {{ n.clone() }}
+{visibility} fn priority(n: u64) -> u64 {{ n.clone() }}
+""")
+    files = [root / name / "helpers.blood" for name in ("first", "second")]
+    before = [p.read_bytes() for p in files]
+    error = lint(root, "--fix", "common.double", code=1)
+    choices = [f"{name}/helpers.blood:common.double" for name in ("first", "second")]
+    if oracle:
+        assert compiler(root, "common.double")["candidates"] == choices
+    assert error["candidates"] == choices and "ambiguous" in error["error"], error
+    assert [p.read_bytes() for p in files] == before
+    assert lint(root, "double", code=1)["candidates"] == choices
+    for cwd, selector, expected in [
+        (root, "priority", "first"), (root, "common.priority", "first"),
+        (root, "./first/helpers.blood:double", "first"),
+        (root / "second", "helpers.blood:double", "second"),
+        (root / "second", choices[0], "first"),
+        (root, "second/helpers.blood:common.priority", "second"),
+    ]:
+        preview = lint(cwd, "--fix", "--dry-run", selector)
+        assert [f["path"] for f in preview["fixes"]] == [f"{expected}/helpers.blood"], preview
+    assert [p.read_bytes() for p in files] == before
+    run(root, exe, "lint", "first/helpers.blood:missing", code=2)
+    applied = lint(root, choices[1], "--fix")
+    assert len(applied["fixes"]) == 1 and files[0].read_bytes() == before[0]
+    assert files[1].read_bytes() == before[1].replace(b".clone()", b"", 1)
+    print("short names, public preference and file-qualified private selectors passed")
+
+
+def check_source_endings(root, oracle=False):
+    project(root, "pub fn main() -> u64 { twice(4) }")
+    helper = root / "helper.🩸"
+    helper.write_text("namespace app\npriv fn twice(n: u64) -> u64 { n.clone() + n }\n")
+    before = helper.read_bytes()
+    for selector in (helper.name, f"{helper.name}:app.twice", f"./{helper.name}:twice"):
+        preview = lint(root, selector, "--fix", "--dry-run")
+        assert [f["path"] for f in preview["fixes"]] == [helper.name], preview
+        assert helper.read_bytes() == before
+        if oracle:
+            result = compiler(root, selector)
+            assert [(f["rule"], f["span"]["file"]) for f in result["findings"]] == [
+                ("redundant_self_copy", helper.name)
+            ], result
+    for invalid in ("missing.🩸", f"{helper.name}:missing"):
+        run(root, exe, "lint", invalid, code=2)
+    applied = lint(root, f"{helper.name}:app.twice", "--fix")
+    assert len(applied["fixes"]) == 1 and helper.read_bytes() == before.replace(b".clone()", b"")
+    assert not rules(lint(root))
+    print("mixed source extensions, qualified selection and validated fixes passed")
+
+
+def check_entries(root, oracle=False):
+    main = project(root, """pub fn main() {}
+pub fn r#match() {}
+@export("one") pub fn chosen() {}
+""")
+    (root / "extra.blood").write_text('namespace other\n@export("two") pub fn spare() {}\n')
+
+    def dead(entry):
+        doc = lint(root, "--dead", "--entry", entry, "--fail-on", "never")
+        found = {h["name"] for h in doc["findings"] if h["rule"] == "unused-function"}
+        if oracle:
+            original = compiler(root, "--dead", "--entry", entry)
+            assert found == {h["name"] for h in original["dead"]["dead"]}, (entry, found, original)
+        return found
+    assert dead("app") == {"app.main", "app.match"}, dead("app")
+    assert dead("other") == {"app.main", "app.match"}, dead("other")
+    assert dead("app.r#match") == {"app.main"}, dead("app.r#match")
+    main.write_text("namespace app\npub fn main() {}\n")
+    (root / "extra.blood").unlink()
+    assert "export" in lint(root, "--dead", "--entry", "app", code=2)["error"]
+    print("package, namespace and raw identifier entry points passed")
+
+
+def check_selection(root):
+    project(root, "pub fn main() {}\npriv fn spare() -> u8 { 7 }")
+
+    def found(*args):
+        return [(f["rule"], f["name"]) for f in lint(root, *args, "--fail-on", "never")["findings"]]
+
+    unused = [("unused-function", "app.spare")]
+    assert found() == []
+    assert found("--dead") == unused
+    assert found("--dead", "--entry", "app.spare") == [("unused-function", "app.main")]
+    assert found("app.main") == []
+    assert found("--dead", "app.main") == []
+    assert found("--dead", "main.blood") == unused
+    extra = root / "extra.blood"
+    extra.write_text('namespace app\npub fn help() -> u8 { 1 }\ntest "covers" { assert help() == 1 }\n')
+    test_only = [("test-only-definition", "app.help")]
+    assert found() == test_only
+    assert found("main.blood") == []
+    assert found("main.blood", "extra.blood") == test_only
+    assert found("--dead", "--entry", "app.spare", "--entry", "app.main") == test_only
+    for invalid in [("--entry", "app.spare"), ("--dead", "--entry", "typo"), ("no_such_name",),
+                    ("--dry-run",), ("--fix", "--save-baseline", "x"), ("missing.blood",)]:
+        run(root, exe, "lint", *invalid, code=2)
+    extra.write_text("""namespace app
+pub fn child() -> u8 { 2 }
+priv fn bridge() -> u8 { child() }
+pub fn outer() -> u8 { bridge() }
+pub fn zed(n: u8) -> u8 { if n == 0 { 0 } else { alpha(n - 1) } }
+pub fn alpha(n: u8) -> u8 { if n == 0 { 0 } else { zed(n - 1) } }
+test "covers" { assert outer() + zed(1) == 2 }
+""")
+    assert found() == [("test-only-definition", "app.outer"), ("test-only-definition", "app.alpha")]
+    assert ("test-only-definition", "app.child") in found("--dead")
+    extra.write_text('namespace app\npriv fn helper() -> u8 { 5 }\ntest "covers" { assert helper() == 5 }\n')
+    assert found() == []
+    assert found("--dead", "app.helper") == [("test-only-definition", "app.helper")]
+    (root / "package.blood").write_text('Package { name: "app" }\n')
+    (root / "main.blood").unlink()
+    extra.write_text('namespace app\npub fn helper() -> u8 { 5 }\ntest "covers" { assert helper() == 5 }\n')
+    assert found() == []
+    print("entry selection, file and symbol scope, test-only exports and CLI errors passed")
+
+
+def check_generated(root, oracle=False):
+    main = project(root, """pub fn main() {}
+pub struct Ticket { pub id: u64 }
+pub fn Ticket.use_id(move t: Ticket) -> u64 { t.id }
+""")
+    generated = root / "models.blood"
+    original = """// @generated DO NOT EDIT
+namespace app
+pub struct Page { pub number: u64 }
+pub fn duplicate(n: u64) -> u64 { n.clone() }
+"""
+    generated.write_text(original)
+    if oracle:
+        same_copies(root)
+    doc = lint(root, "--fix", code=1)
+    copies = {f["name"] for f in doc["findings"] if f["rule"] == "unmarked-copy"}
+    assert copies == {"app.Ticket", "app.Page"}, doc
+    report = [f for f in doc["findings"] if f["rule"] == "redundant-self-copy"]
+    assert len(report) == 1 and not report[0].get("fixable") and not doc.get("fixes"), doc
+    assert generated.read_text() == original
+    (root / "blood-lint.json").write_text('{"affine":["app.Ticket"]}')
+    assert not lint(root, "--open-world")["findings"]
+    (root / "bandage.toml").write_text('ignore = ["models.blood"]\n')
+    assert not lint(root)["findings"]
+    assert generated.read_text() == original and main.exists()
+    print("generated definitions, edit exclusion and explicit move-only policy passed")
+
+
+def check_copy_types(root):
+    main = project(root, """pub fn main() -> u8 {
+    let x = new_ticket()
+    let y = DEFAULT
+    let z: Ticket = Ticket { n: 3 }
+    count(x.clone()) + y.clone().n + z.clone().n
+}
+fn count(t: Ticket) -> u8 { t.n }""")
+    other = root / "tickets.blood"
+    body = """namespace app
+@derive(Copy)
+struct Ticket { n: u8 }
+const DEFAULT: Ticket = Ticket { n: 4 }
+fn new_ticket() -> Ticket { Ticket { n: 5 } }
+"""
+    other.write_text(body)
+
+    def copies():
+        return sorted(f["rule"] for f in lint(root, "app.main", "--fail-on", "never")["findings"])
+    assert copies() == ["redundant-self-copy"] * 3, copies()
+    other.write_text(body.replace("@derive(Copy)", ""))
+    assert "redundant-self-copy" not in copies(), copies()
+    other.write_text(body.replace("namespace app", "namespace unrelated"))
+    assert "redundant-self-copy" not in copies(), copies()
+    other.write_text(body)
+    run(root, "blood", "check")
+    before = main.read_bytes()
+    edits = lint(root, "app.main", "--fix", "--dry-run")["fixes"]
+    assert len(edits) == 3 and main.read_bytes() == before, edits
+    lint(root, "app.main", "--fix")
+    assert main.read_bytes() == before.replace(b".clone()", b"")
+    run(root, "blood", "check")
+    print("cross-file Copy on bindings, constants and return types passed")
+
+
+def check_borrow_sources(root, oracle=False):
+    """An indexed local keeps its owner borrowed for the duration of the call."""
+    main = project(root, """pub fn main() {}
+struct Entry { name: str, enabled: bool }
+struct Table { entries: Vec<Entry> }
+fn add(mut table: Table, text: str, enabled: bool) {
+    table.entries.push(Entry { name: text.clone(), enabled })
+}
+fn use_entry(mut table: Table) {
+    let first = table.entries[0]
+    add(mut table, first.name.clone(), first.enabled)
+}
+fn read_entry(table: Table, mut other: Table) {
+    let first = table.entries[0]
+    add(mut other, first.name.clone(), first.enabled)
+}
+
+""")
+    local = main.read_text()
+    start, end = local.index("fn add("), local.index("fn use_entry(")
+    for split in (False, True):
+        if split:
+            main.write_text(local[:start] + local[end:])
+            (root / "add.blood").write_text("namespace app\n" + local[start:end])
+        if oracle:
+            same_copies(root)
+        doc = lint(root, "--fail-on", "never")
+        assert [f["name"] for f in doc["findings"] if f["rule"] == "needless-clone"] == ["app.read_entry"], doc
+    print("indexed views of a mutated argument stay copied for local and cross-file calls")
+
+
+def check_repeated_methods(root, oracle=False):
+    project(root, """pub fn main() {}
+pub fn run(store: Store, text: str) -> u64 {
+    let first = store.read(text.clone())
+    let second = store.read(text.clone())
+    let both = store.read(text.clone()) + store.read(text.clone())
+    first + second + both
+}
+""")
+    library = root / "store.blood"
+    library.write_text("""namespace app
+pub struct Store { message: str }
+pub fn Store.read(store: Store, text: str) -> u64 { store.message.len() + text.len() }
+""")
+    if oracle:
+        same_copies(root)
+    doc = lint(root, "--fail-on", "never")
+    assert [f["line"] for f in doc["findings"] if f["rule"] == "needless-clone"] == [4, 5, 6, 6], doc
+    library.write_text(library.read_text().replace("store: Store, text", "store: Store, move text"))
+    assert "needless-clone" not in rules(lint(root, "--fail-on", "never"))
+    print("repeated calls use the same resolved method on every line")
+
+
+def check_linked_lints(root, oracle=False):
+    """Infer map and vector receivers through another file, including two copies on one line."""
+    project(root, """pub fn main() {}
+fn drain(move batch: Batch) -> u8 fails { std.NotFound } {
+    let Batch { items: v } = move batch
+    let n: u8 = 0
+    v.reverse()
+    while v.len() > 0 { n += v.pop()? }
+    n
+}
+fn lookup(store: Store, k: u8) -> u8 {
+    if store.data.ids.contains(k) { store.data.ids.get(k) ?? 0 } else { 0 }
+}
+fn pair(x: str) -> str {
+    "${size(x.clone())} ${size(x.clone())} $x"
+}
+fn unrelated(move b: Other) {
+    let Other { queue: q } = move b
+    q.reverse()
+    while q.len() > 0 { let _ = q.pop() }
+}""")
+    (root / "model.blood").write_text("""namespace app
+struct Batch { items: Vec<u8> }
+struct Store { data: Index }
+struct Index { ids: Map<u8, u8> }
+fn size(x: str) -> u64 { x.len() }
+struct Queue { n: u8 }
+struct Other { queue: Queue }
+fn Queue.reverse(mut q: Queue) { q.n = 0 }
+fn Queue.len(q: Queue) -> u8 { q.n }
+fn Queue.pop(mut q: Queue) -> u8 { q.n -= 1; q.n }
+""")
+    expected = [(6, "reverse-pop-drain"), (11, "map-double-probe"), (14, "needless-clone"), (14, "needless-clone")]
+    relevant = {rule for _, rule in expected}
+    expected = [("main.blood", line, rule) for line, rule in expected]
+    if oracle:
+        doc = compiler(root)
+        assert "findings" in doc, doc
+        actual = sorted((f["span"]["file"], f["span"]["line"], f["rule"].replace("_", "-")) for f in doc["findings"]
+                        if f["rule"].replace("_", "-") in relevant)
+        assert actual == expected, (doc, actual)
+    doc = lint(root, "--fail-on", "never")
+    actual = sorted((f["path"], f["line"], f["rule"]) for f in doc["findings"] if f["rule"] in relevant)
+    assert actual == expected, (doc, actual)
+    print("linked collection types and repeated copies in interpolation holes")
+
+
+def check_copy_receivers(root, oracle=False):
+    main = project(root, """pub fn main() {}
+fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path.clone(), text.clone())?
+}
+fn run(t: Vec<u64>) -> std.Tape { std.Tape.replaying_strict(t.clone()) }
+fn replay(s: str) -> std.tape.Replay fails { std.Malformed, std.Overflow } { std.tape.decode_token(s.clone())? }
+fn read() -> u64 {
+    let x = make(1u8)
+    x.clone().note()
+    x.name.len()
+}
+fn local(x: Item) { x.clone().note() }
+fn sample(x: Item, buf: [u8]) {
+    x.clone().byte(1u64)
+    x.clone().join([0x80u8, 'd', 'i', 'r'])
+    x.clone().join(b"a.rs")
+    x.clone().join(buf)
+    x.clone().show("txt")
+    x.clone().show(x.name)
+    x.clone().own(3)
+}
+fn use_item(mut item: Item) -> str { item.name = "changed"; "done" }
+fn conflicts(mut x: Item) {
+    x.clone().update(mut x)
+    x.clone().show(use_item(mut x))
+    x.clone().show("${use_item(mut x)}")
+    x.clone().show("txt")
+    assert x.name != ""
+}""")
+    library = root / "item.blood"
+    library.write_text("""namespace app
+struct Item { name: str }
+fn make<T>(v: T) -> Item { Item { name: "item" } }
+fn Item.note(x: Item) { assert x.name.len() > 0 }
+fn Item.byte(x: Item, n: u64) { assert x.name.len() > n }
+fn Item.join(x: Item, bytes: [u8]) { assert x.name.len() > bytes.len() }
+fn Item.own(move x: Item, n: u64) { assert x.name.len() > n }
+fn Item.show(x: Item, extra: str) { assert x.name.len() > extra.len() }
+fn Item.update(first: Item, mut dest: Item) { if first.name == "old" { dest.name = "new" } }
+""")
+    if oracle:
+        same_copies(root)
+
+    def copies():
+        doc = lint(root, "--fix", "--dry-run", "--fail-on", "never")
+        assert not doc.get("fixes"), doc
+        return [f["line"] for f in doc["findings"] if f["rule"] == "needless-clone"]
+
+    assert copies() == [4, 4, 6, 7, 10, 13, 15, 16, 17, 18, 19, 20, 28]
+    library.write_text(library.read_text().replace("note(x:", "note(move x:"))
+    if oracle:
+        same_copies(root)
+    assert copies() == [4, 4, 6, 7, 15, 16, 17, 18, 19, 20, 28]
+    # An unresolved receiver must not inherit another call's signature on the same line.
+    library.write_text(library.read_text().replace("note(move x:", "note(x:"))
+    main.write_text("""namespace app
+pub fn main() {}
+fn run(x: Item, y: Unknown) {
+    x.clone().note(); y.clone().note()
+    x.clone().note(); x.clone().note()
+    x.clone().note(mut x)
+    let left = Item { name: "A" }
+    let right = Item { name: "B" }
+    left.clone().note(); right.clone().note()
+    assert left.name != right.name
+}
+""")
+    assert copies() == [5, 5, 9, 9]
+    print("copies of receivers respect the method signature and unrelated calls on the same line")
+
+
+def check_inline_helpers(root, oracle=False):
+    project(root, """@inline(always)
+fn put(mut out: [u8; 20], base: u64, value: u8) {
+    for i in 0..4u64 { out[base + i] = value }
+}
+@inline(always)
+fn safe(mut out: [u8; 20], value: u8) {
+    for i in 0..4u64 { out[i + 1] = value }
+}
+@inline(always)
+fn available(bytes: u64, wide: bool, base: u64, limit: u64) -> bool {
+    if bytes < 8 { return false }
+    if wide { if limit < base + 8 { return false } }
+    true
+}
+@inline(always)
+fn bounded(base: u64) -> u64 {
+    if base > 4 { return 0 }
+    base + 3
+}
+@overflow(wrap)
+fn fill(mut out: [u8; 20], at: u64, value: u8) {
+    if available(32, true, at, 20) { put(mut out, at, value) }
+    safe(mut out, value)
+    out[0] = bounded(at).to_u8()
+}
+pub fn main() -> u8 {
+    let out: [u8; 20] = [0u8; 20]
+    fill(mut out, 1, 3)
+    out[1]
+}""")
+    hits = [f for f in lint(root)["findings"] if f["rule"] == "checked-arith-in-wrap-helper"]
+    assert sorted(f["message"].split("`")[1] for f in hits) == ["available", "put"], hits
+    if oracle:
+        calls = [f["span"]["snippet"].split("(")[0] for f in compiler(root)["findings"]
+                 if f["rule"] == "checked_arith_in_wrap_helper"]
+        assert sorted(calls) == ["available", "put"], calls
+    print("inline helpers distinguish unrestricted offsets from bounded counters")
+
+
+def check_wrapper_helpers(root, oracle=False):
+    """An overflow mode does not cross an ordinary, out-of-line function call."""
+    project(root, """pub fn main() {}
+@cold @overflow(wrap)
+priv fn call_writer(n: u64) -> u64 {
+    let x: u64 = 1
+    write_index(n, mut x)
+}
+@overflow(wrap)
+fn call_reader(n: u64) -> u64 { read_index(n) }
+@overflow(wrap)
+fn call_inline(n: u64) -> u64 { inline_index(n) }
+@overflow(wrap)
+fn call_plain(n: u64) -> u64 { inline_plain(n) }
+@overflow(wrap)
+fn call_add(n: u64) -> u64 { read_index(n) + 100 }""")
+    source = """namespace app
+priv fn write_index(n: u64, mut out: u64) -> u64 { out = n; n + 1 }
+@inline(always)
+priv fn inline_index(n: u64) -> u64 { n * 2 }
+@inline
+priv fn inline_plain(n: u64) -> u64 { n }
+"""
+    for prefix, lines in [("", [4, 9]), ("@inline(always) ", [4])]:
+        (root / "lib.blood").write_text(source + prefix + "priv fn read_index(n: u64) -> u64 { n + 1 }\n")
+        if oracle:
+            hits = [f["span"]["line"] for f in compiler(root)["findings"] if f["rule"] == "redundant_overflow_wrap"]
+            assert sorted(hits) == lines, (prefix, hits)
+        hits = [f["line"] for f in lint(root, "--fail-on", "never")["findings"] if f["rule"] == "redundant-overflow-wrap"]
+        assert sorted(hits) == lines, (prefix, hits)
+    print("overflow annotations respect changes to a helper in a sibling file")
+
+
+def check_lookup_escape(root, oracle=False):
+    """A read-only str parameter can copy into a mutable output and reject a view."""
+    project(root, """
+fn keep(mut out: Vec<str>, s: str) { out.push(s.clone()) }
+
+fn lookup(mut out: Vec<str>, m: Map<u32, str>, key: u32) {
+    let .Some(value) = m.get_cloned(key) else { return }
+    keep(mut out, value)
+}
+
+pub fn main() {}""")
+    if oracle:
+        run(root, "blood", "check")
+        hits = [f for f in compiler(root)["findings"] if f["rule"] == "needless_get_cloned"]
+        assert [f["span"]["line"] for f in hits] == [6], hits
+    report = lint(root, "--fail-on", "never")
+    hits = [f for f in report["findings"] if f["rule"] == "needless-get-cloned"]
+    assert [(f["line"], f["fixable"]) for f in hits] == [(6, False)], report
+    assert not lint(root, "--fix", "--dry-run", "--fail-on", "never").get("fixes")
+    print("a string copied into a mutable output remains owned")
+
+
+def check_task_captures(root, oracle=False):
+    """Removing a copy inside a task would move out of a borrowed capture."""
+    source = project(root, """pub fn main() {}
+struct Entry { text: str }
+fn count(a: Vec<Entry>) -> u64 { a.len() }
+fn wrapped() -> u64 needs { std.tasks.Tasks } {
+    let record = Entry { text: "hello" }
+    scope {
+        let child = fork { count([record.clone()]) }
+        child.join_ok()
+    }
+}
+fn siblings() -> (u64, u64) needs { std.tasks.Tasks } {
+    let record = Entry { text: "hello" }
+    all { count([record.clone()]), 0u64 }
+}
+fn local() -> u64 {
+    let record = Entry { text: "hello" }
+    count([record.clone()])
+}""")
+    if oracle:
+        same_copies(root)
+    original = source.read_text()
+    preview = lint(root, "--fix", "--dry-run", "--fail-on", "never")
+    assert [(f["line"], f["before"], f["after"]) for f in preview["fixes"]] == [(18, ".clone()", "")], preview
+    assert source.read_text() == original
+    if oracle:
+        applied = lint(root, "--fix", "--fail-on", "never")
+        assert len(applied["fixes"]) == 1 and applied["fixes"][0]["applied"]
+        assert source.read_text().count("record.clone()") == 2
+        run(root, "blood", "check")
+    print("task captures keep their copies while a local last use is fixed")
+
+
+def check_clone_comparisons(root, oracle=False):
+    """A test can intentionally compare equal values backed by different storage."""
+    project(root, """pub fn main() {}
+fn key(bytes: [u8], seed: u64) -> u64 { bytes.len() + seed % 2 }
+test "equal buffers have equal keys" {
+    let a: Vec<u8> = [1, 2]
+    let b: Vec<u8> = [3, 4]
+    assert digest.Key.of(a) == digest.Key.of(a.clone())
+    assert (key(a.clone(), 1) == key(a, 1))
+    assert digest.Key.of(a) == digest.Key.of(b.clone())
+    assert key(a, 1) == key(a.clone(), 3)
+    assert digest.Key.of(a.clone()) == digest.Other.of(a)
+    assert "ok" == "ok".clone()
+    assert "ok".clone().len() == "ok".len()
+    assert a.len() == b.len()
+}
+fn ordinary(a: Vec<u8>) {
+    assert key(a, 1) == key(a.clone(), 1)
+}""")
+    (root / "digest.blood").write_text("""namespace digest
+pub struct Key {}
+pub struct Other {}
+pub fn Key.of(bytes: [u8]) -> u64 { bytes.len() }
+pub fn Other.of(bytes: [u8]) -> u64 { bytes.len() }
+""")
+    if oracle:
+        run(root, "blood", "check")
+    for args in [(), ("--fix", "--dry-run")]:
+        doc = lint(root, *args, "--fail-on", "never")
+        lines = [f["line"] for f in doc["findings"] if f["rule"] == "needless-clone"]
+        assert lines == [9, 10, 11, 17], lines
+        assert not doc.get("fixes"), doc
+    print("test assertions keep copies that distinguish otherwise identical expressions")
+
+
+def check_borrowed_last_use(root, oracle=False):
+    """Removing the clone passes a borrow. Adding an explicit move would be invalid."""
+    source = project(root, """fn count<T>(items: Vec<T>) -> u64 { items.len() }
+pub fn main() {
+    let data: Vec<u8> = [1, 2]
+    assert count(data.clone()) == 2
+}""")
+    original = source.read_text()
+    if oracle:
+        run(root, "blood", "check")
+    report = lint(root, "--fail-on", "never")
+    finding, = [f for f in report["findings"] if f["rule"] == "needless-clone"]
+    assert finding["severity"] == "warn" and finding["fixable"], finding
+    assert ".clone()" in finding["message"], finding
+    assert not re.search(r"\bmove\w*", finding["message"] + " " + finding["action"]), finding
+    preview = lint(root, "--fix", "--dry-run", "--fail-on", "never")
+    edit, = preview["fixes"]
+    assert (edit["line"], edit["before"], edit["after"]) == (5, ".clone()", ""), edit
+    assert source.read_text() == original
+    if oracle:
+        lint(root, "--fix", "--fail-on", "never")
+        assert source.read_text() == original.replace("data.clone()", "data")
+        run(root, "blood", "check")
+    print("a borrowed last use removes the clone without suggesting an explicit move")
+
+
+def check_clone_branches(root, oracle=False):
+    project(root, """pub fn main() {}
+pub fn measure(a: str, b: str, count: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..count {
+        let s: str = if i == 0 { a.clone() } else { b.clone() }
+        total += s.len()
+        let t = if i == 0 { a.clone() } else { b.clone() }
+        consume(move t)
+    }
+    total + a.clone().len()
+}
+fn consume(move text: str) { assert text.len() > 0 }
+fn fail_case(text: str, n: u64) {
+    for i in 0..n {
+        if i == 3 {
+            if text.len() > 0 { peek(text.clone()) }
+            assert false
+        }
+    }
+}
+fn control(text: str, n: u64) {
+    for i in 0..n {
+        peek(text.clone())
+        assert false || i < n
+    }
+}
+fn retry(text: str, n: u64) {
+    for i in 0..n {
+        peek(text.clone())
+        if i % 2 == 0 { continue }
+        return
+    }
+}
+fn forwarded(a: str, b: str, n: u64) {
+    for i in 0..n {
+        let text: str = if i == 0 { a.clone() } else { b.clone() }
+        peek(text)
+        let other = if i == 0 { a.clone() } else { b.clone() }
+        store(move other)
+    }
+}
+""")
+    helper = root / "peek.blood"
+    helper.write_text("namespace app\nfn peek(s: str) { assert s.len() > 1 }\n"
+                      "fn store(move s: str) { assert s.len() > 1 }\n")
+    if oracle:
+        same_copies(root)
+    findings = lint(root, "measure", "--fail-on", "never")["findings"]
+    clones = sorted((f["line"], f["rule"]) for f in findings if f["rule"] in ("clone-in-loop", "needless-clone"))
+    assert clones == [(6, "clone-in-loop"), (6, "clone-in-loop"), (11, "needless-clone")], clones
+    findings = lint(root, "fail_case", "control", "--fail-on", "never")["findings"]
+    hits = sorted((f["line"], f["rule"], f["severity"]) for f in findings
+                  if f["rule"] in ("clone-in-loop", "needless-clone"))
+    assert hits == [(17, "needless-clone", "advice"), (24, "clone-in-loop", "warn")], hits
+    hits = lint(root, "retry", "forwarded", "--fail-on", "never")["findings"]
+    lines = sorted(f["line"] for f in hits if f["rule"] == "clone-in-loop")
+    assert lines == [30, 37, 37], lines
+    print("clone branches, consuming uses and read-only string receivers passed")
+
+
+def check_service_reads(root, oracle=False):
+    main = project(root, """pub fn main() {}
+pub fn observe(text: str) needs { Log } {
+    Log.note(text.clone())
+    Log.store(text.clone())
+}
+pub fn inspect(msg: records.Event, text: str) -> u64 {
+    let records.Event.Row { label } = msg else { return 0 }
+    records.length(text.clone()) + label.len()
+}
+priv extern service Host { fn output(text: std.ffi.CStr) -> i32 = "puts"; }
+fn via_host(text: std.ffi.CStr) needs { Host } { let _ = Host.output(text.clone()) }
+""")
+    service = "service Log {\n    fn note(text: str);\n    fn store(move text: str);\n}\n"
+    other = root / "log.blood"
+    other.write_text("namespace app\n" + service)
+    (root / "records.blood").write_text("""namespace records
+pub enum Event { Row { label: str }, Empty }
+pub fn length(text: str) -> u64 { text.len() }
+""")
+    if oracle:
+        same_copies(root)
+
+    def lines():
+        doc = lint(root, "--fail-on", "never")
+        assert [f["line"] for f in doc["findings"] if f["rule"] == "redundant-self-copy"] == [12], doc
+        return sorted(f["line"] for f in doc["findings"] if f["rule"] == "needless-clone")
+    assert lines() == [4, 9], lines()
+    other.write_text("namespace app\n" + service.replace("note(text", "note(move text"))
+    assert lines() == [9], lines()
+    other.unlink()
+    main.write_text(main.read_text() + service)
+    assert lines() == [4, 9], lines()
+    print("read-only service operations and qualified pattern names passed")
+
+
+def check_shared_arguments(root, oracle=False):
+    main = project(root, """pub fn main() {}
+pub fn demo() -> str {
+    let a = "one"
+    let b = "two"
+    let c = "three"
+    let d = "four"
+    twice(a.clone(), a)
+    twice(b, b.clone())
+    snapshot(c.clone(), move c)
+    change(d.clone(), mut d)
+    twice(a, b)
+}
+""")
+    functions = """fn twice(left: str, right: str) -> str { "$left$right" }
+fn snapshot(left: str, move right: str) -> str { "$left$right" }
+fn change(left: str, mut right: str) { right = left.clone() }
+"""
+    library = root / "api.blood"
+    library.write_text("namespace app\n" + functions)
+    if oracle:
+        same_copies(root)
+
+    def findings():
+        doc = lint(root, "app.demo", "--fail-on", "never")
+        return sorted((f["line"], f["severity"]) for f in doc["findings"] if f["rule"] == "needless-clone")
+    assert findings() == [(8, "advice"), (9, "advice")], findings()
+    library.write_text(library.read_text().replace("right: str) -> str", "move right: str) -> str", 1))
+    assert findings() == [], findings()
+    library.unlink()
+    main.write_text(main.read_text() + functions)
+    assert findings() == [(8, "advice"), (9, "advice")], findings()
+    print("repeated arguments only when every relevant position borrows passed")
+
+
+def check_borrowed_calls(root):
+    project(root, """pub fn main() {
+    let text = "hello"
+    print_size(text.clone())
+    for _ in 0..10 { print_size(text.clone()) }
+    consume(move text)
+}
+fn consume(move s: str) { print_size(s) }""")
+    other = root / "read.blood"
+    other.write_text("namespace app\nfn print_size(s: str) { assert s.len() > 0 }\n")
+
+    def copies():
+        return sorted((f["line"], f["rule"], f["severity"]) for f in
+                      lint(root, "app.main", "--fail-on", "never")["findings"])
+
+    assert copies() == [(4, "needless-clone", "advice"), (5, "clone-in-loop", "warn")], copies()
+    other.write_text("namespace app\nfn print_size(move s: str) { assert s.len() > 0 }\n")
+    assert copies() == [], copies()
+    other.write_text("namespace another\nfn print_size(s: str) { assert s.len() > 0 }\n")
+    assert copies() == [], copies()
+    print("borrowed arguments in other files, moves and unrelated declarations passed")
+
+
+def check_effect_workers(root):
+    """Exercise multiple batches of callers with one set of service and method declarations."""
+    project(root, """pub fn main() {}
+service Disk { fn read() -> str; }
+service Net { fn fetch() -> str; }
+struct Bad {}
+struct Worse {}
+struct Store {}
+fn Store.load(s: Store) -> str needs { Disk } fails { Bad } {
+    let text = Disk.read()
+    if text == "" { fail Bad {} }
+    text
+}""")
+    expected = set()
+    for part in range(12):
+        path = root / f"work_{part}.blood"
+        lines = ["namespace app"]
+        for i in range(192):
+            name = f"read_{part}_{i}"
+            lines.append(f"fn {name}(s: Store) -> str needs {{ Disk, Net }} fails {{ Bad, Worse }} {{ s.load()? }}")
+            for rule, word in (("unused-needs", "Net"), ("unused-fails", "Worse")):
+                expected.add((path.name, len(lines), f"app.{name}", rule, word))
+        path.write_text("\n".join(lines) + "\n")
+    def report(width):
+        return run(root, exe, "lint", "--json", "--fail-on", "never",
+                   env=dict(os.environ, BLOOD_THREADS=str(width)))
+    serial = report(1)
+    assert serial == report(4), "changing worker count changed the diagnostics or their order"
+    found = [(f["path"], f["line"], f["name"], f["rule"], f["message"].split("`")[1])
+             for f in json.loads(serial)["findings"] if f["rule"] in ("unused-needs", "unused-fails")]
+    assert len(found) == len(expected) and set(found) == expected, (len(found), found[:3])
+    print("cross-file needs and fails match with one and four workers")
+
+
+def check_config(root):
+    project(root, CASES["unused_local"])
+    assert rules(lint(root, code=1)) == {"unused-local"}
+    policy = root / "blood-lint.json"
+    policy.write_text('{"allow":["unused_local"]}')
+    assert not rules(lint(root))
+    config = root / "bandage.toml"
+    config.write_text('[rules]\nunused-local = "advice"\n')
+    doc = lint(root)
+    assert doc["summary"]["advice"] == 1
+    lint(root, "--fail-on", "advice", code=1)
+    assert "notice" in run(root, exe, "lint", "--format", "github")
+    sarif = json.loads(run(root, exe, "lint", "--format", "sarif"))
+    assert sarif["runs"][0]["results"][0]["level"] == "note"
+    assert "unused-local" in run(root, exe, "lint", "--format", "compact")
+    config.unlink()
+    policy.write_bytes(b"\xff")
+    assert "blood-lint.json" in lint(root, code=2)["error"]
+    policy.write_text('{"allow":["typo"]}')
+    assert "typo" in lint(root, code=2)["error"]
+    run(root, exe, "dead-code", "--fail-on", "never")
+    policy.unlink()
+    run(root, exe, "lint", "--save-baseline", "old.json")
+    assert not rules(lint(root, "--baseline", "old.json"))
+    print("policy, severity, output formats and baseline passed")
+
+
+def check_guardrails(base):
+    root = base / "scoped"
+    main = project(root, CASES["redundant_self_copy"])
+    sibling = root / "other.blood"
+    sibling.write_text('namespace app\nfn other() -> u8 { let a: u8 = 10; a.clone() }\n')
+    before = (main.read_bytes(), sibling.read_bytes())
+    run(root, exe, "lint", "--save-baseline", "accepted.json")
+    assert not lint(root, "--baseline", "accepted.json", "--fix").get("fixes")
+    preview = lint(root, "main.blood", "--fix", "--dry-run")
+    assert [f["path"] for f in preview["fixes"]] == ["main.blood"]
+    assert (main.read_bytes(), sibling.read_bytes()) == before
+    config = root / "bandage.toml"
+    config.write_text('[rules]\nredundant-self-copy = "off"\n')
+    assert not lint(root, "--fix").get("fixes")
+    config.unlink()
+    main.write_text(main.read_text().replace("    n.clone()", "    // bandage-ignore-next-line redundant-self-copy -- demonstration\n    n.clone()"))
+    assert not lint(root, "main.blood", "--fix").get("fixes")
+    assert sibling.read_bytes() == before[1]
+    main.write_bytes(before[0])
+
+    annotated = before[0].replace(b"n.clone()", b"n.// retain this comment\nclone()")
+    main.write_bytes(annotated)
+    issue = lint(root, "main.blood", "--fix", "--fail-on", "never")
+    assert "redundant-self-copy" in rules(issue) and not issue["findings"][0]["fixable"], issue
+    assert main.read_bytes() == annotated and not issue.get("fixes")
+    main.write_bytes(before[0])
+    empty = root / "empty-bin"
+    empty.mkdir()
+    env = dict(os.environ, PATH=str(empty))
+    cmd = [exe, "lint", "app.main", "--json", "--fix"]
+    dry = subprocess.run([*cmd, "--dry-run"], cwd=root, capture_output=True, env=env, timeout=15)
+    assert dry.returncode == 0 and json.loads(dry.stdout)["fixes"], dry
+    blocked = subprocess.run(cmd, cwd=root, capture_output=True, env=env, timeout=15)
+    assert blocked.returncode == 2 and "blood check" in json.loads(blocked.stdout)["error"], blocked
+    assert main.read_bytes() == before[0]
+
+    if os.name == "posix":
+        # Simulate a save made while the real compiler would be validating its private copy.
+        checker = empty / "blood"
+        checker.write_text("#!/bin/sh\nprintf '\\n// saved during validation\\n' >> \"$SIBLING\"\n")
+        checker.chmod(0o700)
+        changed = subprocess.run(cmd, cwd=root, capture_output=True,
+                                 env=dict(env, SIBLING=str(sibling)), timeout=15)
+        assert changed.returncode == 2 and "changed" in json.loads(changed.stdout)["error"], changed
+        assert main.read_bytes() == before[0] and sibling.read_bytes().endswith(b"// saved during validation\n")
+        sibling.write_bytes(before[1])
+        main.chmod(0o750)
+    fixes = lint(root, "app.main", "--fix")["fixes"]
+    assert [f["path"] for f in fixes] == ["main.blood"]
+    assert sibling.read_bytes() == before[1] and main.read_bytes() != before[0]
+    if os.name == "posix":
+        assert stat.S_IMODE(main.stat().st_mode) == 0o750
+    print("suppressions, baseline, file and symbol limits, missing compiler, concurrent edits and permissions passed")
+
+
+def check_fixes(base):
+    for name in REPAIRS:
+        root = base / name
+        path = root / "main.blood"
+        before = b"// caf\xc3\xa9 \xf0\x9f\xa6\x80\r\n" + path.read_bytes().replace(b"\n", b"\r\n")
+        path.write_bytes(before)
+        preview = lint(root, "--fix", "--dry-run")
+        assert path.read_bytes() == before and not rules(preview), (name, preview)
+        assert preview["fixes"] and not any(p["applied"] for p in preview["fixes"])
+        expected = before
+        for p in reversed(preview["fixes"]):
+            start, end = p["start_byte"], p["end_byte"]
+            assert expected[start:end].decode() == p["before"]
+            expected = expected[:start] + p["after"].encode() + expected[end:]
+        applied = lint(root, "--fix")
+        assert not rules(applied) and all(p["applied"] for p in applied["fixes"]), (name, applied)
+        assert before != expected == path.read_bytes()
+        if name == "dead_provide_arena":
+            assert b"-> u8 { { 7 } }" in expected, expected
+        assert not lint(root, "--fix").get("fixes")
+        run(root, "blood", "check")
+    root = base / "invalid"
+    main = project(root, CASES["redundant_self_copy"])
+    (root / "sibling.blood").write_text('namespace app\nfn wrong() -> u8 { "bad" }\n')
+    before = main.read_bytes()
+    error = lint(root, "--fix", "--fail-on", "never", code=2)["error"]
+    assert "blood check" in error and main.read_bytes() == before
+    print("five previews, byte-for-byte edits, second passes and rejected workspace passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=ROOT / "bandage")
+    parser.add_argument("--oracle", action="store_true")
+    options = parser.parse_args()
+    exe = str(options.binary.resolve())
+    with tempfile.TemporaryDirectory(prefix="bandage-lint-") as folder:
+        base = Path(folder)
+        check_selection(base / "selection")
+        check_qualified(base / "qualified", options.oracle)
+        check_source_endings(base / "endings", options.oracle)
+        check_entries(base / "entries", options.oracle)
+        check_clone_comparisons(base / "comparisons", options.oracle)
+        check_borrowed_last_use(base / "borrowed-last-use", options.oracle)
+        check_clone_branches(base / "branches", options.oracle)
+        check_task_captures(base / "captures", options.oracle)
+        check_lookup_escape(base / "lookup", options.oracle)
+        check_service_reads(base / "operations", options.oracle)
+        check_borrow_sources(base / "views", options.oracle)
+        check_repeated_methods(base / "methods", options.oracle)
+        check_copy_receivers(base / "receivers", options.oracle)
+        check_linked_lints(base / "linked", options.oracle)
+        check_inline_helpers(base / "inline", options.oracle)
+        check_wrapper_helpers(base / "wrap", options.oracle)
+        check_shared_arguments(base / "siblings", options.oracle)
+        check_borrowed_calls(base / "borrowed")
+        check_effect_workers(base / "effects")
+        check_generated(base / "generated", options.oracle)
+        check_copy_types(base / "copy-types")
+        check_rules(base, options.oracle)
+        check_scoped(base / "scoped-policies")
+        check_config(base / "policy")
+        check_guardrails(base)
+        check_fixes(base)

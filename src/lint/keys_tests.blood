@@ -1,0 +1,558 @@
+namespace bandage.lint.keys
+
+priv const AT: str = "compiler/demo.blood"
+
+priv fn hits(src: str, path: str = AT) -> Vec<bandage.lint.Hit> { bandage.lint.sample(src, { c, mut found => scan(c, mut bandage.lint.Queries {}, mut found) }, path) }
+
+/// How many findings of `rule` there are in `src`, which is a file in the namespace `demo`.
+priv fn count(rule: bandage.rules.Rule, src: str, path: str = AT) -> u64 {
+    let n: u64 = 0
+    for h in hits("namespace demo\n$src", path) { if h.rule == rule { n += 1 } }
+    n
+}
+
+/// The same for the statements of a function that hashes.
+priv fn in_hash(rule: bandage.rules.Rule, body: str) -> u64 {
+    count(rule, "fn key(mut items: Vec<u64>, raw: [u8]) -> blood.Hash {\n$body\nblood.digest(DEMO, raw)\n}")
+}
+
+/// The lines of the findings of `rule`, in the order of the file.
+priv fn lines(rule: bandage.rules.Rule, src: str) -> Vec<u32> {
+    let out: Vec<u32> = [h.line for h in hits(src) if h.rule == rule]
+    out.sort()
+    out
+}
+
+test "nothing is read where the rules do not apply" {
+    let src = "namespace demo\nfn raw(data: [u8]) -> [u8; 32] { std.hash.blake3(data) }"
+    assert hits(src).len() == 1
+    assert hits(src, "pkg/core/names.blood").len() == 1
+    for path in ["std/hash.blood", "pkg/http/client.blood", "main.blood", "compiler/demo_tests.blood", "compiler/tests/help.blood"] {
+        assert hits(src, path).len() == 0
+    }
+}
+
+test "tests and templates are left out" {
+    let src = """
+        namespace demo
+        test "t" { let _ = std.hash.blake3(raw); let _ = blood.digest("blood.test.v1", raw) }
+        fn template() -> std.meta.Quoted { quote { std.hash.blake3($$raw); "blood.quoted.v1"; $$hex[0..8] } }
+        """
+    assert hits(src).len() == 0
+    // An escaped word opens no template.
+    assert count(.CacheKeyRawBlake3, "fn f() { let a = r#quote; { std.hash.blake3(a) } }") == 1
+}
+
+test "a sort in a function that hashes" {
+    assert in_hash(.CacheKeySortInHash, "items.sort()") == 1
+    for by in ["{ a, b => a.cmp(b) }", "({ a, b => a.cmp(b) })", "(|a: u64, b: u64| -> Ordering { a.cmp(b) })"] { assert in_hash(.CacheKeySortInHash, "items.sort_by$by") == 1 }
+    assert in_hash(.CacheKeySortInHash, "std.Vec.sort(mut items)\nstd.slice.sort_u32(mut small)\nstd.sort.sort_by(mut items, less)") == 3
+    assert in_hash(.CacheKeySortInHash, "let rows = load(raw)\nrows.sort_u64_stable()\nrows.of(1)[0].sort()") == 2
+    assert count(.CacheKeySortInHash, "fn order(mut items: Vec<u64>) { items.sort() }") == 0
+}
+
+test "what only looks like a sort" {
+    // Functions of other modules and types, a field, a name alone, and a method of a type that is known to be no list.
+    assert in_hash(.CacheKeySortInHash, "topo.sort(raw)\nGraph.sort(raw)\nstd.json.sort(raw)") == 0
+    assert in_hash(.CacheKeySortInHash, "let how = plan.sort\nlet f = std.Vec.sort\nlet sort = 1\nitems.sorted()\nitems.resort()") == 0
+    assert in_hash(.CacheKeySortInHash, "let graph: Graph = load(raw)\ngraph.sort()") == 0
+    assert in_hash(.CacheKeySortInHash, "let graph = Graph.new()\ngraph.sort()\nlet other = Graph { n: 1 }\nother.sort()") == 0
+    assert in_hash(.CacheKeySortInHash, "let s = \"items.sort()\" // items.sort()") == 0
+    // The arms of a `match` are no closure.
+    assert in_hash(.CacheKeySortInHash, "match plan.sort { how => how }") == 0
+    // A reference to a hash function does not hash.
+    assert count(.CacheKeySortInHash, "fn f(mut items: Vec<u64>) { let g = blood.digest; items.sort() }") == 0
+}
+
+test "a sort by way of functions in the same file" {
+    let src = """
+        namespace demo
+        priv fn order(mut items: Vec<u64>) { items.sort() }
+        priv fn arrange(mut items: Vec<u64>) { order(mut items) }
+        priv fn seal(raw: [u8]) -> blood.Hash { blood.digest(DEMO, raw) }
+        priv fn sorted_seal(mut items: Vec<u64>, raw: [u8]) -> blood.Hash { items.sort(); seal(raw) }
+        fn key(mut items: Vec<u64>, raw: [u8]) -> blood.Hash { arrange(mut items); seal(raw) }
+        fn full(mut items: Vec<u64>, raw: [u8]) -> blood.Hash { demo.order(mut items); seal(raw) }
+        fn outer(mut items: Vec<u64>, raw: [u8]) -> blood.Hash { sorted_seal(mut items, raw) }
+        fn other(mut items: Vec<u64>, raw: [u8]) -> blood.Hash { far.order(mut items); seal(raw) }
+        fn plain(mut items: Vec<u64>) { arrange(mut items) }
+        """
+    assert lines(.CacheKeySortInHash, src) == [5, 6, 7]
+    // Two that call each other end too.
+    assert count(.CacheKeySortInHash, "fn a(mut v: Vec<u8>) { v.sort(); b(mut v) }\nfn b(mut v: Vec<u8>) { a(mut v); blood.digest(D, v) }") == 1
+}
+
+test "a comment that says why a sort is right" {
+    let why = "// cache-key: order-independent: a set"
+    for ok in ["items.sort() $why", "$why\nitems.sort()", "items.sort_by(\n{ a, b => a.cmp(b) },\n) $why", "items\n.sort() $why", "  $why  \n  items.sort()"] {
+        assert in_hash(.CacheKeySortInHash, ok) == 0
+    }
+    for bad in [
+        "items.sort() // cache-key: order-independent:", "items.sort() // cache-key: order-independent:   "
+        "let a = 1 $why\nitems.sort()", "$why\nlet a = 1\nitems.sort()", "let s = \"$why\"; items.sort()"
+        "/// cache-key: order-independent: a set\nitems.sort()", "items.sort() // order-independent: a set"
+        // What ends on the line of the comment is a statement of its own.
+        "let s = \"\"\"\n a\n \"\"\" $why\nitems.sort()"
+    ] { assert in_hash(.CacheKeySortInHash, bad) == 1 }
+    assert count(.CacheKeySortInHash, "fn order(mut v: Vec<u8>) { v.sort() }\nfn key(mut v: Vec<u8>) { order(mut v) $why\nblood.digest(D, v) }") == 0
+}
+
+test "each contract, step and function hashes for itself" {
+    assert count(.CacheKeySortInHash, "fn f(mut v: Vec<u8>) requires blood.digest(D, v).a == 1 { v.sort() }") == 0
+    assert count(.CacheKeyZeroHashInHash, "fn f(raw: [u8]) -> blood.Hash ensures { r => r != blood.zero_hash() } { blood.digest(D, raw) }") == 0
+    let both = "fn f(raw: [u8]) -> blood.Hash fails { Bad } requires hex[0..8].len() == 8 ensures { r => r != blood.zero_hash() && std.hash.blake3(raw)[0] == 0 } { blood.digest(D, raw) }"
+    assert count(.CacheKeyZeroHashInHash, both) == 1 && count(.CacheKeyRawBlake3, both) == 1 && count(.CacheKeyTruncatedDigest, both) == 1
+    let ops = """
+        impl Ops for Row {
+            fn hash(r: Row, raw: [u8]) -> blood.Hash { blood.digest(D, raw) }
+            fn sort(r: Row, mut v: Vec<u8>) { v.sort() }
+            fn both(r: Row, mut v: Vec<u8>) { v.sort(); blood.digest(D, v) }
+        }
+        """
+    assert count(.CacheKeySortInHash, ops) == 1
+    let layer = """
+        layer Live(raw: [u8]): Store needs { std.sys.Fs } {
+            let key = blood.digest("blood.layer.v1", raw)
+            let rows = sorted(raw.sort())
+            defer std.hash.blake3(raw)
+            fn get(n: u64) -> [u8] { std.hash.blake3(raw) }
+        }
+        """
+    assert count(.CacheKeySortInHash, layer) == 0 && count(.CacheKeyRawBlake3, layer) == 2 && count(.CacheKeyDomainLiteral, layer) == 1
+}
+
+test "a text without its length in a function that hashes" {
+    let known = "std.buf.push_str(mut out, name)\nlet a = std.bytes.Bytes.new()\na.push_str(name)\nlet b: std.text.Builder = open()\nb.push_str(name)\nlet c = Vec.new<u8>()\nc.push_str_range(name, 0, 1)"
+    assert in_hash(.CacheKeyPushStrInHash, known) == 4
+    assert in_hash(.CacheKeyPushStrInHash, "let out = open()\nout.items.push_str(name)\nout.push_str(name)") == 2
+    assert in_hash(.CacheKeyPushStrInHash, "std.json.push_str(mut out, name)\nlet s = \"\"\ns.push_str(name)\nlet w: Writer = open()\nw.push_str(name)\nout.push(name)") == 0
+    assert count(.CacheKeyPushStrInHash, "fn f(mut out: std.bytes.Bytes) { out.push_str(name) }") == 0
+}
+
+test "a zero digest in a function that hashes" {
+    assert in_hash(.CacheKeyZeroHashInHash, "let a = blood.zero_hash()\nlet b = blood_core.ContentDigest.zero()\nlet c = blood.zero_hash") == 3
+    assert in_hash(.CacheKeyZeroHashInHash, "let a = zero_hash()\nlet b = Money.zero()\nlet c = \"$${blood.zero_hash().a}\"") == 1
+    assert count(.CacheKeyZeroHashInHash, "fn f() -> blood.Hash { blood.zero_hash() }") == 0
+    // Within its own namespace the short name is the same function.
+    let own = "namespace blood\nfn f(raw: [u8]) -> Hash { let z = zero_hash(); digest(D, raw) }\nfn g(raw: [u8]) { let zero_hash = 1; digest(D, raw); zero_hash }"
+    assert lines(.CacheKeyZeroHashInHash, own) == [2]
+}
+
+test "BLAKE3 outside the files that own digests" {
+    let src = """
+        fn f(mut h: std.hash.Blake3, raw: [u8], cv: [u32; 8], mut out: [u8]) {
+            h.update(raw)
+            h.push_subtree_cv(cv, 0)
+            let a = h.finish()
+            h.finish_into(mut out)
+            let g: fn([u8]) -> [u8; 32] = std.hash.blake3
+            let n = std.hash.Blake3.new()
+            n.update(raw)
+            let s = "$${std.hash.blake3_tag(cv, 0, 0, 0, 0)}"
+            let d = std.hash.blake3_derive_key_from_cv(cv, raw)
+            let k: fn([u32; 8], [u8]) -> [u8; 32] = std.hash.blake3_derive_key_from_cv
+        }
+        """
+    assert count(.CacheKeyRawBlake3, src) == 10
+    for owner in ["pkg/core/identity.blood", "pkg/core/cache.blood", "compiler/ir/hash.blood", "compiler/store_v2/wal.blood"] {
+        assert count(.CacheKeyRawBlake3, src, owner) == 0
+    }
+    // Methods of these names that other types have, the type itself, and a local that hides the one that hashes.
+    let clean = """
+        fn f(mut h: Progress, mut w: Writer, kept: std.hash.Blake3) -> std.hash.Blake3 {
+            h.update(1); w.finish(); state.update(2); std.hash.fnv(3); other.blake3_derive_key_from_cv(cv, raw)
+            for kept in rows { kept.update(4) }
+            if row is .Some(kept) { kept.update(5) }
+            rows.each({ kept => kept.update(6) })
+            kept
+        }
+        """
+    assert count(.CacheKeyRawBlake3, clean) == 0
+}
+
+test "blake3_derive_key_from_cv and v0.0.26 hashers mark hashing functions, domains and digests" {
+    let helper = """
+        namespace compiler
+        priv fn symbol_hash(cv: [u32; 8], raw: [u8]) -> blood.Hash {
+            blood.hash_from_bytes(std.hash.blake3_derive_key_from_cv(cv, raw))
+        }
+        priv fn format_symbol_wire(cv: [u32; 8], raw: [u8], label: str) -> str {
+            let _ = symbol_hash(cv, raw)
+            let b: buf<u8> = std.buf.new()
+            b.push_str("sym:")
+            b.push_str(label)
+            ""
+        }
+        priv fn plain(label: str) {
+            let b: buf<u8> = std.buf.new()
+            b.push_str(label)
+        }
+        """
+    assert lines(.CacheKeyRawBlake3, helper) == [3]
+    assert lines(.CacheKeyPushStrInHash, helper) == [8, 9]
+    // Digest truncation for blake3_derive_key_from_cv and ChunkHasher.digest.
+    let trunc = """
+        fn f(cv: [u32; 8], raw: [u8]) {
+            let dk = std.hash.blake3_derive_key_from_cv(cv, raw)
+            let _a = dk[0..16]
+            let _b = dk[0..32]
+            let _c = std.hash.blake3_derive_key_from_cv(cv, raw)[0..16]
+            let ch = blood.ChunkHasher.new(DEMO)
+            let d = ch.digest(raw, 0)
+            let _e = d[0..16]
+            let _f = d[0..32]
+        }
+        """
+    assert count(.CacheKeyTruncatedDigest, trunc) == 3
+    // Hash-context propagation and domain arguments for tiles, ChunkHasher and ChunkAuth (none are raw BLAKE3).
+    for call in [
+        "blood.Hash.from_blake3_tiles(cvs, 0, raw)"
+        "blood.ChunkHasher.new(DEMO)"
+        "let ch = blood.ChunkHasher.new(DEMO); ch.digest(raw, 0)"
+        "blood.ingest.ChunkAuth.new(DEMO, 0, 1, 8, ds)"
+        "blood.ingest.ChunkAuth.table(DEMO, raw, 8)"
+        "blood.ingest.ChunkAuth.verify_all(DEMO, raw, 8, ds)"
+    ] {
+        let src = "fn f(mut items: Vec<u64>, raw: [u8]) { items.sort(); $call }"
+        assert count(.CacheKeySortInHash, src) == 1 && count(.CacheKeyRawBlake3, src) == 0
+    }
+    for call in [
+        "blood.ChunkHasher.new(\"custom\")"
+        "blood.ingest.ChunkAuth.new(\"custom\", 0, 1, 8, ds)"
+        "blood.ingest.ChunkAuth.table(\"custom\", raw, 8)"
+        "blood.ingest.ChunkAuth.verify_all(\"custom\", raw, 8, ds)"
+    ] {
+        assert count(.CacheKeyDomainLiteral, "fn f(raw: [u8]) { $call }") == 1
+    }
+    for clean in [
+        "blood.ingest.ChunkAuth.new(DEMO, \"custom\")"
+        "other.ChunkHasher.new(\"custom\")"
+        "other.table(\"custom\", raw)"
+        "other.verify_all(\"custom\", raw)"
+    ] {
+        assert count(.CacheKeyDomainLiteral, "fn f(raw: [u8]) { $clean }") == 0
+    }
+}
+
+test "an unknown finish call is not proof of a particular hash algorithm" {
+    for src in [
+        "fn f() { let h = begin(); blood.hash_from_bytes(h.finish()) }"
+        "fn f() { blood.hash_from_bytes(begin().finish()) }"
+        "fn f(mut state: Unknown) { blood.hash_from_bytes(state.buffer.finish()) }"
+        "fn f(mut w: Writer) { blood.hash_from_bytes(w.finish()) }"
+    ] {
+        assert count(.CacheKeyRawBlake3, src) == 0
+    }
+}
+
+test "a value in a field or a copy of one" {
+    let src = """
+        struct Tree { hasher: std.hash.Blake3, head: std.bytes.Bytes, rows: Vec<u64>, graph: Graph }
+        struct Outer { tree: Tree, other: Other }
+        fn f(mut t: Tree, mut o: Outer, raw: [u8]) {
+            t.hasher.update(raw)
+            o.tree.hasher.update(raw)
+            let copy = t.hasher
+            copy.update(raw)
+            let again = copy
+            again.finish()
+            t.head.push_str(name)
+            o.tree.rows.sort()
+            t.graph.sort()
+            t.rows.update(raw)
+            o.other.hasher.update(raw)
+            let hasher = t.hasher.len()
+            hasher.update(raw)
+        }
+        """
+    assert count(.CacheKeyRawBlake3, src) == 4
+    assert count(.CacheKeyPushStrInHash, src) == 1 && count(.CacheKeySortInHash, src) == 1
+    assert count(.CacheKeyTruncatedDigest, "fn f(h: blood.Hash) { let raw = blood.hash_to_bytes(h)\nlet same = raw\nsame[0..4] }") == 1
+}
+
+/// How many calls of BLAKE3 are found in the statements of a function with a hasher `h`, a list of them, and other things.
+priv fn raw_calls(body: str) -> u64 {
+    count(.CacheKeyRawBlake3, "struct Tree { all: [std.hash.Blake3], one: Option<std.hash.Blake3> }\nfn f(mut h: std.hash.Blake3, mut all: Vec<std.hash.Blake3>, mut t: Tree, mut p: Progress, rows: Vec<Progress>) {\n$body\n}")
+}
+
+test "a value in a list" {
+    let hashers = [
+        "all[0].update(raw)", "all[i + 1].update(raw)", "all[1..n][0].update(raw)", "all.view_of()[0].update(raw)", "t.all[0].finish()", "\"$${all[0].finish()}\"", "t.one?.finish()"
+        "let same = all[0]\nsame.update(raw)", "for x in all { x.update(raw) }", "for x in t.all[1..] { x.update(raw) }", "let out = [x.finish() for x in all if on]", "h.clone().update(raw)"
+        "let own: [std.hash.Blake3; 1] = make()\nown[0].update(raw)", "let own: Vec<Vec<std.hash.Blake3>> = make()\nown[0][1].update(raw)", "let own = Vec.new<std.hash.Blake3>()\nown[0].update(raw)"
+    ]
+    for s in hashers { assert raw_calls(s) == 1 }
+    // The one that is made counts too.
+    assert raw_calls("let own = [std.hash.Blake3.new()]\nown[0].update(raw)") == 2 && raw_calls("std.hash.Blake3.new().update(raw)") == 2
+    let clean = [
+        "rows[0].update(raw)", "for x in rows { x.update(raw) }", "all.update(raw)", "t.one.update(raw)", "all[0].inner.update(raw)", "all.len().update(raw)", "for x in 0..n { x.update(raw) }"
+        "for x in pick(all) { x.update(raw) }", "for (i, x) in all { i.update(raw) }", "let own = [p, h]\nown[0].update(raw)", "table[all[0]].update(raw)", "let out = [x.update(raw) for x in rows]"
+    ]
+    for s in clean { assert raw_calls(s) == 0 }
+    // `other.Tree` is not the one that is here.
+    assert count(.CacheKeyRawBlake3, "struct Tree { h: std.hash.Blake3 }\nfn f(a: Tree, b: demo.Tree, c: other.Tree) { a.h.finish(); b.h.finish(); c.h.finish() }") == 2
+}
+
+test "a list of values that hash makes its function one that hashes" {
+    let src = """
+        namespace demo
+        struct Saved { position: u64, at: blood_core.Snapshot }
+        priv fn restore(rows: Vec<Saved>) {
+            rows.sort_by({ a, b => a.position.cmp(b.position) })
+            let s = rows[0].at
+            keep(s.id())
+        }
+        priv fn pack(history: [blood_core.Snapshot], mut order: Vec<u64>) {
+            order.sort()
+            for i in order { keep(history[i].id().root) }
+        }
+        priv fn plain(rows: Vec<Saved>, mut order: Vec<u64>) { order.sort(); keep(rows[0].position.id()) }
+        fn open(rows: Vec<Saved>, raw: [u8]) { restore(rows); blood.digest(D, raw) }
+        """
+    // `open` is not told of again: what sorts in `restore` is told there.
+    assert lines(.CacheKeySortInHash, src) == [4, 9]
+}
+
+test "a value that a branch gives" {
+    let made = [
+        "let x = match kind { .Some(d) => std.hash.Blake3.derive_key(d)\n.None => std.hash.Blake3.new() }", "let x = if on { std.hash.Blake3.new() } else if off { std.hash.Blake3.new() } else { return }"
+        "let x = match kind { .A => { fail Bad }, .B => { std.hash.Blake3.new() } }", "let x = if on { match kind { .A => std.hash.Blake3.new(), _ => h } } else { h }", "let x = if row is .Pair { a, b } && a > b { h } else { other() }", "let x = match kind { .A => h, .B => h, _ => move h }"
+    ]
+    for s in made { assert raw_calls("$s\nx.update(raw)") == raw_calls(s) + 1 }
+    let clean = [
+        "let x = match kind { .A => h.len(), _ => 0 }", "let x = if on { h }", "let x = if on { h; 1 } else { 2 }", "let x = match kind { .A => { let y = h; 1 }, _ => 2 }", "let x = match kind { h => 1 }"
+        "let x = if on { if off { h } else { h }; p } else { p }", "let x = if on { h } else { p }.inner", "let x = match h { _ => p }", "let x = pick({ y => h })"
+        // This one has the name of the hasher and may be anything.
+        "let x = match p.row { .Some(h) => h, _ => p }", "let x = if p.row is .Some(h) { h } else { p }", "let x = if p.row is .Some(h) { if on { h } else { p } } else { p }"
+    ]
+    for s in clean { assert raw_calls("$s\nx.update(raw)") == 0 }
+}
+
+test "a value that a function here gives back" {
+    let src = """
+        namespace demo
+        priv fn begin(n: u64) -> std.hash.Blake3 needs { std.sys.Fs } fails { Bad } { make(n) }
+        priv fn maybe() -> Option<std.hash.Blake3> { make(0) }
+        priv fn risky() -> Option<std.hash.Blake3> fails { Bad } { make(0) }
+        priv fn Row.hasher(r: Row) -> view std.hash.Blake3 { r.inner }
+        fn f(r: Row) {
+            let a = begin(1)
+            a.update(raw)
+            begin(2)?.update(raw)
+            maybe()?.update(raw)
+            r.hasher().update(raw)
+            maybe().update(raw)
+            risky()?.update(raw)
+            far.begin(1).update(raw)
+            r.begin().update(raw)
+            let begin = other
+            begin(3).update(raw)
+        }
+        """
+    assert lines(.CacheKeyRawBlake3, src) == [8, 9, 10, 11]
+}
+
+test "a closure, a loop or a pattern hides a local for as long as its name is there" {
+    // Each has a call on something else with the name of the hasher, and one on the hasher itself.
+    let hides = [
+        "rows.each(|h| h.update(1))", "rows.each(|h| { h.update(1) })", "rows.each(|a: u64, h: Progress| h.update(1), 2)", "rows.each(|a: u64, h: Progress| -> Result<u64, Bad> fails { Bad } { h.update(1) })"
+        "rows.each({ h => h.update(1) })", "rows.each({ a, h: Progress => h.update(1) })", "let g: fn(Progress) -> () = |h| h.update(1)", "rows.fold(0, |a| |h| h.update(a))"
+        "for h in rows { h.update(1) }", "for (i, h) in rows { h.update(i) }", "let out = [h.update(1) for h in rows]", "loop (h: Progress = p) { h.update(1); break }", "loop (n = 1, h = p) { h.update(1); break }"
+        "if p.row is .Some(h) { h.update(1) }", "if p.row is .Some(h) && h.update(1) { stop() } else { go() }", "assert p.row is .Some(h) && h.update(1)", "if on { let h = p; h.update(1) }"
+        "match p.row { .Some(h) => h.update(1)\n.None => 0 }", "match p.row { .Some((_, h)) if on => { h.update(1) }\n_ => 0 }", "match p.row { .One(h) | .Two(h) => h.update(1), _ => 0 }"
+    ]
+    for s in hides {
+        assert raw_calls(s) == 0
+        assert raw_calls("$s\nh.update(raw)") == 1
+    }
+    // Another arm or branch still has the hasher, and so has what a loop goes through.
+    let around = ["match p.row { .Some(h) => h.update(1), .None => h.update(raw) }", "if p.row is .Some(h) { h.update(1) } else { h.update(raw) }", "rows.each(|h| h.update(1), h.finish())", "loop (n = h.finish()) { break }", "loop (n = h) { h.update(1); break }", "match p.row {\n.Some(h) => h.update(1)\n.None => h.update(raw)\n}"]
+    for s in around { assert raw_calls(s) == 1 }
+    // A parameter with a type is known by it.
+    for s in ["rows.each(|x: std.hash.Blake3| x.update(raw))", "rows.each(|a: u64, mut x: std.hash.Blake3| -> () { x.update(raw) })", "rows.each({ a: u64, x: std.hash.Blake3 => x.update(raw) })"] { assert raw_calls(s) == 1 }
+    assert raw_calls("rows.each(|x: std.hash.Blake3| x.len(), x.update(raw))") == 0
+    // A bar between two values begins no closure.
+    assert raw_calls("let n = a | h.finish()[0] | b\nh.update(raw)") == 2
+}
+
+test "a digest that a closure or a pattern hides" {
+    let clean = ["rows.map(|n, raw| raw[0..4])", "[raw[0..4] for raw in rows]", "if row is .Some(raw) { raw[0..4] }", "match row { .Some(raw) => raw[0..4], _ => none }", "for raw in rows { raw[0..4] }"]
+    for s in clean {
+        assert count(.CacheKeyTruncatedDigest, "fn f(h: blood.Hash) {\nlet raw = blood.hash_to_bytes(h)\n$s\n}") == 0
+        assert count(.CacheKeyTruncatedDigest, "fn f(h: blood.Hash) {\nlet raw = blood.hash_to_bytes(h)\n$s\nraw[0..4]\n}") == 1
+    }
+}
+
+test "a domain outside the files that own digests" {
+    let flagged = [
+        "const TAG: str = \"blood.area.name.v1\"", "const TAG: str = \"b2.sig.shell.v3\"", "const TAG: str = \"k2.name/v12\""
+        "const ITEM_DOMAIN: str = \"plain\"", "const DOMAIN: str = \"\"", "const r#ITEM_DOMAIN: str = \"plain\""
+        "const TAG: str = \"blood.\\x61.v1\"", "const TAG: str = r#\"blood.a.v1\"#", "const TAG: str = \"\"\"\n    blood.a.v1\n    \"\"\""
+        "fn f(raw: [u8]) { blood_core.digest(\"custom\", raw) }", "fn f(raw: [u8]) { std.hash.derive_key_cv(\"custom\") }"
+        "fn f(raw: [u8]) { blood.digest(\n\"custom\"\nraw\n) }", "fn f() -> str { \"$${name(\"blood.a.v1\")}\" }"
+        "type Tag = str where self == \"blood.a.v1\"", "fn f() { if ok { \"blood.a.v1\" } else { \"plain\" } }"
+    ]
+    for src in flagged { assert count(.CacheKeyDomainLiteral, src) == 1 }
+    let clean = [
+        "const MSG: str = \"blood.<area>.<name>.v1\"", "const TAG: str = \"blood.area.name\"", "const TAG: str = \"blood.v1\"", "const TAG: str = \"other.a.v1\""
+        "const TAG: str = \"blood.a.v\"", "const TAG: str = \"blood.a.1\"", "const DOMAINS: u64 = 1", "const TAG: [u8] = b\"blood.a.v1\""
+        "fn f(raw: [u8]) { digest(\"custom\", raw); blood.digest(D, \"custom\"); blood.digest(\"custom\".trim(), raw) }"
+        "fn f(n: u64) -> str { \"blood.$$n.v1\" }", "fn f(n: u64) -> str { \"blood.$${n}.v1\" }", "fn f() { sql\"blood.a.v1\" }"
+        "struct Row { tag: str = \"blood.a.v1\" }", "fn f(tag: str = \"blood.a.v1\") {}", "// \"blood.a.v1\""
+    ]
+    for src in clean { assert count(.CacheKeyDomainLiteral, src) == 0 }
+}
+
+test "a domain that is only compared is none" {
+    let src = """
+        fn f(tag: str, pair: (str, u64)) -> u64 {
+            if tag is "blood.a.v1" { return 1 }
+            match tag { "blood.b.v1" => 1, "blood.c.v1" | "blood.d.v1" => 2, "blood.e.v1" if ok => 3, _ => 4 }
+            match pair { ("blood.f.v1", _) => 1, _ => 2 }
+            if row is .Some("blood.i.v1") || row is Row.Tag("blood.j.v1") { return 2 }
+            match row { .Some("blood.g.v1") => 1, Row.Tag("blood.h.v1") => 2, _ => 3 }
+        }
+        """
+    assert count(.CacheKeyDuplicateDomain, src) == 0
+    assert count(.CacheKeyDuplicateDomain, "fn f() { match n { 1 => \"blood.a.v1\", _ => name(\"blood.b.v1\") } }") == 2
+}
+
+test "the files that own digests name domains one way" {
+    for owner in ["pkg/core/identity.blood", "compiler/store_v2/wal.blood"] {
+        assert count(.CacheKeyDomainLiteral, "const TAG: str = \"blood.owner.item.v1\"\nconst DOMAIN: str = \"blood.any\"", owner) == 0
+        for text in ["b2.owner.v1", "k2.owner/v2"] { assert count(.CacheKeyDomainLiteral, "const TAG: str = \"$text\"", owner) == 1 }
+        for text in ["plain", "blood.", ""] { assert count(.CacheKeyDomainLiteral, "const TAG_DOMAIN: str = \"$text\"", owner) == 1 }
+    }
+}
+
+test "every domain is told as it reads, for the search across files" {
+    let src = """
+        namespace demo
+        const A: str = "blood.a.v1"
+        const B_DOMAIN: str = "blood.\\x61.v1"
+        const C_DOMAIN: str = "one\\n\\"two\\"\\u{e9}$$$$"
+        const D_DOMAIN: str = r"raw\\n$$x"
+        fn f(raw: [u8]) { blood.digest("custom", raw); "$${blood.digest("blood.a.v1", raw)}" }
+        """
+    for path in [AT, "pkg/core/cache.blood"] {
+        let found: Vec<str> = [h.message.clone() for h in hits(src, path) if h.rule == .CacheKeyDuplicateDomain]
+        assert found == ["blood.a.v1", "blood.a.v1", "one\n\"two\"é$$", "raw\\n$$x", "custom", "blood.a.v1"]
+    }
+    assert literal("\"\"\"\n    one\n      two\n\n    three\n    \"\"\"") == .Some("one\n  two\n\nthree")
+    assert literal("\"\"\"\r\n  one\r\n  two\r\n  \"\"\"") == .Some("one\ntwo")
+    for bad in ["\"\\x\"", "\"\\xg1\"", "\"\\u{}\"", "\"\\u{d800}\"", "\"\\u{110000}\"", "\"\\u{1\"", "\"\\é\"", "b\"a\"", "c\"a\""] { assert literal(bad) is .None }
+    assert literal("\"a$$\"") == .Some("a$$") && literal("\"\"\"\"\"\"") == .Some("")
+}
+
+test "a digest that is cut short" {
+    let short = ["hex[0..16]", "hex[..16]", "hex[2..18]", "hex[i..16]", "hex[16..]", "hex[0..n]", "hex[0..=15]", "hex[0u64..32u64]", "hex[0..0x10]", "row.hex[0..8]", "row.key_hex[..8]", "h.hex()[0..8]", "blood.hash_to_bytes(h)[..16]"]
+    for s in short { assert count(.CacheKeyTruncatedDigest, "fn f(hex: str) { let a = $s }") == 1 }
+    let whole = ["hex[0..64]", "hex[..]", "hex[0..]", "hex[2..66]", "hex[i..j]", "hex[0..=63]", "hex[0..hex.len()]", "hex[0..hex.len]", "row.hex[0..row.hex.len()]", "hex[i]", "text[0..8]", "HEX_DIGITS[0..8]", "row.HEX[0..8]", "hexagon[0..8]", "blood.hash_to_bytes(h)[0..32]", "name(h)[0..8]"]
+    for s in whole { assert count(.CacheKeyTruncatedDigest, "fn f(hex: str) { let a = $s }") == 0 }
+    assert count(.CacheKeyTruncatedDigest, "fn f(row: Row, hex: str) { row.hex[0..hex.len()]; row.hex[2..row.hex.len()] }") == 2
+    // Most are written into a text.
+    assert count(.CacheKeyTruncatedDigest, "fn f(hex: str) -> str { \"#$${hex[0..12]} $${hex[0..64]}\" }") == 1
+}
+
+test "a local with a digest in it" {
+    let body = """
+        fn f(h: blood.Hash) {
+            let text = blood.Hash.hex(h)
+            let a = text[0..32]
+            let raw = blood.hash_to_bytes(h)
+            let b = raw[0..16]
+            let c = raw[0..32]
+            let d = raw[16..]
+            let e = "$${raw[..4]}"
+            { let raw = other(h); raw[0..16] }
+            raw[0..1]
+            for raw in rows { raw[0..16] }
+            rows.each({ raw => raw[0..16] })
+            match row { .Some(raw) => raw[0..16], _ => none }
+        }
+        fn g(raw: [u8], text: str) { raw[0..16]; text[0..8] }
+        """
+    assert count(.CacheKeyTruncatedDigest, body) == 5
+    // The value of a `let` still sees the local that it hides, and what is made of a digest is none.
+    assert count(.CacheKeyTruncatedDigest, "fn f(h: blood.Hash) { let raw = blood.hash_to_bytes(h)\nlet raw = raw[0..16]\nraw[0..4] }") == 1
+    assert count(.CacheKeyTruncatedDigest, "fn f(h: blood.Hash) { let n = blood.Hash.hex(h).len()\nlet t = title(blood.Hash.hex(h))\nt[0..4]; n[0..4] }") == 0
+}
+
+test "a digest written with too few digits" {
+    let short = ["compiler.hash_hex(h, 16)", "compiler.digest_hex(h, n)", "compiler.hash32_hex(0, 0, 0, 0, 32)", "compiler.nominal_hex(0, 0, 16)", "compiler.hash_hex<u64, str>(0, 16)", "compiler.symbol_hex(\nh\n16\n)", "compiler.symbol_hex(\nh\n.id,\n64 -\n8,\n)"]
+    for s in short { assert count(.CacheKeyTruncatedDigest, "fn f() { $s }") == 1 }
+    let whole = ["compiler.hash_hex(h, 64)", "compiler.hash_hex(h, 64u64)", "compiler.hash_hex(pick(a, b), (64))", "compiler.nominal_hex(0, 0, 64)", "compiler.hash_hex(h)", "compiler.hash_hex(h, 16, 0)", "compiler.hash_hex(\nh\n16\n0\n)", "compiler.hash_hex(\npick(a)\n.id\n64\n)", "other.hash_hex(h, 16)", "compiler.hash_hex"]
+    for s in whole { assert count(.CacheKeyTruncatedDigest, "fn f() { $s }") == 0 }
+}
+
+test "a value that is packed only if there is one" {
+    let pack = "bind.Pack.pack(v, mut out)"
+    let silent = [
+        "if x is .Some(v) { $pack }", "if (x is .Some(v)) { $pack }", "if x is .Some(v)\n&& on\n{ $pack } else {}", "if on && (x is .Some(v)) { $pack } else { () }"
+        "if x is .Some { $pack }", "if row.x is Option.Some(v) { $pack }", "if x is .Many(_) | .Some(v) { $pack }", "if load() is .Some(v) { v.pack(mut out) }"
+        "if x is .Some(v) { bind.pack_u8_vec(v, mut out) }", "if x is .Some(v) { v.id.append_le(mut out) }", "if x is .Some(v) { for y in v { if y { $pack } } }"
+        "if x is .Some(v) { \"$${v.pack(mut out)}\" }", "if ok { 1 } else if x is .Some(v) { $pack }", "if x is .Some(v) && (!on || first) { $pack }", "if (a || b) && c && (d && x is .Some(v)) { $pack }"
+        "let h = std.hash.Blake3.new()\nif x is .Some(v) { h.update(v) }"
+    ]
+    for s in silent { assert count(.CacheKeySilentSomePack, "fn f(mut out: Vec<u8>) { $s }") == 1 }
+    let clean = [
+        "if x is .Some(v) { $pack } else { out.push(0) }", "if x is .Some(v) { $pack } else if on { 1 }", "if x is .None { $pack }", "if on { $pack }"
+        "if x is .Some(v) || on { $pack }", "if on && x is .Some(v) || off { $pack }", "if on && (x is .Some(v) || off) { $pack }", "if !(x is .Some(v)) { $pack }", "if x is .Some(v) { out.push(1) }\n$pack", "if x is .Some(v) { v.pack() }", "if x is .Some(v) { v.pack(1, mut out) }"
+        "if x is .Some(v) { OtherPack.pack(v, mut out) }", "if x is .Some(v) { state.update(v) }", "match y { 1 if x is .Some(v) => { $pack }, _ => none }"
+        "if x is .Pair { a, b } && a { $pack }", "if x is .Two(Some) { $pack }", "let ys = [y for y in x if y is .Some(z)]\nif on { $pack }"
+    ]
+    for s in clean { assert count(.CacheKeySilentSomePack, "fn f(mut out: Vec<u8>) { $s }") == 0 }
+    let nested = "namespace demo\nfn f(mut out: Vec<u8>) {\nif x is .Some(a) {\nif a is .Some(b) {\nb.pack(mut out)\nb.pack(mut out)\n}\n}\n}"
+    assert lines(.CacheKeySilentSomePack, nested) == [3, 4]
+}
+
+test "a finding stands at the name that is wrong" {
+    let src = "namespace demo\nfn key(mut items: Vec<u64>) {\n    items\n        .sort()\n    let s = \"\"\"\n        a\n        $${std.hash.blake3(items)}\n        \"\"\"\n}"
+    assert lines(.CacheKeySortInHash, src) == [4]
+    // One in a text is told where the text begins.
+    assert lines(.CacheKeyRawBlake3, src) == [5]
+}
+
+/// How much is found in a file that the parser may have given up on, which `bandage.lint.sample` leaves out.
+priv fn found_in_broken(src: str) -> u64 {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))
+    let config = bandage.config.Config.new()
+    config.cache_keys = true
+    let out: Vec<bandage.lint.Hit> = []
+    let input = bandage.lint.Input { source: src, path: AT }
+    if lexed.fault is .None { scan(bandage.lint.Code { t: bandage.tokens.Tokens.of(lexed, names), parsed, lexed, input, in_tests: false, config }, mut bandage.lint.Queries {}, mut out) }
+    out.len()
+}
+
+test "code that is cut off or makes no sense is read to its end" {
+    let broken = [
+        "fn f() { let }", "fn f() { let x }", "fn f() { let x = }", "fn f() { let x: = 1 }", "fn f() { if }", "fn f() { if x is }", "fn f() { if x is .Some }", "fn f() { if x is .Some( ) {} else }"
+        "fn f() { for }", "fn f() { loop ( }", "fn f() { loop () {} }", "fn f() { [..] }", "fn f() { hex[..=] }", "fn f() { hex[a..b..c] }", "fn f() { () [0..8] }", "fn f() { )( }", "fn f() { . . . }"
+        "fn f() { .sort() }", "fn f() { blood.digest( }", "fn f() { blood.digest() }", "fn f() { compiler.hash_hex(,) }", "fn f() { \"$${}\" \"$${(}\" \"$${[0..8]}\" \"$${)(}\" }", "fn f() { quote }", "fn f() { quote { }"
+        "fn f(", "fn f()", "fn f() requires", "fn f() requires { }", "const", "const DOMAIN", "const DOMAIN =", "const DOMAIN: str = \"", "type T = u64 where", "layer L", "layer L: S = M", "layer L: S { let }", "impl", "fn f() { \"\\\" }", "fn f() { r#\"\"# r\"\" }"
+        "fn f() { | }", "fn f() { || }", "fn f() { (|) }", "fn f() { (|a }", "fn f() { (|a|) }", "fn f() { (|a| -> ) }", "fn f() { (|a: | -> T = 1) }", "fn f() { |a| |b| |c| }", "fn f() { [for] }", "fn f() { [a for] }", "fn f() { [a for b in] }", "fn f() { for a in }", "fn f() { for in {} }"
+        "fn f() { let a = if }", "fn f() { let a = if { } else }", "fn f() { let a = if { } else if }", "fn f() { let a = match }", "fn f() { let a = match { => } }", "fn f() { let a = match b { => => } }", "fn f() { let a = move }", "fn f() { let a = b[ }", "fn f() { let a = b[] }", "fn f() { let a = b?.? }", "fn f() { is .Some(a) }"
+        "fn f() ->", "fn f() -> {}", "fn f() -> Option<", "fn f() -> Option< {}", "struct S { a: [ }", "struct S { a: [] }\nfn f(s: S) { s.a[0].sort() }", "struct S { a: Vec< }\nfn f(s: S) { s.a[0].sort() }"
+        "fn f() { blood.hash_from_bytes(h.finish( }", "fn f() { blood.hash_from_bytes(h.finish() }"
+    ]
+    for src in broken { assert found_in_broken("namespace demo\n$src") < 3 && found_in_broken(src) < 3 }
+    // Nesting takes no stack.
+    let deep: u64 = 20_000
+    let (open, close) = (std.text.repeat("(", deep), std.text.repeat(")", deep))
+    assert found_in_broken("fn f() { ${open}hex[0..8]$close }") == 1
+    assert found_in_broken("fn f() { let h = begin(); blood.hash_from_bytes(${open}h.finish()$close) }") == 0
+    assert found_in_broken("fn f() { ${std.text.repeat("if x is .Some(v) { ", deep)}v.pack(mut out)${std.text.repeat("}", deep)} }") == deep
+    assert found_in_broken("fn f() { if ${std.text.repeat("on && ", deep)}x is .Some(v) { v.pack(mut out) } }") == 1
+    assert found_in_broken("fn f() { if ${open}x is .Some(v)$close { v.pack(mut out) } }") == 1
+    // Neither does a long row of calls, bars or branches, nor much time.
+    let typed = "namespace demo\nfn f(h: std.hash.Blake3, on: bool, row: Row)"
+    assert found_in_broken("$typed { h${std.text.repeat(".clone()", deep)} }") == 0
+    assert found_in_broken("$typed { h${std.text.repeat(".update(1)", deep)} }") == 1
+    assert found_in_broken("$typed { h${std.text.repeat("[0]", deep)}.update(1) }") == 0
+    assert found_in_broken("$typed { ${std.text.repeat("|a| ", deep)}h.update(1) }") == 1
+    assert found_in_broken("$typed { let x = ${std.text.repeat("if on { ", deep)}h${std.text.repeat(" } else { h }", deep)}\nx.update(1) }") == 1
+    assert found_in_broken("$typed { let x = ${std.text.repeat("match on { _ => ", deep)}h${std.text.repeat(" }", deep)}\nx.update(1) }") == 1
+    assert found_in_broken("$typed { ${std.text.repeat("if row is .Some(h) { ", deep)}h.update(1)${std.text.repeat(" }", deep)}\nh.update(1) }") == 1
+}

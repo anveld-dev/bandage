@@ -4,11 +4,22 @@ fn message(text: str) -> str {
     try { let _ = bandage.config.parse(text)?; "ok" } catch { bandage.config.Bad { message } => message.clone() }
 }
 
+test "dead code defaults to individual definitions and supports open libraries" {
+    let defaults = bandage.config.Config.new()
+    assert defaults.closed_world && defaults.severity_of(.UnusedFile) is .Off
+    assert bandage.config.parse("")?.closed_world
+    assert bandage.config.parse("closed_world = true")?.closed_world
+    let library = bandage.config.parse("closed_world = false")?
+    assert !library.closed_world && library.severity_of(.UnusedFile) is .Error
+    assert bandage.config.parse("closed_world = false\n[rules]\nunused-file = \"off\"")?.severity_of(.UnusedFile) is .Off
+    assert bandage.config.parse("[rules]\nunused-file = \"warn\"")?.severity_of(.UnusedFile) is .Warn
+}
+
 test "every setting is read" {
     let c = try {
         bandage.config.parse("ignore = [\"gen/**\"]\nentry = [\"a.*\"]\nlayers = [\"v\", \"m\"]\n[rules]\nunused-variant = \"error\"\ninternal-use = \"off\"\n[duplication]\nmin_tokens = 30\nthreshold = 5\ninclude_tests = true\n[complexity]\nmax = 9\n[[boundary]]\nfrom = \"a\"\ndeny = [\"b\"]\n[[boundary]]\nfrom = \"c\"\nallow = []\n")?
     } catch { bandage.config.Bad { message } => { assert message == ""; return } }
-    assert c.ignore[0] == "gen/**" && c.entry[0] == "a.*"
+    assert c.closed_world && c.ignore[0] == "gen/**" && c.entry[0] == "a.*"
     assert c.severity_of(.UnusedVariant) is .Error && c.severity_of(.InternalUse) is .Off && c.severity_of(.UnusedField) is .Warn
     assert c.min_tokens == 30 && c.min_lines == 5 && (c.threshold is .Some(x) && x == 5.0) && c.include_tests
     assert c.max_complexity == 9 && c.layers.len() == 2
@@ -17,9 +28,10 @@ test "every setting is read" {
 
 test "typos are errors" {
     assert message("") == "ok"
+    assert message("closed_world = 1") == "closed_world: expected true or false"
     assert message("ignroe = []") == "unknown key `ignroe`"
     assert message("[rules]\nunused-functoin = \"off\"") == "unknown rule `unused-functoin`"
-    assert message("[rules]\nnamespace-cycle = \"on\"") == "rules.namespace-cycle: \"on\" is not a severity; use \"error\", \"warn\" or \"off\""
+    assert message("[rules]\nnamespace-cycle = \"on\"") == "rules.namespace-cycle: \"on\" is not a severity; use \"error\", \"warn\", \"advice\" or \"off\""
     assert message("[complexity]\nmax = 0") == "max: expected a whole number from 1 to 1000000"
     assert message("[duplication]\nmin_tokens = 9") == "min_tokens: expected a whole number from 10 to 1000000"
     assert message("[duplication]\nmin_lines = 4294967297") == "min_lines: expected a whole number from 1 to 1000000"
@@ -34,5 +46,24 @@ test "every rule's code finds it and its place in the table" {
     for i in 0..bandage.rules.COUNT {
         let info = bandage.rules.TABLE[i]
         assert info.rule.index() == i && bandage.rules.find(info.code) == .Some(info.rule)
+    }
+}
+
+test "lint rules accept both Blood and Bandage spellings without changing other checks" {
+    let c = bandage.config.parse("[lint]\nlexicon = true\ncache_keys = true\naffine = [\"app.Socket\"]\n[rules]\nsilent_catch = \"error\"\nclone-in-loop = \"advice\"\nunused-local = \"off\"")?
+    assert c.severity_of(.SilentCatch) is .Error && c.severity_of(.CloneInLoop) is .Advice
+    assert c.severity_of(.UnusedLocal) is .Off && c.severity_of(.UnusedFunction) is .Error
+    assert c.lexicon && c.cache_keys && c.affine == ["app.Socket"]
+    assert bandage.rules.find("unwired_export") is .Some(.TestOnlyDefinition)
+}
+
+test "Blood settings carry over and the project's explicit choices take precedence" {
+    let policy = "{\"allow\":[\"unused_local\",\"silent_catch\",\"unwired_export\"],\"cache_keys\":true,\"lexicon\":true,\"affine\":[\"app.Id\"]}"
+    let c = bandage.config.parse("[rules]\nsilent-catch = \"warn\"\n[lint]\nlexicon = false", .Some(policy))?
+    assert c.severity_of(.UnusedLocal) is .Off && c.severity_of(.TestOnlyDefinition) is .Off
+    assert c.severity_of(.SilentCatch) is .Warn && c.cache_keys && !c.lexicon
+    assert c.affine == ["app.Id"]
+    for bad in ["[]", "{} {}", "{\"allow\":true}", "{\"cache_keys\":0}", "{\"unknown\":1}", "{\"allow\":[\"silent_typo\"]}"] {
+        assert (try bandage.config.parse("", .Some(bad.clone()))) is .Err
     }
 }

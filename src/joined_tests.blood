@@ -1,0 +1,158 @@
+namespace bandage.check
+
+// `idle` and the types it knows are in `receiver_tests`. Of `A.go` and `B.go` it names those that nothing uses.
+
+const YES: str = "\nfn yes() -> bool { outside() }\nfn pairs() -> Vec<(B, u64)> { outside() }"
+
+test "branches, lists, tuples and parentheses pass on the type of what they hold" {
+    for uses in [
+        "let x = if yes() { b() } else { b() }\nx.go()"
+        "let x = if yes() { return } else { b() }\nx.go()"
+        "let x = if yes() { let y = a(); let _ = y.n\nb() } else if yes() { return } else { B { n: 2 } }\nx.go()"
+        "let _ = (if yes() { b() } else { b() }).go()"
+        "let x = (if yes() { pair() } else { return }).b\nx.go()"
+        "let x = match either() { .One(y) => y, _ => return }\nx.go()"
+        "let x = match either() {\n.One(y) => y\n.Two { b, .. } => { b }\n_ => return\n}\nx.go()"
+        "let x = for y in list() { if yes() { break y } } else { b() }\nx.go()"
+        "let x = try { hard()? } catch { Bad => return }\nx.go()"
+        "let x = provide { std.tasks.PoolTasks } { b() }\nx.go()"
+        "let x = hard() catch { Bad => return }\nx.go()"
+        "for x in [b(), b()] { let _ = x.go() }"
+        "let l = [b(); 3]\nl[0].go()"
+        "let l = [b()]\nlet _ = [x.go() for x in l]"
+        "let _ = [x.go() for x in list() if x.n > 0]"
+        "let _ = [x.go() + i for (x, i) in pairs()]"
+        "let (x, y) = (b(), a())\nlet _ = x.go() + y.n"
+        "for (x, y) in [(b(), a())] { let _ = x.go() + y.n }"
+        "let l = [(a(), b())]\nlet _ = l[0].1.go()"
+        "let (_, y) = if yes() { (a(), b()) } else { (unknown(), b()) }\ny.go()"
+        "let _ = (maybe() ?? return).go()"
+        "let _ = yes() && (b()).go() > 0"
+        "let ok = maybe() is .Some(x) && x.go() > 0"
+        "assert maybe() is .Some(x) && x.go() > 0"
+        "if maybe() is Option.Some { value: x } { x.go() }"
+        "match (either(), 1) { (.One(x), _) => x.go(), _ => 0 }"
+        "say(\"$${(if yes() { b() } else { b() }).go()}\")"
+        "let l = [(a(), b())]\nsay(\"$${l[0].1.go()}\")"
+    ] { std.test.assert_eq_str(uses, idle(uses, YES), "A") }
+}
+
+test "a branch or a part that is not followed keeps what it may mean" {
+    for (uses, dead) in [
+        ("let x = if yes() { a() } else { b() }\nx.go()", "")
+        ("let x = if yes() { unknown() } else { unknown() }\nx.go()", "")
+        ("let x = if yes() { b() }\nx.go()", "")
+        ("let x = if b() == b() { a() } else { a() }\nx.go()", "B")
+        ("let x = b()\nlet x = if yes() { let x = a()\nx } else { a() }\nx.go()", "B")
+        ("let (x, y) = (b(), a())\ny.go()", "B")
+        // The commas between type arguments and those behind a comparison.
+        ("let t = (1 < 2, a())\nt.1.go()", "B")
+        ("let t = (Two<A, B>.of(), a())\nt.1.go()", "B")
+        ("let x = maybe() ?? b() == b()\nlet _ = (maybe() ?? b() == b()).go()", "")
+        // Behind the condition the name means what it did.
+        ("let x = a()\nlet ok = maybe() is .Some(x) && x.n > 0\nx.go()", "")
+        ("let x = a()\nlet ok = maybe() is .Some(x) && x.n > 0 || x.go() > 0", "")
+        ("let t = (a(), b(), a())\nt.3.go()", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, YES), dead) }
+}
+
+test "what a call fails with is the type of the only name in its catch" {
+    let more = "\nfn risky() -> u64 fails { B } { outside() }\nfn riskier() -> u64 fails { A, B } { outside() }"
+    std.test.assert_eq_str("one", idle("risky() catch { e => e.go() }", more), "A")
+    std.test.assert_eq_str("two", idle("riskier() catch { e => e.go() }", more), "")
+    std.test.assert_eq_str("unknown", idle("unknown() catch { e => e.go() }", more), "")
+}
+
+test "a variant's literal, a default and a const lead to their methods" {
+    let more = """
+
+        enum Shape { Box { @wire("size", of: 2) it: B, @app.skip @wire("n") n: u64 }, Dot }
+        fn Shape.size(s: Shape) -> B { b() }
+        fn shape() -> Shape { Shape.Dot }
+        @derive(Default) struct Held { it: B }
+        const HELD: Held = outside()
+        fn Held.back(h: Held) -> B { h.it }
+        """
+    for uses in [
+        "let s = Shape.Box { it: b(), n: 1 }\ns.size().go()"
+        "match shape() { .Box { it, .. } => it.go(), _ => 0 }"
+        "let h = Held.default()\nh.it.go()"
+        "app.HELD.back().go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "A") }
+}
+
+test "a field that is read, or an operation of an impl, is no method of another type" {
+    let more = """
+
+        struct Lamp { go: bool, n: u64 }
+        fn lamp() -> Lamp { outside() }
+        trait Goes { fn go(x: Self) -> u64 }
+        struct Car {}
+        impl Goes for Car { fn go(x: Car) -> u64 { 1 } }
+        struct Cart {}
+        fn cart() -> Cart { Cart {} }
+        """
+    std.test.assert_eq_str("field", idle("let l = lamp()\nif l.go { keep() }", more), "AB")
+    std.test.assert_eq_str("impl", idle("let c = Car {}\nc.go()", more), "AB")
+    std.test.assert_eq_str("neither", idle("cart().go()", more), "")
+}
+
+test "values that hold each other many times over are told without a long wait or a deep stack" {
+    let tuples: Vec<str> = ["let t0 = (b(), b())"]
+    for i in 1..40 { tuples.push("let t$i = if yes() { (t${i - 1}, t${i - 1}) } else { (t${i - 1}, t${i - 1}) }") }
+    tuples.push("t39.0.go()")
+    let _ = idle(std.text.join(tuples, "\n"), YES)
+    let deep = "${"(".repeat(500)}b()${")".repeat(500)}"
+    std.test.assert_eq_str("parentheses", idle("let _ = $deep.go()", YES), "A")
+    let chain: Vec<str> = ["let x0 = b()"]
+    for i in 1..500 { chain.push("let x$i = if yes() { x${i - 1} } else { x${i - 1} }") }
+    chain.push("x499.go()")
+    std.test.assert_eq_str("branches", idle(std.text.join(chain, "\n"), YES), "A")
+}
+
+test "a tuple after a field can start another statement or give the result of a branch" {
+    let more = """
+
+        fn A.mix(a: A, l: u64, r: u64) -> u64 { l + r }
+        struct Gate { mix: bool }
+        fn gate() -> Gate { outside() }
+        fn A.shine(a: A, f: u64 -> u64) -> u64 { f(1) }
+        struct Light { shine: bool }
+        fn light() -> Light { outside() }
+        """
+    let mix = "let lit = gate().mix\n(1, 2)"
+    std.test.assert_eq_str("new statement", found_of("A.mix", app(mix, "$TWO$more")), "unused-function:main.blood:app.A.mix")
+    let pair = "let xy = if light().shine { (1, 2) } else { (3, 4) }"
+    std.test.assert_eq_str("branch", found_of("A.shine", app(pair, "$TWO$more")), "unused-function:main.blood:app.A.shine")
+}
+
+test "an assertion can start with a comprehension, a group or a try result" {
+    let more = "\nfn work() -> u64 fails { B } { 1 }"
+    for uses in [
+        "assert (b()).go() == 1"
+        "assert [x.go() for x in list()].contains(1)"
+        "assert [b()][0].go() == 1"
+        "assert (try work()) is .Err(e) && e.go() == 1"
+        "let r = try work()\nif r is .Err(b) { b.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "A") }
+}
+
+test "a default in a variant leaves the type of the field and of its neighbours" {
+    let more = "\nenum Page { Open { seq: u64 = 1, @wire(\"b\") value: Option<B>=.None, other: A } }\nfn show() -> Page { outside() }"
+    std.test.assert_eq_str("default", idle("if show() is .Open { value: .Some(b), .. } { b.go() }", more), "A")
+    std.test.assert_eq_str("following", idle("if show() is .Open { other, .. } { other.go() }", more), "B")
+}
+
+test "pattern bindings reach the guard and a conjunction after parentheses" {
+    for body in [
+        "if (maybe() is .Some(x)) && x.go() > 0 {}"
+        "if (maybe() is .Some(x)) { x.go() }"
+        "match maybe() { .Some(x) if x.go() > 0 => 1, _ => 0 }"
+        "let v = match maybe() { .Some(x) if x.go() > 0 => 1, _ => 0 }"
+    ] { std.test.assert_eq_str(body, idle(body, ""), "A") }
+    for body in [
+        "let x = a()\nif !(maybe() is .Some(x)) { x.go() }"
+        "let x = a()\nif opaque(maybe() is .Some(x)) { x.go() }"
+        "let x = a()\nif (maybe() is .Some(x)) && x.go() > 0 {}\nx.go()"
+    ] { std.test.assert_msg(idle(body, "") != "A", body) }
+}

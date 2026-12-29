@@ -1,8 +1,6 @@
 /// Runs the chosen analyses over a project and gathers one report.
 namespace bandage.check
 
-pub const EVERYTHING: [bandage.rules.Group; 4] = [.Dead, .Architecture, .Duplication, .Complexity]
-
 pub struct Report {
     pub files: u32
     pub lines: u64
@@ -16,48 +14,111 @@ pub struct Report {
     pub notes: Vec<str>
 }
 
-pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } { recheck_with(p, mut Option<bandage.graph.Graph>.None, true, true) }
+/// Reused only within one project. A file may change its body without changing its declarations.
+pub struct Saved {
+    priv graph: Option<bandage.graph.Graph> = .None
+    priv shapes: bandage.copies.ShapeCache = bandage.copies.ShapeCache.new(false)
+    priv seeds: bandage.dupes.SeedCache = bandage.dupes.SeedCache.new(false)
+}
+
+/// Keep only the searches that watch repeats after a save.
+pub fn Saved.watching(config: bandage.config.Config) -> Saved {
+    Saved {
+        shapes: bandage.copies.ShapeCache.new(!(config.severity_of(.DuplicateFunction) is .Off))
+        seeds: bandage.dupes.SeedCache.new(!(config.severity_of(.CodeDuplication) is .Off))
+    }
+}
+
+pub fn Saved.revise(mut s: Saved, changes: Option<Vec<u64>>) { bandage.graph.revise(mut s.graph, changes) }
+
+pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } {
+    recheck(p, mut Saved {})
+}
 
 /// Runs both sides of an audit with the same graph where the declarations allow it.
 pub fn audit_pair(mut p: bandage.project.Project, move delta: Option<bandage.project.Delta>) -> (Report, Option<Report>) needs { std.tasks.Tasks } {
-    let saved: Option<bandage.graph.Graph> = .None
-    let report = recheck_with(p, mut saved, true, true)
+    // Both sides share symbol ids, and edited files have different batch numbers.
+    let saved = Saved { shapes: bandage.copies.ShapeCache.new(delta is .Some(_)) }
+    let report = recheck(p, mut saved)
     let .Some(d) = move delta else { return (report, .None) }
-    bandage.graph.revise(mut saved, p.swap_to(move d))
-    (report, .Some(recheck_with(p, mut saved, true, true)))
+    saved.revise(p.swap_to(move d))
+    (report, .Some(recheck(p, mut saved)))
 }
 
-pub fn recheck(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>) -> Report needs { std.tasks.Tasks } {
-    recheck_with(p, mut saved, true, true)
+pub fn recheck(p: bandage.project.Project, mut saved: Saved) -> Report needs { std.tasks.Tasks } {
+    recheck_with(p, mut saved, true)
 }
 
-/// Like `recheck`, skipping config `unmatched` notes and stats-only duplication work (unused on post-startup watch saves).
-pub fn recheck_update(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>) -> Report needs { std.tasks.Tasks } {
-    recheck_with(p, mut saved, false, false)
+/// A watch update uses neither unmatched config notes nor stats-only duplication work.
+pub fn recheck_update(p: bandage.project.Project, mut saved: Saved) -> Report needs { std.tasks.Tasks } {
+    recheck_with(p, mut saved, false)
 }
 
-priv fn recheck_with(p: bandage.project.Project, mut saved: Option<bandage.graph.Graph>, want_notes: bool, want_dupes_stats: bool) -> Report needs { std.tasks.Tasks } {
+/// File diagnostics need neither the graph nor the duplicate search. Keep the
+/// same order when combining results, including for findings with equal keys.
+priv fn file_rules(p: bandage.project.Project) -> (bandage.finding.Sink, u64) {
     let sink = bandage.finding.Sink.new(p.config)
     let lines: u64 = 0
+    let count: u64 = 0
     for f in p.files {
         lines += f.lines.to_u64()
-        if f.ignored { continue }
+        count += f.lints.len()
+        if f.ignore_definitions { continue }
         if f.fault is .Some(x) { sink.add(.ParseError, f.path, x.line, x.line, f.path, x.message) }
     }
-    // Neither half needs the other, and each has findings of rules the other never reports. The last runs on this
-    // thread, which has memory ready for the graph.
-    let ((duplication, copies), (used, notes)) = scope {
-        let task = fork { copy_rules(p, want_dupes_stats) }
-        if p.before is .Some(before) && !(p.config.severity_of(.NewAccess) is .Off) { bandage.access.check(p, before, mut sink) }
-        let result = graph_rules(p, mut saved, want_notes)
-        (std.tasks.Task.join_ok(move task), result)
+    sink.out.reserve(count)
+    if p.before is .Some(before) { bandage.access.check(p, before, mut sink) }
+    if p.groups.contains(.Bugs) { bug_rules(p, mut sink) }
+    if p.groups.contains(.Lint) { lint_rules(p, mut sink) }
+    (sink, lines)
+}
+
+priv fn recheck_with(p: bandage.project.Project, mut saved: Saved, want_details: bool) -> Report needs { std.tasks.Tasks } {
+    // The two searches run in parallel. Each has sole use of its cache and returns it without copying.
+    let shapes = std.sync.Mutex.new(std.mem.replace(mut saved.shapes, bandage.copies.ShapeCache.new(false)))
+    let seeds = std.sync.Mutex.new(std.mem.replace(mut saved.seeds, bandage.dupes.SeedCache.new(false)))
+    // Keep the graph on the calling thread, which already has memory for it.
+    let ((duplication, copies), (sink, lines), (used, notes)) = scope {
+        let task = fork { copy_rules(p, want_details, seeds, shapes) }
+        let files = fork { file_rules(p) }
+        let result = graph_rules(p, mut saved.graph, want_details)
+        (std.tasks.Task.join_ok(move task), std.tasks.Task.join_ok(move files), result)
     }
+    saved.shapes = std.sync.Mutex.into_inner(move shapes)
+    saved.seeds = std.sync.Mutex.into_inner(move seeds)
+    sink.out.reserve(used.len() + copies.len())
     sink.out.append_move(move used)
     sink.out.append_move(move copies)
     let suppressed = bandage.suppress.apply(p, mut sink)
     bandage.finding.sort(mut sink.out)
     let findings = std.mem.replace(mut sink.out, [])
     Report { files: p.files.len().to_u32(), lines, findings, suppressed, complex: .None, duplication, notes }
+}
+
+/// Duplicate domains are a property of the workspace. Watch saves replace only the edited
+/// files' observations. Count before applying suppressions so another file can still warn.
+priv fn lint_rules(p: bandage.project.Project, mut sink: bandage.finding.Sink) {
+    let domains: Map<str, u32> = Map.new()
+    if p.config.cache_keys {
+        for file in p.files {
+            for h in file.lints {
+                if h.rule is .CacheKeyDuplicateDomain {
+                    let _ = domains.update_or_insert(h.message.clone(), { => 1u32 }, { mut n => n += 1 })
+                }
+            }
+        }
+    }
+    for file in p.files {
+        for i in 0..file.lints.len() {
+            let h: view bandage.lint.Hit = file.lints[i]
+            if h.deferred { continue }
+            if h.rule is .CacheKeyDuplicateDomain {
+                if domains.lookup(h.message) is .Some(n) && n > 1 {
+                    sink.lint(file.path, h, i, "Cache domain `${h.message}` occurs $n times.")
+                }
+            } else { sink.lint(file.path, h, i, h.message) }
+        }
+    }
 }
 
 /// Leaves only the number of `high-complexity` warnings. A large project has thousands, which would bury
@@ -90,24 +151,49 @@ priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.
     let config: view bandage.config.Config = p.config
     let dead = p.groups.contains(.Dead)
     let arch = p.groups.contains(.Architecture)
-    if !dead && !arch { return (hard_functions(p), []) }
+    let lint = p.groups.contains(.Lint)
+    let effects = lint && for f in p.files { if f.effects.pending() { break true } } else { false }
+    let calls = lint && for f in p.files { if f.borrows.has_calls() { break true } } else { false }
+    let layouts = lint && for f in p.files { if f.layouts.pending() { break true } } else { false }
+    let receivers = lint && for f in p.files { if f.receivers.pending() { break true } } else { false }
+    let linked_lints = effects || calls || layouts || receivers
+    if !dead && !arch && !linked_lints { return (hard_functions(p), []) }
     let run_dead = dead && has_dead_rules(p, config)
     let run_deps = dead && has_deps_rules(config)
     let run_arch = arch && has_arch_rules(config)
     let notes_need_graph = want_notes && (config.layers.len() + config.boundaries.len() > 0)
-    if !run_dead && !run_deps && !run_arch && !notes_need_graph {
+    if !run_dead && !run_deps && !run_arch && !notes_need_graph && !linked_lints {
         let notes = if want_notes { unmatched_basic(p, config) } else { [] }
         return (hard_functions(p), notes)
     }
-    let g = bandage.graph.refresh(p, saved.take())
-    // Place the heaviest arm (`dead`) last so it runs on the main thread while lighter arms run concurrently.
-    let (unlisted, cycles, hard, notes, found) = all {
+    let (g, catalog) = scope {
+        let preparing = fork { bandage.check.effects.prepare(p, effects) }
+        let graph = bandage.graph.refresh(p, saved.take())
+        (graph, std.tasks.Task.join_ok(move preparing))
+    }
+    catalog.finish(p, g)
+    // Keep the reachability walk on the calling thread while the other checks run.
+    let (unlisted, cycles, hard, notes, (unused, late), copied, sized, found) = all {
         found_by(config, run_deps, { mut sink => bandage.deps.check(p, g, config, mut sink) })
         found_by(config, run_arch, { mut sink => bandage.arch.check(p, g, config, mut sink) })
         hard_functions(p)
         if want_notes { unmatched(p, g, config) } else { [] }
+        all {
+            found_by(config, effects, { mut sink => bandage.check.effects.judge(p, g, catalog, mut sink) })
+            found_by(config, effects, { mut sink => bandage.check.effects.judge_late(p, g, catalog, mut sink) })
+        }
+        found_by(config, calls || receivers, { mut sink =>
+            if calls { borrowed_arguments(p, g, mut sink) }
+            if receivers { check_receivers(p, g, mut sink) }
+        })
+        found_by(config, layouts, { mut sink => check_layouts(p, g, mut sink) })
         found_by(config, run_dead, { mut sink => run_dead_and_untested(p, g, config, mut sink) })
     }
+    found.reserve(unused.len() + late.len() + copied.len() + sized.len() + unlisted.len() + cycles.len() + hard.len())
+    found.append_move(move unused)
+    found.append_move(move late)
+    found.append_move(move copied)
+    found.append_move(move sized)
     found.append_move(move unlisted)
     found.append_move(move cycles)
     found.append_move(move hard)
@@ -116,8 +202,15 @@ priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.
 }
 
 priv fn run_dead_and_untested(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) needs { std.tasks.Tasks } {
-    // Neither needs the other. The last runs on this thread, and it takes the longest.
-    let (named, r) = all { bandage.dead.Named.of(p, g, config), bandage.reach.run(p, g, config) }
+    let want_exports = !config.closed_world && !(config.severity_of(.UnusedExport) is .Off)
+    let (named, r) = all {
+        bandage.dead.Named.of(p, g, config)
+        {
+            let reach = bandage.reach.run(p, g, config)
+            if want_exports { reach.find_unused(p, g) }
+            reach
+        }
+    }
     if p.before is .Some(before) && before.functions is .Some(old) {
         let (dead_out, untested_out) = all {
             found_by(config, true, { mut s => bandage.dead.check(p, g, r, named, config, mut s) })
@@ -141,6 +234,33 @@ priv fn hard_functions(p: bandage.project.Project) -> Vec<bandage.finding.Findin
     })
 }
 
+/// Reports what the files found. A pointer is reported where it is declared, since that is what has to change.
+priv fn bug_rules(p: bandage.project.Project, mut sink: bandage.finding.Sink) {
+    let checks: Map<str, Vec<bandage.finding.Place>> = Map.new()
+    for f in p.files {
+        for s in f.bugs.slices { sink.add(.Utf8Slice, f.path, s.line, s.line, s.name, "`${s.cut}` stops the program if it cuts a character in two") }
+        for k in f.bugs.checked {
+            let places = checks.remove(k.of) ?? []
+            places.push(bandage.finding.Place { path: f.path.clone(), line: k.line, end_line: k.line, note: "looks for NULL" })
+            checks.insert(k.of.clone(), move places)
+        }
+    }
+    if checks.len() == 0 { return }
+    let seen: Map<str, u32> = Map.new()
+    for f in p.files { for s in f.bugs.services { seen.insert(s.clone(), (seen.lookup(s) ?? 0) + 1) } }
+    for f in p.files {
+        for d in f.bugs.declared {
+            let service: view str = d.of[0..std.bytes.find_byte_opt(d.of, '.') ?? 0]
+            if seen.lookup(service) != .Some(1) { continue }
+            let .Some(places) = checks.remove(d.of) else { continue }
+            let first: view bandage.finding.Place = places[0]
+            let more = if places.len() == 1 { "" } else { " and ${places.len() - 1} more" }
+            let message = "a NULL from this stops the program before the check at ${first.path}:${first.line}$more"
+            sink.add_with_owned(.FfiNullCheck, f.path, d.line, d.line, d.name.clone(), move message, places.len().to_u32(), move places)
+        }
+    }
+}
+
 /// What `analysis` reports, when it was asked for.
 priv fn found_by(config: bandage.config.Config, asked: bool, analysis: |mut bandage.finding.Sink| -> ()) -> Vec<bandage.finding.Finding> {
     let sink = bandage.finding.Sink.new(config)
@@ -148,25 +268,26 @@ priv fn found_by(config: bandage.config.Config, asked: bool, analysis: |mut band
     std.mem.take(mut sink.out)
 }
 
-priv fn copy_rules(p: bandage.project.Project, want_stats: bool) -> (Option<bandage.dupes.Stats>, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
+priv fn copy_rules(p: bandage.project.Project, want_stats: bool,
+    seeds: std.sync.Mutex<bandage.dupes.SeedCache>, shapes: std.sync.Mutex<bandage.copies.ShapeCache>)
+    -> (Option<bandage.dupes.Stats>, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
     if !p.groups.contains(.Duplication) { return (.None, []) }
-    let need_dupes = want_stats || !(p.config.severity_of(.CodeDuplication) is .Off)
-    if !need_dupes {
-        let sink = bandage.finding.Sink.new(p.config)
-        bandage.copies.report(bandage.copies.find(p), mut sink)
-        return (.None, std.mem.take(mut sink.out))
+    let (copies, (stats, found)) = all {
+        shapes.with({ mut cache => bandage.copies.find(p, mut cache) })
+        seeds.with({ mut cache => blocks(p, want_stats, mut cache) })
     }
-    let (copies, (stats, found)) = all { bandage.copies.find(p), blocks(p) }
     let sink = bandage.finding.Sink.new(p.config)
     sink.out = move found
     bandage.copies.report(move copies, mut sink)
-    (.Some(stats), std.mem.take(mut sink.out))
+    (stats, std.mem.take(mut sink.out))
 }
 
-priv fn blocks(p: bandage.project.Project) -> (bandage.dupes.Stats, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
+priv fn blocks(p: bandage.project.Project, want_stats: bool, mut seeds: bandage.dupes.SeedCache)
+    -> (Option<bandage.dupes.Stats>, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
+    if !want_stats && p.config.severity_of(.CodeDuplication) is .Off { return (.None, []) }
     let sink = bandage.finding.Sink.new(p.config)
-    let stats = bandage.dupes.check(p, mut sink)
-    (stats, std.mem.take(mut sink.out))
+    let stats = bandage.dupes.check(p, mut sink, mut seeds)
+    (.Some(stats), std.mem.take(mut sink.out))
 }
 
 /// A setting that names nothing guards nothing, and is most likely a typo.

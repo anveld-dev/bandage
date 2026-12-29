@@ -1,0 +1,288 @@
+namespace bandage.check
+
+test "piped closure types and multi-param signatures preserve parameter and return types" {
+    let more = """
+        fn run_one(out: |B| -> B from {}) -> u64 {
+            let x = out(b())
+            x.go()
+        }
+        fn run_pair(on: |u64, u64| -> (B, B) from {}) -> u64 {
+            let (x, y) = on(1, 2)
+            x.go() + y.go()
+        }
+        fn run_zero(mk: || -> B from {}) -> u64 { mk().go() }
+        fn run_typed_body(f: |mut B| -> Result<(), Bad>) -> u64 { let _ = f(mut b()); 0 }
+        fn use_typed_body() -> u64 {
+            run_typed_body(|mut x: B| -> Result<(), Bad> {
+                let _ = x.go()
+                Result<(), Bad>.Ok(())
+            })
+        }
+        """
+    std.test.assert_eq_str("one", idle("let _ = run_one({ x => x })", more), "A")
+    std.test.assert_eq_str("pair", idle("let _ = run_pair({ x, y => (b(), b()) })", more), "A")
+    std.test.assert_eq_str("zero", idle("let _ = run_zero({ => b() })", more), "A")
+    std.test.assert_eq_str("typed body", idle("let _ = use_typed_body()", more), "A")
+}
+
+test "multi-param callbacks work in parenthesized brace and piped forms" {
+    let more = """
+        fn each_many(body: |mut B, str, u64| -> u64) -> u64 { body(mut b(), "x", 1) }
+        fn each_trailing(
+            body: |B| -> u64,
+        ) -> u64 { body(b()) }
+        """
+    for uses in [
+        "let _ = each_many({ x, s, n => x.go() + n })"
+        "let _ = each_many(|x, s, n| x.go() + n)"
+        "let _ = each_trailing({ x => x.go() })"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "A") }
+}
+
+test "math literals and closure types with dotted params do not leak or shadow math" {
+    let more = """
+        $PATH
+        fn mould(paint: |math.Vec3, math.Vec3| -> math.Vec3 from {}) -> u64 {
+            let (sum, n) = (math.Vec3.ZERO, 0.0f32)
+            let p = paint(sum, math.Vec3.ONE)
+            let _ = p.scale(n).length()
+            0
+        }
+        """
+    let idle_len = "unused-function:main.blood:app.Vec3.length"
+    for uses in [
+        "let _ = vec().go()\nlet w = math.Vec3 { x: 1.0, y: 2.0, z: 3.0 }\nlet _ = w.length()"
+        "let _ = vec().go()\nlet _ = math.Vec2 { x: 1.0, y: 2.0 }.lerp(math.Vec2.ZERO, 0.5).length()"
+    ] { std.test.assert_eq_str(uses, idle_with_math(uses, PATH), idle_len) }
+    std.test.assert_eq_str("mould", idle_with_math("let _ = vec().go()\nlet _ = mould({ a, b => a })", more), idle_len)
+}
+
+test "newline variant after a for loop does not turn its iterable into a struct literal" {
+    let more = """
+        const ITEMS: [B] = []
+        fn scan() -> Option<u64> {
+            for item in ITEMS {
+                let _ = item.go()
+            }
+            .None
+        }
+        """
+    std.test.assert_eq_str("for loop", idle("let _ = scan()", more), "A")
+}
+
+test "tuples with unfollowed trailing elements keep their arity across branches and lists" {
+    let more = "fn yes() -> bool { outside() }"
+    for uses in [
+        "let (x, s) = if yes() { (b(), 1) } else { (b(), -1) }\nlet _ = x.go()"
+        "for q in [(b(), -1), (b(), 1)] { let _ = q.0.go() }"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "A") }
+    std.test.assert_eq_str("mismatch stays conservative", idle("let (x, s) = if yes() { (b(), 1) } else { (a(), -1) }\nlet _ = x.go()", more), "")
+}
+
+test "coalesce uses its default expression when the left side is loose or unknown" {
+    let more = """
+        fn yes() -> bool { outside() }
+        fn ext() -> ext.Response { outside() }
+        """
+    for uses in [
+        "let mime = ext().headers.get(\"content-type\") ?? \"\"\nlet _ = mime.go()"
+        "let _ = (ext().query ?? \"\").split(\"&\")[0].go()"
+        "let xs = ext().lookup(1) ?? []\nxs.push(1)\nlet _ = xs.go()"
+        "let xs = if yes() { Vec.filled(4, 0u32) } else { [] }\nlet _ = xs.go()"
+        "let xs = Vec.filled(4, 0u32)\nlet _ = xs.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "AB") }
+    // Known non-loose left side wins, and empty-list elements stay conservative.
+    std.test.assert_eq_str("known lhs", idle("let x = maybe() ?? b()\nlet _ = x.go()", more), "A")
+    std.test.assert_eq_str("empty list element", idle("let xs = ext().lookup(1) ?? []\nxs.push(a())\nlet _ = xs[0].go()", more), "")
+}
+
+test "bundle and trait methods do not block inherent standard container methods" {
+    let bundle_more = """
+        fn table() -> std.Map<u64, B> { outside() }
+        bundle Net = { ext.Net }
+        fn Net.lookup(n: Net, k: u64) -> A { a() }
+        trait Store { fn get(s: Self, k: u64) -> A }
+        """
+    for uses in [
+        "let x = table().lookup(1) ?? b()\nlet _ = x.go()"
+        "let x = table().get(1) ?? b()\nlet _ = x.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, bundle_more), "A") }
+    let foreign_more = """
+        fn table() -> std.Map<u64, B> { outside() }
+        fn std.Map.lookup<K, V>(m: std.Map<K, V>, k: K) -> A { a() }
+        """
+    std.test.assert_eq_str("foreign override stays conservative", idle("let x = table().lookup(1)\nlet _ = x.go()", foreign_more), "")
+}
+
+test "TempDir, multi-segment std.compress, and std.url return closed standard types" {
+    let more = """
+        struct River { n: u64 }
+        fn River.path(r: River) -> str { "" }
+        fn River.len(r: River) -> u64 { r.n }
+        fn river() -> River { River { n: 1 } }
+        """
+    let both = "unused-function:main.blood:app.River.path\nunused-function:main.blood:app.River.len"
+    for uses in [
+        "let _ = river().n\nlet dir = std.r#test.TempDir.with_prefix(\"t\")?\nlet _ = \"$${dir.path()}/x\""
+        "let _ = river().n\nlet raw = std.compress.deflate.inflate_zlib(outside())?\nlet _ = raw.len()"
+        "let _ = river().n\nlet z = std.compress.zstd.compress(outside())\nlet _ = z.len()"
+        "let _ = river().n\nlet u = std.url.parse(\"https://example.test\")?\nlet _ = u.len()"
+    ] { std.test.assert_eq_str(uses, found(app(uses, more), [.Dead]), both) }
+}
+
+test "deriver-generated service enums resolve copied op parameters and synthesized fields" {
+    let more = """
+        struct Reply<T> { n: u64 }
+        fn Reply.done<T>(r: Reply<T>) -> u64 { r.n }
+        fn A.done(a: A) -> u64 { a.n }
+        @deriver(derive_proto, outputs: ["enum {T}.Req"], uses: [Reply, Option])
+        pub trait Proto {}
+        pub fn derive_proto(s: std.meta.Schema) -> std.meta.DerivePlan {
+            let info = std.meta.def_info(s, s.target)
+            let std.meta.DefShape.Service { ops, .. } = info.shape else { return outside() }
+            let (rep, opt) = (std.meta.declared_use(s, "app.Reply")?, std.meta.declared_use(s, "std.Option")?)
+            let variants: Vec<std.meta.Variant> = []
+            for op in ops {
+                let fields: Vec<std.meta.Field> = []
+                for p in op.sig.params {
+                    fields.push(std.meta.Field { name: p.name.clone(), ty: p.ty })
+                }
+                let reply_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: rep, args: [] })
+                fields.push(std.meta.Field { name: "reply", ty: reply_ty })
+                variants.push(std.meta.Variant { name: camel(op.sig.name), fields, attrs: [] })
+            }
+            std.meta.DerivePlan.Items { items: [std.meta.Item.Type { name: "$${info.name}.Req", variants }] }
+        }
+        @derive(Proto)
+        pub service Gate {
+            fn send_item(item: B, label: str) -> u32
+            fn ping()
+        }
+        fn handle(req: Gate.Req) -> u64 {
+            match req {
+                .SendItem { item, label, reply } => item.go() + label.len() + reply.done()
+                .Ping { reply } => reply.done()
+            }
+        }
+        """
+    let res = found(app("keep()\nlet _ = handle(outside())", "$TWO$more"), [.Dead])
+    assert res.contains("app.A.go")
+    assert res.contains("app.A.done")
+    assert !res.contains("app.B.go")
+    assert !res.contains("app.Reply.done")
+    // Unrecognized field stays conservative.
+    let unknown_more = """
+        $more
+        fn handle_other(req: Gate.Req) -> u64 {
+            match req {
+                .SendItem { mystery } => mystery.go()
+            }
+        }
+        """
+    let res_unknown = found(app("keep()\nlet _ = handle_other(outside())", "$TWO$unknown_more"), [.Dead])
+    assert !res_unknown.contains("app.A.go")
+}
+
+/// A deriver `name` whose enum `Req` has the parameters and a `to: A`, and whose `Ans` has a `to: B` and an `item: A`.
+fn two_enums(name: str) -> str {
+    """
+    pub fn $name(s: std.meta.Schema) -> std.meta.DerivePlan {
+        let info = std.meta.def_info(s, s.target)
+        let std.meta.DefShape.Service { ops, .. } = info.shape else { return outside() }
+        let (one, two) = (std.meta.declared_use(s, "app.A")?, std.meta.declared_use(s, "app.B")?)
+        let asked: Vec<std.meta.Variant> = []
+        let told: Vec<std.meta.Variant> = []
+        for op in ops {
+            let fields: Vec<std.meta.Field> = []
+            for p in op.sig.params { fields.push(std.meta.Field { name: p.name.clone(), ty: p.ty }) }
+            let to = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: one, args: [] })
+            fields.push(std.meta.Field { name: "to", ty: to })
+            asked.push(std.meta.Variant { name: camel(op.sig.name), fields, attrs: [] })
+        }
+        for op in ops {
+            let fields: Vec<std.meta.Field> = []
+            let back = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: two, args: [] })
+            fields.push(std.meta.Field { name: "to", ty: back })
+            let item = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: one, args: [] })
+            fields.push(std.meta.Field { name: "item", ty: item })
+            told.push(std.meta.Variant { name: camel(op.sig.name), fields, attrs: [] })
+        }
+        std.meta.DerivePlan.Items { items: [
+            std.meta.Item.Type { name: "$${info.name}.Req", variants: asked }
+            std.meta.Item.Type { name: "$${info.name}.Ans", variants: told }
+        ] }
+    }
+    """
+}
+
+const BOTH: str = """
+    @deriver(derive_both, outputs: ["enum {T}.Req", "enum {T}.Ans"], uses: [A, B])
+    pub trait Both {}
+    @derive(Both)
+    pub service Gate { fn send(item: B) }
+
+    """
+
+/// Which `go` is unused where `pattern` finds `v` in a value of the type `of`, whose deriver is in `more`.
+fn opened(of: str, pattern: str, more: str) -> str {
+    idle("let _ = f(outside())", "$more\nfn f(x: $of) -> u64 { match x { $pattern => v.go(), _ => 0 } }")
+}
+
+test "each enum of a deriver has the fields that its own plan gives it" {
+    let more = "$BOTH${two_enums("derive_both")}"
+    for (of, pattern, dead) in [
+        ("Gate.Req", ".Send { item: v, .. }", "A")
+        ("Gate.Req", ".Send { to: v, .. }", "B")
+        ("Gate.Ans", ".Send { item: v, .. }", "B")
+        ("Gate.Ans", ".Send { to: v, .. }", "A")
+        // Neither a field nor a variant that it has, and an enum that no output declares.
+        ("Gate.Req", ".Send { other: v, .. }", "")
+        ("Gate.Req", ".Sent { item: v, .. }", "")
+        ("Gate.Log", ".Send { item: v, .. }", "")
+        // Type arguments are not followed.
+        ("Gate.Req<A>", ".Send { item: v, .. }", "")
+    ] { std.test.assert_eq_str("$of $pattern", opened(of, pattern, more), dead) }
+}
+
+test "a service enum is read from the plan of its own deriver" {
+    // What the deriver calls in its own file is its plan. Any other plan there is not.
+    let calls = "$BOTH\npub fn derive_both(s: std.meta.Schema) -> std.meta.DerivePlan { try { plan(s)? } catch { _ => outside() } }\n${two_enums("plan")}"
+    std.test.assert_eq_str("wrapped", opened("Gate.Ans", ".Send { to: v, .. }", calls), "A")
+    std.test.assert_eq_str("of another deriver", opened("Gate.Ans", ".Send { to: v, .. }", calls.replace("plan(s)?", "app.far.plan(s)?")), "")
+    // Two services, each with its own deriver of the same enum name.
+    let other = two_enums("derive_other").replace("def: one", "def: three").replace("def: two", "def: one").replace("def: three", "def: two")
+    let more = "$BOTH${two_enums("derive_both")}\n@deriver(derive_other, outputs: [\"enum {T}.Req\"], uses: [A, B])\npub trait Other {}\n@derive(Other)\npub service Dock { fn send(item: A) }\n$other"
+    std.test.assert_eq_str("own deriver", opened("Dock.Req", ".Send { to: v, .. }", more), "A")
+    std.test.assert_eq_str("own service", opened("Dock.Req", ".Send { item: v, .. }", more), "B")
+    std.test.assert_eq_str("one enum from two derivers", opened("Gate.Req", ".Send { to: v, .. }", more.replace("@derive(Both)", "@derive(Both, Other)")), "")
+}
+
+test "a field of a service enum is only told where nothing else may fill it" {
+    let more = "$BOTH${two_enums("derive_both")}"
+    let to = "fields.push(std.meta.Field { name: \"to\", ty: to })"
+    let copied = "fields.push(std.meta.Field { name: p.name.clone(), ty: p.ty })"
+    for (field, was, now) in [
+        ("item", copied.clone(), "if p.by_ref { fields.push(std.meta.Field { name: p.name.clone(), ty: far(p) }) } else { $copied }")
+        ("item", copied.clone(), "if p.by_ref { wrap(s, mut fields, p) } else { $copied }")
+        ("item", "camel(op.sig.name)", "\"Do$${camel(op.sig.name)}\"")
+        ("item", "fn send(item: B)", "fn send<B>(item: B)")
+        ("item", "service Gate {", "service Gate<B> {")
+        ("to", to.clone(), "if op.quiet { fields.push(std.meta.Field { name: \"to\", ty: far(p) }) } else { $to }")
+        ("to", to.clone(), "$to\nfields[0].ty = far(op)")
+        ("to", "let asked: Vec<std.meta.Variant> = []", "let asked = common(s)")
+        ("to", "std.meta.DerivePlan.Items", "asked.push(common(s))\nstd.meta.DerivePlan.Items")
+        ("to", "let std.meta.DefShape.Service { ops, .. } = info.shape else { return outside() }", "let std.meta.DefShape.Struct { ops, .. } = info.shape else { return app.far.plan(s) }")
+        ("to", "let asked:", "if odd(s) { one = two }\nlet asked:")
+        ("to", "let asked:", "let (one, _) = (two, two)\nlet asked:")
+    ] {
+        assert more.contains(was)
+        std.test.assert_eq_str("$field: $now", opened("Gate.Req", ".Send { $field: v, .. }", more.replace(was, now)), "")
+    }
+}
+
+test "renaming service variants cannot choose between conflicting parameter types" {
+    let service = BOTH.replace("fn send(item: B)", "fn send(item: B)\nfn ping(item: A)")
+    let more = "$service${two_enums("derive_both")}".replace("camel(op.sig.name)", "next_name(op.sig.name)")
+    std.test.assert_eq_str("conflicting parameter", opened("Gate.Req", ".Send { item: v, .. }", more), "")
+    std.test.assert_eq_str("same type", opened("Gate.Req", ".Send { item: v, .. }", more.replace("ping(item: A)", "ping(item: B)")), "A")
+}

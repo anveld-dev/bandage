@@ -11,7 +11,7 @@ fn checked(files: Vec<(str, str)>, settings: str) -> (u64, Vec<bandage.finding.F
         let config = bandage.config.parse(settings)?
         let p = provide { bandage.source.Held(all.clone()) } { bandage.project.build(bandage.source.of(all), config, [.Duplication])? }
         let sink = bandage.finding.Sink.new(config)
-        let stats = bandage.dupes.check(p, mut sink)
+        let stats = bandage.dupes.check(p, mut sink, mut bandage.dupes.SeedCache.new(false))
         (stats.duplicated, sink.out.clone())
     } catch {
         bandage.config.Bad { message } => { assert message == ""; (0, []) }

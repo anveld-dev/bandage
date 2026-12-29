@@ -1,0 +1,207 @@
+/// Follow the expressions that choose the names and types of a deriver's generated
+/// functions. This never runs project code. An unknown value, ambiguity or exhausted
+/// budget leaves all possible receivers live.
+namespace bandage.derived
+
+@derive(Copy, Eq)
+pub struct Call { pub first: u32, pub last: u32, pub dest: u32, pub method: bool, pub shadowed: bool }
+
+@derive(Eq)
+pub struct Routine {
+    pub body: bandage.syntax.BuilderBody
+    pub node: u32
+    pub name: u32
+    pub method: bool
+    pub owner: u32
+    pub on_enum: bool
+    pub writes: bool
+    pub calls: Vec<Call> = []
+    pub variants: Vec<u32> = []
+}
+
+/// Calls are linked in token order. A name can resolve to several methods.
+fn Routine.at(f: Routine, index: u32) -> [Call] {
+    let (lo, hi) = (0u64, f.calls.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.calls[mid].last < index { lo = mid + 1 } else { hi = mid }
+    }
+    while hi < f.calls.len() && f.calls[hi].last == index { hi += 1 }
+    f.calls[lo..hi]
+}
+
+@derive(Eq)
+pub struct Plan { pub start: u32 = bandage.lex.NO_ID, pub uses: Vec<Vec<u32>> = [], pub code: Vec<Routine> = [] }
+
+/// Only visit helpers that can construct an item. A helper that merely returns
+/// a type or a name will be read on demand when an item needs its result.
+pub fn Plan.finish(mut plan: Plan) {
+    let callers: Vec<Vec<u32>> = [[] for _ in plan.code]
+    let todo: Vec<u32> = []
+    for i in 0..plan.code.len() {
+        if plan.code[i].writes { todo.push(i.to_u32()) }
+        for call in plan.code[i].calls { callers[call.dest.to_u64()].push(i.to_u32()) }
+    }
+    // A reachable builder can be passed as a value, e.g. in a table of
+    // functions. Without its argument sites we cannot rule out another type.
+    let linked = Vec.filled(plan.code.len(), false)
+    let calls: Vec<u32> = [plan.start]
+    while calls.try_pop() is .Some(i) {
+        if linked[i.to_u64()] { continue }
+        linked[i.to_u64()] = true
+        for call in plan.code[i.to_u64()].calls { calls.push(call.dest) }
+    }
+    for i in todo { if !linked[i.to_u64()] { plan.start = bandage.lex.NO_ID; return } }
+    while todo.try_pop() is .Some(i) {
+        for caller in callers[i.to_u64()] {
+            if plan.code[caller.to_u64()].writes { continue }
+            plan.code[caller.to_u64()].writes = true
+            todo.push(caller)
+        }
+    }
+}
+
+/// The expression at a site sees the bindings from when it was written, even
+/// when it becomes a parameter of a call in a different file.
+@derive(Copy)
+priv enum Value { Expr, Schema, Target, Info, Shape, Fields(u64), Name, Uses, Use(u64), Updated(u32), Appended(u32), Number(u64), Callback }
+
+@derive(Copy)
+struct Site { fn_id: u32, at: u32, end: u32, env: u32, kind: Value = .Expr }
+
+/// Keep a single loop from consuming the entire plan budget.
+const ITERATIONS: u64 = 128
+
+const UNKNOWN: Site = Site { fn_id: bandage.lex.NO_ID, at: 0, end: 0, env: 0 }
+
+@derive(Copy)
+struct Local { sym: u32, value: Site, next: u32, binding: u32, owner: u32 }
+
+@derive(Copy)
+struct Source {
+    names: view bandage.lex.Names
+    plan: view Plan
+    kind: bandage.syntax.ItemKind
+    target: view str
+    fields: u64
+}
+
+/// A generated method can state its type directly or return the result of
+/// a single function call. In either case the graph resolves the names.
+@derive(Eq)
+pub enum Generated { Signature(Vec<u32>), Factory(Vec<u32>) }
+
+/// As with local bindings, each write leaves the previous value available
+/// to any expression that read it before this assignment.
+struct Update { base: Site, field: u32, value: Site }
+
+struct Run {
+    updates: Vec<Update> = []
+    locals: Vec<Local>
+    full: str
+    result: Option<Generated>
+    left: u32
+    unknown: bool = false
+    unknown_iteration: bool = false
+}
+
+pub fn returns(names: bandage.lex.Names, plan: Plan, kind: bandage.syntax.ItemKind, target: str, fields: u64, suffix: str) -> Option<Generated> {
+    if plan.start == bandage.lex.NO_ID { return .None }
+    let c = Source { names, plan, kind, target, fields }
+    let r = Run { locals: [], full: "$target.$suffix", result: .None, left: 65536 }
+    let _ = r.call(c, plan.start, [], true, 0)
+    if r.unknown { .None } else { move r.result }
+}
+
+fn Source.read(c: Source, s: Site) -> bandage.tokens.Tokens from { c } {
+    c.plan.code.view_of()[s.fn_id.to_u64()].body.source(c.names)
+}
+
+fn Site.span(s: Site, at: u32, end: u32) -> Site { Site { at, end, ..s } }
+
+fn Site.known(s: Site) -> bool { s.fn_id != bandage.lex.NO_ID && s.at < s.end }
+
+fn Run.step(mut r: Run, depth: u32) -> bool {
+    if r.unknown || r.left == 0 || depth > 80 { r.unknown = true; return false }
+    r.left -= 1
+    true
+}
+
+fn Run.bind(mut r: Run, env: u32, sym: u32, value: Site, owner: u32 = bandage.lex.NO_ID) -> u32 {
+    let binding = r.locals.len().to_u32() + 1
+    r.locals.push(Local { sym, value, next: env, binding, owner })
+    r.locals.len().to_u32()
+}
+
+fn Run.replace(mut r: Run, env: u32, old: Local, value: Site) -> u32 {
+    r.locals.push(Local { next: env, value, ..old })
+    r.locals.len().to_u32()
+}
+
+fn Run.local(r: Run, env: u32, sym: u32) -> Option<Local> {
+    let i = env
+    while i > 0 {
+        let b = r.locals[i.to_u64() - 1]
+        if b.sym == sym { return .Some(b) }
+        i = b.next
+    }
+    .None
+}
+
+fn Run.lookup(r: Run, env: u32, sym: u32) -> Option<Site> {
+    if r.local(env, sym) is .Some(b) { .Some(b.value) } else { .None }
+}
+
+/// Carry a definite assignment out of a taken branch, without copying any
+/// binding introduced by the branch itself or reviving a shadowed name.
+fn Run.assigned(mut r: Run, outer: u32, inner: u32) -> u32 {
+    let writes: Vec<Local> = []
+    let i = inner
+    while i > outer {
+        let x = r.locals[i.to_u64() - 1]
+        if x.binding <= outer && r.local(outer, x.sym) is .Some(old) && old.binding == x.binding {
+            writes.push(x)
+        }
+        i = x.next
+    }
+    // The chain starts at the newest binding. Replay changes in source order.
+    writes.reverse()
+    let env = outer
+    for x in writes {
+        env = r.replace(env, x, x.value)
+    }
+    env
+}
+
+fn find(t: bandage.tokens.Tokens, from: u32, end: u32, want: u32) -> u32 {
+    let i = from
+    while i < end && t.sym(i) != want { i = t.past(i) }
+    std.num.min(i, end)
+}
+
+fn meta(t: bandage.tokens.Tokens, at: u32, name: str) -> bool {
+    t.sym(at) == bandage.lex.STD && t.path_end(at) == at + 4 && t.text(at + 2) == "meta" && t.text(at + 4) == name
+}
+
+fn parts(t: bandage.tokens.Tokens, s: Site, open: u32) -> Vec<Site> {
+    let out: Vec<Site> = []
+    if open >= s.end || !bandage.lex.is_open(t.sym(open)) { return out }
+    let end = t.partner(open)
+    let i = open + 1
+    while i < end {
+        let stop = bandage.tokens.param_end(t.tokens.view_of(), t.pairs.view_of(), i, end)
+        out.push(s.span(i, stop))
+        i = bandage.tokens.next_param(t.tokens.view_of(), stop)
+    }
+    out
+}
+
+fn field(t: bandage.tokens.Tokens, s: Site, open: u32, name: str) -> Site {
+    for part in parts(t, s, open) {
+        if t.text(part.at) == name {
+            if part.end == part.at + 1 { return part }
+            if t.sym(part.at + 1) == bandage.lex.COLON { return part.span(part.at + 2, part.end) }
+        }
+    }
+    UNKNOWN
+}

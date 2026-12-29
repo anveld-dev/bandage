@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Compare bandage lint and blood lint on disposable copies of Bandage or Blood.
+
+By default, warm up once and alternate tools after each edit to Bandage.
+--blood-root uses a new copy and empty workspace cache for each pair, then
+times the unchanged rerun and one numeric edit. Blood also checks the program.
+"""
+import argparse, hashlib, json, os, pathlib, re, shutil, statistics, subprocess, tempfile, time
+
+HOME = pathlib.Path(__file__).resolve().parent.parent
+CHANGES = (("src/lint/text.blood", "GUARD_BUDGET"),
+           ("src/lint/cloning.blood", "MOST_USES"),
+           ("src/lint/effects.blood", "MOST_CALLS"))
+BLOOD_CHANGES = (("compiler/lint/copy_rules/borrow_arg.blood", "COPY_PATH_BLOCK_CAP"),
+                 ("std/sort.blood", "SORT_PERM_LANE_MAX_ITEM"),
+                 ("pkg/csv/escape.blood", "SCRATCH_INIT"),
+                 ("pkg/time/load.blood", "MAX_ZONE_NAME_LEN"))
+
+
+def edit(root, change):
+    module, name = change
+    path = root / module
+    text = path.read_bytes()
+    match = re.search(rb"^(?:priv )?const " + name.encode() + rb": u(?:32|64) = (\d+)\r?$", text, re.M)
+    if not match:
+        raise SystemExit(f"Update the benchmark edit for {name} in {module}")
+    value = str(int(match[1]) + 1).encode()
+    path.write_bytes(text[:match.start(1)] + value + text[match.end(1):])
+
+
+def measure(root, exe, env):
+    start = time.perf_counter()
+    run = subprocess.run([exe, "lint", "--json"], cwd=root, env=env, capture_output=True)
+    ms = (time.perf_counter() - start) * 1000
+    try:
+        doc = json.loads(run.stdout)
+    except ValueError:
+        doc = None
+    if run.returncode not in (0, 1) or not isinstance(doc, dict) or not isinstance(doc.get("findings"), list):
+        why = (run.stderr or run.stdout)[:800].decode(errors="replace")
+        raise SystemExit(f"{exe} produced no lint report (exit {run.returncode})\n{why}")
+    if doc.get("summary", doc).get("errors", 0):
+        raise SystemExit(f"{exe} reported errors, stopping the benchmark")
+    return ms, doc["findings"]
+
+
+def copy_blood(source, root):
+    # Include workspace manifests and fixtures, skip checkout metadata and build artifacts.
+    for base, dirs, files in os.walk(source):
+        base = pathlib.Path(base)
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "node_modules"]
+        for name in files:
+            if name.endswith((".blood", ".🩸")) or name in ("package.lock", "blood-lint.json", "bandage.toml"):
+                dest = root / base.relative_to(source) / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(base / name, dest)
+
+
+def blood_pair(source, commands, env, i, samples):
+    change = BLOOD_CHANGES[i % len(BLOOD_CHANGES)]
+    print(f"Pair {i + 1}, editing {change[0]}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="bandage-blood-bench-") as tmp:
+        root = pathlib.Path(tmp) / "project"
+        if root.is_relative_to(source):
+            raise SystemExit("Set TMPDIR outside the Blood checkout")
+        copy_blood(source, root)
+        cache = pathlib.Path(tmp) / "cache"
+        cache.mkdir()
+        env = dict(env, BLOOD_CACHE_DIR=str(cache))
+        order = commands[::-1] if i % 2 else commands
+
+        def record(exe, case):
+            ms, findings = measure(root, exe, env)
+            if not findings:
+                raise SystemExit(f"{exe} returned an empty report on Blood")
+            samples[case][exe].append(ms)
+            print(f"  {case} {pathlib.Path(exe).name} {ms:.2f} ms, {len(findings)} findings", flush=True)
+            # Check the actual diagnostics outside the timer. Parallelism can change their order.
+            if case != "edited":
+                rows = sorted(json.dumps(f, sort_keys=True) for f in findings)
+                return hashlib.sha256("\n".join(rows).encode()).digest()
+
+        for exe in order:
+            first = record(exe, "fresh")
+            if record(exe, "unchanged") != first:
+                raise SystemExit(f"{exe} changed its findings on the unchanged rerun")
+        edit(root, change)
+        for exe in reversed(order):
+            record(exe, "edited")
+
+
+def bandage_edits(commands, env, edits, samples):
+    with tempfile.TemporaryDirectory(prefix="bandage-lint-bench-") as tmp:
+        root = pathlib.Path(tmp)
+        shutil.copytree(HOME / "src", root / "src")
+        for name in ("package.blood", "package.lock", "main.blood", "bandage.toml", "blood-lint.json"):
+            if (HOME / name).is_file():
+                shutil.copyfile(HOME / name, root / name)
+        for exe in commands:
+            measure(root, exe, env)
+        for i in range(edits):
+            edit(root, CHANGES[i % len(CHANGES)])
+            for exe in (commands[::-1] if i % 2 == 0 else commands):
+                ms, _ = measure(root, exe, env)
+                samples["edited"][exe].append(ms)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--blood-root", type=pathlib.Path, help="Blood v0.0.26 source checkout")
+    parser.add_argument("--edits", type=int, help="default 10 for Bandage or 4 for Blood")
+    workers = parser.add_mutually_exclusive_group()
+    workers.add_argument("--threads", type=int, help="workers for each tool (default 8)")
+    workers.add_argument("--default-workers", action="store_true", help="let each runtime choose its own worker count")
+    args = parser.parse_args()
+    if args.threads is None:
+        args.threads = 8
+    if args.edits is None:
+        args.edits = len(BLOOD_CHANGES) if args.blood_root else 10
+    if args.edits < 1 or args.threads < 1:
+        parser.error("--edits and --threads must be positive")
+    if not os.access(HOME / "bandage", os.X_OK) or not shutil.which("blood"):
+        parser.error("build ./bandage and put blood on PATH first")
+    env = os.environ.copy()
+    for key in ("BLOOD_THREADS", "BLOOD_JOBS"):
+        if args.default_workers:
+            env.pop(key, None)
+        else:
+            env[key] = str(args.threads)
+    commands = [HOME / "bandage", "blood"]
+    cases = ("fresh", "unchanged", "edited") if args.blood_root else ("edited",)
+    samples = {case: {exe: [] for exe in commands} for case in cases}
+    if args.blood_root:
+        source = args.blood_root.resolve()
+        inputs = ["workspace.blood", "package.blood"] + [p for p, _ in BLOOD_CHANGES[:args.edits]]
+        if not all((source / name).is_file() for name in inputs):
+            parser.error("--blood-root must point to the Blood v0.0.26 source tree")
+        # These options bypass Blood's saved lint report, even on unchanged input.
+        for flag in ("BLOOD_QUERY_V2_COLD", "BLOOD_NO_VERDICT_CACHE", "BLOOD_RT_NOCACHE", "BLOOD_VERIFY"):
+            env.pop(flag, None)
+        for i in range(args.edits):
+            blood_pair(source, commands, env, i, samples)
+    else:
+        bandage_edits(commands, env, args.edits, samples)
+    edit_label = "edit" if args.edits == 1 else "edits"
+    worker_label = "worker" if args.threads == 1 else "workers"
+    workers_used = "default workers" if args.default_workers else f"{args.threads} {worker_label}"
+    print(f"{args.edits} {edit_label}, {workers_used}")
+    for case, pairs in samples.items():
+        for exe, times in pairs.items():
+            print(f"{case} {pathlib.Path(exe).name} lint --json   median {statistics.median(times):.2f} ms"
+                  f"   range {min(times):.2f} to {max(times):.2f} ms")
+        fast, slow = sorted(commands, key=lambda exe: statistics.median(pairs[exe]))
+        ratio = statistics.median(pairs[slow]) / statistics.median(pairs[fast])
+        print(f"  {pathlib.Path(slow).name} took {ratio:.2f}× as long as {pathlib.Path(fast).name}")
+
+
+if __name__ == "__main__":
+    main()

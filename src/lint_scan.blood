@@ -1,0 +1,21 @@
+namespace bandage.lint
+
+/// All families read the same file-local token table. Hits own only what will be reported.
+pub fn scan(c: Code, mut effects: bandage.lint.effects.Links, mut borrows: bandage.lint.cloning.Borrows,
+            mut layouts: bandage.lint.types.Layouts, mut receivers: Queries) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    bandage.lint.locals.scan(c, mut out)
+    bandage.lint.failures.scan(c, mut out)
+    bandage.lint.assertions.scan(c, mut out)
+    bandage.lint.text.scan(c, mut out)
+    bandage.lint.flow.scan(c, mut out)
+    bandage.lint.effects.collect(c, mut out, mut effects)
+    bandage.lint.types.collect(c, mut out, mut layouts)
+    bandage.lint.cloning.scan(c, mut out, mut borrows)
+    bandage.lint.collections.scan(c, mut receivers.direct, mut out)
+    bandage.lint.naming.scan(c, mut out)
+    if c.config.cache_keys && !c.in_tests {
+        bandage.lint.keys.scan(c, mut receivers, mut out)
+    }
+    out
+}

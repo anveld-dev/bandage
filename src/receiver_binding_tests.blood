@@ -1,0 +1,52 @@
+/// Names that a pattern, a literal or a closure binds, with the type that the source tells.
+namespace bandage.check
+
+test "a pattern ends with its line and does not hide names in the next" {
+    std.test.assert_eq_str("assert", idle("let x = b()\nassert maybe() is .None\nassert same(x) == x\nx.go()", ""), "A")
+    std.test.assert_eq_str("call", idle("let x = b()\nlet _ = maybe() is .None\nkeep_it(mut x)\nx.go()", "fn keep_it(mut x: B) {}"), "A")
+    // One that goes on in the next line still hides them.
+    std.test.assert_eq_str("alternatives", idle("let x = a()\nif either() is .One(_)\n| .Two { b: x, .. } { x.go() }", ""), "")
+}
+
+test "the value of a call stays known behind catch and try" {
+    for (uses, expected) in [
+        ("let x = hard() catch { _ => return }\nx.go()", "A")
+        ("let .Ok(x) = try hard() else { return }\nx.go()", "A")
+        ("match try hard() { .Ok(x) => x.go(), .Err(_) => 0 }", "A")
+        ("match try hard() { .Ok(_) => 0, .Err(x) => x.go() }", "")
+        // The failure is handled and the option stays.
+        ("let x = hard_maybe() catch { _ => return }\nif x is .Some(y) { y.go() }", "B")
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), expected) }
+}
+
+test "a default in parentheses leaves the type of what it is for" {
+    std.test.assert_eq_str("call", idle("let _ = (hard() ?? b()).go()", ""), "A")
+    std.test.assert_eq_str("option", idle("let _ = (maybe() ?? pair().b).go()", ""), "A")
+    std.test.assert_eq_str("comparison", idle("let _ = (hard() ?? b() == outside()).go()", ""), "")
+}
+
+test "the items of a list literal are what is told of them and nothing else" {
+    std.test.assert_eq_str("item", idle("let xs = [outside()]\nxs[0].go()", ""), "")
+    std.test.assert_eq_str("told", idle("let xs = [b()].pop()\nxs.go()", ""), "A")
+    // A project with declarations of its own in `std` has no `Vec` there.
+    std.test.assert_eq_str("own std", idle("let xs = [b() for _ in 0..2]\nxs[0].go()\nfor x in xs { x.go() }", "fn std.str.shout(s: str) -> str { s }"), "A")
+}
+
+test "a trailing closure of a function by its path takes what that passes" {
+    let more = """
+        fn each_b(n: u64, body: |B| -> u64) -> u64 { body(b()) }
+        fn each_of<T>(x: T, body: |T| -> u64) -> u64 { body(x) }
+        """
+    std.test.assert_eq_str("told", idle("each_b(1) { x => x.go() }", more), "A")
+    std.test.assert_eq_str("path", idle("app.each_b(1) { mut x => x.go() }", more), "A")
+    std.test.assert_eq_str("type argument", idle("each_of<B>(b()) { x => x.go() }", more), "A")
+    std.test.assert_eq_str("from the argument", idle("each_of(b()) { x => x.go() }", more), "A")
+    std.test.assert_eq_str("unknown", idle("each_of(outside()) { x => x.go() }", more), "")
+    std.test.assert_eq_str("outside", idle("elsewhere.each(1) { x => x.go() }", more), "")
+}
+
+test "the names of a tuple in a for call no function called the same" {
+    let more = "fn fill() -> bool { true }"
+    std.test.assert_eq_str("tuple", found(app("for (tag, fill) in [(1, true)] { if fill { let _ = tag } }", more), [.Dead]), "unused-function:main.blood:app.fill")
+    std.test.assert_eq_str("after it", found(app("for (tag, fill) in [(1, true)] { let _ = tag }\nlet _ = fill()", more), [.Dead]), "")
+}

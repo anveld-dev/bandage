@@ -1,0 +1,165 @@
+/// Which type a value has that a guard, a number without a type, a derive or the end of a loop tells. `idle` is that of the
+/// receiver tests, and `shown` that of the number tests.
+namespace bandage.check
+
+fn check_idle(cases: [(str, str)], more: str = "") needs { std.test.Asserts } {
+    let wrong: Vec<str> = []
+    for (uses, unused) in cases {
+        let got = idle(uses, more)
+        if got != unused { wrong.push("$uses => $got, not $unused") }
+    }
+    std.test.assert_eq_str("cases", std.text.join(wrong, "\n"), "")
+}
+
+test "a guard uses the names of its pattern and gives none, whatever the pattern begins with" {
+    check_idle([
+        ("match (maybe(), maybe()) {\n(.Some(x), .Some(y)) if y.n > 0 => y.go() / x.go()\n_ => 0\n}", "A")
+        ("match (maybe(), maybe()) { (.Some(x), .Some(y)) if y.n > 0 && x.n > y.n => y.go(), _ => 0 }", "A")
+        ("match (pair().a, pair().b) { (x, y) if x.n > y.n => y.go(), _ => 0 }", "A")
+        ("match b() { x if x.n > 0 => x.go(), _ => 0 }", "A")
+        // The name stands alone in the guard, where it looks like one of the pattern.
+        ("match (maybe(), maybe()) { (.Some(x), .Some(y)) if y == x => y.go() / x.go(), _ => 0 }", "A")
+        ("match (maybe(), 1) { (.Some(x), n) if n > 0 && fits(x) => x.go(), _ => 0 }", "A")
+        ("match b() { x if fits(x) => x.go(), _ => 0 }", "A")
+        // Another arm gives the name another type.
+        ("match either() { .One(x) if x.n > 0 => x.go(), .Three(x) if x.n > 0 => x.go(), _ => 0 }", "")
+        // Nothing says what is matched.
+        ("match (outside(), 1) { (.Some(x), y) if y > 0 => x.go(), _ => 0 }", "")
+        // The name in the guard is another one here.
+        ("let y = a()\nmatch (maybe(), 1) { (.Some(x), n) if y.go() > n => x.n, _ => 0 }", "B")
+    ])
+    check_all([
+        ("match (some(), some()) { (.Some(x), .Some(y)) if y > 0 => { y.show(); x.wide().show() }, _ => {} }", "u32 u64")
+        ("match (some(), some()) {\n(.Some(x), .Some(y)) if y > 0 =>\n    x.show()\n_ => {}\n}", "u32")
+        ("match (some(), some()) { (.Some(x), .Some(y)) => y.show(), _ => {} }", "u32")
+    ], "enum Maybe { Some(u32), None }\nfn some() -> Maybe { outside() }")
+}
+
+test "patterns of several variants may name their type and give more than one name" {
+    let more = """
+
+        enum Part { Head { it: B, rest: Vec<A> }, Tail { rest: Vec<A>, last: B }, Both { it: A, last: B }, Lone(B), Other(B) }
+        fn part() -> Part { outside() }
+        """
+    check_idle([
+        ("match part() {\nPart.Head { rest, .. }\n| Part.Tail { rest, .. } => rest[0].go()\n_ => 0\n}", "B")
+        ("match part() { .Head { it: x, .. } | .Tail { last: x, .. } => x.go(), _ => 0 }", "A")
+        ("match part() { app.Part.Tail { last, .. } | app.Part.Both { it: _, last } => last.go(), _ => 0 }", "A")
+        ("match outside() { Part.Lone(x) | Part.Other(x) => x.go(), _ => 0 }", "A")
+        // They do not agree.
+        ("match part() { Part.Head { it, .. } | Part.Both { it, .. } => it.go(), _ => 0 }", "")
+        ("match outside() { .Lone(x) | .Other(x) => x.go(), _ => 0 }", "")
+    ], more)
+}
+
+test "something can be called on what branches give" {
+    check_idle([
+        ("let n: u64 = 0\nn = if n > 1 { b() } else { pair().b }.go()", "A")
+        ("keep()\nif list().len() > 1 { b() } else if list().len() > 2 { pair().b } else { b() }.go()", "A")
+        ("say(match maybe() { .Some(x) => x, .None => b() }.go())", "A")
+        ("say(provide { Things } { pair().b }.go())", "A")
+        ("say(if n > 1 { b() } else { outside() }.go())", "A")
+        ("say(if n > 1 { b() } else { a() }.go())", "")
+        ("say(if n > 1 { outside() } else { outside() }.go())", "")
+        // A variant on the next line is no call.
+        ("if n > 1 { b() } else { b() }\n.Some(a().go())", "B")
+    ])
+}
+
+test "a loop gives what it breaks with" {
+    check_idle([
+        ("let x = for y in list() { if y.n > 1 { break y } } else { return }\nx.go()", "A")
+        ("let x = for y in list() { if y.n > 1 { break y } } else { b() }\nx.go()", "A")
+        ("let x = while keep() { for z in [a()] { break z }; break b() } else { fail Bad {} }\nx.go()", "A")
+        ("let x = for y in list() { if y.n > 1 { break y }; break a() } else { return }\nx.go()", "")
+        ("let x = for y in outside() { break y } else { return }\nx.go()", "")
+    ])
+}
+
+test "a piped closure with several parameters takes them from the call" {
+    let more = """
+
+        fn Box.each<T>(b: Box<T>, n: u64, f: |mut A, T| -> ()) {}
+        fn Box.fold<T>(b: Box<T>, f: |T, A| -> u64, n: u64) {}
+        """
+    check_idle([
+        ("boxed().each(1, |mut x, y| { y.go() })", "A")
+        ("boxed().each(1, |x, y| x.go())", "B")
+        ("let c = boxed()\nc.each(1, |mut p, q| { c.each(2, |mut x, y| { let n = y.go() + q.go() }) })", "A")
+        // It need not be the last argument.
+        ("boxed().fold(|x, y| x.go(), 1)", "A")
+        ("boxed().fold(|x, y| y.go(), 1)", "B")
+    ], more)
+}
+
+test "a trait that a type derives says what its operations return" {
+    let more = """
+
+        @deriver(make_tag)
+        trait Tag { fn tag(x: Self) -> B; fn back(x: B) -> Option<Self> }
+        @deriver(make_mark)
+        trait Mark { fn mark(x: Self) -> B }
+        @deriver(make_mark)
+        trait Note { fn mark(x: Self) -> A }
+        @derive(Tag) enum Kind { One, Two }
+        @derive(app.Mark, Copy) struct Spot { n: u64 }
+        @derive(Mark, Note) struct Twice { n: u64 }
+        struct Plain { n: u64 }
+        @derive(app.Mark) fn shape(x: u64) -> u64 { x }
+        @derive(Tag) fn shape2(x: u64) -> u64 { x }
+        fn spot() -> Spot { outside() }
+        fn twice() -> Twice { outside() }
+        fn plain() -> Plain { outside() }
+        """
+    check_idle([
+        ("Kind.One.tag().go()", "A")
+        ("spot().mark().go()", "A")
+        ("Mark_for_shape(1).go()", "A")
+        ("app.Mark_for_shape(1).go()", "A")
+        // Two traits have it, none does, or it is not told which operation that is.
+        ("twice().mark().go()", "")
+        ("plain().mark().go()", "")
+        ("Tag_for_shape2(1).go()", "")
+        ("Note_for_shape(1).go()", "")
+    ], more)
+}
+
+test "a number without a type has that of the parameter it is given for" {
+    let more = """
+        fn silent(rate: u32, frames: u64) {}
+        fn tiny(n: i8) {}
+        fn any<T>(n: T) {}
+        fn third(a: str, b: str, n: i8) {}
+        fn late(f: |u8| -> u8, n: i8) {}
+        """
+    check_all([
+        ("let k = 256\nsilent(1, k)\nk.show()", "u64")
+        ("let k = 256\nsilent(k, 1)\nk.show()", "u32")
+        ("let k = 256\nsilent(1, k)\nfor i in 0..k { i.show() }", "u64")
+        ("let k = 256\nsilent(1, k)\nlet j = k * 2\nj.show()", "u64")
+        ("let k = 5\napp.tiny(k)\nk.show()", "i8")
+        ("let k = 5\nlate(|x| x, k)\nk.show()", "i8")
+        // A type that is said is not told again, and one that is not known stays open.
+        ("let k = 256u32\nsilent(1, k)\nk.show()", "u32")
+        ("let k = 256\nany(k)\nk.show()", NUMBERS)
+        ("let k = 256\nthird(\"\", \"\", k)\nk.show()", NUMBERS)
+        ("let k = 256\nunknown(k)\nk.show()", NUMBERS)
+        ("let tiny = other()\nlet k = 256\ntiny(k)\nk.show()", NUMBERS)
+    ], more)
+}
+
+test "either argument tells the type of the smaller or larger one" {
+    let more = "fn least<T>(a: T, b: T) -> T { a }\nfn pick<T>(n: u64, x: T) -> T { x }\nfn pair_of<T, U>(a: T, b: U) -> T { a }"
+    check_all([
+        ("least(32, n / 2).show()", "u32")
+        ("least(n - 1, 7).show()", "u32")
+        ("least(4u64, other()).show()", "u64")
+        ("least(1 + n * 2, other()).show()", "u32")
+        ("least(f * 0.5, 1.0e-9).show()", "f32")
+        ("least(-1, 0i8).show()", "i8")
+        ("pick(1, 7i8).show()", "i8")
+        // What the second is says nothing about the first.
+        ("pair_of(other(), n).show()", ALL)
+        ("least(other(), other()).show()", ALL)
+    ], more)
+}

@@ -1,0 +1,275 @@
+/// Receivers that only a derive, a closure's place among the arguments or a tag tell the type of.
+namespace bandage.check
+
+/// Which of `names` nothing uses, in the order asked for.
+fn unused_of(names: [str], uses: str, rest: str) -> str {
+    let ids = "${found(app(uses, rest), [.Dead])}\n"
+    std.text.join([name.clone() for name in names if ids.contains("app.$name\n")], " ")
+}
+
+test "a type that a derive makes has none of the methods of others, but may give back any value" {
+    let more = """
+        @derive(std.SoA) struct Row { pub it: B }
+        @derive(web.Api) service Desk { fn go() -> u64 }
+        struct Plain { n: u64 }
+        """
+    for uses in [
+        "let rows = Row.SoA.new()\nrows.go()"
+        "let rows = app.Row.SoA.with_capacity(3)\nrows.go()"
+        "let rows: Row.SoA = std.Default.default()\nrows.go()"
+        "let rows: Row.SoA<u64> = outside()\nrows.go()"
+        "let page = Desk.Http.Client { base: \"/\" }\npage.go()"
+        "Desk.Url {}.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "AB") }
+    for uses in [
+        "let rows = Row.SoA.new()\nrows.get(1).go()"
+        "let rows = Row.SoA.new()\nrows.it.go()"
+        "let rows = Row.SoA.made()\nrows.go()"
+        // Nothing is derived, so what this is remains open.
+        "let rows: Plain.SoA = outside()\nrows.go()"
+    ] { std.test.assert_eq_str(uses, idle(uses, more), "") }
+}
+
+test "a variant of an enum with a derive is no type that the derive makes" {
+    let more = "@derive(Copy) enum Told { Named { n: u64 }, Red, No }\nfn Told.go(t: Told) -> u64 { 0 }"
+    for uses in ["let x = Told.Named { n: 1 }\nx.go()", "app.Told.Red.go()"] {
+        std.test.assert_eq_str(uses, unused_of(["Told.go", "A.go", "B.go"], "keep()\n$uses", "$TWO$more"), "A.go B.go")
+    }
+}
+
+test "a closure's parameters have their types by their places" {
+    let more = """
+
+        fn Box.fold<T>(b: Box<T>, from: u64, body: |u64, T, A| -> u64) -> u64 { body(from, b.it, a()) }
+        fn Box.draw<T>(mut b: Box<T>, key: str, body: |mut T| -> ()) { body(mut b.it) }
+        fn Box.pass<T>(mut b: Box<T>, lift: |A| -> u64, body: |mut T| -> ()) { body(mut b.it) }
+        fn check(n: u64, body: |u64, B| -> u64) -> u64 { body(n, b()) }
+        """
+    let setup = "let store = boxed()\n"
+    for (uses, expected) in [
+        ("store.fold(1) { _, x, _ => x.go() }", "A")
+        ("store.fold(1, { n, mut x, y => x.go() })", "A")
+        ("store.fold(1, |n, x, y| y.go())", "B")
+        ("store.draw(\"a\", |mut x| { let _ = x.go() })", "A")
+        ("store.draw(\"a\", |mut x| {\n    let _ = x.go()\n},)", "A")
+        ("store.pass(|n, m| 0, |mut x| { let _ = x.go() })", "A")
+        ("store.draw(\"a\", body: |x| { let _ = x.go() })", "A")
+        ("app.check(1) { _, x => x.go() }", "A")
+        ("check(1, |n, x| x.go())", "A")
+        ("store.draw(\"a\", |mut x| { store.draw(\"b\", |mut y| { let _ = y.go() }) })", "A")
+        // The closure is no parameter that takes as many.
+        ("store.fold(1) { x, y => y.go() }", "")
+        ("store.draw(\"a\") { x, y => x.go() }", "")
+        ("store.pass(|x, y| x.go(), other)", "")
+        // It need not be the last argument.
+        ("store.pass(|x| x.go(), other)", "B")
+        ("list().fold(outside(), { sum, x => sum.go() })", "")
+    ] { std.test.assert_eq_str(uses, idle("$setup$uses", more), expected) }
+}
+
+const LATER: str = """
+
+    trait Host { fn show<S>(h: Self, title: str, state: S, draw: |S| -> (), on: |mut S, A| -> ()) }
+    struct Screen<M> { last: M }
+    fn screen() -> Screen<A> { outside() }
+    fn run<S, M>(title: str, w: f32, h: f32, move state: S, draw: |S, mut Screen<M>| -> () from { draw }, on: |mut S, move M| -> ()) { outside() }
+    fn Screen.col<M, C>(mut s: Screen<M>, key: str, wide: u64, ctx: C, body: |mut Screen<M>, C| -> ()) { body(mut s, ctx) }
+    fn Screen.memo<M, C>(mut s: Screen<M>, key: str, deps: C, body: fn(mut Screen<M>, C) -> ()) { body(mut s, deps) }
+    fn Screen.tie<M>(mut s: Screen<M>, first: |M| -> u64, n: u64, last: |B| -> u64) { outside() }
+    fn plain_fn(n: u64, f: fn(B) -> u64) -> u64 { f(b()) }
+    fn spaced(n: u64, gap: u64 = 1, tall: u64 = 2, f: |B| -> u64) -> u64 { f(b()) }
+    fn both<T>(n: u64, x: T, y: T, f: |T| -> u64) -> u64 { f(x) + f(y) }
+    fn start<S>(n: u64, m: u64, init: S, step: |S, u64| -> S) -> S { step(init, n + m) }
+    fn bits(n: u64, m: u64, f: |B| -> u64) -> u64 { n + m + f(b()) }
+    """
+
+test "each of several closures takes what the call passes to it, which a later argument can tell" {
+    for (uses, expected) in [
+        ("run(\"\", 1.0, 2.0, b(), { s, mut v => s.go() }, { mut s, move m => {} })", "A")
+        ("run(\"\", 1.0, 2.0, b(), { s, mut v => let _ = \"$${s.go()}\" }, { mut s, move m => {} },)", "A")
+        ("run(\"\", 1.0, 2.0, B { n: 1 }, |s, mut v| { let _ = s.go() }, |mut s, move m| {})", "A")
+        ("let x = b()\nrun(\"\", 1.0, 2.0, move x, { s, mut v => {} }, { mut s, move m => s.go() })", "A")
+        ("app.run(\"\", 1.0, 2.0, b(), { s, mut v => {} }) { mut s, move m => s.go() }", "A")
+        ("run<B, A>(\"\", 1.0, 2.0, outside(), { s, mut v => s.go() }, { mut s, move m => m.n })", "A")
+        ("run<A, B>(\"\", 1.0, 2.0, outside(), { s, mut v => v.last.go() }, { mut s, move m => m.go() })", "A")
+        ("let s = screen()\ns.col(\"\", 1, b()) { mut v, c => c.go() }", "A")
+        ("let s = screen()\ns.col(\"\", 1, b(), { mut v, c => v.last.go() })", "B")
+        ("let s = screen()\ns.col<A, B>(\"\", 1, outside(), { mut v, c => c.go() })", "A")
+        ("let s = screen()\ns.memo(\"\", b(), { mut v, c => c.go() })", "A")
+        ("let s = screen()\ns.tie({ x => x.go() }, 1, { x => x.n })", "B")
+        ("let s = screen()\ns.tie({ x => x.n }, 1) { x => x.go() }", "A")
+        ("Screen.tie(screen(), { x => x.go() }, 1, { x => x.n })", "B")
+        ("plain_fn(1, { x => x.go() })", "A")
+        ("Host.show(outside(), \"\", b(), { s => s.go() }, { mut s, x => x.n })", "A")
+        ("Host.show(outside(), \"\", b(), { s => s.n }, { mut s, x => x.go() })", "B")
+        ("bits(1 | 2, 3 | 4, |x| x.go())", "A")
+        ("both(1, b(), b()) { x => x.go() }", "A")
+        ("start(1, 2, b(), { s, n => outside() }).go()", "A")
+        // Those between can be left out, or have names.
+        ("spaced(1) { x => x.go() }", "A")
+        ("spaced(1, 2, { x => x.go() })", "A")
+        ("spaced(1, tall: 3) { x => x.go() }", "A")
+        // One closure is in another.
+        ("run(\"\", 1.0, 2.0, b(), { s, mut v => screen().col(\"\", 1, s, { mut w, c => c.go() }) }, { mut s, move m => {} })", "A")
+    ] { std.test.assert_eq_str(uses, idle(uses, LATER), expected) }
+}
+
+test "what no argument tells for sure of a closure's parameter keeps all methods" {
+    for uses in [
+        "run(\"\", 1.0, 2.0, outside(), { s, mut v => s.go() }, { mut s, move m => {} })"
+        "run(\"\", 1.0, 2.0, b(), { s, mut v => v.last.go() }, { mut s, move m => {} })"
+        "run(\"\", 1.0, 2.0, b(), { s => s.go() }, { mut s, move m => {} })"
+        "both(1, a(), b(), { x => x.go() })"
+        "elsewhere(1, b(), { x => x.go() }, { y => y })"
+        // Its place says nothing behind a name.
+        "Screen.tie(screen(), n: 1, { x => x.go() }, { x => x.n })"
+        // Only for the last closure is it known what these pass to it.
+        "list().fold({ x => x.go() }, { y => 0 })"
+        "maybe().map_or_else({ x => x.go() }, { y => 0 })"
+        // Some of it is not written yet.
+        "run(\"\", 1.0, b(), { s, mut v => s.go() }, )"
+        "run(\"\", 1.0, , { s, mut v => s.go() }, )"
+    ] { std.test.assert_eq_str(uses, idle(uses, LATER), "") }
+}
+
+test "arguments that a new line sets apart are not counted wrong for the closures behind them" {
+    let more = "fn three(n: u64, f: |B| -> u64, g: |A| -> u64, h: |u64| -> u64) {}\nfn bound<T>(n: u64, x: T, y: u64, f: |T| -> u64) {}"
+    for (uses, kept) in [
+        ("three(\n    1\n    |x| x.n,\n    |y| y.go(),\n    |z| z\n)", "B")
+        ("three(\n    1\n    { x => x.n }, { y => y.go() }, { z => z })", "B")
+        ("bound(\n    1\n    a(),\n    b(),\n    { x => x.go() }\n)", "A")
+    ] { std.test.assert_eq_str(uses, "${idle(uses, more).contains(kept)}", "false") }
+    for (uses, expected) in [
+        ("three(\n    1,\n    |x| x.n,\n    |y| y.go(),\n    |z| z\n)", "B")
+        ("three(1, |x| { x.n }, |y| y.go(), |z| z)", "B")
+        ("bound(\n    1,\n    b(),\n    2,\n    { x => x.go() }\n)", "A")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+}
+
+test "calls with several arguments and closures in each other are read without a long wait" {
+    let deep = "${"both(1, ".repeat(300)}b()${", b(), { x => x.n })".repeat(300)}"
+    std.test.assert_eq_str("arguments", idle("let x = b()\nlet _ = $deep\nx.go()", LATER), "A")
+    let inside = "${"spaced(1, 2, { x => ".repeat(300)}x.go()${" })".repeat(300)}"
+    std.test.assert_eq_str("closures", idle(inside, LATER), "A")
+}
+
+test "a type beside a closure's parameter needs no parentheses" {
+    for (uses, expected) in [
+        ("outside({ mut x: B => x.go() })", "A")
+        ("outside() { x: B =>\n    x.go()\n}", "A")
+        ("outside({ n, x: B => x.go() })", "A")
+        ("outside({ x: B, n => n.go() })", "")
+        ("match either() { .Two { b: x, .. } => x.go(), _ => 0 }", "A")
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), expected) }
+}
+
+test "the name of a field in a pattern hides no local" {
+    let more = "struct Out { x: A, n: u64 }\nenum Seen { All { x: A }, No }\nfn seen() -> Seen { outside() }\nfn out() -> Out { outside() }"
+    let setup = "let x = b()\n"
+    for (uses, expected) in [
+        ("let Out { x: other, .. } = out()\nx.go()", "A")
+        ("match seen() { .All { x: other } => x.go(), _ => 0 }", "A")
+        ("if seen() is .All { x: other } { x.go() }", "A")
+        ("for Out { x: other, n } in outs() { x.go() }", "A")
+        ("let Out { x, n: count } = out()\nx.go()", "B")
+        ("match seen() { .All { x } => x.go(), _ => 0 }", "B")
+        ("let Out { x: y, .. } = out()\ny.go()", "B")
+    ] { std.test.assert_eq_str(uses, idle("$setup$uses", more), expected) }
+}
+
+test "a tagged string is what its builder finishes as" {
+    let more = """
+
+        struct Builder { n: u64 }
+        @interpolator fn begin(holes: u64, bytes: u64) -> Builder { Builder { n: 0 } }
+        fn Builder.lit(mut b: Builder, s: str) {}
+        fn Builder.val(mut b: Builder, n: u64) {}
+        fn Builder.finish(move b: Builder) -> B { b() }
+        """
+    for uses in ["app\"one $$n\".go()", "let x = app\"one\"\nx.go()", "let n: u64 = app\"one\".go()", "let _ = same(1) + app\"\"\"one\"\"\".go()"] {
+        std.test.assert_eq_str(uses, idle(uses, more), "A")
+    }
+    std.test.assert_eq_str("elsewhere", idle("elsewhere\"one\".go()", more), "")
+    std.test.assert_eq_str("no tag", idle("return \"one\".go()", more), "AB")
+}
+
+test "a type parameter of an impl and a service have no methods of others" {
+    let more = "trait Read { fn go() -> u64 }\nimpl<T: Read> Read for Box<T> { fn go() -> u64 { T.go() } }"
+    std.test.assert_eq_str("impl", idle("", more), "AB")
+    let service = "service Desk { fn n() -> u64 }\npub fn Desk.go(a: A) -> u64 { a.go() }"
+    std.test.assert_eq_str("value", unused_of(["Desk.go", "A.go"], "keep()\noutside().go()", "$TWO$service"), "Desk.go")
+    std.test.assert_eq_str("path", unused_of(["Desk.go", "A.go"], "keep()\nDesk.go(a())", "$TWO$service"), "")
+}
+
+test "a type of an absent package is none here, whatever has its last name" {
+    let more = "struct Page { n: u64 }\nfn Page.go(p: Page) -> u64 { p.n }\nfn page() { let _ = Page { n: 1 }.n }\nfn keep_page() { page() }"
+    for (uses, expected) in [
+        ("let x: web.view.Page = outside()\nx.go()", "Page.go A.go B.go")
+        ("let x: Page = outside()\nx.go()", "A.go B.go")
+        ("let x: app.Page = outside()\nx.go()", "A.go B.go")
+    ] { std.test.assert_eq_str(uses, unused_of(["Page.go", "A.go", "B.go"], "keep()\nkeep_page()\n$uses", "$TWO$more"), expected) }
+}
+
+test "what is put off is a value in parentheses and no call of a function" {
+    std.test.assert_eq_str("moved", idle("let x = b()\ndefer (move x).go()", ""), "A")
+    std.test.assert_eq_str("failing", idle("let x = b()\nerrdefer (move x).go()", ""), "A")
+    std.test.assert_eq_str("variant", idle("let x = Option<B>.Some(outside())\nif x is .Some(y) { y.go() }", ""), "A")
+}
+
+test "the types between the bars of a closure's type are no parameters" {
+    let more = "fn run<S>(on: |mut S, move A, move app.A| -> app.A from { on }, n: u64) -> u64 { let x = app.b(); x.go() }"
+    std.test.assert_eq_str("path", idle("", "$more\nfn keep_run() { let _ = run({ a, b, c => c }, 1) }"), "AB")
+    std.test.assert_eq_str("used", idle("let _ = run({ a, b, c => c }, 1)", more), "A")
+}
+
+test "what a pattern binds has its type in the guard, too" {
+    let more = "\nfn grown(n: u64) -> bool { n > 0 }"
+    for (uses, expected) in [
+        ("match either() { .One(x) if x.go() > 0 => 1, _ => 0 }", "A")
+        ("match either() { .Two { a: x, .. } if grown(x.go()) => 1, _ => 0 }", "B")
+        ("match either() { .One(x) if list().any { y => y.n > 0 } && x.go() > 0 => 1, _ => 0 }", "A")
+        ("match either() { .One(x) if x.n > 0 => 1, .Three(x) if x.go() > 0 => 2, _ => 0 }", "B")
+        ("match either() { .One(x) if maybe() is .Some(y) && y.go() > x.n => 1, _ => 0 }", "A")
+        ("match 1 { 1 if { let x = b(); x.go() > 0 } => 1, _ => 0 }", "A")
+        ("match outside() { .One(x) if x.go() > 0 => 1, _ => 0 }", "")
+        // Behind the arrow the name may be another.
+        ("let y = a()\nmatch either() { .One(x) if maybe() is .Some(y) && x.n > 0 => y.go(), _ => 0 }", "")
+        ("let x = b()\nmatch 1 { 1 => if x.n > 0 { x.go() } else { 0 }, _ => 0 }", "A")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+}
+
+test "a pattern in parentheses or behind a provided block binds for what follows" {
+    for (uses, expected) in [
+        ("if 1 > 0 && (maybe() is .Some(x)) { x.go() }", "A")
+        ("if (maybe() is .Some(x)) && x.go() > 0 { }", "A")
+        ("if provide { Host } { maybe() } is .Some(x) { x.go() }", "A")
+        ("if !(maybe() is .Some(x)) { x.go() }", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, ""), expected) }
+}
+
+test "a constant with a small name that is also read alone is still that constant" {
+    let more = "\nconst limits: [u64; 2] = [1, 2]\nstruct Span { n: u64 }\nfn Span.len(s: Span) -> u64 { s.n }\nfn span() -> u64 { Span { n: 1 }.n }"
+    for (uses, expected) in [
+        ("let n = limits.len()\nlet m = limits[0]", "Span.len")
+        ("let _ = limits[0]\nlet n = limits.len()", "Span.len")
+        // The two holes use the same unshadowed constant.
+        ("let _ = \"$${limits[0]} $${limits.len()}\"", "Span.len")
+        ("let limits = outside()\nlet _ = limits[0]\nlet n = limits.len()", "")
+        ("outside({ limits => limits[0] + limits.len() })", "")
+        ("match outside() { .Some(limits) => limits[0] + limits.len(), _ => 0 }", "")
+    ] { std.test.assert_eq_str(uses, unused_of(["Span.len"], "keep()\nlet _ = span()\n$uses", "$TWO$more"), expected) }
+}
+
+test "tuple alternatives agree on each binding independently" {
+    let extra = "enum ResultRow { Left(B), Right(B), Different(A) }\nfn row() -> ResultRow { outside() }"
+    let both = "match (row(), row()) { (.Left(x), .Left(y)) | (.Right(x), .Right(y)) => x.go() + y.go(), _ => 0 }"
+    std.test.assert_eq_str("both have B", idle(both, extra), "A")
+    let mixed = "match (row(), row()) { (.Left(x), .Left(y)) | (.Right(x), .Different(y)) => y.go(), _ => 0 }"
+    std.test.assert_eq_str("the second can be either", idle(mixed, extra), "")
+    let swapped = "match (row(), row()) { (.Left(x), .Left(y)) | (.Right(y), .Right(x)) => x.go(), _ => 0 }"
+    std.test.assert_eq_str("different places", idle(swapped, extra), "A")
+    let crossed = "match (row(), row()) { (.Left(x), .Different(y)) | (.Different(y), .Right(x)) => x.go(), _ => 0 }"
+    std.test.assert_eq_str("each has its own type", idle(crossed, extra), "A")
+    let confused = "match (row(), row()) { (.Left(x), .Different(y)) | (.Right(y), .Different(x)) => x.go(), _ => 0 }"
+    std.test.assert_eq_str("not the same type", idle(confused, extra), "")
+}
