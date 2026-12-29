@@ -477,6 +477,8 @@ first table and use the low end of each reported range.
 
 ```sh
 blood test && blood lint && ./bandage
+tools/ci-test                     # run every Blood test once across up to four workers
+tools/ci-self-test                # check test discovery, coverage and failure reporting
 tools/cli-test                    # test the built binary end to end
 tools/lint-test                   # exercise lint selection, settings, diagnostics and repairs
 tools/lint-test --oracle          # compare trigger cases, selectors and cross-file copies with Blood

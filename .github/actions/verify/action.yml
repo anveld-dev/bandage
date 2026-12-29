@@ -51,9 +51,14 @@ runs:
       shell: bash
       run: blood lint
 
+    - name: Check the parallel test runner
+      if: runner.os == 'Linux' && runner.arch == 'X64'
+      shell: bash
+      run: tools/ci-self-test
+
     - name: Test
       shell: bash
-      run: blood test
+      run: tools/ci-test
 
     - name: Build
       if: inputs.profile != 'true'

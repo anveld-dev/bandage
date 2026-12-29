@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Run Bandage's full suite in parallel. Every discovered test must execute once."""
+import concurrent.futures, json, os, subprocess, sys, time
+from collections import Counter
+
+
+def selectors(choices):
+    # Even --exact accepts a dotted suffix. Asking for both "a.x" and "b.a.x"
+    # could run the latter twice. The shorter filter already covers both.
+    names = dict.fromkeys(c["name"] for c in choices)
+    return [name for name in names if not any(name[i + 1:] in names for i, c in enumerate(name) if c == ".")]
+
+
+def groups(names, workers, byte_limit=64 * 1024):
+    # Stripe each module's slow VM tests across workers. Two batches per worker
+    # let a free worker take the next batch. Bound argv even as the suite grows.
+    count = 2 * workers
+    for i in range(count):
+        batch, size = [], 0
+        for name in names[i::count]:
+            length = len(os.fsencode(name)) + 4  # -k= and a terminating NUL
+            if batch and size + length > byte_limit:
+                yield batch
+                batch, size = [], 0
+            batch.append(name)
+            size += length
+        if batch: yield batch
+
+
+def tests(*args):
+    # One compiler worker per process. Share compiled code but never reuse a pass.
+    p = subprocess.run(["blood", "test", "--json", *args], stdout=subprocess.PIPE,
+                       env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS="1"))
+    try:
+        result = json.loads(p.stdout)
+    except ValueError:
+        sys.stderr.buffer.write(p.stdout)
+        print(f"blood test exited {p.returncode} without a valid test report", file=sys.stderr)
+        return None
+    if (p.returncode or not result.get("ok") or result["omitted"] or result["skipped"]
+            or result["refused"] or result["refusals"] or result["exclusions"]):
+        for why in result.get("refusals", []) + result.get("exclusions", []):
+            print(why["name"], why["why"], file=sys.stderr)
+        for c in result.get("choices", []):
+            obs = c["observation"] or {}
+            if obs.get("stop") != "Complete":
+                print(c["name"], c["refusal"] or obs.get("stop", "did not run"), file=sys.stderr)
+                for key in ("detail", "stdout", "stderr", "rerun"):
+                    if obs.get(key): print(obs[key], file=sys.stderr)
+        print(f"blood test failed (exit {p.returncode})", file=sys.stderr)
+        return None
+    return result
+
+
+def run(names, writable=False):
+    start = time.monotonic()
+    flags = [] if writable else ["--read-only-store"]
+    result = tests(*flags, "--exact", *("-k=" + name for name in names))
+    if result is None: return None
+    rows = result["choices"]
+    if not rows or result["cached"] or not (len(rows) == result["picked"] == result["executed"] == result["passed"]):
+        print("Expected every selected test to execute and pass without a cached result", file=sys.stderr)
+        return None
+    print(f"{len(rows)} passed in {time.monotonic() - start:.1f}s", flush=True)
+    return rows
+
+
+def verify(expected, actual):
+    def identities(rows): return Counter((c["id"], c["path"], c["name"]) for c in rows)
+    want, got = identities(expected), identities(actual)
+    if want != got:
+        sys.exit(f"Test coverage mismatch. Missing {list(want - got)[:3]}, extra {list(got - want)[:3]}")
+
+
+def main():
+    listing = tests("--list")
+    if not listing or not listing["choices"] or listing["listed"] != len(listing["choices"]):
+        sys.exit("Empty or incomplete test list")
+    expected = listing["choices"]
+    names = selectors(expected)
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    workers = min(4, cpus or 1)
+
+    # One writable invocation primes Blood's code cache. Read-only invocations
+    # share it without queuing on Blood's per-workspace test lock.
+    batches = [run(names[:1], writable=True)]
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        batches.extend(pool.map(run, groups(names[1:], workers)))
+
+    if None in batches: sys.exit(1)
+    actual = [c for batch in batches for c in batch]
+    verify(expected, actual)
+    engines = Counter(c["engine"] for c in actual)
+    print(f"ok passed={len(actual)} native={engines['native']} vm={engines['vm']} workers={workers}")
+
+
+if __name__ == "__main__":
+    main()

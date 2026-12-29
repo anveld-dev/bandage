@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Exercise the parallel CI runner on a temporary Blood package."""
+import os, pathlib, re, runpy, subprocess, sys, tempfile
+
+runner = pathlib.Path(__file__).resolve().with_name("ci-test")
+root = runner.parent.parent
+helpers = runpy.run_path(str(runner))
+names = ["a.x", "b.a.x", "c.b.a.x", "a.y", "a.y", "a.z"]
+rows = [dict(id=str(i), name=n, path="f.blood") for i, n in enumerate(names)]
+assert helpers["selectors"](rows) == ["a.x", "a.y", "a.z"]
+parts = list(helpers["groups"](names, 2, byte_limit=12))
+assert len(parts) > 4 and sorted(sum(parts, [])) == sorted(names)
+helpers["verify"](rows, rows[::-1])
+for wrong in (rows[1:], rows + rows[:1], rows[:-1] + rows[:1]):
+    try: helpers["verify"](rows, wrong)
+    except SystemExit as e: assert "coverage mismatch" in str(e)
+    else: sys.exit("Accepted a missing or repeated test")
+
+def check():
+    return subprocess.run([runner], cwd=project, env=env, capture_output=True, text=True)
+
+with tempfile.TemporaryDirectory() as tmp:
+    project = pathlib.Path(tmp, "app")
+    project.mkdir()
+    env = dict(os.environ, BLOOD_CACHE_DIR=str(pathlib.Path(tmp, "cache")))
+    toolchain = re.search(r'(?m)^    toolchain: ".*"$', (root / "package.blood").read_text())[0]
+    (project / "package.blood").write_text('Package {\n    name: "mini"\n' + toolchain + '\n}\n')
+    (project / "cases.blood").write_text("""namespace mini
+fn add(x: i64) -> i64 needs { std.tasks.Tasks } {
+    scope {
+        let t = fork { x + 1 }
+        std.tasks.Task.join_ok(move t)
+    }
+}
+fn det(x: i64) -> i64 {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { add(x) }
+}
+test "first" { assert true }
+test "one with punctuation, spaces and 🩸" { assert 2u64 + 1 == 3 }
+test "vm case" { assert det(1) == 2 }
+""")
+    result = check()
+    assert result.returncode == 0 and "passed=3" in result.stdout and "native=2 vm=1" in result.stdout, result
+    extra = project / "new.blood"
+    extra.write_text('namespace mini\ntest "another" { assert det(2) == 3 }\n')
+    result = check()
+    assert result.returncode == 0 and "passed=4" in result.stdout and "native=2 vm=2" in result.stdout, result
+    extra.write_text('namespace mini\ntest "broken native" { assert false }\ntest "broken vm" { assert det(2) == 4 }\n')
+    result = check()
+    assert result.returncode != 0 and "broken native" in result.stderr and "broken vm" in result.stderr, result
+    extra.write_text('namespace mini\ntest "bad" { let n: u64 = "invalid" }\n')
+    result = check()
+    assert result.returncode != 0, result
+    print("ok")
