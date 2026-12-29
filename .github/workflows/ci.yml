@@ -33,11 +33,11 @@ jobs:
 
   verify:
     needs: version
-    if: >-
+    if: &ordinary-change >-
       !cancelled() && (github.event_name == 'pull_request' ||
       (needs.version.result == 'success' && needs.version.outputs.version == ''))
-    name: ${{ matrix.os }}
-    strategy:
+    name: Build ${{ matrix.os }}
+    strategy: &platforms
       fail-fast: false
       matrix:
         # A pull request gets the fast answer. Every platform we release for runs on main.
@@ -56,10 +56,27 @@ jobs:
           BASE: origin/${{ github.base_ref }}
         run: ./bandage audit --base "$BASE" --format github --fail-on warn
 
-  macos-tests:
+  tests:
+    name: Test ${{ matrix.os }}
     needs: version
-    if: github.event_name == 'push' && needs.version.outputs.version == ''
-    uses: ./.github/workflows/macos-tests.yml
+    if: *ordinary-change
+    strategy: *platforms
+    uses: ./.github/workflows/tests.yml
+    with:
+      os: ${{ matrix.os }}
+
+  # Keep the existing PR check name. A skipped dependency must not make it green.
+  pull-request:
+    name: ubuntu-24.04
+    needs: [verify, tests]
+    if: github.event_name == 'pull_request' && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the build, audit and tests to pass
+        run: |
+          test "${{ needs.verify.result }}" = success
+          test "${{ needs.tests.result }}" = success
 
   release:
     name: Release

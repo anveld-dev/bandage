@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run the full suite in parallel, or one of two complementary macOS shards."""
+"""Run the full test suite in parallel, or one shard of it."""
 import argparse, concurrent.futures, hashlib, json, os, subprocess, sys, time
 from collections import Counter
 
 
-def select(choices, shard=None):
+def select(choices, shard=None, total=2):
     # Even --exact accepts a dotted suffix. Asking for both "a.x" and "b.a.x"
     # could run the latter twice. The shorter filter already covers both.
     names = {c["name"] for c in choices}
@@ -16,7 +16,7 @@ def select(choices, shard=None):
         by_filter.setdefault(key, []).append(c)
     if shard:
         # Discovery order and compiler-local IDs can differ between runners.
-        keep = set(sorted(by_filter)[shard - 1::2])
+        keep = set(sorted(by_filter)[shard - 1::total])
         by_filter = {k: v for k, v in by_filter.items() if k in keep}
     return list(by_filter), [c for cases in by_filter.values() for c in cases]
 
@@ -89,15 +89,20 @@ def verify(expected, actual):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--shard", type=int, choices=(1, 2), help="run half of the test selectors")
-    shard = parser.parse_args().shard
+    parser.add_argument("--shard", type=int, help="one-based index of the shard to run")
+    parser.add_argument("--shards", type=int, choices=(2, 3), help="total shards (default 2)")
+    args = parser.parse_args()
+    shard, total = args.shard, args.shards or 2
+    if args.shards and shard is None: parser.error("--shards requires --shard")
+    if shard is not None and not 1 <= shard <= total: parser.error("invalid shard index")
     listing = tests("--list")
     if not listing or not listing["choices"] or listing["listed"] != len(listing["choices"]):
         sys.exit("Empty or incomplete test list")
-    names, expected = select(listing["choices"], shard)
+    names, expected = select(listing["choices"], shard, total)
     if not names: sys.exit("Empty test shard")
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    workers = min(2 if shard else 4, cpus or 1)
+    # Three concurrent compiler processes contend for memory on hosted Macs.
+    workers = min(2 if shard and sys.platform == "darwin" else 4, cpus or 1)
 
     # One writable invocation primes Blood's code cache. Read-only invocations
     # share it without queuing on Blood's per-workspace test lock.
@@ -109,7 +114,7 @@ def main():
     actual = [c for batch in batches for c in batch]
     verify(expected, actual)
     if shard:
-        print(f"Shard {shard}/2 ran {len(actual)} of {listing['listed']} tests")
+        print(f"Shard {shard}/{total} ran {len(actual)} of {listing['listed']} tests")
         if "GITHUB_OUTPUT" in os.environ:
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 print(f"suite_{shard}={suite_digest(listing['choices'])}", file=output)

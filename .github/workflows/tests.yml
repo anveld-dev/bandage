@@ -1,0 +1,51 @@
+name: Blood tests
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Shard ${{ matrix.shard }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux runs four workers per runner. The smaller Macs run two.
+        shard: ${{ fromJSON(inputs.os == 'macos-15' && '[1,2,3]' || '[1,2]') }}
+    outputs:
+      suite_1: ${{ steps.test.outputs.suite_1 }}
+      suite_2: ${{ steps.test.outputs.suite_2 }}
+      suite_3: ${{ steps.test.outputs.suite_3 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - id: test
+        run: tools/ci-test --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }}
+
+  coverage:
+    name: Verify coverage
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every shard to have seen the same complete suite
+        env:
+          PLATFORM: ${{ inputs.os }}
+          FIRST: ${{ needs.test.outputs.suite_1 }}
+          SECOND: ${{ needs.test.outputs.suite_2 }}
+          THIRD: ${{ needs.test.outputs.suite_3 }}
+        run: |
+          if [[ -z "$FIRST" || "$FIRST" != "$SECOND" || ( "$PLATFORM" == macos-15 && "$FIRST" != "$THIRD" ) ]]; then
+            echo "::error::The $PLATFORM jobs discovered different test suites"
+            exit 1
+          fi

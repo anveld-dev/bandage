@@ -1,5 +1,5 @@
-name: Build and test
-description: Install Blood, check and test the code, and leave a release build in ./bandage
+name: Build and check the binary
+description: Check and lint the code, build ./bandage and test that binary
 
 inputs:
   profile:
@@ -9,26 +9,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Use LLVM 18
-      if: runner.os == 'Linux'
-      shell: bash
-      env:
-        PROFILE: ${{ inputs.profile }}
-      run: |
-        # Ubuntu runners normally have the versioned packages but not the unversioned aliases.
-        packages=(clang-18 lld-18)
-        if [[ "$PROFILE" == true ]]; then packages+=(llvm-18 libclang-rt-18-dev); fi
-        for package in "${packages[@]}"; do
-          if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)" != 'install ok installed' ]]; then
-            sudo apt-get update -q
-            sudo apt-get install -yq --no-install-recommends "${packages[@]}"
-            break
-          fi
-        done
-        echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
-
     - uses: ./.github/actions/setup-blood
       id: toolchain
+      with:
+        profile: ${{ inputs.profile }}
 
     - name: Check
       shell: bash
@@ -42,12 +26,6 @@ runs:
       if: runner.os == 'Linux' && runner.arch == 'X64'
       shell: bash
       run: tools/ci-self-test
-
-    # On macOS the suite runs in parallel with this build in macos-tests.yml.
-    - name: Test
-      if: runner.os != 'macOS'
-      shell: bash
-      run: tools/ci-test
 
     - name: Build
       if: inputs.profile != 'true'

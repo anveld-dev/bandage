@@ -22,7 +22,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.target }}
-    strategy:
+    strategy: &targets
       fail-fast: false
       matrix:
         include:
@@ -48,11 +48,15 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  macos-tests:
-    uses: ./.github/workflows/macos-tests.yml
+  tests:
+    name: Test ${{ matrix.target }}
+    strategy: *targets
+    uses: ./.github/workflows/tests.yml
+    with:
+      os: ${{ matrix.os }}
 
   publish:
-    needs: [build, macos-tests]
+    needs: [build, tests]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10

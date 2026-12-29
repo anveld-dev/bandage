@@ -8,10 +8,10 @@ helpers = runpy.run_path(str(runner))
 names = ["a.x", "b.a.x", "c.b.a.x", "a.y", "a.y", "a.z"]
 rows = [dict(id=str(i), name=n, path="f.blood") for i, n in enumerate(names)]
 assert helpers["select"](rows)[0] == ["a.x", "a.y", "a.z"]
-first = helpers["select"](rows, 1)
-second = helpers["select"](rows[::-1], 2)
-assert set(first[0]).isdisjoint(second[0])
-helpers["verify"](rows, first[1] + second[1])
+for count in (2, 3):
+    shards = [helpers["select"](rows if i % 2 else rows[::-1], i, count) for i in range(1, count + 1)]
+    assert sorted(key for keys, _ in shards for key in keys) == ["a.x", "a.y", "a.z"]
+    helpers["verify"](rows, [case for _, cases in shards for case in cases])
 digest = helpers["suite_digest"]
 rediscovered = [dict(row, id=str(i)) for i, row in enumerate(rows[::-1])]
 assert digest(rows) == digest(rediscovered)
@@ -53,11 +53,15 @@ test "vm case" { assert det(1) == 2 }
     assert result.returncode == 0 and "passed=3" in result.stdout and "native=2 vm=1" in result.stdout, result
     extra = project / "new.blood"
     extra.write_text('namespace mini\ntest "another" { assert det(2) == 3 }\n')
-    for part in ("1", "2"):
-        result = check("--shard", part)
-        assert result.returncode == 0 and f"Shard {part}/2 ran 2 of 4 tests" in result.stdout, result
-    suites = dict(line.split("=") for line in output.read_text().splitlines())
-    assert suites["suite_1"] and suites["suite_1"] == suites["suite_2"]
+    for count, sizes in [(2, [2, 2]), (3, [2, 1, 1])]:
+        output.write_text("")
+        for part, size in enumerate(sizes, 1):
+            result = check("--shard", str(part), "--shards", str(count))
+            assert result.returncode == 0 and f"Shard {part}/{count} ran {size} of 4 tests" in result.stdout, result
+        suites = dict(line.split("=") for line in output.read_text().splitlines())
+        assert set(suites) == {f"suite_{i}" for i in range(1, count + 1)}
+        assert suites["suite_1"] and len(set(suites.values())) == 1
+    assert check("--shard", "3", "--shards", "2").returncode != 0
     extra.write_text('namespace mini\ntest "broken native" { assert false }\ntest "broken vm" { assert det(2) == 4 }\n')
     result = check()
     assert result.returncode != 0 and "broken native" in result.stderr and "broken vm" in result.stderr, result
