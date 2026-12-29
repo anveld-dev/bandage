@@ -37,19 +37,17 @@ problem and keeps going. On 4.49 million lines of Blood 0.0.26 source, watch mod
 
 ## Quickstart
 
-**Lint preview.** The published 0.2.2 binaries predate `bandage lint`. To use the
-lint command on this branch, run `blood pkg fetch`, `blood build --release` and
-`./bandage lint` from this checkout.
-
 To install the latest release on Linux x86-64 with AVX2, run this at the root of a Blood project.
 
 ```sh
 curl -fsSL https://github.com/anveld-dev/bandage/releases/latest/download/bandage-linux-x86_64.tar.gz | tar xz bandage
-./bandage
+./bandage                      # full scan
+./bandage lint                 # lint only
 ```
 
 [Releases](https://github.com/anveld-dev/bandage/releases) also include `linux-arm64` (Armv8.2-A
-with dot product) and `macos-arm64` (macOS 15+). Neither Blood nor Clang is required.
+with dot product) and `macos-arm64` (macOS 15+). Scanning requires neither Blood nor Clang.
+`bandage lint --fix` uses `blood check` to validate edits before applying them.
 Linux needs glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 and RHEL 9.
 
 <details>
@@ -421,18 +419,19 @@ types and generated code. Neither tool sees every call made from outside the wor
 
 ### Performance after an edit
 
-On Blood's 6,122 files, `bandage lint --json` took a median **366.5 ms** after
-one edit with the default worker settings. `blood lint --json` took **63.7 s**.
-On an unchanged workspace, Blood can reuse its saved report. Bandage scans the
-source on every run. Blood also checks types and ownership.
+On Blood's 6,122 files, the best of eight runs after one edit took **358.2 ms**
+for `bandage lint --json` and **60.94 s** for `blood lint --json` with a warm
+Blood cache. Each column shows that tool's fastest run for each case. On an
+unchanged workspace, Blood can reuse its saved report. Bandage scans the source
+on every run. Blood also checks types and ownership.
 
-| Default worker settings | Bandage | Blood 0.0.26 | Pairs |
+| Default workers, best time | Bandage | Blood 0.0.26 | Pairs |
 | --- | ---: | ---: | ---: |
-| Blood, one edit | 366.5 ms | 63.7 s | 4 |
-| Blood, unchanged | 377.3 ms | 64.1 ms | 4 |
-| Blood, first run | 388.6 ms | 129.4 s | 4 |
+| Blood, one edit | 358.2 ms | 60.94 s | 8 |
+| Blood, unchanged | 360.8 ms | 61.7 ms | 8 |
+| Blood, first run | 360.1 ms | 131.27 s | 8 |
 
-| With eight workers | Bandage | Blood 0.0.26 | Pairs |
+| Eight workers, median time | Bandage | Blood 0.0.26 | Pairs |
 | --- | ---: | ---: | ---: |
 | Blood, one edit | 777.9 ms | 93.4 s | 4 |
 | Blood, unchanged | 791.3 ms | 71.19 ms | 4 |
@@ -441,7 +440,7 @@ source on every run. Blood also checks types and ownership.
 | Bandage, unchanged | 22.41 ms | 17.89 ms | 12 |
 | Bandage, first run | 22.80 ms | 4.063 s | 12 |
 
-These are median wall times, including startup and output. We used identical
+These are wall times, including startup and output. We used identical
 input for both commands and alternated which ran first. Each pair started with an
 empty workspace cache, local dependencies and a warm OS file cache. We ran each
 command again with no changes, then changed one number and timed both commands
@@ -468,8 +467,8 @@ in each of the same four files.
 The benchmarks used profile-guided Bandage builds on a shared 16-core Ryzen 9
 5900XT. Timings vary with machine load and the file you change. To repeat the
 comparison on a disposable copy of a Blood 0.0.26 checkout, run
-`tools/lint-bench --blood-root DIR`. Add `--default-workers` to let each
-runtime choose its worker count.
+`tools/lint-bench --blood-root DIR`. Add `--default-workers --edits 8` for the
+first table and use the low end of each reported range.
 
 ## Develop
 
