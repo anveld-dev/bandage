@@ -1,7 +1,7 @@
 /// `bandage`: lint, dead code, bugs, duplication, dependencies, architecture and complexity for Blood workspaces.
 Package {
     name: "bandage"
-    version: "0.2.2"
+    version: "0.2.3"
     entry: "bandage.main"
     deps: [
         Dep { name: "toml", source: .Blood }

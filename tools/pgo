@@ -14,6 +14,8 @@ cd "$(dirname "$0")/.."
 if [ "$(uname)" = Darwin ]; then
     profdata=(xcrun llvm-profdata)
 else
+    # Both Linux builds must start with glibc 2.34. Packed relocations require 2.36.
+    export BLOOD_NO_RELR=1
     clang=$(readlink -f "$(command -v "${BLOOD_CC:-clang}")")
     profdata=("$(dirname "$clang")/llvm-profdata")
 fi

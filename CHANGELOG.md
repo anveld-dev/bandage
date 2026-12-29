@@ -81,6 +81,11 @@
   to peak memory for `bandage dead-code`. A full scan used 3.1% more CPU time and 25 MiB more
   peak memory. See the [benchmark details](README.md#can-i-trust-it).
 
+## 0.2.3 (2026-12-29)
+
+- The Linux downloads now start on systems with glibc 2.34 and 2.35, such as Ubuntu 22.04 and RHEL 9. Every release so
+  far stopped there with "version `GLIBC_ABI_DT_RELR' not found".
+
 ## 0.2.2 (2026-12-29)
 
 - Built with Blood 0.0.26.

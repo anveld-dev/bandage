@@ -50,7 +50,7 @@ curl -fsSL https://github.com/anveld-dev/bandage/releases/latest/download/bandag
 
 [Releases](https://github.com/anveld-dev/bandage/releases) also include `linux-arm64` (Armv8.2-A
 with dot product) and `macos-arm64` (macOS 15+). Neither Blood nor Clang is required.
-Linux needs glibc 2.36 or newer, as in Debian 12 and Ubuntu 24.04. Ubuntu 22.04 and RHEL 9 are too old.
+Linux needs glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 and RHEL 9.
 
 <details>
 <summary>Build from source</summary>
