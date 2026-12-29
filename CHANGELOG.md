@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.2 (2026-12-29)
+
 - Built with Blood 0.0.26.
 - Reads source files that end in `.🩸`, as Blood 0.0.26 does, also in `audit` and `watch`. bandage used to pass over
   them, and to call what only they use dead.
