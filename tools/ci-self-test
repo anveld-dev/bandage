@@ -7,7 +7,16 @@ root = runner.parent.parent
 helpers = runpy.run_path(str(runner))
 names = ["a.x", "b.a.x", "c.b.a.x", "a.y", "a.y", "a.z"]
 rows = [dict(id=str(i), name=n, path="f.blood") for i, n in enumerate(names)]
-assert helpers["selectors"](rows) == ["a.x", "a.y", "a.z"]
+assert helpers["select"](rows)[0] == ["a.x", "a.y", "a.z"]
+first = helpers["select"](rows, 1)
+second = helpers["select"](rows[::-1], 2)
+assert set(first[0]).isdisjoint(second[0])
+helpers["verify"](rows, first[1] + second[1])
+digest = helpers["suite_digest"]
+rediscovered = [dict(row, id=str(i)) for i, row in enumerate(rows[::-1])]
+assert digest(rows) == digest(rediscovered)
+assert digest(rows) != digest(rows[:-1])
+assert digest(rows) != digest(rows + rows[:1])
 parts = list(helpers["groups"](names, 2, byte_limit=12))
 assert len(parts) > 4 and sorted(sum(parts, [])) == sorted(names)
 helpers["verify"](rows, rows[::-1])
@@ -16,13 +25,14 @@ for wrong in (rows[1:], rows + rows[:1], rows[:-1] + rows[:1]):
     except SystemExit as e: assert "coverage mismatch" in str(e)
     else: sys.exit("Accepted a missing or repeated test")
 
-def check():
-    return subprocess.run([runner], cwd=project, env=env, capture_output=True, text=True)
+def check(*args):
+    return subprocess.run([runner, *args], cwd=project, env=env, capture_output=True, text=True)
 
 with tempfile.TemporaryDirectory() as tmp:
     project = pathlib.Path(tmp, "app")
     project.mkdir()
-    env = dict(os.environ, BLOOD_CACHE_DIR=str(pathlib.Path(tmp, "cache")))
+    output = pathlib.Path(tmp, "outputs")
+    env = dict(os.environ, BLOOD_CACHE_DIR=str(pathlib.Path(tmp, "cache")), GITHUB_OUTPUT=str(output))
     toolchain = re.search(r'(?m)^    toolchain: ".*"$', (root / "package.blood").read_text())[0]
     (project / "package.blood").write_text('Package {\n    name: "mini"\n' + toolchain + '\n}\n')
     (project / "cases.blood").write_text("""namespace mini
@@ -43,8 +53,11 @@ test "vm case" { assert det(1) == 2 }
     assert result.returncode == 0 and "passed=3" in result.stdout and "native=2 vm=1" in result.stdout, result
     extra = project / "new.blood"
     extra.write_text('namespace mini\ntest "another" { assert det(2) == 3 }\n')
-    result = check()
-    assert result.returncode == 0 and "passed=4" in result.stdout and "native=2 vm=2" in result.stdout, result
+    for part in ("1", "2"):
+        result = check("--shard", part)
+        assert result.returncode == 0 and f"Shard {part}/2 ran 2 of 4 tests" in result.stdout, result
+    suites = dict(line.split("=") for line in output.read_text().splitlines())
+    assert suites["suite_1"] and suites["suite_1"] == suites["suite_2"]
     extra.write_text('namespace mini\ntest "broken native" { assert false }\ntest "broken vm" { assert det(2) == 4 }\n')
     result = check()
     assert result.returncode != 0 and "broken native" in result.stderr and "broken vm" in result.stderr, result

@@ -48,8 +48,11 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  macos-tests:
+    uses: ./.github/workflows/macos-tests.yml
+
   publish:
-    needs: build
+    needs: [build, macos-tests]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -27,21 +27,8 @@ runs:
         done
         echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
 
-    - name: Install Blood
+    - uses: ./.github/actions/setup-blood
       id: toolchain
-      shell: bash
-      run: |
-        BLOOD_VERSION=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)
-        [[ "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Blood toolchain version" >&2; exit 1; }
-        export BLOOD_VERSION
-        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-        sh "$RUNNER_TEMP/install.sh"
-        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-        echo "version=$BLOOD_VERSION" >> "$GITHUB_OUTPUT"
-
-    - name: Fetch packages
-      shell: bash
-      run: blood pkg fetch
 
     - name: Check
       shell: bash
@@ -56,7 +43,9 @@ runs:
       shell: bash
       run: tools/ci-self-test
 
+    # On macOS the suite runs in parallel with this build in macos-tests.yml.
     - name: Test
+      if: runner.os != 'macOS'
       shell: bash
       run: tools/ci-test
 

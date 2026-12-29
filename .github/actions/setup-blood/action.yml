@@ -1,0 +1,25 @@
+name: Set up Blood
+description: Install the pinned Blood compiler and fetch the workspace packages
+outputs:
+  version:
+    description: Blood version from package.blood
+    value: ${{ steps.toolchain.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      id: toolchain
+      shell: bash
+      run: |
+        BLOOD_VERSION=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)
+        [[ "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Blood toolchain version" >&2; exit 1; }
+        export BLOOD_VERSION
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        echo "version=$BLOOD_VERSION" >> "$GITHUB_OUTPUT"
+
+    - name: Fetch packages
+      shell: bash
+      run: blood pkg fetch
