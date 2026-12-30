@@ -653,7 +653,7 @@ pub const TABLE: [Info; 92] = [
         why: "A new compiler protocol variant can take an accidental default branch without drawing attention."
         fix: "List the closed variants explicitly so a future addition forces a decision."
         example: "match head { ImplHead.Bool | ImplHead.Str => 1, _ => 2 }"
-        problems: "Only selected protocols in compiler sources are checked. A forward-compatible handler may need a default."
+        problems: "Only selected protocols in compiler sources are checked, with blood_repo enabled. A forward-compatible handler may need a default."
     },
     Info {
         rule: .FeatureOther, code: "feature-other", group: .Lint, default: .Warn
@@ -661,7 +661,7 @@ pub const TABLE: [Info; 92] = [
         why: "A generic category hides which feature caused the diagnostic."
         fix: "Select a precise feature or introduce a named variant with a diagnostic."
         example: "Unsupported { feature: Feature.Other, ..base }"
-        problems: "Scoped to compiler sources. A different enum named Feature can have the same spelling."
+        problems: "Compiler sources with blood_repo enabled. A different enum named Feature can have the same spelling."
     },
     Info {
         rule: .AmbientLibc, code: "ambient-libc", group: .Lint, default: .Warn
@@ -669,13 +669,13 @@ pub const TABLE: [Info; 92] = [
         why: "Direct platform access makes it difficult to substitute an implementation in tests or restrict permissions."
         fix: "Ask for the narrow service the component needs and provide the implementation at the boundary."
         example: "fn read() needs { std.os.Libc } { .. }"
-        problems: "Scoped to pkg/http and pkg/ui. A platform adapter may need a documented exception."
+        problems: "Files under pkg/http and pkg/ui with blood_repo enabled. A platform adapter may need a documented exception."
     },
     Info {
         rule: .BannedKnobName, code: "banned-knob-name", group: .Lint, default: .Advice
-        finds: "Public options or configuration names use discouraged abbreviations."
+        finds: "A type, trait or service name ends in an abbreviation, or a public parameter or field is called opts or cfg."
         why: "Abbreviating the same concept several ways makes the API harder to search."
-        fix: "Spell out Options and Config, including options and config in parameter names."
+        fix: "Spell out Options, Config, Context, Control and Error, and options and config in parameter names."
         example: "pub struct ClientOpts { cfg: Config }"
         problems: "The naming policy is project-specific. Renaming a public symbol affects its callers."
     },
@@ -693,7 +693,7 @@ pub const TABLE: [Info; 92] = [
         why: "Consistent parameter names make short generic signatures easier to scan together."
         fix: "Use a single-letter type parameter following the surrounding standard library convention."
         example: "namespace std.demo\npub struct Row<Value> { item: Value }"
-        problems: "Applies only to public generics in standard library sources."
+        problems: "Applies only to public generics in standard library sources, with blood_repo enabled."
     },
     Info {
         rule: .EndianSuffixMissing, code: "endian-suffix-missing", group: .Lint, default: .Advice

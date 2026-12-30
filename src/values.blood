@@ -834,7 +834,7 @@ priv fn Code.body_after(c: Code, at: u32, to: u32) -> Option<u32> {
         match c.key(i) {
             // Braces in a contract, as `requires if x { true } else { false }`, have more of it or the body after them.
             bandage.lex.LBRACE => {
-                let has_more = c.key(c.past(i)) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE
+                let has_more = c.key(c.past(i)) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || bandage.calls.has_tested_fields(c.tokens, i.to_u64())
                 if !has_more && !(c.key(i - 1) is bandage.lex.NEEDS | bandage.lex.FROM | bandage.lex.FAILS | bandage.lex.REQUIRES | bandage.lex.ENSURES) { return .Some(i) }
             }
             bandage.lex.FN | bandage.lex.ASSIGN | bandage.lex.SEMI | bandage.lex.RBRACE => return .None
@@ -2679,7 +2679,7 @@ priv fn Scope.open_both(mut s: Scope, c: Code, from: u32, to: u32, value: u32, e
 }
 
 /// Whether a condition goes on behind the braces at `i`, which are those of a closure or a pattern in it.
-priv fn Code.has_more(c: Code, i: u32) -> bool { c.key(c.past(i)) is bandage.lex.LBRACE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE }
+priv fn Code.has_more(c: Code, i: u32) -> bool { c.key(c.past(i)) is bandage.lex.LBRACE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || bandage.calls.has_tested_fields(c.tokens, i.to_u64()) }
 
 /// The index after the last branch of the `if` at `i`, which is itself part of a condition.
 priv fn Code.past_if(c: Code, i: u32) -> u32 {

@@ -21,8 +21,8 @@ or `off` for each rule. Blood names like `unused_local` and `unwired_export` wor
 Bandage reports those as `unused-local` and `test-only-definition`.
 
 Already have a `blood-lint.json` at the project root? Bandage reads `allow`, `affine`,
-`lexicon` and `cache_keys` for `lint`, `watch`, `audit` and full scans. Explicit settings
-in `bandage.toml` win.
+`lexicon`, `cache_keys` and `blood_repo` for `lint`, `watch`, `audit` and full scans.
+Explicit settings in `bandage.toml` win.
 
 ```toml
 [lint]
@@ -31,9 +31,14 @@ affine = ["app.Socket"]
 ```
 
 The [lint rules](../src/rules.blood) include 42 general checks and 22 project policies.
-`lexicon` extends naming checks beyond public APIs in `std/` and `pkg/`. Use `affine`
-for move-only types. All eight cache-key checks need `cache_keys = true` and only run
-under `compiler/` and `pkg/core/`.
+The policies are off until you ask for them:
+
+- `lexicon` checks names against the conventions of Blood's own APIs.
+- `cache_keys` turns on the eight cache-key checks under `compiler/` and `pkg/core/`.
+- `blood_repo` is for the Blood repository. It turns on the rules for its folders and skips
+  `test-only-definition` under `pkg/`, `std/` and `docs/`.
+
+Use `affine` for move-only types.
 
 For a one-off exception, put a comment above the line and say why.
 

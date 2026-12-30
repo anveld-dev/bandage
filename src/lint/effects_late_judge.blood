@@ -375,7 +375,13 @@ priv fn is_std_side_effect_fn(p: bandage.project.Project, n: bandage.graph.Node)
     if p.packages[n.pkg.to_u64()].name != "std" { return false }
     let f: view bandage.project.File = p.files[n.file.to_u64()]
     let full = f.parsed.full_name(p.names, f.parsed.items[n.item.to_u64()])
-    full == "std.dbg" || full == "std.mem.trim_heap"
+    full is "std.dbg" | "std.mem.trim_heap" | "std.sys.Thread.join"
+        | "std.SharedRwPin.store_u16_le" | "std.SharedRwPin.store_u32_le" | "std.SharedRwPin.store_u64_le" | "std.SharedRwPin.zero"
+        | "std.sync.next_unique_id" | "std.sync.latch_process_seed"
+        | "std.hot.box_new" | "std.hot.box_new_shared" | "std.hot.box_take" | "std.hot.box_into_inner"
+        | "std.hot.try_box_new" | "std.hot.try_box_new_shared" | "std.hot.try_box_new_shared_with_key" | "std.hot.try_box_take"
+        | "std.hot.try_box_put" | "std.hot.try_box_claim" | "std.hot.try_box_ticket" | "std.hot.try_box_lease"
+        | "std.hot.try_box_into_inner" | "std.hot.try_box_drop"
 }
 
 /// Whether `n` is a built-in concurrency or runtime cell type that mutates behind a shared view.

@@ -54,8 +54,19 @@ test "BannedKnobName: flags Opts/Cfg types and public opts/cfg/CFG fields, param
     assert count_rule(extra, .BannedKnobName) == 3
 }
 
+test "BannedKnobName: every short ending of a type is spelled out, whoever can see the type" {
+    let types = "namespace app\npriv struct RunOpts {}\nenum RunCfg { A }\npub struct RunCtx {}\npub service RunCtrl { fn go(); }\npub trait RunErr { fn go(x: Self); }\npriv type IdErr = u64 where self > 0\n"
+    let hits = run_at(types, "main.blood")
+    assert count_rule(hits, .BannedKnobName) == 6
+    let words = ["Options", "Config", "Context", "Control", "Error", "Error"]
+    for i in 0..6u64 { assert hits[i].line == i.to_u32() + 2 && hits[i].message.contains(words[i]) }
+    // A name that only has the letters of one, a function and a field are none.
+    let clean = "namespace app\npub struct Ctrlx {}\npub struct Interr {}\npub struct RunCTX {}\npub fn ctx(ctx: u64) {}\npub struct Run { err: u64 }\n"
+    assert count_rule(run_at(clean, "main.blood"), .BannedKnobName) == 0
+}
+
 test "BannedKnobName: skips valid names, locals, private items, blood namespace, and test files" {
-    let clean = "namespace std.sys\npub struct SpawnOptions { options: u64, config: u64 }\npub struct Myopts {}\npub struct MyCFG {}\npriv struct InnerOpts { opts: u64 }\npriv fn helper(cfg: u64) {}\npub fn open(options: u64, config: u64) -> u64 { let opts = options; let cfg = config; opts + cfg }\npub service S { fn ok(options: u64, config: u64); }\npub layer L(options: u64): S { let cfg: u64 = options; fn ok(options: u64, config: u64) {} }\npriv layer Hidden(cfg: u64): S { fn ok(options: u64, config: u64) {} }\n"
+    let clean = "namespace std.sys\npub struct SpawnOptions { options: u64, config: u64 }\npub struct Myopts {}\npub struct MyCFG {}\npriv struct Inner { opts: u64 }\npriv fn helper(cfg: u64) {}\npub fn open(options: u64, config: u64) -> u64 { let opts = options; let cfg = config; opts + cfg }\npub service S { fn ok(options: u64, config: u64); }\npub layer L(options: u64): S { let cfg: u64 = options; fn ok(options: u64, config: u64) {} }\npriv layer Hidden(cfg: u64): S { fn ok(options: u64, config: u64) {} }\n"
     assert count_rule(run_at(clean, "std/sys.blood"), .BannedKnobName) == 0
 
     let blood_ns = "namespace blood.cfg\npub struct Cfg { cfg: u64 }\npub fn build(opts: u64) {}\npub service Client { fn open(cfg: u64); }\n"
@@ -65,7 +76,8 @@ test "BannedKnobName: skips valid names, locals, private items, blood namespace,
     for tp in ["std/sys_tests.blood", "pkg/http/a_test.blood", "pkg/http/a_spec.blood", "pkg/http/a_fixtures.blood", "src/tests.blood", "tests/a.blood"] {
         assert count_rule(run_at("namespace std.sys\npub struct SpawnOpts { opts: u64 }\n", tp), .BannedKnobName) == 0
     }
-    // Without lexicon opt-in, paths outside std/ and pkg/ stay silent.
+    // Without the lexicon every path stays silent.
+    assert count_rule(run_raw("namespace std.sys\npub struct RunOpts { opts: u64 }\n", "std/sys.blood", false, false), .BannedKnobName) == 0
     assert count_rule(run_raw("namespace app\npub struct RunOpts { opts: u64 }\n", "apps/bdev/main.blood", false, false), .BannedKnobName) == 0
     assert count_rule(run_raw("namespace app\npub struct RunOpts { opts: u64 }\n", "apps/bdev/main.blood", true, false), .BannedKnobName) == 2
 }
@@ -262,6 +274,7 @@ priv fn check_suppressed_report(path: str, src: str) -> bandage.check.Report fai
     ]
     let config = bandage.config.Config.new()
     config.lexicon = true
+    config.blood_repo = true
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let project = provide { bandage.source.Held(files.clone()) } {
             bandage.project.build(bandage.source.of(files), config, [.Lint])?
@@ -404,4 +417,29 @@ test "naming rules tolerate malformed and incomplete syntax without panicking" {
         let _ = run_raw(src, "pkg/http/malformed.blood", true, false)
     }
     assert malformed.len() == 6
+}
+
+test "rules for the folders of the Blood repository are off elsewhere" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"demo\" }")
+        ("std/a.blood", "namespace std.demo\npub struct Wrap<Item> { x: Item }")
+        ("compiler/b.blood", "namespace blood.demo\n@derive(Copy)\npub enum Feature { Other, Loop }\npub fn lost() -> Feature { Feature.Other }")
+        ("pkg/ui/c.blood", "namespace ui\npub fn wrap() needs { std.os.Libc } { std.os.Libc.go() }")
+        ("pkg/ui/d.blood", "namespace ui\npub struct WrapOpts {}")
+    ]
+    provide { std.tasks.PoolTasks } {
+        std.test.assert_eq_str("elsewhere", told(files, false)?, "banned-knob-name")
+        std.test.assert_eq_str("blood", told(files, true)?, "ambient-libc banned-knob-name feature-other multi-letter-generic")
+    }
+}
+
+/// The rules on names that find something in `files`.
+priv fn told(files: Vec<(str, str)>, blood_repo: bool) -> str needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    let config = bandage.config.Config.new()
+    config.lexicon = true
+    config.blood_repo = blood_repo
+    let report = provide { bandage.source.Held(files.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(files), config, [.Lint])?) }
+    let codes = [f.rule.code() for f in report.findings if f.rule is .MultiLetterGeneric | .FeatureOther | .AmbientLibc | .BannedKnobName]
+    codes.sort()
+    std.text.join(codes, " ")
 }

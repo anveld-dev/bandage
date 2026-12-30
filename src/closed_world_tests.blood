@@ -285,3 +285,25 @@ test "test-only definitions in non-test-path test batches are reported in closed
     files.push(("bandage.toml", "closed_world = false"))
     std.test.assert_eq_str("open suppresses test batch", found_of("docs.helper", files), "")
 }
+
+test "a public function that only tests use is told in every folder but those of the Blood repository" {
+    for folder in ["pkg", "std", "docs", "seed", "libs"] {
+        let files: Vec<(str, str)> = [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
+            ("main.blood", "namespace app\npub fn main() {}")
+            ("$folder/help.blood", "namespace app\npub fn helper() -> u64 { 1 }")
+            ("main_tests.blood", "namespace app\ntest \"t\" { assert helper() == 1 }")
+        ]
+        let found = provide { std.tasks.PoolTasks } { [is_told(files, false)?, is_told(files, true)?] }
+        std.test.assert_eq_str(folder, "${found[0]} ${found[1]}", "true ${folder is "seed" | "libs"}")
+    }
+}
+
+/// Whether plain `lint` reports `app.helper`.
+priv fn is_told(files: Vec<(str, str)>, blood_repo: bool) -> bool needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    let config = bandage.config.Config.new()
+    config.lint_only = true
+    config.blood_repo = blood_repo
+    let report = provide { bandage.source.Held(files.clone()) } { bandage.check.run(bandage.project.build(bandage.source.of(files), config, [.Lint, .Dead])?) }
+    report.findings.any({ f => f.rule is .TestOnlyDefinition && f.name == "app.helper" })
+}

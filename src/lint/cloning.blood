@@ -1069,7 +1069,8 @@ fn Scan.body_of(s: Scan, at: u32, close: u32) -> u32 {
         let sym = t.sym(i)
         if sym == bandage.lex.LBRACE {
             // `Row { .. }.rows` and `is .Row { id }` go on after their own braces.
-            let goes_on = t.tokens[(i - 1).to_u64()].is_upper() && t.sym(t.after(i)) is bandage.lex.LBRACE | bandage.lex.DOT | bandage.lex.AND | bandage.lex.OR
+            let is_more = t.sym(t.after(i)) is bandage.lex.LBRACE | bandage.lex.DOT | bandage.lex.AND | bandage.lex.OR
+            let goes_on = t.tokens[(i - 1).to_u64()].is_upper() && is_more || bandage.calls.has_tested_fields(t.tokens.view_of(), i.to_u64())
             if !goes_on && !is_closure(t, i) { return i }
             // The arms of a match look like a closure.
             if !goes_on && !(t.sym(i - 1) is bandage.lex.LPAREN | bandage.lex.COMMA) && !(t.sym(t.after(i)) is bandage.lex.LBRACE | bandage.lex.DOT) { return i }

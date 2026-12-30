@@ -178,6 +178,10 @@ test "braces in a contract are not the body" {
         ("w is .A { v }\n | .B { v }\n", "is.A v .B"),
         ("w is .A { v: _ }\n", "is.A _"),
         ("w is .A { .. }\n && ok() ", "is.A ok"),
+        ("w ensures { r => r > 0 } ", "ensures"),
+        ("w is .A { v: 42 } ensures { r => r > 0 } ", "is.A ensures"),
+        ("w is app.W.A { .. } == ok() ", "is app.W.A ok"),
+        ("w is .A { v: 42 }\n ensures { r => r > 0 }\n", "is.A ensures"),
     ] {
         std.test.assert_eq_str(clause, shape("fn f(w: W) requires $clause{ g() }\nfn h() {}\n"), "function f: W requires $said g\nfunction h\n")
     }

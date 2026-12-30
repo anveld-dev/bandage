@@ -23,10 +23,12 @@ pub type Count = u32 where self >= 1 && self <= 1_000_000
 pub type Percent = f64 where self >= 0.0 && self <= 100.0
 
 pub struct Config {
-    /// Extend API naming conventions beyond std/ and pkg/.
+    /// Check the naming conventions of Blood's own APIs.
     pub lexicon: bool = false
     /// Audit the Blood compiler's cache-key conventions.
     pub cache_keys: bool = false
+    /// Apply the rules made for the folders of the Blood repository.
+    pub blood_repo: bool = false
     /// Types that intentionally require an explicit move.
     pub affine: Vec<str> = []
     /// Keep the original text of files with a proposed rewrite only on an explicit --fix run.
@@ -115,6 +117,7 @@ priv fn read_policy(text: str, mut c: Config) fails { Bad } {
             match key {
                 "lexicon" => { c.lexicon = value.as_bool()? }
                 "cache_keys" => { c.cache_keys = value.as_bool()? }
+                "blood_repo" => { c.blood_repo = value.as_bool()? }
                 "allow" | "affine" => {
                     if !(value.kind()? is .Array) { fail Bad { message: "blood-lint.json `$key` needs a list" } }
                     while value.next_elem()? is .Some(one) {
@@ -147,9 +150,13 @@ priv fn disable_lint(mut c: Config, name: str) fails { Bad } {
 priv fn read_lint(v: toml.Value, mut c: Config) fails { Bad } {
     for e in entries(v, "[lint]")? {
         match e.key {
-            "lexicon" | "cache_keys" => {
+            "lexicon" | "cache_keys" | "blood_repo" => {
                 let .Bool { v: enabled } = e.value else { fail Bad { message: "lint.${e.key}: expected true or false" } }
-                if e.key == "lexicon" { c.lexicon = enabled } else { c.cache_keys = enabled }
+                match e.key {
+                    "lexicon" => { c.lexicon = enabled }
+                    "cache_keys" => { c.cache_keys = enabled }
+                    _ => { c.blood_repo = enabled }
+                }
             }
             "affine" => { c.affine = texts(e.value, e.key)? }
             _ => fail unknown("lint key", e.key)

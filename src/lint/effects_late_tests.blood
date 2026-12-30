@@ -356,3 +356,14 @@ test "late effects: watch updates invalidate cross-file arena, shadowing, and pu
         }
     }
 }
+
+test "late effects: a function of std that changes something behind a plain signature is no pure one" {
+    provide { std.tasks.PoolTasks } {
+        let files = late_in_std([
+            ("std/hot.blood", "namespace std\npub fn std.hot.try_box_drop(x: u64) -> bool { true }\npub fn std.hot.box_size(x: u64) -> u64 { x }\npub fn std.sync.next_unique_id() -> u64 { 1 }\n")
+            ("app/package.blood", "Package { name: \"app\" }")
+            ("app/main.blood", "namespace app\nfn f() {\n    std.hot.try_box_drop(1u64)\n    std.sync.next_unique_id()\n    std.hot.box_size(1u64)\n    ()\n}\n")
+        ])
+        assert late_found(files) == "app/main:5 result:box_size"
+    }
+}

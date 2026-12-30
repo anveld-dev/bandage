@@ -75,20 +75,21 @@ pub struct Queries {
 
 pub fn Queries.pending(q: Queries) -> bool { q.direct.len() > 0 || q.hashes.tests.len() > 0 }
 
-/// The compiler's repository policies apply to specific directories. Opting into its naming
-/// conventions extends those conventions to public APIs elsewhere in a project.
+/// The policies of the Blood repository apply to its own directories, and only where a project
+/// opts in: another project may have a `compiler/` or `pkg/` too. The naming conventions apply
+/// to all of a project that asks for them.
 pub fn Code.enabled(c: Code, rule: bandage.rules.Rule) -> bool {
     if c.config.severity_of(rule) is .Off { return false }
     match rule {
         .CacheKeySortInHash | .CacheKeyDomainLiteral | .CacheKeyDuplicateDomain | .CacheKeyRawBlake3
         | .CacheKeyPushStrInHash | .CacheKeyZeroHashInHash | .CacheKeyTruncatedDigest | .CacheKeySilentSomePack =>
             c.config.cache_keys && !c.in_tests && (c.input.path.starts_with("compiler/") || c.input.path.starts_with("pkg/core/"))
-        .FeatureOther | .WildcardEnumMatch => c.input.path.starts_with("compiler/")
-        .AmbientLibc => c.input.path.starts_with("pkg/http/") || c.input.path.starts_with("pkg/ui/")
-        .MultiLetterGeneric => !c.in_tests && c.input.path.starts_with("std/")
+        .FeatureOther | .WildcardEnumMatch => c.config.blood_repo && c.input.path.starts_with("compiler/")
+        .AmbientLibc => c.config.blood_repo && (c.input.path.starts_with("pkg/http/") || c.input.path.starts_with("pkg/ui/"))
+        .MultiLetterGeneric => c.config.blood_repo && !c.in_tests && c.input.path.starts_with("std/")
         .BannedKnobName | .ErrorOtherVariant | .EndianSuffixMissing | .RetiredStdAlias
         | .LexStutterError | .LexStutterType | .LexBannedSuffix | .LexOfPrefix | .LexMakeConstructor | .DeriveOutputConcat =>
-            !c.in_tests && (c.config.lexicon || c.input.path.starts_with("std/") || c.input.path.starts_with("pkg/"))
+            c.config.lexicon && !c.in_tests
         _ => true
     }
 }

@@ -204,9 +204,9 @@ test "blake3_derive_key_from_cv and v0.0.26 hashers mark hashing functions, doma
         }
         """
     assert count(.CacheKeyTruncatedDigest, trunc) == 3
-    // Hash-context propagation and domain arguments for tiles, ChunkHasher and ChunkAuth (none are raw BLAKE3).
+    // Hash-context propagation and domain arguments for ChunkHasher and ChunkAuth (none are raw BLAKE3).
     for call in [
-        "blood.Hash.from_blake3_tiles(cvs, 0, raw)"
+        "blood_core.digest_cv(cv, raw)"
         "blood.ChunkHasher.new(DEMO)"
         "let ch = blood.ChunkHasher.new(DEMO); ch.digest(raw, 0)"
         "blood.ingest.ChunkAuth.new(DEMO, 0, 1, 8, ds)"
@@ -216,6 +216,9 @@ test "blake3_derive_key_from_cv and v0.0.26 hashers mark hashing functions, doma
         let src = "fn f(mut items: Vec<u64>, raw: [u8]) { items.sort(); $call }"
         assert count(.CacheKeySortInHash, src) == 1 && count(.CacheKeyRawBlake3, src) == 0
     }
+    // A root made of tiles is a raw BLAKE3 hash.
+    let tiles = "fn f(mut items: Vec<u64>, raw: [u8]) { items.sort(); blood.Hash.from_blake3_tiles(cvs, 0, raw) }"
+    assert count(.CacheKeySortInHash, tiles) == 1 && count(.CacheKeyRawBlake3, tiles) == 1
     for call in [
         "blood.ChunkHasher.new(\"custom\")"
         "blood.ingest.ChunkAuth.new(\"custom\", 0, 1, 8, ds)"

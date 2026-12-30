@@ -3548,7 +3548,7 @@ priv fn find_header_brace_at(c: bandage.lint.Code, from: u32, to: u32, depth: u3
     while i < to {
         if c.t.sym(i) == bandage.lex.LBRACE {
             let after = after_group(c, i)
-            let continues = after < to && (c.t.sym(after) == bandage.lex.LBRACE || (!c.t.starts_line(after) && is_header_cont(c, after)))
+            let continues = after < to && (c.t.sym(after) == bandage.lex.LBRACE || (!c.t.starts_line(after) && is_header_cont(c, after)) || bandage.calls.has_tested_fields(c.t.tokens.view_of(), i.to_u64()))
             if !continues { return i }
             i = after
             continue

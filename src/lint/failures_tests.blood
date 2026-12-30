@@ -630,3 +630,19 @@ test "SilentCatch and EmptyCatchSwallow anchor catch arm bodies to match compile
         assert !(f.rule is .SilentCatch | .StaleSuppression)
     }
 }
+
+test "SilentCatch: a function reports by a whole word of its name" {
+    let pre = "${BASE}fn log_error() {}\nfn warn_drop() {}\nfn report() {}\nfn record_it() {}\nfn dbg_site() {}\nfn login() {}\nfn logger() {}\nfn warning() {}\nfn reported() {}\nfn records() -> u64 { 0 }\n"
+    for name in ["log_error()", "warn_drop()", "report()", "record_it()", "dbg(1)", "std.dbg(1)", "r#log_error()"] {
+        assert count_rule(run("${pre}fn f() -> u64 { try { load()? } catch { _ => { $name; 1 } } }"), .SilentCatch) == 0
+    }
+    for name in ["dbg_site()", "login()", "logger()", "warning()", "reported()", "records()", "2.0.log2()", "std.f64.log2(2.0)"] {
+        assert count_rule(run("${pre}fn f() -> u64 { try { load()? } catch { _ => { $name; 1 } } }"), .SilentCatch) == 1
+    }
+}
+
+test "SilentCatch: a failure's variant counts as the failure however it is written" {
+    let pre = "${BASE}enum LoadFault { log(u64), bad(u64), other }\n"
+    assert count_rule(run("${pre}fn f() -> LoadFault { try { let _ = load()?; LoadFault.other } catch { _ => LoadFault.bad(1) } }"), .SilentCatch) == 0
+    assert count_rule(run("${pre}enum Event { bad(u64), other }\nfn f() -> Event { try { let _ = load()?; Event.other } catch { _ => Event.bad(1) } }"), .SilentCatch) == 1
+}

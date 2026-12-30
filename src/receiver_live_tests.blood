@@ -140,7 +140,7 @@ test "a project whose types change says what a fresh run does" {
         let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\", entry: \"app.main\" }")]
         for path in ["main.blood", "one.blood", "two.blood"] { files.push((path.clone(), draw_typed(mut t, path))) }
         let ok = true
-        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        provide { std.tasks.PoolTasks } {
             let config = bandage.config.Config.new()
             let opened: Option<Live> = try { provide { bandage.source.Held(files.clone()) } { .Some(Live.open(bandage.source.of(files), config, bandage.rules.EVERYTHING.to_vec())?) } } catch {
                 bandage.project.Bad { .. } => .None

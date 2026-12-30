@@ -1209,6 +1209,49 @@ fn ok_index_dot(mut m: Map<u64, SetLike>, k: u64) -> Option<SetLike> { if m.cont
     assert hits_of(clean, .MapDoubleProbe) == 0
 }
 
+test "MapDoubleProbe: a guard that leaves proves the key for the rest of its block" {
+    let bad = """
+namespace app
+fn ret(m: Map<u64, u64>, k: u64) -> Option<u64> { if !m.contains(k) { return .None }; m.lookup(k) }
+fn failing(m: Map<u64, u64>, k: u64) -> u64 fails { std.NotFound } { if !m.contains(k) { fail std.NotFound {} }; m.get(k)? }
+fn skip(m: Map<u64, u64>) { for i in 0..2u64 { if !m.contains(i) { continue }; let _ = m.lookup(i) } }
+fn stop(m: Map<u64, u64>) { for i in 0..2u64 { if !m.contains(i) { break }; let _ = m.lookup(i) } }
+fn plain_else(m: Map<u64, u64>, k: u64, ok: bool) -> Option<u64> { if !m.contains(k) { return .None } else { let _ = ok }; m.lookup(k) }
+fn in_else(m: Map<u64, u64>, k: u64) -> Option<u64> { if !m.contains(k) { return .None } else { let _ = m.lookup(k) }; .None }
+"""
+    assert hits_of(bad, .MapDoubleProbe) == 6
+
+    let clean = """
+namespace app
+fn else_mut(mut m: Map<u64, u64>, k: u64) -> Option<u64> { if !m.contains(k) { return .None } else { m.insert(k, 1) }; m.lookup(k) }
+fn both_leave(m: Map<u64, u64>, k: u64) -> Option<u64> { if !m.contains(k) { return .None } else { return .None }; m.lookup(k) }
+fn mut_after(mut m: Map<u64, u64>, k: u64) -> Option<u64> { if !m.contains(k) { return .None }; m.insert(k, 2); m.lookup(k) }
+fn new_key(m: Map<u64, u64>, mut k: u64) -> Option<u64> { if !m.contains(k) { return .None }; k = 2; m.lookup(k) }
+fn shadowed(m: Map<u64, u64>, k: u64) -> Option<u64> { if !m.contains(k) { return .None }; let k = 2u64; m.lookup(k) }
+fn stays(m: Map<u64, u64>, k: u64, ok: bool) -> Option<u64> { if !m.contains(k) { let _ = ok }; m.lookup(k) }
+fn outer(m: Map<u64, u64>, k: u64, ok: bool) -> Option<u64> { if ok { if !m.contains(k) { return .None } }; m.lookup(k) }
+"""
+    assert hits_of(clean, .MapDoubleProbe) == 0
+}
+
+test "MapDoubleProbe: the guard of a match arm proves the key in the arm" {
+    let bad = """
+namespace app
+fn arm(m: Map<u64, u64>, k: u64) -> Option<u64> { match k { x if m.contains(x) => m.lookup(x), _ => .None } }
+fn in_guard(m: Map<u64, u64>, k: u64, ok: bool) -> u64 { match k { x if ok && m.contains(x) && m.lookup(x) is .Some(_) => 1, _ => 0 } }
+"""
+    assert hits_of(bad, .MapDoubleProbe) == 2
+
+    let clean = """
+namespace app
+fn changed(mut m: Map<u64, u64>, k: u64) -> Option<u64> { match k { x if m.contains(x) => { m.insert(x, 2); m.lookup(x) }, _ => .None } }
+fn other_key(m: Map<u64, u64>, k: u64) -> Option<u64> { match k { x if m.contains(x) => m.lookup(9u64), _ => .None } }
+fn absent(m: Map<u64, u64>, k: u64) -> Option<u64> { match k { x if !m.contains(x) => m.lookup(x), _ => .None } }
+fn next_arm(m: Map<u64, u64>, k: u64) -> Option<u64> { match k { x if m.contains(x) => .None, x => m.lookup(x) } }
+"""
+    assert hits_of(clean, .MapDoubleProbe) == 0
+}
+
 test "MapDoubleProbe: a comprehension's filter guards its element" {
     let bad = """
 namespace app

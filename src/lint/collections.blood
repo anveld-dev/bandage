@@ -1005,6 +1005,7 @@ priv fn stmt_ends_before(ctx: Ctx, i: u32, from: u32, limit: u32) -> bool {
 priv fn is_header_inner_brace(ctx: Ctx, open: u32, limit: u32) -> bool {
     let after = safe_after(ctx, open)
     if after >= limit { return false }
+    if bandage.calls.has_tested_fields(ctx.c.t.tokens.view_of(), open.to_u64()) { return true }
     let ak = key_sym(ctx, after)
     if ak == bandage.lex.LBRACE {
         return !ctx.c.t.starts_line(after) || (open > 0 && ctx.c.t.tokens[(open - 1).to_u64()].is_upper())
@@ -2301,6 +2302,8 @@ priv fn MainWalk.walk_block(
             w.check_while_push(base, end, j, env, mut state, mut out)
         }
 
+        if w.active.map_probe { w.check_map_probe_guard(st, close, env, mut state, mut out) }
+
         let k = key_sym(w.ctx, st.from)
         if k == bandage.lex.LET {
             if parse_let_stmt(w.ctx, st) is .Some(lp) {
@@ -2786,6 +2789,7 @@ priv fn MainWalk.walk_arms(
         let arm = state.arms[j]
         let saved = env.len()
         bind_untyped(w.ctx, arm.pat, mut env)
+        if w.active.map_probe && arm.has_guard { w.check_map_double_probe(arm.guard, arm.body, .None, env, mut state, mut out) }
         if arm.has_guard { w.walk_expr(arm.guard, loop_depth, used, depth + 1, mut env, mut state, mut out) }
         w.walk_expr(arm.body, loop_depth, dctx, depth + 1, mut env, mut state, mut out)
         env.truncate(saved)
@@ -4191,6 +4195,27 @@ priv fn MainWalk.check_map_double_probe(
     state.spans.truncate(c_base)
 }
 
+/// `if !m.contains(k) { return .. }` guards the statements after it, up to `close`.
+priv fn MainWalk.check_map_probe_guard(w: MainWalk, st: Span, close: u32, env: Vec<LocalBind>, mut state: LoopState, mut out: Vec<bandage.lint.Hit>) {
+    let .Some(ip) = parse_if_expr(w.ctx, peel_parens(w.ctx, st)) else { return }
+    let cp = peel_span(w.ctx, ip.cond, true)
+    if key_sym(w.ctx, cp.from) != bandage.lex.BANG || find_lowest_binop(w.ctx, cp) is .Some(_) { return }
+    let .Some((mp, kp, method)) = w.match_map_contains(Span { from: cp.from + 1, to: cp.to }, env) else { return }
+    let c = w.ctx.c
+    if !bandage.lint.text.block_diverges(c, ip.then_brace + 1, safe_partner(w.ctx, ip.then_brace), 16) { return }
+    if ip.has_else && bandage.lint.text.expr_diverges(c, ip.else_span.from, ip.else_span.to, 16) { return }
+    let pt = make_probe_target(w.ctx, mp, kp)
+    let sb = std.num.min(state.budget, 2048u64)
+    let res: ProbeRes = if ip.has_else { w.scan_map_read_expr(ip.else_span, pt, 0, mut state.spans, mut sb) } else { .Continue }
+    if res is .Continue {
+        let base = state.spans.len()
+        let _ = split_range_stmts_into(w.ctx, st.to, close, mut state.spans)
+        res = w.scan_map_read_stmts(base, pt, 0, mut state.spans, mut sb)
+        state.spans.truncate(base)
+    }
+    if res is .Found(read) && state.seen_reads.insert(read) { w.flag_map_double_probe(mp, read, method, mut state.pending, mut out) }
+}
+
 priv fn MainWalk.flag_map_double_probe(w: MainWalk, mp: Span, at: u32, method: u32, mut pending: Vec<bandage.lint.Conditional>, mut out: Vec<bandage.lint.Hit>) {
     let shown = place_display(w.ctx, mp)
     w.collection_hit(.MapDoubleProbe, at, method,
@@ -4273,29 +4298,36 @@ priv fn MainWalk.scan_map_read_block(w: MainWalk, open: u32, pt: ProbeTarget, de
     if close <= open + 1 { return .Continue }
     let base = spans.len()
     let _ = split_range_stmts_into(w.ctx, open + 1, close, mut spans)
+    let r = w.scan_map_read_stmts(base, pt, depth, mut spans, mut budget)
+    spans.truncate(base)
+    r
+}
+
+/// The statements from `base` to the end of `spans`, which stay there, then what they defer.
+priv fn MainWalk.scan_map_read_stmts(w: MainWalk, base: u64, pt: ProbeTarget, depth: u32, mut spans: Vec<Span>, mut budget: u64) -> ProbeRes {
     let end = spans.len()
     let def_base = end
     let saw_errdefer = false
     for j in base..end {
-        if budget == 0 { spans.truncate(base); return .Stop }
+        if budget == 0 { spans.truncate(end); return .Stop }
         let st = spans[j]
         let first = key_sym(w.ctx, st.from)
         if first == bandage.lex.DEFER { if st.from + 1 < st.to { spans.push(Span { from: st.from + 1, to: st.to }) }; continue }
         if first == bandage.lex.ERRDEFER { saw_errdefer = true; continue }
         let r = if first == bandage.lex.LET { w.scan_map_let(st, pt, depth + 1, mut spans, mut budget) }
             else { w.scan_map_read_expr(st, pt, depth + 1, mut spans, mut budget) }
-        if !(r is .Continue) { spans.truncate(base); return r }
+        if !(r is .Continue) { spans.truncate(end); return r }
     }
-    if saw_errdefer { spans.truncate(base); return .Stop }
+    if saw_errdefer { spans.truncate(end); return .Stop }
     let di = spans.len()
     while di > def_base {
         di -= 1
         let d_sp = spans[di]
         spans.truncate(di)
         let r = w.scan_map_read_expr(d_sp, pt, depth + 1, mut spans, mut budget)
-        if !(r is .Continue) { spans.truncate(base); return r }
+        if !(r is .Continue) { spans.truncate(end); return r }
     }
-    spans.truncate(base)
+    spans.truncate(end)
     .Continue
 }
 

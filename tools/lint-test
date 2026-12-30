@@ -358,6 +358,8 @@ REPO_RULES = {
     "lex-of-prefix", "lex-stutter-error", "lex-stutter-type", "multi-letter-generic",
     "retired-std-alias", "wildcard-enum-match",
 }
+# Those that `blood_repo` turns on. The others are naming conventions and need `lexicon`.
+FOLDER_RULES = {"ambient-libc", "feature-other", "multi-letter-generic", "wildcard-enum-match"}
 KEY_RULES = {"cache-key-" + code for code in (
     "domain-literal", "duplicate-domain", "push-str-in-hash", "raw-blake3", "silent-some-pack",
     "sort-in-hash", "truncated-digest", "zero-hash-in-hash",
@@ -370,11 +372,18 @@ def check_scoped(root):
         path = root / name
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_text(body)
-    report = lint(root, "--fail-on", "never")
-    actual = rules(report)
-    assert actual & REPO_RULES == REPO_RULES and not actual & KEY_RULES, (REPO_RULES - actual, actual)
     policy = root / "blood-lint.json"
-    policy.write_text('{"cache_keys":true}')
+    # Each group needs its own opt-in. Being in `compiler/`, `pkg/` or `std/` is not enough.
+    for text, told in [
+        ("{}", set()),
+        ('{"lexicon":true}', REPO_RULES - FOLDER_RULES),
+        ('{"blood_repo":true}', FOLDER_RULES),
+        ('{"cache_keys":true}', KEY_RULES),
+    ]:
+        policy.write_text(text)
+        actual = rules(lint(root, "--fail-on", "never")) & (REPO_RULES | KEY_RULES)
+        assert actual == told, (text, told - actual, actual - told)
+    policy.write_text('{"lexicon":true,"blood_repo":true,"cache_keys":true}')
     doc = lint(root, "--fail-on", "never")
     assert rules(doc) & KEY_RULES == KEY_RULES, (KEY_RULES - rules(doc), rules(doc))
     assert {f["path"] for f in doc["findings"] if f["rule"] == "cache-key-duplicate-domain"} == {
@@ -387,6 +396,7 @@ def check_scoped(root):
     (root / "pkg/core/hash.blood").unlink()
     assert "cache-key-duplicate-domain" not in rules(lint(root, "--fail-on", "never"))
     (root / "custom.blood").write_text("namespace custom\npub struct OpenOpts { text: str }\n")
+    policy.write_text('{"blood_repo":true}')
     assert not rules(lint(root, "custom.blood"))
     policy.write_text('{"lexicon":true}')
     assert rules(lint(root, "custom.blood", "--fail-on", "never")) == {"banned-knob-name"}

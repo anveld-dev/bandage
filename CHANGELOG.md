@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Built with Blood 0.0.28. `bandage lint` follows its lint rules.
+- Reads `blood_repo` from `blood-lint.json` and `bandage.toml`. 0.3.0 stopped at it with "unknown key".
+- The rules for the folders of the Blood repository (`feature-other`, `wildcard-enum-match`, `ambient-libc`
+  and `multi-letter-generic`) are off unless `blood_repo` is set, so a `compiler/` or `pkg/` of your own no
+  longer turns them on. `test-only-definition` now also covers `pkg/`, `std/` and `docs/` elsewhere.
+- Naming conventions only run with `lexicon = true`, also in `pkg/` and `std/`. `banned-knob-name` reports
+  types, services and traits that end in `Opts`, `Cfg`, `Ctx`, `Ctrl` or `Err`, private ones too.
+- Reads the fields of a variant in a condition or contract whatever follows them, as in
+  `requires door is .Open { since: 1 } ensures { r => r > 0 }`. A contract like this one made bandage skip the file.
+- `high-complexity` no longer takes the fields in `if x is .A { n } | .B { n } {` for the body.
+- `unused-fails` no longer reports a function that calls a closure parameter with `?` when another file has a
+  function of the same name.
+- `silent-catch`, `map-double-probe`, the rules for building text from bytes, raw BLAKE3 cache keys and the list
+  of impure `std` functions follow the changes in Blood 0.0.28.
+
 ## 0.3.0 (2026-12-29)
 
 `bandage lint` checks all 64 active Blood 0.0.26 lint rules without building your project.

@@ -334,7 +334,7 @@ priv fn skip_to_body_brace(c: bandage.lint.Code, at: u32, limit: u32) -> u32 {
             continue
         }
         let sym = c.t.sym(i)
-        if sym == bandage.lex.LBRACE { return after_safe(c, i, limit) }
+        if sym == bandage.lex.LBRACE && !bandage.calls.has_tested_fields(c.t.tokens.view_of(), i.to_u64()) { return after_safe(c, i, limit) }
         if sym == bandage.lex.SEMI { return i }
         i = if bandage.lex.is_open(sym) { after_safe(c, i, limit) } else { i + 1 }
     }
@@ -1370,20 +1370,22 @@ priv fn call_keeps_failure(c: bandage.lint.Code, leaf: u32, open: u32, close: u3
     let name = c.t.text(leaf)
     if name_reports(name) || is_std_report_call(c, leaf, from, ns) { return true }
     let argc = call_arg_count(c, open, close)
-    if argc == 0 || !c.t.is_upper(leaf) { return false }
+    if argc == 0 { return false }
     if leaf > from && c.t.sym(leaf - 1) == bandage.lex.DOT {
         return positional_variant_is_err(c, leaf, from)
     }
-    argc == 1 && name_is_err_type(name) && local_type_kind(c, c.t.sym(leaf)) is .Alias | .Unknown
+    argc == 1 && c.t.is_upper(leaf) && name_is_err_type(name) && local_type_kind(c, c.t.sym(leaf)) is .Alias | .Unknown
 }
 
 @inline
 priv fn name_reports(name: view str) -> bool {
-    name == "dbg"
-        || name.starts_with("log")
-        || name.starts_with("warn")
-        || name.starts_with("report")
-        || name.starts_with("record")
+    name == "dbg" || has_word(name, "log") || has_word(name, "warn") || has_word(name, "report") || has_word(name, "record")
+}
+
+/// Whether a name is `word` or goes on after it with `_`: `log_error` logs, `login` does not.
+@inline
+priv fn has_word(name: view str, word: view str) -> bool {
+    name.starts_with(word) && (name.len() == word.len() || name.byte(word.len()) == '_')
 }
 
 @inline
@@ -1480,7 +1482,8 @@ priv fn qualified_variant_is_err(c: bandage.lint.Code, owner: u32, leaf: u32, is
     match local_type_kind(c, owner_sym) {
         .Struct | .Alias | .Other => false
         .Enum => enum_has_variant(c, owner_sym, c.t.sym(leaf))
-        .Unknown => true
+        // A function of the type builds no error by itself.
+        .Unknown => c.t.is_upper(leaf)
     }
 }
 

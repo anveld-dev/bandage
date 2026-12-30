@@ -5,6 +5,7 @@ pub fn sample(src: str, run: |Code, mut Vec<Hit>| -> (), path: str = "main.blood
     let config = bandage.config.Config.new()
     config.lexicon = true
     config.cache_keys = true
+    config.blood_repo = true
     let names = bandage.lex.Names.new()
     let lexed = bandage.lex.lex(src, mut names)
     let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(.All))

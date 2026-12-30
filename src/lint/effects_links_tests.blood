@@ -200,3 +200,13 @@ test "effects: a package has only the methods of those it depends on" {
         assert unused(files) == ""
     }
 }
+
+test "effects: a closure that is given fails as its type says, whatever has its name in another file" {
+    provide { std.tasks.PoolTasks } {
+        let other = "${SERVICES}fn body(n: u64) -> u64 fails { Worse } { fail Worse {} }\nfn check() fails { Bad } { fail Bad {} }\n"
+        assert of_two("fn f<R>(body: () -> R fails E) -> R fails { Bad, E } { check()?; body()? }", other) == ""
+        assert of_two("fn f<R>(body: () -> R fails E) -> R fails { Bad, E } { check()?; scope { body()? } }", other) == ""
+        // The function itself is still read.
+        assert of_two("fn f() -> u64 fails { Bad, Worse } { body(1)? }", other) == "main:2 app.f fails Bad"
+    }
+}

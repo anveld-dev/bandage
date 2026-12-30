@@ -163,6 +163,22 @@ pub fn starts_closure(tokens: [bandage.lex.Token], partner: [u32], at: u64) -> b
     false
 }
 
+/// Whether the brace at `at` has the fields of a variant after `is`, as in `while x is .Open { since: 1 } == y {`. Braces that
+/// start like fields always have them, whatever comes after, as no block does.
+pub fn has_tested_fields(tokens: [bandage.lex.Token], at: u64) -> bool {
+    if at < 2 || sym(tokens, at) != bandage.lex.LBRACE || !tokens[at - 1].is_upper() { return false }
+    let is_named = at + 2 < tokens.len() && tokens[at + 1].kind() is .Word
+    let is_field = is_named && (tokens[at + 2].sym == bandage.lex.COMMA || (tokens[at + 2].sym == bandage.lex.COLON && sym(tokens, at + 3) != bandage.lex.ASSIGN))
+    if !is_field && !(sym(tokens, at + 1) == bandage.lex.DOTDOT && sym(tokens, at + 2) != bandage.lex.ASSIGN) { return false }
+    let i = at - 1
+    while i > 1 && tokens[i - 1].sym == bandage.lex.DOT {
+        i -= 1
+        if !(tokens[i - 1].kind() is .Word) || sym(tokens, i - 1) is bandage.lex.IS { break }
+        i -= 1
+    }
+    i > 0 && sym(tokens, i - 1) is bandage.lex.IS | bandage.lex.PIPE
+}
+
 /// The calls with as many arguments as the parenthesis at `open` has.
 priv fn arguments(tokens: [bandage.lex.Token], partner: [u32], open: u64) -> u16 {
     if open >= partner.len() { return ON_VALUE }

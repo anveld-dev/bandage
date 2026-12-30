@@ -1,7 +1,8 @@
 # Bandage and Blood
 
-We ran both tools on the [Blood 0.0.26 sources](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d).
-That's 6,122 files and 4.49 million lines. Bandage reads source directly.
+We compared the findings on the [Blood 0.0.28 sources](https://github.com/anomalyco/blood/tree/v0.0.28),
+6,363 files and 4.62 million lines. The timings are from [Blood 0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d),
+6,122 files and 4.49 million lines. Bandage reads source directly.
 Keep `blood check` for types, ownership, effects and contracts.
 
 ## Speed
@@ -50,11 +51,16 @@ For eight-worker medians on Blood, run `tools/lint-bench --blood-root DIR`.
 
 ## Lint
 
-Bandage matched **22,223 of 22,223** compiler findings by rule, relative path, line
-and count. Blood reported findings for 46 rules. Both tools read the project's
-`blood-lint.json`, which enables naming and cache-key checks.
+On Blood 0.0.28, Bandage matched **21,403 of 21,408** compiler findings by rule, relative
+path, line and count. Blood reported findings for 46 rules. Both tools read the project's
+`blood-lint.json`, which enables naming, cache-key and repository checks. Bandage missed two
+`clone-in-loop`, two `unused-fails` and one `test-only-definition` finding.
 
-Severity and fix availability agreed on 22,219 findings. Bandage gave advice without
+It also reported 1,703 findings that Blood didn't: 1,698 `needless-clone`, one
+`clone-in-loop` and four `reverse-pop-drain`. We haven't reviewed these one by one.
+They're the same kinds as on Blood 0.0.26, where we did.
+
+On Blood 0.0.26, Bandage matched all 22,223 findings. Severity and fix availability agreed on 22,219 findings. Bandage gave advice without
 an automatic fix for three copies passed to read-only parameters and one `get_cloned`
 where switching to `get_view` could let a borrowed value escape.
 
@@ -74,13 +80,17 @@ by `blood lint --dead`, excluding downloaded dependencies in `.blood/pkgs/`.
 
 | Workspace | Dead matched | Test-only matched | Extra dead | Extra test-only |
 | --- | ---: | ---: | ---: | ---: |
+| Blood 0.0.28 | 1,314 / 1,314 | 32,734 / 32,750 | 1 | 8 |
 | Blood 0.0.26 | 1,272 / 1,272 | 31,397 / 31,397 | 1 | 8 |
 | Earlier comparison across 68 workspaces | 23,914 / 23,914 | 73,425 / 73,425 | 2 | 20 |
 
-The nine extras involve methods named `is_str`, `disarm` and `wipe` on different
-types. We gave them distinct names and updated their callers in a temporary copy.
+The 16 definitions missed on 0.0.28 are named `len`, `view_of` or `doc_len`. Bandage can't tell the
+receiver type of two calls, so it keeps every method they might reach.
+
+The nine extras are the same on both versions. They involve methods named `is_str`, `disarm`
+and `wipe` on different types. On 0.0.26, we gave them distinct names and updated their callers in a temporary copy.
 It passed `blood check` and Blood then reported all nine in the same categories.
-The table uses the unmodified release.
+The table uses the unmodified releases.
 
 The earlier comparison used saved compiler reports. We ran compiler 0.0.23 on
 Blood 0.0.25 at `427981f`. It rejected the test-only service `LiveVariadicPointerHost`,

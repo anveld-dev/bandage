@@ -296,7 +296,12 @@ priv fn Look.ask(mut k: Look, mut l: Links, mut w: World, c: bandage.lint.Code, 
     // Only what is in a type or a namespace has a word like that of a type before it.
     let is_path = is_of_type(tokens, last) || !w.has_value(c, body, head.sym) || first == last
     if !is_member(tokens, first) && is_path && !is_of_any {
-        if first == last && about is .Calls && (is_param(c, body, head.sym) || c.t.names.text_of(head.sym) == "dbg") { return }
+        if first == last && is_param(c, body, head.sym) {
+            // A closure fails as its type says, not as a function of that name elsewhere.
+            if !(about is .Calls | .Names) { k.use.fails.use_all() }
+            return
+        }
+        if first == last && about is .Calls && c.t.names.text_of(head.sym) == "dbg" { return }
         k.ask_path(mut l, tokens, about, last, among, is_handed, first == last && w.is_local(c, body, head.sym))
         return
     }

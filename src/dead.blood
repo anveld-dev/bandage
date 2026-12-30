@@ -70,8 +70,8 @@ priv fn unwired_exports(p: bandage.project.Project, g: bandage.graph.Graph, r: b
         let file: view bandage.project.File = p.files[n.file.to_u64()]
         if file.ignore_definitions || file.fault is .Some(_) || p.is_test_code(n.file) { continue }
         let path: view str = file.path
-        if path.starts_with("pkg/") || path.starts_with("std/") || path.starts_with("docs/")
-            || path.starts_with("seed/") || path.starts_with("libs/") || bandage.source.is_fixture(path) { continue }
+        if p.config.blood_repo && (path.starts_with("pkg/") || path.starts_with("std/") || path.starts_with("docs/")) { continue }
+        if bandage.source.is_fixture(path) { continue }
         let name = g.name_of(p.names, i.to_u32())
         if !name.starts_with("std.") { candidates.push((move name, i.to_u32())) }
     }

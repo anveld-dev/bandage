@@ -129,6 +129,7 @@ priv fn is_control_word(t: bandage.lex.Token, sym: u32, tokens: [bandage.lex.Tok
 
 /// `if x is .A { n } && y {`: a condition goes on after a pattern's braces.
 priv fn is_pattern(lexed: bandage.lex.Lexed, open: u64) -> bool {
+    if bandage.calls.has_tested_fields(lexed.tokens, open) { return true }
     let after = lexed.partner[open].to_u64() + 1
     if after >= lexed.tokens.len() || lexed.tokens[after].newline() { return false }
     lexed.tokens[after].sym is bandage.lex.LBRACE | bandage.lex.AND | bandage.lex.OR

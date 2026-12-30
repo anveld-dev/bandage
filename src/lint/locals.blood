@@ -1055,6 +1055,7 @@ priv fn past_choice(tokens: [bandage.lex.Token], pairs: [u32], at: u32, limit: u
 
 /// Whether the braces after a variant in the head of a condition have its fields: the condition goes on or its body follows.
 priv fn holds_fields(tokens: [bandage.lex.Token], pairs: [u32], open: u32) -> bool {
+    if bandage.calls.has_tested_fields(tokens, open.to_u64()) { return true }
     let after = after_at(pairs, open)
     if sym_at(tokens, after) == bandage.lex.LBRACE && starts_line_at(tokens, after) {
         return is_word_at(tokens, open + 1) && sym_at(tokens, open + 2) is bandage.lex.COMMA | bandage.lex.COLON | bandage.lex.RBRACE

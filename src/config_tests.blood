@@ -50,20 +50,20 @@ test "every rule's code finds it and its place in the table" {
 }
 
 test "lint rules accept both Blood and Bandage spellings without changing other checks" {
-    let c = bandage.config.parse("[lint]\nlexicon = true\ncache_keys = true\naffine = [\"app.Socket\"]\n[rules]\nsilent_catch = \"error\"\nclone-in-loop = \"advice\"\nunused-local = \"off\"")?
+    let c = bandage.config.parse("[lint]\nlexicon = true\ncache_keys = true\nblood_repo = true\naffine = [\"app.Socket\"]\n[rules]\nsilent_catch = \"error\"\nclone-in-loop = \"advice\"\nunused-local = \"off\"")?
     assert c.severity_of(.SilentCatch) is .Error && c.severity_of(.CloneInLoop) is .Advice
     assert c.severity_of(.UnusedLocal) is .Off && c.severity_of(.UnusedFunction) is .Error
-    assert c.lexicon && c.cache_keys && c.affine == ["app.Socket"]
+    assert c.lexicon && c.cache_keys && c.blood_repo && c.affine == ["app.Socket"]
     assert bandage.rules.find("unwired_export") is .Some(.TestOnlyDefinition)
 }
 
 test "Blood settings carry over and the project's explicit choices take precedence" {
-    let policy = "{\"allow\":[\"unused_local\",\"silent_catch\",\"unwired_export\"],\"cache_keys\":true,\"lexicon\":true,\"affine\":[\"app.Id\"]}"
+    let policy = "{\"allow\":[\"unused_local\",\"silent_catch\",\"unwired_export\"],\"cache_keys\":true,\"lexicon\":true,\"blood_repo\":true,\"affine\":[\"app.Id\"]}"
     let c = bandage.config.parse("[rules]\nsilent-catch = \"warn\"\n[lint]\nlexicon = false", .Some(policy))?
     assert c.severity_of(.UnusedLocal) is .Off && c.severity_of(.TestOnlyDefinition) is .Off
-    assert c.severity_of(.SilentCatch) is .Warn && c.cache_keys && !c.lexicon
+    assert c.severity_of(.SilentCatch) is .Warn && c.cache_keys && c.blood_repo && !c.lexicon
     assert c.affine == ["app.Id"]
-    for bad in ["[]", "{} {}", "{\"allow\":true}", "{\"cache_keys\":0}", "{\"unknown\":1}", "{\"allow\":[\"silent_typo\"]}"] {
+    for bad in ["[]", "{} {}", "{\"allow\":true}", "{\"cache_keys\":0}", "{\"blood_repo\":1}", "{\"unknown\":1}", "{\"allow\":[\"silent_typo\"]}"] {
         assert (try bandage.config.parse("", .Some(bad.clone()))) is .Err
     }
 }

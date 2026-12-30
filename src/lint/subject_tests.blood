@@ -26,6 +26,7 @@ fn main() -> u64 {
     let files: Vec<(str, str)> = [("package.blood", "Package { name: \"app\" }"), ("pkg/ui/main.blood", src)]
     let config = bandage.config.Config.new()
     config.lexicon = true
+    config.blood_repo = true
     let report = check(files, config, [.Lint, .Dead])?
     assert report.suppressed == 3
     let knobs = [f.line for f in report.findings if f.rule is .BannedKnobName && f.message.contains("opts")]

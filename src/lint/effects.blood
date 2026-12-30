@@ -281,7 +281,7 @@ fn Nest.step(mut n: Nest, c: bandage.lint.Code, i: u32) {
         bandage.lex.LPAREN | bandage.lex.LBRACKET => n.push(i, 0)
         bandage.lex.LBRACE => {
             let is_expr_block = (i > 0 && c.t.sym(i - 1) is bandage.lex.TRY | bandage.lex.CATCH | bandage.lex.PROVIDE) || provided_by(c, i) is .Some(_)
-            let is_block = n.head != 0 && !is_expr_block && !goes_on(c, c.t.after(i))
+            let is_block = n.head != 0 && !is_expr_block && !goes_on(c, c.t.after(i)) && !bandage.calls.has_tested_fields(c.t.tokens.view_of(), i.to_u64())
             let of = n.head
             if is_block { n.head = 0 }
             n.push(i, if is_block { of } else { 0 })

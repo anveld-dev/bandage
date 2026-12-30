@@ -1166,6 +1166,7 @@ priv fn seed_requires(mut ctx: BodyCtx, from: u32, to: u32) {
 }
 
 priv fn brace_ends_header_clause(c: bandage.lint.Code, open: u32, to: u32) -> bool {
+    if bandage.calls.has_tested_fields(c.t.tokens.view_of(), open.to_u64()) { return false }
     let after = safe_partner(c, open) + 1
     if after >= to { return true }
     !(c.t.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE)
@@ -1426,6 +1427,14 @@ priv fn scan_expr(mut ctx: BodyCtx, from: u32, to: u32, depth: u32, mut out: Vec
         bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.FAIL => {
             let _ = scan_expr(mut ctx, a + 1, b, depth - 1, mut out)
             return .None
+        }
+        bandage.lex.ASSERT => {
+            if !ctx.c.t.tokens[a.to_u64()].raw() {
+                let _ = scan_expr(mut ctx, a + 1, b, depth - 1, mut out)
+                // What it checks holds for the rest of the block. Names it binds end with it.
+                if !tests_bind_names(ctx.c, a + 1, b) { apply_guard(mut ctx, a + 1, b, true, depth - 1) }
+                return .None
+            }
         }
         bandage.lex.CONTINUE => {
             if a + 1 < b && ctx.c.t.sym(a + 1) == bandage.lex.LPAREN {
@@ -1834,7 +1843,30 @@ priv fn scan_call_expr(
     }
 
     if !ctx.do_push { return .None }
+    // Any byte of an ASCII literal, whatever the index.
+    if ctx.c.t.names.text_of(method_sym) == "byte" {
+        if is_dot && !is_static_path && arg_starts.len() == 1 { return ascii_literal_bound(ctx.c, from, dot ?? from) }
+        if arg_starts.len() == 2 && path_eq_std_text(ctx.c, from, dot ?? from) { return ascii_literal_bound(ctx.c, arg_starts[0], arg_ends[0]) }
+    }
     call_result_bound(ctx, from, callee_end, is_dot && !is_static_path, method_sym, recv_bound, arg_bounds)
+}
+
+/// The least and the greatest byte of the string literal `from..to`, when all of them are ASCII.
+priv fn ascii_literal_bound(c: bandage.lint.Code, from: u32, to: u32) -> Option<Bound> {
+    if from + 1 != to || !(c.t.kind(from) is .Str) { return .None }
+    let hole = bandage.syntax.first_hole(c.lexed.holes, from)
+    if hole < c.lexed.holes.len() && c.lexed.holes[hole].owner == from { return .None }
+    let text: [u8] = c.t.text(from)
+    let n = text.len()
+    // An escape can stand for any character. A prefix or a block string has other quotes.
+    if n < 3 || text[0] != '"' || text[1] == '"' { return .None }
+    let (lo, hi): (u8, u8) = (127, 0)
+    for i in 1..n - 1 {
+        if text[i] >= 128 || text[i] is '\\' | '$' { return .None }
+        lo = std.num.min(lo, text[i])
+        hi = std.num.max(hi, text[i])
+    }
+    make_bound(lo.to_u32(), hi.to_u32())
 }
 
 priv fn invalidate_call_effects(
@@ -2037,13 +2069,15 @@ priv fn call_result_bound(
     if total_args == 1 {
         let a0 = if is_method { recv_bound } else { arg_bounds[0] }
         if a0 is .Some(b) {
-            if leaf == "to_u8" {
+            // A function of the file with the name of a conversion may return anything.
+            let is_own = ctx.info.funcs.contains(method_sym)
+            if leaf == "to_u8" && !is_own {
                 return if b.lo > b.hi { .None } else if b.hi <= 255 { make_bound(b.lo, b.hi) } else { make_bound(0, 255) }
             }
-            if leaf is "to_u16" | "to_u32" | "to_u64" | "to_usize" {
+            if leaf is "to_u16" | "to_u32" | "to_u64" | "to_usize" && !is_own {
                 return make_bound(b.lo, b.hi)
             }
-            if leaf is "ascii_lower" | "ascii_upper" {
+            if leaf is "ascii_lower" | "ascii_upper" && is_std_text_call(ctx, from, callee_end) {
                 return if b.hi <= 127 { make_bound(0, 127) } else { .None }
             }
         }
@@ -2057,6 +2091,12 @@ priv fn call_result_bound(
         return make_bound(0, 127)
     }
     .None
+}
+
+/// Whether the callee `from..to` is `std.text.name`, or `name` in that namespace.
+priv fn is_std_text_call(ctx: BodyCtx, from: u32, to: u32) -> bool {
+    if to == from + 1 { return ns_is_std_text(ctx.c, ctx.ns) }
+    to == from + 5 && path_eq_std_text(ctx.c, from, from + 3)
 }
 
 priv fn is_std_hex_digit_call(c: bandage.lint.Code, from: u32, callee_end: u32, leaf: view str) -> bool {
@@ -3463,7 +3503,8 @@ priv fn bind_is_guard_patterns(mut ctx: BodyCtx, from: u32, to: u32) -> bool {
 // Divergence checks for early-exit guard propagation
 // ============================================================================
 
-priv fn block_diverges(c: bandage.lint.Code, from: u32, to: u32, depth: u32) -> bool {
+/// Whether the statements in `from..to` always leave the block they are in.
+fn block_diverges(c: bandage.lint.Code, from: u32, to: u32, depth: u32) -> bool {
     if depth == 0 || from >= to { return false }
     let i = from
     while i < to {
@@ -3476,7 +3517,7 @@ priv fn block_diverges(c: bandage.lint.Code, from: u32, to: u32, depth: u32) -> 
     false
 }
 
-priv fn expr_diverges(c: bandage.lint.Code, from: u32, to: u32, depth: u32) -> bool {
+fn expr_diverges(c: bandage.lint.Code, from: u32, to: u32, depth: u32) -> bool {
     if depth == 0 || from >= to { return false }
     let (a, b) = unwrap_parens(c, from, to)
     if a >= b { return false }
@@ -3708,7 +3749,7 @@ priv fn find_cond_brace(c: bandage.lint.Code, from: u32, to: u32, depth: u32 = B
         if c.t.sym(i) == bandage.lex.IF && depth > 0 { i = branch_end(c, i, to, depth - 1); continue }
         if c.t.sym(i) == bandage.lex.LBRACE {
             let after = safe_partner(c, i) + 1
-            if after < to && brace_continues_cond(c.t.sym(after)) {
+            if after < to && (brace_continues_cond(c.t.sym(after)) || bandage.calls.has_tested_fields(c.t.tokens.view_of(), i.to_u64())) {
                 i = after
                 continue
             }

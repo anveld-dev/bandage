@@ -36,6 +36,8 @@ test "runs of one operator count once" {
 test "closures nest, patterns and comprehensions do not" {
     assert score("xs.each({ x => if x { y() } })") == 2
     assert score("if x is .A { n } && y { if z { q() } }") == 4
+    assert score("if x is .A { n: r, .. } | .B { m: r, .. } { if z { q() } }") == 3
+    assert score("if x is .A { n: 1 } == y { if z { q() } }") == score("if (x is .A { n: 1 }) == y { if z { q() } }")
     assert score("let ys = [f(x) for x in xs if x > 1]") == 0
     assert score("let ys = [f(x)\nfor x in xs\nif x > 1 && y]") == 1
     assert score("try { a()? } catch { E { .. } => 1 }") == 1

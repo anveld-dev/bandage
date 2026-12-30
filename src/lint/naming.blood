@@ -1,7 +1,8 @@
 /// Naming, Blood Lexicon, and repository-policy lints:
 /// * `BannedKnobName`, `ErrorOtherVariant`, `MultiLetterGeneric`, `EndianSuffixMissing`,
 ///   `RetiredStdAlias`, `LexStutterError`, `LexStutterType`, `LexBannedSuffix`, `LexOfPrefix`,
-///   `LexMakeConstructor`, `DeriveOutputConcat` (public non-test items outside `blood.` namespaces).
+///   `LexMakeConstructor`, `DeriveOutputConcat` (public non-test items outside `blood.` namespaces;
+///   `BannedKnobName` judges private type, trait and service names too).
 /// * `FeatureOther` (compiler `Feature.Other` constructions outside patterns and quotes).
 /// * `AmbientLibc` (`needs { ...Libc }` on functions and layers in `pkg/http/` and `pkg/ui/`).
 namespace bandage.lint.naming
@@ -128,9 +129,11 @@ pub fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
         let name_to = leaf_at + 1
         if leaf_at >= n_tokens || name_to > item.to { continue }
         let full = full_name_of(c, item, path)
+        let head = item_head(c.t, item)
+        if m.knob && !full.is_blood(c.t.names) { check_knob_type(c, item, full, head, mut out) }
         let std_on = !(item.vis is .Priv) && !full.is_blood(c.t.names) && m.any_std()
         if !std_on && !m.ambient_libc { continue }
-        scan_item(c, item, full, item_head(c.t, item), name_to, m, std_on, mut out)
+        scan_item(c, item, full, head, name_to, m, std_on, mut out)
     }
 }
 
@@ -166,7 +169,6 @@ priv fn check_struct(
     mut out: Vec<bandage.lint.Hit>,
 ) {
     if m.knob {
-        check_knob_type(c, full, "struct", head, mut out)
         if find_body_brace(c.t, name_to, item.to) is .Some(open) {
             let close = c.t.partner(open)
             if close > open && close < item.to {
@@ -189,7 +191,6 @@ priv fn check_enum(
     m: Mask,
     mut out: Vec<bandage.lint.Hit>,
 ) {
-    if m.knob { check_knob_type(c, full, "enum", head, mut out) }
     if m.multi_gen && full.is_std(c.t.names) {
         check_multi_letter_generic(c, full, name_to, item.to, head, mut out)
     }
@@ -198,7 +199,6 @@ priv fn check_enum(
 }
 
 priv fn check_alias(c: bandage.lint.Code, full: FullName, head: u32, m: Mask, mut out: Vec<bandage.lint.Hit>) {
-    if m.knob { check_knob_type(c, full, "type", head, mut out) }
     if m.st_err || m.st_type { check_lex_stutter(c, full, "type", head, m, mut out) }
 }
 
@@ -322,7 +322,7 @@ priv fn find_body_brace(t: bandage.tokens.Tokens, at: u32, limit: u32) -> Option
         let s = t.sym(i)
         if s == bandage.lex.LBRACE {
             let after = step(t, i)
-            if t.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE {
+            if t.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || bandage.calls.has_tested_fields(t.tokens.view_of(), i.to_u64()) {
                 i = after
                 continue
             }
@@ -373,13 +373,25 @@ priv fn skip_bars(t: bandage.tokens.Tokens, at: u32, limit: u32) -> u32 {
 @inline(always)
 priv fn is_banned_knob_ident(name: view str) -> bool { name is "opts" | "cfg" | "CFG" }
 
-priv fn check_knob_type(c: bandage.lint.Code, full: FullName, kind: str, at: u32, mut out: Vec<bandage.lint.Hit>) {
+/// The one naming rule that judges private names too.
+priv fn check_knob_type(c: bandage.lint.Code, item: bandage.syntax.Item, full: FullName, at: u32, mut out: Vec<bandage.lint.Hit>) {
+    let kind = match item.kind {
+        .Struct => "struct"
+        .Enum => "enum"
+        .Alias => "type"
+        .Trait => "trait"
+        .Service => "service"
+        _ => return
+    }
     let leaf = full.leaf(c.t.names)
     let (suffix, replacement) = if leaf.ends_with("Opts") { ("Opts", "Options") }
         else if leaf.ends_with("Cfg") { ("Cfg", "Config") }
+        else if leaf.ends_with("Ctx") { ("Ctx", "Context") }
+        else if leaf.ends_with("Ctrl") { ("Ctrl", "Control") }
+        else if leaf.ends_with("Err") { ("Err", "Error") }
         else { return }
     let label = full.format(c.t.names)
-    c.flag(.BannedKnobName, at, "public $kind `$label` ends with `$suffix`; spell out `$replacement` in public APIs", mut out)
+    c.flag(.BannedKnobName, at, "$kind `$label` ends with `$suffix`; spell out `$replacement`", mut out)
 }
 
 priv fn flag_knob_ident(c: bandage.lint.Code, owner: str, role: str, name: view str, at: u32, subject: u32, mut out: Vec<bandage.lint.Hit>) {
@@ -925,7 +937,7 @@ priv fn skip_op_tail(t: bandage.tokens.Tokens, from: u32, close: u32) -> (u32, b
         }
         if s == bandage.lex.LBRACE {
             let after = step(t, k)
-            if t.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE {
+            if t.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || bandage.calls.has_tested_fields(t.tokens.view_of(), k.to_u64()) {
                 k = after
                 continue
             }

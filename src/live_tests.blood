@@ -67,7 +67,7 @@ test "a project that follows its files says what a fresh run does" {
     bandage.world.assert_holds(verify.check(.{ name: "live", trials: 1500, shrink_replays: 2000 }) { mut t =>
         let files = bandage.world.draw_files(mut t)
         let ok = true
-        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        provide { std.tasks.PoolTasks } {
             let opened: Option<Live> = try { provide { bandage.source.Held(files.clone()) } { .Some(Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.rules.EVERYTHING.to_vec())?) } } catch {
                 bandage.project.Bad { .. } => .None
             }

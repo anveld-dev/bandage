@@ -380,3 +380,12 @@ test "deep and long code" {
     for i in 0..depth { lines.push("let v$i = v${if i > 0 { i - 1 } else { 0 }}") }
     assert found("namespace app\nfn f() {\n${std.text.join(lines, "\n")}\n}") == ["local:${depth + 2}:v${depth - 1}"]
 }
+
+test "the fields of a tested variant are no body, whatever follows them" {
+    check([
+        ("match p is .Open { since: 42 } != false { true => g(q)\n _ => () }", ""),
+        ("match p is Door.Open { .. } == q { true => 1\n _ => 0 }", ""),
+        ("let y = 1\nif p is .Shut { } == q { () }", "local:y"),
+        ("while p is .Shut | .Open { since: _, .. } is true { let y = 1 }", "local:y"),
+    ])
+}

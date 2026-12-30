@@ -190,7 +190,7 @@ test "one read gives what two builds give, however the project changed" {
         t.show("now", ["$path: $text" for (path, text) in now])
         t.show("added", change.added)
         t.show("before", ["$path: $text" for (path, text) in change.before])
-        let (got, want) = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { pair_and_two_builds(now, change, config) ?? ("", "") }
+        let (got, want) = provide { std.tasks.PoolTasks } { pair_and_two_builds(now, change, config) ?? ("", "") }
         t.show("got", got)
         t.show("want", want)
         if want == "" { t.reject() }

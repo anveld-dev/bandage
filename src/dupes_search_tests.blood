@@ -87,7 +87,7 @@ test "clones are the ones a search without hashes finds" {
         t.show("a", files[0].1)
         t.show("b", files[1].1)
         t.show("tokens", config.min_tokens.to_u64())
-        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files.clone()) } {
+        provide { std.tasks.PoolTasks, bandage.source.Held(files.clone()) } {
             let p = bandage.project.build(bandage.source.of(files), config, [.Duplication]) ?? bandage.project.Project.empty()
             let c = read(p)
             let got = listed(settle(c, search(c, mut SeedCache.new(false))))

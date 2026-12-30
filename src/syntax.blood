@@ -953,7 +953,7 @@ priv fn header_end(r: Reader, at: u32) -> (u32, bool) {
         let s = t.sym
         if s == bandage.lex.LBRACE {
             let after = partner[i] + 1
-            if r.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE {
+            if r.sym(after) is bandage.lex.LBRACE | bandage.lex.ELSE | bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || bandage.calls.has_tested_fields(tokens, i) {
                 i = after.to_u64()
                 continue
             }

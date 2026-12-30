@@ -751,3 +751,52 @@ test "text lint: scales linearly on a large synthetic file" {
     assert count_rule(hits, .BareInterpAccess) == 1
     assert count_rule(hits, .UnsafeTextPushByte) == 1
 }
+
+test "push_byte: a byte of an ASCII literal is ASCII, whatever the index" {
+    let hex = "\"0123456789abcdef\""
+    for (body, want) in [
+        ("std.text.push_byte(mut out, $hex.byte(i))", "0")
+        ("let c = $hex.byte(i)\nstd.text.push_byte(mut out, c)", "0")
+        ("std.text.push_byte(mut out, std.text.byte($hex, i))", "0")
+        ("std.text.push_byte(mut out, \"caf\u{e9}\".byte(i))", "1")
+        ("std.text.push_byte(mut out, \"\".byte(i))", "1")
+        ("std.text.push_byte(mut out, \"a$$name\".byte(i))", "1")
+        ("std.text.push_byte(mut out, \"\\u{e9}\".byte(i))", "1")
+        ("std.text.push_byte(mut out, name.byte(i))", "1")
+        ("std.text.push_byte(mut out, byte(\"abc\", i))", "1")
+    ] {
+        let src = "namespace app\nfn byte(s: str, i: u64) -> u8 { 200 }\nfn f(mut out: str, i: u64, name: str) {\n$body\n}\n"
+        std.test.assert_eq_str(body, "${count_rule(run_text(src), .UnsafeTextPushByte)}", want)
+    }
+}
+
+test "push_byte: what an assert checks holds for the rest of its block" {
+    for (body, want) in [
+        ("assert b < 128\nstd.text.push_byte(mut out, b)", "0")
+        ("assert b <= 127\nstd.text.push_byte(mut out, b)", "0")
+        ("assert b < 0x80 && flag\nstd.text.push_byte(mut out, b)", "0")
+        ("assert b < 200\nstd.text.push_byte(mut out, b)", "1")
+        ("assert b < 128 || flag\nstd.text.push_byte(mut out, b)", "1")
+        ("assert b < 128\nb = other\nstd.text.push_byte(mut out, b)", "1")
+        ("assert b < 128\nbump(mut b)\nstd.text.push_byte(mut out, b)", "1")
+        ("assert b < 128 && bump_ok(mut b)\nstd.text.push_byte(mut out, b)", "1")
+        ("if flag { assert b < 128 }\nstd.text.push_byte(mut out, b)", "1")
+        ("std.text.push_byte(mut out, b)\nassert b < 128", "1")
+    ] {
+        let src = "namespace app\nfn bump(mut b: u8) { b = 200 }\nfn bump_ok(mut b: u8) -> bool { b = 200; true }\nfn f(mut out: str, mut b: u8, other: u8, flag: bool) {\n$body\n}\n"
+        std.test.assert_eq_str(body, "${count_rule(run_text(src), .UnsafeTextPushByte)}", want)
+    }
+}
+
+test "push_byte: only the helpers of std are trusted to keep a byte ASCII" {
+    for (call, want) in [
+        ("std.text.ascii_lower(b)", "0")
+        ("std.text.ascii_upper(b)", "0")
+        ("ascii_upper(65)", "1")
+        ("str.ascii_lower(b)", "1")
+        ("to_u8(65)", "1")
+    ] {
+        let src = "namespace app\nfn ascii_upper(b: u8) -> u8 { 200 }\nfn to_u8(x: u8) -> u8 { 200 }\nfn f(mut out: str, b: u8) { if b < 128 { std.text.push_byte(mut out, $call) } }\n"
+        std.test.assert_eq_str(call, "${count_rule(run_text(src), .UnsafeTextPushByte)}", want)
+    }
+}

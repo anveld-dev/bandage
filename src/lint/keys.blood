@@ -12,10 +12,10 @@ priv const OWNERS: [str; 4] = ["pkg/core/identity.blood", "pkg/core/cache.blood"
 priv const WAIVER: str = "cache-key: order-independent:"
 
 /// The last words of the names that matter, so that no other name has to be put together. What sorts is told by its beginning.
-priv const LEAVES: [str; 69] = [
+priv const LEAVES: [str; 70] = [
     "blake3", "blake3_keyed", "blake3_derive_key", "blake3_derive_key_from_cv", "blake3_tag", "derive_key_cv", "derive_key_cv_short",
     "blake3_chunk_cv", "blake3_subtree_cv", "blake3_parent_cv", "blake3_parent_root", "new", "keyed", "derive_key", "derive_key_from_cv",
-    "update", "push_subtree_cv", "finish", "finish_into", "digest", "digest_from_cv", "member_hash", "derived_def_hash",
+    "update", "push_subtree_cv", "finish", "finish_into", "digest", "digest_cv", "digest_from_cv", "member_hash", "derived_def_hash",
     "from_blake3_tiles", "table", "verify_all", "input_digest", "request_id", "cache_key", "judgment", "facet_digest",
     "streamed_facet_digest", "ready_digest", "projection", "domain", "blob_id", "path_id", "content_hash", "id", "envelope", "wal_frame",
     "wal_address", "head_bytes", "open_envelope", "payload", "zero_hash", "zero", "push_str", "push_str_range", "pack", "pack_u8_buf",
@@ -29,11 +29,12 @@ priv fn is_blake3(name: view str) -> bool {
         | "std.hash.blake3_subtree_cv" | "std.hash.blake3_parent_cv" | "std.hash.blake3_parent_root" | "std.hash.Blake3.new"
         | "std.hash.Blake3.keyed" | "std.hash.Blake3.derive_key" | "std.hash.Blake3.derive_key_from_cv" | "std.hash.Blake3.update"
         | "std.hash.Blake3.push_subtree_cv" | "std.hash.Blake3.finish" | "std.hash.Blake3.finish_into"
+        | "blood.Hash.from_blake3_tiles"
 }
 
 priv fn is_hash(name: view str) -> bool {
     is_blake3(name) || name is "blood.digest" | "blood.digest_from_cv" | "blood.member_hash" | "blood.derived_def_hash"
-        | "blood.Hash.from_blake3_tiles" | "blood_core.digest" | "blood_core.input_digest" | "blood_core.request_id"
+        | "blood_core.digest" | "blood_core.digest_cv" | "blood_core.input_digest" | "blood_core.request_id"
         | "blood_core.cache_key" | "blood_core.judgment" | "blood_core.facet_digest" | "blood_core.streamed_facet_digest"
         | "blood_core.ready_digest" | "blood_core.projection" | "blood_core.domain" | "blood_core.blob_id" | "blood_core.path_id"
         | "blood_core.content_hash" | "blood_core.Snapshot.id" | "blood.store_v2.envelope" | "blood.store_v2.wal_frame"
@@ -232,7 +233,7 @@ priv fn Part.scope_end(p: Part, from: u32, to: u32) -> u32 {
 /// Whether the braces at `open` are part of a condition, as in `if row is .Pair { a, b } && a > b {`.
 priv fn Part.is_condition(p: Part, open: u32) -> bool {
     let next = p.t.after(open)
-    p.key(next) is bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || (p.key(next) == bandage.lex.LBRACE && !p.t.starts_line(next))
+    p.key(next) is bandage.lex.AND | bandage.lex.OR | bandage.lex.PIPE || bandage.calls.has_tested_fields(p.t.tokens.view_of(), open.to_u64()) || (p.key(next) == bandage.lex.LBRACE && !p.t.starts_line(next))
 }
 
 /// Where the block begins that belongs to the `if` at `i`. A guard in a `match` has none.

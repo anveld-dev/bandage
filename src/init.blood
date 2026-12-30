@@ -9,8 +9,9 @@ pub fn text() -> str {
     out.push_str("""
 
         # [lint]
-        # lexicon = false        # extend the public naming policy to application code
+        # lexicon = false        # naming conventions of Blood's own APIs
         # cache_keys = false     # cache conventions under compiler/ and pkg/core/
+        # blood_repo = false     # rules for the folders of the Blood repository
         # affine = []            # fully qualified types that intentionally cannot be copied
 
         # [duplication]
