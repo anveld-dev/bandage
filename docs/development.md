@@ -1,0 +1,64 @@
+# Working on Bandage
+
+## Install
+
+[Release builds](https://github.com/anveld-dev/bandage/releases/latest) support Linux
+x86-64 with AVX2, Linux Arm64 with Armv8.2-A and dot product, and Apple silicon on
+macOS 15+. Linux needs glibc 2.34 or newer.
+
+On Linux x86-64 with AVX2, you can run Bandage straight from your project folder.
+
+```sh
+curl -fsSL https://github.com/anveld-dev/bandage/releases/latest/download/bandage-linux-x86_64.tar.gz | tar xz bandage
+./bandage
+```
+
+## Build from source
+
+Use the Blood version pinned in [package.blood](../package.blood), Clang 16+ and lld
+(`sudo apt install clang lld` on Ubuntu). Set `BLOOD_CC` to select a different Clang.
+
+```sh
+git clone https://github.com/anveld-dev/bandage.git && cd bandage
+blood pkg fetch
+blood build --release
+./bandage
+```
+
+## Test
+
+Run these from the repo root after building.
+
+```sh
+blood test && blood lint && ./bandage
+tools/cli-test                 # check the binary end to end
+tools/lint-test --oracle       # check lint and fixes against Blood
+tools/ci-test                  # split the test suite across workers
+tools/ci-self-test             # check the test runner itself
+```
+
+For [compiler comparisons](benchmarks.md#check-your-own-project), `tools/oracle`
+accepts saved reports via `--lint-json FILE` or `--dead FILE`. By default, extra
+findings fail the comparison. Use `--check-coverage` to allow extras and catch
+missed or misclassified findings.
+
+```sh
+tools/compare OLD NEW WORKSPACE  # compare reports from two builds
+tools/watch-test WORKSPACE       # compare watch with fresh scans
+tools/lexer WORKSPACE            # compare with the reference lexer
+tools/pgo WORKSPACE              # build a binary with a profile from this workspace
+```
+
+## Release
+
+`tools/update-blood` updates the compiler pin, runs the suite and compares both builds
+on Blood's source.
+
+Add notes under `Unreleased` in the [changelog](../CHANGELOG.md), run `tools/release VERSION`,
+then commit and push to `main`. [CI](../.github/workflows/ci.yml) builds the release
+binaries and [splits tests](../.github/workflows/tests.yml) across runners on each platform.
+Every runner must discover the same tests and each test must pass once per platform.
+
+The [release workflow](../.github/workflows/release.yml) tags and publishes after all three
+platforms pass. A failed build retries on the next push. Running Release by hand creates
+the same archives without publishing.
