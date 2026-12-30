@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.1 (2026-12-30)
+
 - Built with Blood 0.0.28. `bandage lint` follows its lint rules.
 - Reads `blood_repo` from `blood-lint.json` and `bandage.toml`. 0.3.0 stopped at it with "unknown key".
 - The rules for the folders of the Blood repository (`feature-other`, `wildcard-enum-match`, `ambient-libc`
