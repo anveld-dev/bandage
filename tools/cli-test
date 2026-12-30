@@ -5,7 +5,12 @@ usage: tools/cli-test
 """
 import concurrent.futures, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time
 
-BANDAGE = str(pathlib.Path(__file__).resolve().parent.parent / "bandage")
+# Bandage writes UTF-8 on every platform, while a Windows console defaults to the legacy code page.
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8")
+
+BANDAGE = str(pathlib.Path(__file__).resolve().parent.parent / ("bandage.exe" if os.name == "nt" else "bandage"))
 APP = 'Package { name: "app", entry: "app.main" }\n'
 MAIN = "namespace app\npub fn main() { live() }\nfn live() {}\n"
 BODY = "".join(f"    let v{i} = x * {i} + v{i - 1} - {i * 7}\n" for i in range(1, 12)).replace("v0", "x")
@@ -16,13 +21,13 @@ def check(label, got, want):
 
 def run(cwd, *args, **env):
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "BANDAGE_"))}
-    return subprocess.run([BANDAGE, *args], cwd=cwd, capture_output=True, text=True, env={**clean, **env})
+    return subprocess.run([BANDAGE, *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", env={**clean, **env})
 
 def write(root, files):
     for name, text in files.items():
         path = pathlib.Path(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8", newline="\n")
 
 def git(root, *args):
     who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
@@ -58,20 +63,31 @@ def exit_codes():
     with tempfile.TemporaryDirectory(prefix="bandage-") as d: check("no project", run(d).returncode, 2)
 
 def version():
-    with open(os.path.join(os.path.dirname(BANDAGE), "package.blood")) as f: manifest = re.search(r'(?m)^    version: "(.*)"$', f.read())[1]
+    with open(os.path.join(os.path.dirname(BANDAGE), "package.blood"), encoding="utf-8") as f: manifest = re.search(r'(?m)^    version: "(.*)"$', f.read())[1]
     check("one version", run(".", "--version").stdout, f"bandage {manifest}\n")
+
+def placed_path(line):
+    # Split off the line number without cutting a Windows drive letter or a message colon.
+    match = re.match(r"^(.*?):\d+: ", line)
+    return match[1] if match else line.split(":")[0]
 
 def places():
     # A file beside the directory and after it by name: directories are listed one level at a time.
     with project({"z.blood": "namespace app.z\n", "src/a.blood": "namespace app.a\nfn old() {}\npub fn go() {}\n", "main.blood": "namespace app\npub fn main() { app.a.go() }\nfn dead() {}\n"}) as d:
-        check("from below", run(d + "/src", "..", "--format", "compact").stdout.splitlines()[0].split(":")[0], "../main.blood")
+        check("from below", placed_path(run(d + "/src", "..", "--format", "compact").stdout.splitlines()[0]), "../main.blood")
         check("only what is here", ids(run(d + "/src", "--format", "json")), ["unused-function:src/a.blood:app.a.old"])
         with tempfile.TemporaryDirectory(prefix="bandage-") as other:
-            check("from elsewhere", run(other, d, "--format", "compact").stdout.splitlines()[0].split(":")[0], os.path.realpath(d) + "/main.blood")
+            check("from elsewhere", placed_path(run(other, d, "--format", "compact").stdout.splitlines()[0]), os.path.realpath(d) + "/main.blood")
         check("part", run(d, "src", "--format", "compact").stdout, "src/a.blood:2: error unused-function: `app.a.old`: nothing uses this function\n")
         check("one file", ids(run(d, "main.blood", "--format", "json")), ["unused-function:main.blood:app.dead"])
-        pathlib.Path(d, "loop").symlink_to(d)
-        check("links are not followed", len(ids(run(d, "--format", "json"))), 2)
+        link = pathlib.Path(d, "loop")
+        try:
+            link.symlink_to(d, target_is_directory=True)
+        except OSError:
+            # Windows without symlink permission cannot make the loop; the other checks still ran.
+            pass
+        else:
+            check("links are not followed", len(ids(run(d, "--format", "json"))), 2)
 
 def workspace_module():
     with project({"src/workspace.blood": "namespace app.space\nfn dead() {}\n"}) as d:
@@ -113,20 +129,25 @@ def broken_pipe():
 def baseline():
     with project({"main.blood": MAIN + "fn dead() {}\n"}) as d:
         check("save", run(d, "--save-baseline", "b.json").returncode, 0)
-        first = pathlib.Path(d, "b.json").read_text()
+        first = pathlib.Path(d, "b.json").read_text(encoding="utf-8")
         run(d, "--save-baseline", "b.json")
-        check("saving twice", pathlib.Path(d, "b.json").read_text(), first)
+        check("saving twice", pathlib.Path(d, "b.json").read_text(encoding="utf-8"), first)
         check("hidden", run(d, "--baseline", "b.json").returncode, 0)
         write(d, {"main.blood": MAIN + "fn other() {}\n"})
         r = run(d, "--baseline", "b.json", "--format", "json")
         check("new", (ids(r), json.loads(r.stdout)["summary"]["gone"]), (["unused-function:main.blood:app.other"], 1))
 
 def odd_names():
-    with project({"foo\n::warning::x\x1b[31m.blood": "fn dead() {}\n"}) as d:
+    # Windows forbids newlines and colons in file names, so test its other control characters there.
+    if os.name == "nt":
+        name, raw = "foo\u009b31m.blood", "\u009b"
+    else:
+        name, raw = "foo\n::warning::x\x1b[31m.blood", "\x1b"
+    with project({name: "fn dead() {}\n"}) as d:
         for form in ("human", "compact", "github"):
             out = run(d, "--format", form, "--color", "never").stdout
-            check(f"a file name in {form}", ("\x1b" in out, "\n::warning" in out, "31m.blood" in out), (False, False, True))
-        check("a file name in trace", "\x1b" in run(d, "trace", "dead").stdout, False)
+            check(f"a file name in {form}", (raw in out, "\n::warning" in out, "31m.blood" in out), (False, False, True))
+        check("a file name in trace", raw in run(d, "trace", "dead").stdout, False)
 
 def from_below():
     with project({"main.blood": MAIN, "src/a.blood": "namespace app.sub\nfn dead() {}\n"}) as d:
@@ -138,10 +159,10 @@ def init():
     with project({}) as d:
         check("init", run(d, "init").returncode, 0)
         check("its config is accepted", run(d).returncode, 0)
-        text = pathlib.Path(d, "bandage.toml").read_text()
+        text = pathlib.Path(d, "bandage.toml").read_text(encoding="utf-8")
         check("closed by default", "# closed_world = true" in text, True)
         check("per definition by default", '# unused-file = "off"' in text, True)
-        check("init again", (run(d, "init").returncode, pathlib.Path(d, "bandage.toml").read_text()), (2, text))
+        check("init again", (run(d, "init").returncode, pathlib.Path(d, "bandage.toml").read_text(encoding="utf-8")), (2, text))
         # Every line it comments out must itself be valid.
         write(d, {"bandage.toml": "\n".join(l[2:] if l.startswith("# ") and (" = " in l or l.startswith("# [")) else l for l in text.splitlines())})
         check("uncommented", run(d).returncode, 0)
@@ -181,8 +202,8 @@ def oracle():
     script = pathlib.Path(__file__).resolve().with_name("oracle")
     def compare(root, text, *mode):
         report = pathlib.Path(root, "saved.txt")
-        report.write_text(text)
-        return subprocess.run([sys.executable, script, root, *mode, "--dead", report, "--missed"], text=True, capture_output=True)
+        report.write_text(text, encoding="utf-8", newline="\n")
+        return subprocess.run([sys.executable, script, root, *mode, "--dead", report, "--missed"], text=True, encoding="utf-8", capture_output=True)
     with project({}) as d:
         empty = compare(d, "dead: none (0 definitions, 0 lines)\n")
         check("valid empty report", (empty.returncode, "lists 0 dead" in empty.stdout), (0, True))
@@ -218,8 +239,8 @@ def oracle():
     with project({"main.blood": "namespace app\npub fn main() -> u8 { let n: u8 = 1; n.clone() + n.clone() }\n"}) as d:
         def lint_report(rows, *options, count=None):
             saved = pathlib.Path(d, "lint.json")
-            saved.write_text(json.dumps({"count": len(rows) if count is None else count, "findings": rows}))
-            return subprocess.run([sys.executable, script, d, "--lint-json", saved, *options], text=True, capture_output=True)
+            saved.write_text(json.dumps({"count": len(rows) if count is None else count, "findings": rows}), encoding="utf-8", newline="\n")
+            return subprocess.run([sys.executable, script, d, "--lint-json", saved, *options], text=True, encoding="utf-8", capture_output=True)
         copy = {"rule": "redundant_self_copy", "span": {"file": "main.blood", "line": 2}}
         other = {"rule": "unused_local", "span": {"file": "other file.blood", "line": 2}}
         dependency = {"rule": "unused_local", "span": {"file": ".blood/pkgs/lib/lib.blood", "line": 2}}
@@ -286,7 +307,7 @@ def watch():
         write(root, {"package.blood": APP, "main.blood": MAIN})
         # macOS may report files saved just before the watch began as changed.
         if sys.platform == "darwin": time.sleep(2)
-        p = subprocess.Popen([BANDAGE, "watch", "app"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = subprocess.Popen([BANDAGE, "watch", "app"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         # A line that never comes would be waited for.
         limit = threading.Timer(20, p.kill)
         limit.start()
@@ -334,7 +355,8 @@ def watch():
         check("watch: changed calling convention", (header, detail.startswith("  - app/main.blood:3  advice needless-clone  ")),
               ("app/reader.blood: no findings", True))
         shutil.rmtree(root)
-        check("watch: no project left", ("".join(p.stdout.read().splitlines()[-1:]).endswith("/app is gone"), p.wait(10)), (True, 2))
+        last = "".join(p.stdout.read().splitlines()[-1:]).replace("\\", "/")
+        check("watch: no project left", (last.endswith("/app is gone"), p.wait(10)), (True, 2))
         limit.cancel()
 
 def formats():

@@ -13,7 +13,17 @@ It still prints extra findings, so that an independent review can check them.
 With --lint compare the two lint reports by rule, relative path and line, counting repeated
 occurrences. --lint-json FILE uses saved output from blood lint --json.
 """
-import argparse, collections, json, pathlib, re, subprocess, sys, tempfile
+import argparse, collections, json, os, pathlib, re, subprocess, sys, tempfile
+
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
+def slash(path): return path.replace("\\", "/") if os.name == "nt" else path
+
+def binary():
+    home = pathlib.Path(__file__).resolve().parent.parent
+    return home / ("bandage.exe" if os.name == "nt" else "bandage")
 
 DEAD = ["unused-function", "unused-type", "unused-const", "unused-service"]
 
@@ -29,7 +39,7 @@ def compiler(text):
             expected[into] = int(m[2])
         elif into is not None and (m := re.match(r"  (\S.*?)  (.+?\.(?:blood|🩸)):\d+ \(", line)):
             seen[into] += 1
-            if ".blood/pkgs/" not in m[2]: found[into].add((m[1], m[2]))
+            if ".blood/pkgs/" not in slash(m[2]): found[into].add((m[1], slash(m[2])))
     if "dead" not in expected: sys.exit("no dead-code report from the compiler; does `blood check` pass there?")
     for section, count in expected.items():
         if seen[section] != count:
@@ -38,9 +48,9 @@ def compiler(text):
 
 def lint_locations(args, bandage):
     if args.lint_json:
-        text = pathlib.Path(args.lint_json).read_text()
+        text = pathlib.Path(args.lint_json).read_text(encoding="utf-8")
     else:
-        run = subprocess.run(["blood", "lint", "--json"], cwd=args.workspace, capture_output=True, text=True)
+        run = subprocess.run(["blood", "lint", "--json"], cwd=args.workspace, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if run.returncode not in (0, 1) or not run.stdout: sys.exit(run.stderr or "blood lint failed")
         text = run.stdout
     expected = collections.Counter()
@@ -52,13 +62,13 @@ def lint_locations(args, bandage):
             rule = row["rule"].replace("_", "-")
             if rule == "unwired-export": rule = "test-only-definition"
             span = row["span"]
-            path = pathlib.Path(span["file"]).as_posix()
+            path = pathlib.Path(slash(span["file"])).as_posix()
             if ".blood/pkgs/" not in path: expected[rule, path, span["line"]] += 1
     except (KeyError, TypeError, AttributeError, ValueError) as e:
         sys.exit(f"invalid compiler lint report ({e})")
-    cmd = [bandage, "lint", "--json", "--fail-on", "never"]
+    cmd = [str(bandage), "lint", "--json", "--fail-on", "never"]
     if args.world: cmd.append(args.world)
-    run = subprocess.run(cmd, cwd=args.workspace, capture_output=True, text=True)
+    run = subprocess.run(cmd, cwd=args.workspace, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if run.returncode: sys.exit(run.stderr or run.stdout)
     actual = collections.Counter()
     for f in json.loads(run.stdout)["findings"]:
@@ -94,18 +104,18 @@ def main():
     ap.add_argument("--missed", action="store_true", help="list missed definitions or differing lint locations")
     ap.add_argument("--check-coverage", action="store_true", help="check for missing or misclassified compiler findings instead of extra reports")
     args = ap.parse_args()
-    bandage = pathlib.Path(__file__).resolve().parent.parent / "bandage"
+    bandage = binary()
     if args.lint or args.lint_json: return lint_locations(args, bandage)
     # A finding on a whole file has no names to look up, so its definitions are asked for one by one.
     own = pathlib.Path(args.workspace, "bandage.toml")
-    config = re.sub(r"(?m)^\s*unused-file\s*=.*$", "", own.read_text() if own.exists() else "")
+    config = re.sub(r"(?m)^\s*unused-file\s*=.*$", "", own.read_text(encoding="utf-8") if own.exists() else "")
     config = re.sub(r"(?m)^\s*\[\s*rules\s*\].*$", '[rules]\nunused-file = "off"', config) if re.search(r"(?m)^\s*\[\s*rules\s*\]", config) else config + '\n[rules]\nunused-file = "off"\n'
-    with tempfile.NamedTemporaryFile("w", suffix=".toml") as file:
-        file.write(config)
-        file.flush()
-        cmd = [bandage, "dead-code", args.workspace, "--config", file.name, "--format", "json", "--fail-on", "never"]
+    with tempfile.TemporaryDirectory(prefix="bandage-oracle-") as folder:
+        config_file = pathlib.Path(folder, "bandage.toml")
+        config_file.write_text(config, encoding="utf-8", newline="\n")
+        cmd = [str(bandage), "dead-code", args.workspace, "--config", str(config_file), "--format", "json", "--fail-on", "never"]
         if args.world: cmd.append(args.world)
-        run = subprocess.run(cmd, capture_output=True, text=True)
+        run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if run.returncode != 0: sys.exit(run.stderr or run.stdout)
     names = collections.defaultdict(list)
     for f in json.loads(run.stdout)["findings"]: names[f["rule"]].append(f)
@@ -113,8 +123,8 @@ def main():
         for f in names["parse-error"]:
             print(f"{f['path']}:{f['line']} {f['message']}", file=sys.stderr)
         sys.exit("cannot verify coverage with parse errors")
-    if args.dead: text = pathlib.Path(args.dead).read_text(errors="replace")
-    else: text = subprocess.run(["blood", "lint", "--dead"], cwd=args.workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    if args.dead: text = pathlib.Path(args.dead).read_text(encoding="utf-8", errors="replace")
+    else: text = subprocess.run(["blood", "lint", "--dead"], cwd=args.workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace").stdout
     truth = compiler(text)
     def key(f): return (f["name"], f["path"])
     wrong = 0

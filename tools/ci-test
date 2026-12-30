@@ -3,6 +3,10 @@
 import argparse, concurrent.futures, hashlib, json, os, subprocess, sys, time
 from collections import Counter
 
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
 
 def select(choices, shard=None, total=2):
     # Even --exact accepts a dotted suffix. Asking for both "a.x" and "b.a.x"
@@ -26,7 +30,10 @@ def suite_digest(choices):
     return hashlib.sha256(json.dumps(suite).encode()).hexdigest()
 
 
-def groups(names, workers, byte_limit=64 * 1024):
+def groups(names, workers, byte_limit=None):
+    if byte_limit is None:
+        # CreateProcess on Windows caps the whole command line at 32767 characters.
+        byte_limit = 24 * 1024 if os.name == "nt" else 64 * 1024
     # Stripe each module's slow VM tests across workers. Two batches per worker
     # let a free worker take the next batch. Bound argv even as the suite grows.
     count = 2 * workers
@@ -116,7 +123,7 @@ def main():
     if shard:
         print(f"Shard {shard}/{total} ran {len(actual)} of {listing['listed']} tests")
         if "GITHUB_OUTPUT" in os.environ:
-            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as output:
                 print(f"suite_{shard}={suite_digest(listing['choices'])}", file=output)
     engines = Counter(c["engine"] for c in actual)
     print(f"ok passed={len(actual)} native={engines['native']} vm={engines['vm']} workers={workers}")
