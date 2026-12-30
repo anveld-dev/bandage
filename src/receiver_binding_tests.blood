@@ -50,3 +50,28 @@ test "the names of a tuple in a for call no function called the same" {
     std.test.assert_eq_str("tuple", found(app("for (tag, fill) in [(1, true)] { if fill { let _ = tag } }", more), [.Dead]), "unused-function:main.blood:app.fill")
     std.test.assert_eq_str("after it", found(app("for (tag, fill) in [(1, true)] { let _ = tag }\nlet _ = fill()", more), [.Dead]), "")
 }
+
+test "a variant called by its path tells the type arguments of its enum" {
+    let more = """
+        enum Opt<T> { One(T), Both(u64, T), Many(Vec<T>), No }
+        enum Two<L, R> { Left(L), Right(R), Pair(R, L) }
+        """
+    for (uses, expected) in [
+        ("if Opt.One(b()) is .One(x) { x.go() }", "A")
+        ("let o = app.Opt.One(b())\nif o is .One(x) { x.go() }", "A")
+        ("if Opt.Both(1, b()) is .Both(_, x) { x.go() }", "A")
+        ("if Opt.Many(list()) is .Many(xs) { xs[0].go() }", "A")
+        ("let (o, _) = if outside() { (Opt.One(b()), 1) } else { (outside(), 2) }\nif o is .One(x) { x.go() }", "A")
+        ("if Two.Pair(a(), b()) is .Pair(_, x) { x.go() }", "A")
+        ("if Two.Pair(a(), b()) is .Pair(x, _) { x.go() }", "B")
+        // Nothing here says what `Right` would hold, or what this one does.
+        ("let t = Two.Left(b())\nif t is .Right(x) { x.go() }", "")
+        ("if Opt.One(outside()) is .One(x) { x.go() }", "")
+    ] { std.test.assert_eq_str(uses, idle(uses, more), expected) }
+    let own = "namespace std\npub enum Option<T> { Some { value: T }, None }"
+    let uses = "keep()\nlet (o, _) = match maybe() { .Some(b) => (Option.Some(move b), 1), .None => (maybe(), 2) }\nlet .Some(x) = move o else { return }\nx.go()"
+    let files = app(uses, TWO)
+    files.push(("std/option.blood", own))
+    let report = found(files, [.Dead])
+    assert report.contains("app.A.go") && !report.contains("app.B.go")
+}

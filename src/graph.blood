@@ -4078,6 +4078,7 @@ priv fn Types.member_call(mut t: Types, p: bandage.project.Project, g: Graph, mu
         }
     }
     let variant = if callback is .Some(_) { UNKNOWN } else { t.of_variant(p, g, r, n, words) }
+    if variant.head != UNSURE && explicit is .None { return t.filled(p, g, mut r, variant, words[words.len() - 1], arg, more) }
     if variant.head != UNSURE || words.len() < 2 { return variant }
     if callback is .None && g.writers.len() > 0 && r.hits[0].used.to_u64() < words.len() {
         let used = r.hits[0].used.to_u64()
@@ -4141,6 +4142,37 @@ priv fn Types.of_variant(_: Types, p: bandage.project.Project, g: Graph, r: Reso
     if r.hits[0].used.to_u64() + 1 != words.len() { return UNKNOWN }
     let head = r.only_type(g, n.pkg)
     if head != UNSURE && has_member(p, g.nodes[head.to_u64()], words[words.len() - 1]) { plain(head) } else { UNKNOWN }
+}
+
+/// The enum `of` where its variant `name` is given `first` and those in the tuple `more`: `Option.Some(dog)` holds a `Dog`.
+/// What they do not tell of its type arguments stays unknown.
+priv fn Types.filled(mut t: Types, p: bandage.project.Project, g: Graph, mut r: Resolver, of: Type, name: u32, first: Type, more: Type) -> Type {
+    let all = signature(p, g.nodes[of.head.to_u64()])
+    let i = t.take_params(all, .None)
+    let bound: Vec<Type> = Vec.filled(t.params.len(), UNKNOWN)
+    if bound.len() == 0 { return of }
+    while i < all.len() && all[i] != name { i = skip_group(all, i + 1) + 1 }
+    if i + 1 >= all.len() { return of }
+    let close = skip_group(all, i + 1) - 1
+    let from = i + 2
+    // `Some { value: T }` can be made with `Some(x)` too, as it has one field.
+    let has_names = all[i + 1] == bandage.lex.LBRACE
+    if has_names && part_end(all, from, close) + 1 < close { return of }
+    let is_loose = false
+    for k in 0..more.count + 1 {
+        if from >= close { break }
+        let end = part_end(all, from, close)
+        let have = if k == 0 { first } else { t.arg(more, k - 1) }
+        if have.head != UNSURE && !have.may_fail {
+            let found: Vec<Type> = Vec.filled(bound.len(), UNKNOWN)
+            let at = after_attributes(all, from, end)
+            t.match_up(g, t.read(g, mut r, of.head, all[if has_names { std.num.min(at + 2, end) } else { at }..end]), have, mut found)
+            for n in 0..bound.len() { bound[n] = t.either(g, bound[n], found[n]) }
+            is_loose = is_loose || have.is_loose
+        }
+        from = end + 1
+    }
+    if bound.all({ b => b.head == UNSURE }) { of } else { Type { is_loose, ..t.with(of.head, bound) } }
 }
 
 /// What a literal that starts with `words` is.

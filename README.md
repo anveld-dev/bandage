@@ -47,7 +47,7 @@ bandage lint src/cart.blood --fix            # apply them
 You only need Blood to apply fixes. Bandage runs `blood check` on a copy first.
 If the check fails, your files stay untouched.
 
-On Blood's own code, Bandage matched **21,403 of 21,408 lint findings**.
+On Blood's own code, Bandage matched **21,404 of 21,408 lint findings**.
 After an edit, Bandage took **358 ms** without a cache and `blood lint` took
 **60.94 s** with a warm cache ([best of eight runs](docs/benchmarks.md#speed)).
 

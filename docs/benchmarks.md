@@ -51,10 +51,10 @@ For eight-worker medians on Blood, run `tools/lint-bench --blood-root DIR`.
 
 ## Lint
 
-On Blood 0.0.28, Bandage matched **21,403 of 21,408** compiler findings by rule, relative
+On Blood 0.0.28, Bandage matched **21,404 of 21,408** compiler findings by rule, relative
 path, line and count. Blood reported findings for 46 rules. Both tools read the project's
 `blood-lint.json`, which enables naming, cache-key and repository checks. Bandage missed two
-`clone-in-loop`, two `unused-fails` and one `test-only-definition` finding.
+`clone-in-loop` and two `unused-fails` findings.
 
 It also reported 1,703 findings that Blood didn't: 1,698 `needless-clone`, one
 `clone-in-loop` and four `reverse-pop-drain`. We haven't reviewed these one by one.
@@ -80,16 +80,14 @@ by `blood lint --dead`, excluding downloaded dependencies in `.blood/pkgs/`.
 
 | Workspace | Dead matched | Test-only matched | Extra dead | Extra test-only |
 | --- | ---: | ---: | ---: | ---: |
-| Blood 0.0.28 | 1,314 / 1,314 | 32,734 / 32,750 | 1 | 8 |
+| Blood 0.0.28 | 1,314 / 1,314 | 32,750 / 32,750 | 1 | 8 |
 | Blood 0.0.26 | 1,272 / 1,272 | 31,397 / 31,397 | 1 | 8 |
 | Earlier comparison across 68 workspaces | 23,914 / 23,914 | 73,425 / 73,425 | 2 | 20 |
 
-The 16 definitions missed on 0.0.28 are named `len`, `view_of` or `doc_len`. Bandage can't tell the
-receiver type of two calls, so it keeps every method they might reach.
-
-The nine extras are the same on both versions. They involve methods named `is_str`, `disarm`
-and `wipe` on different types. On 0.0.26, we gave them distinct names and updated their callers in a temporary copy.
-It passed `blood check` and Blood then reported all nine in the same categories.
+The nine extras are the same on both versions. No production code uses them. They involve methods named
+`is_str`, `disarm` and `wipe` on different types, which `blood lint --dead` doesn't tell apart
+by type. On both versions, we gave them distinct names and updated their callers in a temporary copy.
+Blood then reported all nine in the same categories.
 The table uses the unmodified releases.
 
 The earlier comparison used saved compiler reports. We ran compiler 0.0.23 on
