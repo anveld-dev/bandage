@@ -81,6 +81,12 @@ pub fn past_blanks(text: str, from: u64) -> u64 {
     i
 }
 
+/// `path` with `/` between its parts. Windows has `\` there, which is part of a name everywhere else.
+pub fn slashes(path: str) -> str { if std.path.host_flavor() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+
+/// `path` as seen from the directory `base`.
+pub fn relative(base: str, path: str) -> str { slashes(std.path.relative_in(std.path.host_flavor(), base, path)) }
+
 /// One that cannot be read counts, so that the user hears of it.
 priv fn holds_workspace(path: str) -> bool needs { std.sys.Fs } {
     exists(path) && try { is_workspace(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => true, std.Malformed { .. } => true }
@@ -93,7 +99,7 @@ pub fn find_root(start: str) -> Option<str> needs { std.sys.Fs } {
     loop {
         if holds_workspace(std.path.join(dir, WORKSPACE)) { return .Some(dir) }
         if package is .None && exists(std.path.join(dir, "package.blood")) { package = .Some(dir.clone()) }
-        let up = try { std.path.parent(dir)? } catch { NotFound { .. } => { return package } }
+        let up = try { std.path.parent_in(std.path.host_flavor(), dir)? } catch { NotFound { .. } => { return package } }
         if up == dir { return package }
         dir = move up
     }

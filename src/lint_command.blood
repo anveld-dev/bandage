@@ -116,8 +116,8 @@ priv fn resolve_symbol(p: bandage.project.Project, root: str, raw: str) -> (str,
     let (path, asked) = file_symbol(raw) ?? ("", raw.clone())
     let name = plain_name(asked)
     if name == "" { fail Stop { message: "empty symbol name in `$raw`" } }
-    let relative = if path != "" && (try std.sys.Fs.resolve(path)).ok() is .Some(full) { std.path.relative(root, full) } else { "" }
-    let q = Requested { name: name.clone(), suffix: ".$name", workspace: if path == "" { "" } else { std.path.normalize(path) }, relative }
+    let relative = if path != "" && (try std.sys.Fs.resolve(path)).ok() is .Some(full) { bandage.source.relative(root, full) } else { "" }
+    let q = Requested { name: name.clone(), suffix: ".$name", workspace: if path == "" { "" } else { std.path.normalize(bandage.source.slashes(path)) }, relative }
     let parts = name.split(".")
     let leaf = p.names.find(parts.pop() ?? "") ?? 0xFFFF_FFFF
     let best: u8 = 255

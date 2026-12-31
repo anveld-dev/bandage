@@ -29,6 +29,14 @@ test "a path with a dotted part is one load would skip" {
     assert is_skipped(".git/x.blood") && is_skipped("a/.cache/x.blood") && !is_skipped("a.b/x.blood")
 }
 
+test "a path from the system gets `/` between its parts" {
+    let windows = std.path.host_flavor() is .Windows
+    // Elsewhere a name can have a `\` in it.
+    assert slashes("a\\b.blood") == (if windows { "a/b.blood" } else { "a\\b.blood" })
+    let (root, file) = if windows { ("C:/work/app", "c:\\work\\app\\src\\a.blood") } else { ("/work/app", "/work/app/src/a.blood") }
+    assert relative(root, file) == "src/a.blood" && relative("$root/src", "$root/main.blood") == "../main.blood"
+}
+
 test "test and fixture classification works with both source extensions" {
     for ext in ENDINGS {
         for path in ["foo_tests", "foo_test", "foo_spec", "tests", "pkg/tests", "tests/extra", "pkg/tests/extra"] {

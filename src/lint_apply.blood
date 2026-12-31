@@ -13,7 +13,7 @@ priv fn validate_edits(project: Opened, proposed: Map<str, str>)
         let file = std.path.join(project.root, rel)
         original.push(std.sys.Fs.lstat(file)?)
         let target = tmp.join(rel)?
-        let dir = try { std.path.parent(target)? } catch { NotFound { .. } => fail Stop { message: "invalid target $rel" } }
+        let dir = try { std.path.parent_in(std.path.host_flavor(), target)? } catch { NotFound { .. } => fail Stop { message: "invalid target $rel" } }
         std.sys.Fs.make_dir_all(dir)?
         if proposed.get_view(rel) is .Some(updated) {
             std.sys.write_text(target, updated)?

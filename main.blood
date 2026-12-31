@@ -182,23 +182,23 @@ struct Opened {
 }
 
 priv fn locate(path: Option<str>) -> (str, str, str) needs { std.sys.Fs } fails { Stop } {
-    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "no current directory: $kind" } }
+    let here = try { bandage.source.slashes(std.sys.Fs.resolve(".")?) } catch { std.sys.IoError { kind, .. } => fail Stop { message: "no current directory: $kind" } }
     let wanted = path ?? "."
-    let full = try { std.sys.Fs.resolve(wanted)? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "$wanted: $kind" } }
+    let full = try { bandage.source.slashes(std.sys.Fs.resolve(wanted)?) } catch { std.sys.IoError { kind, .. } => fail Stop { message: "$wanted: $kind" } }
     let is_there = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
     if !is_there { fail Stop { message: "$wanted: no such file or directory" } }
     let .Some(root) = bandage.source.find_root(full) else {
         fail Stop { message: "no workspace.blood or package.blood at or above $wanted" }
     }
-    let part = std.path.relative(root, full)
+    let part = bandage.source.relative(root, full)
     (root, if part == "." { "" } else { part }, prefix_of(here, root))
 }
 
 /// Relative where that is short: below the current directory, or above it.
 priv fn prefix_of(here: str, root: str) -> str
     ensures { out => out == "" || out.ends_with("/") } {
-    let up = std.path.relative(here, root)
-    if up == "." { "" } else if !up.starts_with("..") || !std.path.relative(root, here).starts_with("..") { "$up/" } else { "$root/" }
+    let up = bandage.source.relative(here, root)
+    if up == "." { "" } else if !up.starts_with("..") || !bandage.source.relative(root, here).starts_with("..") { "$up/" } else { "$root/" }
 }
 
 priv fn open(path: Option<str>, config: Option<str>, closed_world: Option<bool>, lint: bool = false) -> Opened needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
@@ -421,7 +421,7 @@ priv fn wait_for_change(mut w: watch.Watch, root: str, config: Option<str>, mut 
     let cfg_name = config ?? bandage.source.CONFIG
     let relevant = false
     for e in batch {
-        let path = std.path.relative(root, e.path)
+        let path = bandage.source.relative(root, e.path)
         let rel = if path == "." { "" } else { path }
         if rel != "" && bandage.source.stem(rel) is .None && rel != cfg_name && e.path != cfg_name && rel != bandage.source.LINT_CONFIG && !rel.ends_with(".toml") && is_plain_file(e.path) { continue }
         named.insert(move rel)

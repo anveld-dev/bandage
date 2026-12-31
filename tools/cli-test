@@ -10,6 +10,9 @@ for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8")
 
+# Windows may give the short form of this path, such as RUNNER~1.
+if os.name == "nt": tempfile.tempdir = os.path.realpath(tempfile.gettempdir())
+
 BANDAGE = str(pathlib.Path(__file__).resolve().parent.parent / ("bandage.exe" if os.name == "nt" else "bandage"))
 APP = 'Package { name: "app", entry: "app.main" }\n'
 MAIN = "namespace app\npub fn main() { live() }\nfn live() {}\n"
@@ -77,8 +80,10 @@ def places():
         check("from below", placed_path(run(d + "/src", "..", "--format", "compact").stdout.splitlines()[0]), "../main.blood")
         check("only what is here", ids(run(d + "/src", "--format", "json")), ["unused-function:src/a.blood:app.a.old"])
         with tempfile.TemporaryDirectory(prefix="bandage-") as other:
-            check("from elsewhere", placed_path(run(other, d, "--format", "compact").stdout.splitlines()[0]), os.path.realpath(d) + "/main.blood")
+            check("from elsewhere", placed_path(run(other, d, "--format", "compact").stdout.splitlines()[0]), pathlib.Path(os.path.realpath(d)).as_posix() + "/main.blood")
         check("part", run(d, "src", "--format", "compact").stdout, "src/a.blood:2: error unused-function: `app.a.old`: nothing uses this function\n")
+        # On Windows this has a `\` in it.
+        check("below", ids(run(d, str(pathlib.Path("src/a.blood")), "--format", "json")), ["unused-function:src/a.blood:app.a.old"])
         check("one file", ids(run(d, "main.blood", "--format", "json")), ["unused-function:main.blood:app.dead"])
         link = pathlib.Path(d, "loop")
         try:
