@@ -40,8 +40,8 @@ jobs:
     strategy: &platforms
       fail-fast: false
       matrix:
-        # A pull request gets the fast answer. Every platform we release for runs on main.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]') }}
+        # A pull request gets the fast answer. Every platform we release for runs on main, and Windows.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

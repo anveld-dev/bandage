@@ -37,9 +37,17 @@ runs:
         BLOOD_VERSION=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)
         [[ "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Blood toolchain version" >&2; exit 1; }
         export BLOOD_VERSION
-        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
-        sh "$RUNNER_TEMP/install.sh"
-        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        installer="https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          # Clang, lld-link and the Windows SDK come with the runner.
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.ps1" "$installer/install.ps1"
+          pwsh -NoProfile -File "$RUNNER_TEMP\install.ps1" -Version "$BLOOD_VERSION" -InstallRoot "$RUNNER_TEMP\blood" -NoPathUpdate
+          echo "$RUNNER_TEMP\blood\bin" >> "$GITHUB_PATH"
+        else
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "$installer/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        fi
         echo "version=$BLOOD_VERSION" >> "$GITHUB_OUTPUT"
 
     - name: Fetch packages

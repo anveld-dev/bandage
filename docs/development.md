@@ -25,6 +25,10 @@ blood build --release
 ./bandage
 ```
 
+On Windows x86-64 you also need the Visual Studio Build Tools with the C++ workload, and Blood itself from its
+[installer](https://github.com/anomalyco/blood/blob/v0.0.29/docs/windows-bootstrap.md#install-it). The binary is
+`bandage.exe`. There is no release build for Windows yet.
+
 ## Test
 
 Run these from the repo root after building.

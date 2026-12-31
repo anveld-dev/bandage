@@ -5,6 +5,7 @@
 - Built with Blood 0.0.29.
 - `allow` in `blood-lint.json` can name the 15 lint rules that are new in Blood 0.0.29. Bandage doesn't have
   them yet and used to stop at their names with "unknown lint".
+- Runs on Windows when built from source, thanks to the port by t5k6 (#6).
 
 ## 0.3.2 (2026-12-30)
 
