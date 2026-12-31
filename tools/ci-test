@@ -102,6 +102,8 @@ def main():
     shard, total = args.shard, args.shards or 2
     if args.shards and shard is None: parser.error("--shards requires --shard")
     if shard is not None and not 1 <= shard <= total: parser.error("invalid shard index")
+    # Read-only invocations need the whole workspace loaded as it is now. A test run only loads what it needs.
+    if subprocess.run(["blood", "check"]).returncode: sys.exit(1)
     listing = tests("--list")
     if not listing or not listing["choices"] or listing["listed"] != len(listing["choices"]):
         sys.exit("Empty or incomplete test list")
