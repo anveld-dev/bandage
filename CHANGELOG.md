@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Built with Blood 0.0.29.
+- `allow` in `blood-lint.json` can name the 15 lint rules that are new in Blood 0.0.29. Bandage doesn't have
+  them yet and used to stop at their names with "unknown lint".
+
 ## 0.3.2 (2026-12-30)
 
 - Dead-code analysis follows what a variant holds when it is made by its path, as in `Option.Some(dog)`. It

@@ -63,6 +63,9 @@ test "Blood settings carry over and the project's explicit choices take preceden
     assert c.severity_of(.UnusedLocal) is .Off && c.severity_of(.TestOnlyDefinition) is .Off
     assert c.severity_of(.SilentCatch) is .Warn && c.cache_keys && c.blood_repo && !c.lexicon
     assert c.affine == ["app.Id"]
+    for new in ["omitted_default_field", "multi_namespace_file", "enum_none_variant"] {
+        let _ = bandage.config.parse("", .Some("{\"allow\":[\"$new\"]}"))?
+    }
     for bad in ["[]", "{} {}", "{\"allow\":true}", "{\"cache_keys\":0}", "{\"blood_repo\":1}", "{\"unknown\":1}", "{\"allow\":[\"silent_typo\"]}"] {
         assert (try bandage.config.parse("", .Some(bad.clone()))) is .Err
     }

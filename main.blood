@@ -399,7 +399,7 @@ priv fn watched_report(mut live: bandage.live.Live, project: Opened, known: Opti
 
 /// Whether some directory cannot be watched. One that was gone before it could be is a failure too, so all are tried
 /// again. `known` is how many failures there were the last time.
-priv fn misses_some(mut w: watch.Watch, mut known: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn misses_some(mut w: watch.Watch, mut known: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let count = w.watch_errors()
     if count == known { return false }
     let _ = w.rescan()
@@ -407,7 +407,7 @@ priv fn misses_some(mut w: watch.Watch, mut known: u64) -> bool needs { std.sys.
     known > count
 }
 
-priv fn warn_once(mut w: watch.Watch, mut failures: u64, mut is_partial: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn warn_once(mut w: watch.Watch, mut failures: u64, mut is_partial: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     if is_partial || !misses_some(mut w, mut failures) { return }
     say("a new directory may go unwatched$LIMIT")
     is_partial = true

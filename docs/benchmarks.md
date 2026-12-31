@@ -51,6 +51,10 @@ For eight-worker medians on Blood, run `tools/lint-bench --blood-root DIR`.
 
 ## Lint
 
+Blood 0.0.29 has 15 new lint rules and reports more with `bool-param-flag` and `lex-banned-suffix`. Bandage
+doesn't follow these changes yet, so it matched 18,420 of 22,750 findings there. Of the 4,330 it missed, all but
+nine come from them.
+
 On Blood 0.0.28, Bandage matched **21,404 of 21,408** compiler findings by rule, relative
 path, line and count. Blood reported findings for 46 rules. Both tools read the project's
 `blood-lint.json`, which enables naming, cache-key and repository checks. Bandage missed two
@@ -80,14 +84,19 @@ by `blood lint --dead`, excluding downloaded dependencies in `.blood/pkgs/`.
 
 | Workspace | Dead matched | Test-only matched | Extra dead | Extra test-only |
 | --- | ---: | ---: | ---: | ---: |
+| Blood 0.0.29 | 1,258 / 1,258 | 33,942 / 33,956 | 1 | 8 |
 | Blood 0.0.28 | 1,314 / 1,314 | 32,750 / 32,750 | 1 | 8 |
 | Blood 0.0.26 | 1,272 / 1,272 | 31,397 / 31,397 | 1 | 8 |
 | Earlier comparison across 68 workspaces | 23,914 / 23,914 | 73,425 / 73,425 | 2 | 20 |
 
-The nine extras are the same on both versions. No production code uses them. They involve methods named
+The nine extras are alike on all three versions. No production code uses them. They involve methods named
 `is_str`, `disarm` and `wipe` on different types, which `blood lint --dead` doesn't tell apart
-by type. On both versions, we gave them distinct names and updated their callers in a temporary copy.
+by type. On 0.0.26 and 0.0.28, we gave them distinct names and updated their callers in a temporary copy.
 Blood then reported all nine in the same categories.
+
+Bandage keeps 14 definitions on Blood 0.0.29 that only tests use. Twelve are methods called `len`, which it keeps
+because it can't tell the type in one `.len()` call. One is used by such a method, and one is a type whose name
+begins another's.
 The table uses the unmodified releases.
 
 The earlier comparison used saved compiler reports. We ran compiler 0.0.23 on

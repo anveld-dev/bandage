@@ -13,7 +13,7 @@ A linter for [Blood](https://blood-lang.org), written in Blood.<br>
 Catch bugs, dead code and duplicate functions even when your project won't compile.
 
 [![CI](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml/badge.svg)](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml)
-![Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-dc1f3a)
+![Blood 0.0.29](https://img.shields.io/badge/Blood-0.0.29-dc1f3a)
 [![License: MIT](https://img.shields.io/badge/license-MIT-dc1f3a)](LICENSE)
 
 </div>
@@ -36,8 +36,8 @@ bandage watch    # see what changed after each save
 
 ## Lint and fix
 
-`bandage lint` checks your whole project. It supports all 64 active lint rules in
-Blood 0.0.28 and picks up your `blood-lint.json`.
+`bandage lint` checks your whole project. It supports the 64 lint rules of
+Blood 0.0.28, but not yet the 15 that are new in 0.0.29, and picks up your `blood-lint.json`.
 
 ```sh
 bandage lint src/cart.blood --fix --dry-run  # preview fixes in one file
@@ -47,7 +47,7 @@ bandage lint src/cart.blood --fix            # apply them
 You only need Blood to apply fixes. Bandage runs `blood check` on a copy first.
 If the check fails, your files stay untouched.
 
-On Blood's own code, Bandage matched **21,404 of 21,408 lint findings**.
+On the source of Blood 0.0.28, Bandage matched **21,404 of 21,408 lint findings**.
 After an edit, Bandage took **358 ms** without a cache and `blood lint` took
 **60.94 s** with a warm cache ([best of eight runs](docs/benchmarks.md#speed)).
 
