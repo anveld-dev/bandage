@@ -95,7 +95,7 @@ enum Cli {
 }
 
 /// A run that could not be made. It is exit code 2.
-struct Stop { message: str, candidates: Vec<str> = [] }
+struct Stop { message: str, candidates: Vec<str> = [], compiler_output: str = "" }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
@@ -115,9 +115,10 @@ pub fn main() -> u8 {
         }
         let is_json = is_json_run(command)
         try { run(command)? } catch {
-            Stop { message, candidates } => {
-                if is_json { let _ = write(bandage.report.json.failure(message, candidates)) }
+            Stop { message, candidates, compiler_output } => {
+                if is_json { let _ = write(bandage.report.json.failure(if compiler_output == "" { message.clone() } else { "$message\n$compiler_output" }, candidates)) }
                 say(message)
+                if compiler_output != "" { for row in std.text.trim(compiler_output).split("\n") { std.sys.Stdio.eprintln(bandage.report.plain(row)) } }
                 if candidates.len() == 0 { 2 } else { 1 }
             }
         }
@@ -249,7 +250,7 @@ fn scan_project(name: str, groups: Vec<bandage.rules.Group>, project: Opened, ou
     let changes: Vec<bandage.repairs.Change> = if !(edits is .None) { bandage.repairs.plan(p, report.findings) } else { [] }
     let applied = edits is .Apply
     if changes.len() > 0 {
-        apply_edits(project, mut p, changes, applied)?
+        for note in apply_edits(project, mut p, mut changes, applied)? { say(note) }
         report = bandage.check.run(p)
         if known is .Some(k) { tally = bandage.baseline.apply(k, groups, mut report.findings) }
         if targets is .Some(chosen) { chosen.keep(mut report) }

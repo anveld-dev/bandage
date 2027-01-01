@@ -8,6 +8,8 @@
 - Runs on Windows when built from source, thanks to the port by t5k6 (#6).
 - `test-only-definition` no longer reports functions that a program calls from the window loop of Blood's UI
   package, as in `r.next(mut app, { .. })`.
+- `bandage lint --fix` leaves out the fixes that `blood check` refuses and writes the others. Before, one
+  refused fix stopped all of them. The compiler's message keeps its line breaks.
 
 ## 0.3.2 (2026-12-30)
 

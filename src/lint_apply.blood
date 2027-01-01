@@ -1,9 +1,65 @@
 /// Only explicit writes use the compiler. Normal lint and previews need no toolchain.
 namespace bandage
 
+/// The compiler may only reach some definitions once it accepts others.
+priv const MOST_CHECKS: u32 = 8
+
+priv fn refusal(root: str) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root.clone()
+    std.sys.arg(mut cmd, "check")
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code { code: 0 } { return .None }
+    .Some(if result.stderr != "" { result.stderr.clone() } else { result.stdout.clone() })
+}
+
+/// The compiler prints each place as `--> main.blood:4:19`.
+fn places_in(why: str) -> Vec<(str, u32)> {
+    let places: Vec<(str, u32)> = []
+    for row in why.split("\n") {
+        if !std.text.trim(row).starts_with("--> ") { continue }
+        let words = row.replace("--> ", "").split(":")
+        if words.len() < 3 { continue }
+        let _ = words.try_pop()
+        let line = (try std.num.parse_u32(words.try_pop() ?? "")).ok() ?? 0
+        places.push((bandage.source.slashes(std.text.trim(std.text.join(words, ":"))), line))
+    }
+    places
+}
+
+priv fn innermost_definition(parsed: bandage.syntax.Parsed, line: u32) -> Option<(u32, u32)> {
+    let best: Option<(u32, u32)> = .None
+    for item in parsed.items {
+        if line < item.line || line > item.end_line { continue }
+        if best is .Some(b) && b.1 - b.0 <= item.end_line - item.line { continue }
+        best = .Some((item.line, item.end_line))
+    }
+    best
+}
+
+/// The compiler can point at another line than the edit it refuses, so this takes back all edits in the definition it names.
+/// Without any there, it takes back those in the file. Tells whether there were any.
+priv fn take_back(p: bandage.project.Project, mut changes: Vec<bandage.repairs.Change>, why: str) -> bool {
+    let places = places_in(why)
+    let found = false
+    for file in p.files {
+        let spans: Vec<(u32, u32)> = []
+        for (path, line) in places {
+            if path == file.path && innermost_definition(file.parsed, line) is .Some(span) { spans.push(span) }
+        }
+        if spans.len() == 0 { continue }
+        for change in mut changes { if change.path == file.path && change.patch.leave_out(.Some(spans.clone())) { found = true } }
+    }
+    if found { return true }
+    for change in mut changes {
+        if places.any({ place => place.0 == change.path }) && change.patch.leave_out(.None) { found = true }
+    }
+    found
+}
+
 /// Check a disposable copy before touching any original, including when a fix needs an
-/// ownership or type judgment that the source scan cannot make.
-priv fn validate_edits(project: Opened, proposed: Map<str, str>)
+/// ownership or type judgment that the source scan cannot make. Edits that the compiler refuses are taken back.
+priv fn validate_edits(project: Opened, mut p: bandage.project.Project, mut changes: Vec<bandage.repairs.Change>, mut proposed: Map<str, str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Stop } {
     let tmp = std.r#test.TempDir.with_prefix("bandage-fix")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -27,13 +83,16 @@ priv fn validate_edits(project: Opened, proposed: Map<str, str>)
         original.push(std.sys.Fs.lstat(lock)?)
         let _ = std.sys.Fs.copy_file(lock, tmp.join("package.lock")?)?
     }
-    let cmd = std.sys.command("blood")
-    cmd.cwd = root
-    std.sys.arg(mut cmd, "check")
-    let result = std.sys.Process.run_status(cmd)?
-    if !(result.status is .Code { code: 0 }) {
-        let why = if result.stderr != "" { result.stderr.clone() } else { result.stdout.clone() }
-        fail Stop { message: "No fixes written. The proposed workspace failed blood check.\n$why" }
+    let checks: u32 = 1
+    while refusal(root)? is .Some(why) {
+        if checks == MOST_CHECKS || !take_back(p, mut changes, why) || changes.all({ change => change.patch.parts.len() == 0 }) {
+            fail Stop { message: "No fixes written. The proposed workspace failed blood check.", compiler_output: why }
+        }
+        checks += 1
+        proposed = propose(project, mut p, changes)?
+        for change in changes {
+            if proposed.get_view(change.path) is .Some(updated) { std.sys.write_text(tmp.join(change.path)?, updated)? }
+        }
     }
     // A save to another file can invalidate a type or ownership judgment too.
     if bandage.source.list_paths(project.root)? != project.source.paths {
@@ -65,12 +124,13 @@ priv fn replace_source(file: str, text: str) needs { std.os.Libc } fails { Stop 
     }
 }
 
-priv fn commit_edits(project: Opened, changes: Vec<bandage.repairs.Change>, proposed: Map<str, str>)
+priv fn commit_edits(project: Opened, mut p: bandage.project.Project, mut changes: Vec<bandage.repairs.Change>, mut proposed: Map<str, str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { Stop } {
-    try { validate_edits(project, proposed)? } catch {
+    try { validate_edits(project, mut p, mut changes, mut proposed)? } catch {
         std.sys.IoError { kind, path } => fail Stop { message: "No fixes written. Could not validate with blood check ($path, $kind)." }
         _ => ?
     }
+    changes.retain({ change => change.patch.parts.len() > 0 })
     for change in changes {
         if !same_source(std.path.join(project.root, change.path), change.source) {
             fail Stop { message: "No fixes written. The file at ${change.path} changed since linting." }
@@ -102,9 +162,9 @@ priv fn commit_edits(project: Opened, changes: Vec<bandage.repairs.Change>, prop
     } }
 }
 
-/// The same in-memory update powers dry runs and fixes. Only touched files need re-lexing.
-fn apply_edits(project: Opened, mut p: bandage.project.Project, changes: Vec<bandage.repairs.Change>, write: bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+/// Only touched files need re-lexing.
+priv fn propose(project: Opened, mut p: bandage.project.Project, changes: Vec<bandage.repairs.Change>) -> Map<str, str>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let updated: Map<str, str> = Map.new()
     let paths: Set<str> = Set.new()
     for change in changes {
@@ -121,5 +181,20 @@ fn apply_edits(project: Opened, mut p: bandage.project.Project, changes: Vec<ban
             fail Stop { message: "The proposed fix in ${file.path} did not parse. ${err.message}" }
         }
     }
-    if write { commit_edits(project, changes, updated)? }
+    updated
+}
+
+/// The same in-memory update powers dry runs and fixes. Afterwards `changes` has only the edits that were written.
+fn apply_edits(project: Opened, mut p: bandage.project.Project, mut changes: Vec<bandage.repairs.Change>, write: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    let proposed = propose(project, mut p, changes)?
+    if !write { return [] }
+    let planned = [(change.path.clone(), change.patch.parts.len()) for change in changes]
+    commit_edits(project, mut p, mut changes, mut proposed)?
+    let notes: Vec<str> = []
+    for (path, count) in planned {
+        let written = for change in changes { if change.path == path { break change.patch.parts.len() } } else { 0 }
+        if written < count { notes.push("Left out ${count - written} of $count fixes in ${project.prefix}$path that failed blood check") }
+    }
+    notes
 }

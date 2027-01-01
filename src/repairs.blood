@@ -22,6 +22,30 @@ pub fn Patch.after(p: Patch, source: str) -> str {
     out.finish()
 }
 
+/// The spans are first and last lines in the updated text. Without them, no edit stays. Tells whether any went.
+pub fn Patch.leave_out(mut p: Patch, spans: Option<Vec<(u32, u32)>>) -> bool {
+    let kept: Vec<Part> = []
+    let count = p.parts.len()
+    let added: u32 = 0
+    let removed: u32 = 0
+    for part in move std.mem.replace(mut p.parts, []) {
+        let line = part.line + added - removed
+        added += newlines(part.after)
+        removed += newlines(part.before)
+        let is_out = if spans is .Some(some) { some.any({ span => line >= span.0 && line <= span.1 }) } else { true }
+        if !is_out { kept.push(move part) }
+    }
+    p.parts = move kept
+    p.parts.len() < count
+}
+
+priv fn newlines(text: str) -> u32 {
+    let count: u32 = 0
+    let bytes: [u8] = text
+    for b in bytes { if b == '\n' { count += 1 } }
+    count
+}
+
 /// Recover byte offsets only on files we might change. Verify every spelling before slicing,
 /// including the raw identifier prefix which isn't part of the interned name.
 priv fn offsets(source: str, lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Vec<(u64, u64)> {
