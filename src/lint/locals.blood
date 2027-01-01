@@ -1132,7 +1132,7 @@ priv fn opens_closure(tokens: [bandage.lex.Token], i: u32) -> bool {
 /// Whether a value can end with the token at `i`.
 priv fn ends_value(tokens: [bandage.lex.Token], i: u32) -> bool {
     match kind_at(tokens, i) {
-        .Word => !(key(tokens, i) is bandage.lex.RETURN | bandage.lex.BREAK | bandage.lex.FAIL | bandage.lex.IF | bandage.lex.ELSE | bandage.lex.MATCH | bandage.lex.WHILE | bandage.lex.LOOP | bandage.lex.IN | bandage.lex.TRY | bandage.lex.MOVE | bandage.lex.MUT)
+        .Word => !(key(tokens, i) is bandage.lex.RETURN | bandage.lex.ASSERT | bandage.lex.BREAK | bandage.lex.FAIL | bandage.lex.IF | bandage.lex.ELSE | bandage.lex.MATCH | bandage.lex.WHILE | bandage.lex.LOOP | bandage.lex.IN | bandage.lex.TRY | bandage.lex.MOVE | bandage.lex.MUT)
         .Punct => sym_at(tokens, i) is bandage.lex.RPAREN | bandage.lex.RBRACKET | bandage.lex.RBRACE | bandage.lex.QUEST
         _ => true
     }

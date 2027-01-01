@@ -10,6 +10,7 @@
   package, as in `r.next(mut app, { .. })`.
 - `bandage lint --fix` leaves out the fixes that `blood check` refuses and writes the others. Before, one
   refused fix stopped all of them. The compiler's message keeps its line breaks.
+- `unused-local` no longer reports a local named `is` that is read right after `assert`.
 
 ## 0.3.2 (2026-12-30)
 
