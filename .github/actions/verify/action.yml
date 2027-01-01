@@ -60,6 +60,7 @@ runs:
       run: |
         tools/cli-test
         tools/lint-test
+        tools/watch-test .
 
     - name: Run bandage on itself
       shell: bash

@@ -9,7 +9,12 @@ each `+` line and taking away each `-` line, have to be those of a new process. 
 """
 import argparse, concurrent.futures, json, os, pathlib, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
-BANDAGE = pathlib.Path(__file__).resolve().parent.parent / "bandage"
+# Bandage writes UTF-8 on every platform, while a Windows console defaults to the legacy code page.
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8")
+
+BANDAGE = pathlib.Path(__file__).resolve().parent.parent / ("bandage.exe" if os.name == "nt" else "bandage")
 NAMED = {"unused-function", "unused-type", "unused-const", "unused-service", "unused-export", "test-only-definition", "unused-variant", "unbuilt-variant", "unused-field", "unused-param", "unread-local", "high-complexity"}
 TOTALS = re.compile(r": (?:(\d+) errors?, (\d+) warnings?(?:, (\d+) suggestions?)?|no findings)(?:, (\d+) functions? over the complexity limit)? \(\d+ ms\)$")
 STEP = re.compile(r"^  ([+-]) (.*):\d+  (?:error|warn|advice) (\S+)  (\S+)")
@@ -18,7 +23,7 @@ def fresh(root, mode):
     """The totals and the findings about something with a name, or nothing where no run is possible."""
     out = []
     for command in (mode, ["complexity"]):
-        r = subprocess.run([BANDAGE, *command, "--format", "json"], cwd=root, capture_output=True, text=True)
+        r = subprocess.run([BANDAGE, *command, "--format", "json"], cwd=root, capture_output=True, text=True, encoding="utf-8")
         if r.returncode == 2: return None
         out.append(json.loads(r.stdout))
     count, found = out[0]["summary"], out[0]["findings"] + out[1]["findings"]
@@ -29,7 +34,7 @@ class Watch:
     def __init__(self, root, mode):
         self.totals, self.found = fresh(root, mode)
         self.heard, self.lines = time.monotonic(), []
-        self.process = subprocess.Popen([BANDAGE, "watch", *mode, "--top", "0"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.process = subprocess.Popen([BANDAGE, "watch", *mode, "--top", "0"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         self.ready = threading.Event()
         threading.Thread(target=self.listen, daemon=True).start()
         if not self.ready.wait(20): sys.exit(f"{root}: watch did not start: {' '.join(self.lines[-1:])}")
@@ -55,43 +60,58 @@ class Watch:
             time.sleep(.02)
 
     def stop(self):
-        self.process.send_signal(signal.SIGINT)
+        if os.name == "nt": self.process.terminate()  # It has no SIGINT to send.
+        else: self.process.send_signal(signal.SIGINT)
         return self.process.wait(5)
 
 def sources(root):
     return sorted(p for p in root.rglob("*") if p.suffix in (".blood", ".🩸")
                   and p.name not in ("package.blood", "workspace.blood") and p.is_file())
 
+def patient(change, *args, **options):
+    """Windows refuses to move or delete a file while bandage reads it. That passes, unless bandage never closes it."""
+    end = time.monotonic() + 5
+    while True:
+        try: return change(*args, **options)
+        except OSError as e:
+            # Access denied, in use by another process, directory not empty. Other systems have no such number.
+            if getattr(e, "winerror", None) not in (5, 32, 145) or time.monotonic() > end: raise
+        time.sleep(.01)
+
+def write(path, data): patient(path.write_bytes, data)
+def move(path, to): patient(os.replace, path, to)
+def remove(folder): patient(shutil.rmtree, folder)
+
 def edit(rng, root, files):
     folders = [p for p in root.rglob("*") if p.is_dir()]
     paths = sources(root)
     path = rng.choice(paths) if paths else root / "again.blood"
     how, text = rng.random(), rng.choice(files).read_bytes()
-    if how < .2: path.write_bytes(text)
-    elif how < .3: path.write_bytes((path.read_bytes() if path.exists() else b"") + b"\nfn spare_%d() {}\n" % rng.randrange(99))
-    elif how < .4: path.write_bytes(text[:rng.randrange(len(text) + 1)])
-    elif how < .5: path.unlink(missing_ok=True)
+    if how < .2: write(path, text)
+    elif how < .3: write(path, (path.read_bytes() if path.exists() else b"") + b"\nfn spare_%d() {}\n" % rng.randrange(99))
+    elif how < .4: write(path, text[:rng.randrange(len(text) + 1)])
+    elif how < .5: patient(path.unlink, missing_ok=True)
     elif how < .58:
         # What most editors do.
-        path.with_name("draft~").write_bytes(text); path.with_name("draft~").rename(path)
-    elif how < .66 and path.exists(): path.rename(path.with_name(f"moved{rng.randrange(9)}{path.suffix}"))
+        write(path.with_name("draft~"), text); move(path.with_name("draft~"), path)
+    elif how < .66 and path.exists(): move(path, path.with_name(f"moved{rng.randrange(9)}{path.suffix}"))
     elif how < .76 and folders:
         folder, to = rng.choice(folders), root / f"dir{rng.randrange(5)}"
-        if to.exists() and to != folder and folder not in to.parents: shutil.rmtree(to)
-        if folder.exists() and not to.exists() and folder not in to.parents: folder.rename(to)
-    elif how < .78 and folders: shutil.rmtree(rng.choice(folders))
+        if to.exists() and to != folder and folder not in to.parents: remove(to)
+        if folder.exists() and not to.exists() and folder not in to.parents: move(folder, to)
+    elif how < .78 and folders: remove(rng.choice(folders))
     elif how < .83 and folders:
         # The same names with other text, put in place all at once.
         folder, other = rng.choice(folders), root / "other~"
         shutil.copytree(folder, other)
-        for p in sources(other): p.write_bytes(rng.choice(files).read_bytes())
-        trash = root / ".trash"; folder.rename(trash); other.rename(folder); shutil.rmtree(trash)
+        for p in sources(other): write(p, rng.choice(files).read_bytes())
+        trash = root / ".trash"; move(folder, trash); move(other, folder); remove(trash)
     elif how < .88:
         new = root / f"dir{rng.randrange(5)}" / "in"
-        new.mkdir(parents=True, exist_ok=True); (new / f"{rng.randrange(9)}.blood").write_bytes(text)
-    elif how < .93: (root / "bandage.toml").write_text(rng.choice(["nope = 1\n", "", "closed_world = false\n", "[complexity]\nmax = 5\n", "[duplication]\nmin_tokens = 30\n", 'ignore = ["dir1/**"]\n']))
-    elif how < .96: (root / "package.blood").write_text(rng.choice(['Package { name: "app" }', 'Package { name: "app", entry: "std.main" }', "Package {"]))
-    else: (root / "dir1").mkdir(exist_ok=True); (root / "dir1/package.blood").write_text('Package { name: "other" }')
+        patient(new.mkdir, parents=True, exist_ok=True); write(new / f"{rng.randrange(9)}.blood", text)
+    elif how < .93: write(root / "bandage.toml", rng.choice([b"nope = 1\n", b"", b"closed_world = false\n", b"[complexity]\nmax = 5\n", b"[duplication]\nmin_tokens = 30\n", b'ignore = ["dir1/**"]\n']))
+    elif how < .96: write(root / "package.blood", rng.choice([b'Package { name: "app" }', b'Package { name: "app", entry: "std.main" }', b"Package {"]))
+    else: patient((root / "dir1").mkdir, exist_ok=True); write(root / "dir1/package.blood", b'Package { name: "other" }')
 
 def differs(files, seed):
     rng = random.Random(seed)
@@ -105,9 +125,11 @@ def differs(files, seed):
     mode = ([], ["--open-world"], ["--closed-world"])[seed % 3]
     watch, wrong = Watch(root, mode), ""
     for step in range(8):
-        for _ in range(rng.choice([1, 1, 2, 6])):
-            edit(rng, root, files)
-            if rng.random() < .3: time.sleep(rng.random() * .1)
+        try:
+            for _ in range(rng.choice([1, 1, 2, 6])):
+                edit(rng, root, files)
+                if rng.random() < .3: time.sleep(rng.random() * .1)
+        except OSError as e: wrong = f"step {step}: an edit failed: {e}"; break
         want = fresh(root, mode)
         watch.settle(want)
         if watch.process.poll() is not None: wrong = f"watch ended with {watch.process.returncode}"; break
@@ -117,7 +139,7 @@ def differs(files, seed):
     if not wrong and "unwatched" in " ".join(watch.lines): wrong = "it says a directory went unwatched"
     if not wrong:
         watch.stop()
-        shutil.rmtree(root)
+        remove(root)
         return []
     watch.process.kill()
     return [f"{root} {mode}: {wrong}\n  " + "\n  ".join(watch.lines[-6:])]
@@ -128,7 +150,7 @@ def main():
     args = ap.parse_args()
     files = [p for p in sources(args.workspace) if p.stat().st_size < 40000]
     if not files: sys.exit(f"{args.workspace}: no .blood or .🩸 files")
-    with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 4) // 4)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max(4, (os.cpu_count() or 4) // 4)) as pool:
         found = [w for ws in pool.map(lambda s: differs(files, s), range(args.seed, args.seed + args.projects)) for w in ws]
     print("\n".join(found[:20] + [f"{args.projects} projects, {len(found)} with differences"]))
     sys.exit(1 if found else 0)

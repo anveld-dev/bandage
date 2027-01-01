@@ -37,6 +37,7 @@ Run these from the repo root after building.
 blood test && blood lint && ./bandage
 tools/cli-test                 # check the binary end to end
 tools/lint-test --oracle       # check lint and fixes against Blood
+tools/watch-test .             # compare watch with fresh scans while files change
 tools/ci-test                  # split the test suite across workers
 tools/ci-self-test             # check the test runner itself
 ```
@@ -48,7 +49,6 @@ missed or misclassified findings.
 
 ```sh
 tools/compare OLD NEW WORKSPACE  # compare reports from two builds
-tools/watch-test WORKSPACE       # compare watch with fresh scans
 tools/lexer WORKSPACE            # compare with the reference lexer
 tools/pgo WORKSPACE              # build a binary with a profile from this workspace
 ```

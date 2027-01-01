@@ -47,6 +47,7 @@ def main():
         run("tools/lint-test", "--oracle")
         run("./bandage", "--fail-on", "warn")
         run("git", "clone", "-q", "--depth", "1", "--branch", f"v{now}", REPO, str(blood))
+        run("tools/watch-test", str(blood))
         print("Comparing on Blood's own source. The compiler takes some minutes.", flush=True)
         with concurrent.futures.ThreadPoolExecutor() as pool:
             # Its manifests pin no version, and the default may be an older one.
