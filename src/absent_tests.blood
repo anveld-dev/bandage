@@ -169,3 +169,27 @@ test "a file that cannot be read may define what a path starts from" {
         assert !found(files, [.Dead]).contains(".go")
     }
 }
+
+test "a closure may be given what else goes into a call on a package that is not here" {
+    for open in ["pg.Runner.open<pg.Main, B>()", "pg.open<u64>()", "pg.open()"] {
+        for call in [
+            "r.next(mut it, { mut x, n => x.go() })"
+            "r.next(mut it) { mut x => x.go() }"
+            "r.next({ => a() }, { x => x.go() })"
+            "r.next({ x => x.go() }, { => a() })"
+            "r.next(1, 2, 3, 4, 5, 6, 7, 8, mut it, { mut x => x.go() })"
+            "r.next(1, 2, 3, 4, 5, 6, on: mut it, 8) { mut x => x.go() }"
+        ] {
+            let uses = "let it = a()\nlet r = $open\nlet _ = $call"
+            std.test.assert_eq_str(uses, if idle_beside(uses, "").contains("A") { "A is said to be unused" } else { "" }, "")
+        }
+    }
+    let typed = "let it = a()\nlet r: pg.Pool = outside()\nr.with(mut it) { mut x => x.go() }"
+    std.test.assert_eq_str("typed", if idle_beside(typed, "").contains("A") { "A is said to be unused" } else { "" }, "")
+    for uses in ["let it = a()\nlet r = pg.open<u64>()\nr.each(mut it) { mut x => x.go() }", "let it = a()\nlet r = pg.open<Bad>()\nr.each(mut it, 4, { mut x, n => x.go() })"] {
+        std.test.assert_eq_str(uses, idle_beside(uses, ""), "B")
+    }
+    for uses in ["let r = pg.open<B>()\nr.each(4, \"x\") { x => x.go() }", "let n = 4\nlet r = pg.open<B>()\nr.each(n, { x => x.go() })"] {
+        std.test.assert_eq_str(uses, idle_beside(uses, ""), "A")
+    }
+}

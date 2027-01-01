@@ -3726,10 +3726,10 @@ priv fn Types.of_method(mut t: Types, p: bandage.project.Project, g: Graph, mut 
     if on.head == RPC_SERVER && callback is .None && !g.adds_method(name) && p.names.text_of(name) is "handler" | "into_handler" { return t.arg(on, 0) }
     if on.head == FOREIGN && !g.adds_method(name) {
         let inside = t.taken_out(g, on)
-        return t.of_method(p, g, mut r, inside, name, callback, is_plain, explicit, given)
+        return t.of_method(p, g, mut r, inside, name, callback, is_plain, explicit, given, more)
     }
     if (on.head == ABROAD || (on.head == OTHER && on.count == 0 && explicit is .Some(_))) && !g.adds_method(name) {
-        return t.mixed_method(p, g, mut r, on, name, callback, is_plain, explicit, given)
+        return t.mixed_method(p, g, mut r, on, name, callback, is_plain, explicit, given, more)
     }
     let known = t.library_method(p, g, mut r, on, name, callback, explicit)
     if known.head != UNSURE { return known }
@@ -3739,7 +3739,7 @@ priv fn Types.of_method(mut t: Types, p: bandage.project.Project, g: Graph, mut 
         let item = t.container_method(g, on, holder, p.names.text_of(name), callback, given)
         if item.head != UNSURE { return item }
     }
-    t.unresolved_method(p, g, on, name, callback, is_plain, explicit)
+    t.unresolved_method(p, g, on, name, callback, is_plain, explicit, more)
 }
 
 /// A declared method wins even when we cannot infer its result. Only a missing declaration
@@ -3782,10 +3782,24 @@ priv fn Types.query_method(mut t: Types, on: Type, op: view str, explicit: Optio
     UNKNOWN
 }
 
-priv fn Types.mixed_method(mut t: Types, p: bandage.project.Project, g: Graph, mut r: Resolver, on: Type, name: u32, callback: Option<bandage.values.Slot>, is_plain: bool, explicit: Option<Type>, given: Type) -> Type {
+/// Adds the types in the tuple `args` that the closure in `slot` may be given. Tells whether all of those are known.
+priv fn Types.add_others(t: Types, slot: bandage.values.Slot, args: Type, mut some: Vec<Type>) -> bool {
+    if slot.others & (1u8 << 7) != 0 { return false }
+    for k in 0..7u8 {
+        if slot.others & (1u8 << k) == 0 { continue }
+        let one = t.arg(args, k.to_u32())
+        // Later code can still tell what a loose one holds.
+        if one.head == UNSURE || one.is_loose { return false }
+        some.push(one)
+    }
+    true
+}
+
+priv fn Types.mixed_method(mut t: Types, p: bandage.project.Project, g: Graph, mut r: Resolver, on: Type, name: u32, callback: Option<bandage.values.Slot>, is_plain: bool, explicit: Option<Type>, given: Type, more: Type) -> Type {
     if if callback is .Some(slot) { !slot.is_last } else { !is_plain } { return UNKNOWN }
     let some: Vec<Type> = [t.arg(on, k) for k in 0..on.count]
-    for one in some.clone() { if one.head < SPECIAL && g.method_at(one.head, name) != NONE { some.push(t.of_method(p, g, mut r, one, name, callback, is_plain, explicit, given)) } }
+    if callback is .Some(slot) && !t.add_others(slot, more, mut some) { return UNKNOWN }
+    for one in some.clone() { if one.head < SPECIAL && g.method_at(one.head, name) != NONE { some.push(t.of_method(p, g, mut r, one, name, callback, is_plain, explicit, given, more)) } }
     if explicit is .Some(args) { for k in 0..args.count { some.push(t.arg(args, k)) } }
     let found = t.mixed(g, some)
     if found.head == UNSURE { found } else { t.failing(Type { is_loose: on.is_loose || (explicit is .None && callback is .None), ..found }, plain(OTHER)) }
@@ -3856,9 +3870,14 @@ priv fn Types.container_method(mut t: Types, g: Graph, on: Type, holder: bandage
     if callback is .None { t.made_of(g, bandage.receivers.made(holder, text), on, given) } else { UNKNOWN }
 }
 
-priv fn Types.unresolved_method(_: Types, p: bandage.project.Project, g: Graph, on: Type, name: u32, callback: Option<bandage.values.Slot>,
-    is_plain: bool, explicit: Option<Type>) -> Type {
-    if callback is .Some(slot) { return if slot.is_sole() && on.is_bare() && !g.adds_method(name) { on } else { UNKNOWN } }
+priv fn Types.unresolved_method(mut t: Types, p: bandage.project.Project, g: Graph, on: Type, name: u32, callback: Option<bandage.values.Slot>,
+    is_plain: bool, explicit: Option<Type>, more: Type) -> Type {
+    if callback is .Some(slot) {
+        let some: Vec<Type> = []
+        if !slot.is_sole() || !on.is_bare() || g.adds_method(name) || !t.add_others(slot, more, mut some) { return UNKNOWN }
+        let found = t.mixed(g, some)
+        return if found.head == OTHER { on } else { found }
+    }
     // An `Option` of one still has the methods that take a closure.
     if on.head == CLOSED { return if g.adds_method(name) || bandage.receivers.brings_in(p.names.text_of(name)) { UNKNOWN } else { on } }
     if name is bandage.lex.CLONE | bandage.lex.COPY || p.names.text_of(name) == "to_owned" { return on }

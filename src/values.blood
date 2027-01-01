@@ -80,6 +80,9 @@ pub struct Slot {
     pub index: u8, pub count: u8
     /// Nothing is given after the closure, so it can also be for the last parameter: those before may have defaults.
     pub is_last: bool
+    /// One bit for each argument before it that can bring in a type of the project, which the closure may then be given. The
+    /// last bit is for all whose place is not known or past the others.
+    pub others: u8 = 0
 }
 
 pub const NO_PLACE: u32 = 0xFFFF_FFFF
@@ -2825,6 +2828,8 @@ priv fn Code.has_field_bindings(c: Code, open: u32, close: u32) -> bool {
     true
 }
 
+priv fn place_bit(place: u32, is_named: bool) -> u8 { 1u8 << (if is_named { 7 } else { std.num.min(place, 7).to_u8() }) }
+
 /// Tells the names that each closure given to the call `start..next` takes by what the call passes to that, and what is asked
 /// for where an argument leaves out its type, or `only_asked`. The call and its arguments are read once for all of them.
 priv fn Scope.callback(mut s: Scope, c: Code, start: Open, next: u32, after: u32, mut v: Values, only_asked: bool = false) {
@@ -2834,6 +2839,7 @@ priv fn Scope.callback(mut s: Scope, c: Code, start: Open, next: u32, after: u32
     let place: u32 = 0
     // Whether an argument up to here has a name, or may be several, so that the places of the others are not known.
     let is_named = false
+    let others: u8 = 0
     // Those that leave out their type.
     let left_out: Vec<(u32, u32)> = []
     let past = open
@@ -2848,16 +2854,17 @@ priv fn Scope.callback(mut s: Scope, c: Code, start: Open, next: u32, after: u32
             let is_single = c.is_single(at, end)
             if !is_named && c.leaves_out(at, end) { left_out.push((at, place)) }
             if !only_asked && c.closure_at(at, end) is .Some(k) {
-                let slot = Slot { place: if is_named { NO_PLACE } else { place }, index: 0, count: 0, is_last: is_single && following >= past - 1 && past == after }
+                let slot = Slot { place: if is_named { NO_PLACE } else { place }, index: 0, count: 0, is_last: is_single && following >= past - 1 && past == after, others }
                 s.pass(c, start, next, k, end, slot, mut source, mut v)
             }
             is_named = is_named || !is_single
+            if !only_asked && !s.is_plain_in(c, v, at, end) { others |= place_bit(place, is_named) }
             at = following
             place += 1
         }
     }
     if left_out.len() > 0 { s.ask_types(c, start, next, left_out, mut v) }
-    if past < after && !only_asked { s.pass(c, start, next, c.partner[(after - 1).to_u64()], after, Slot { place: if is_named { NO_PLACE } else { place }, index: 0, count: 0, is_last: true }, mut source, mut v) }
+    if past < after && !only_asked { s.pass(c, start, next, c.partner[(after - 1).to_u64()], after, Slot { place: if is_named { NO_PLACE } else { place }, index: 0, count: 0, is_last: true, others }, mut source, mut v) }
 }
 
 /// Notes what the call `start..next` asks for in the places of the arguments `left_out`, each with the token it begins at.

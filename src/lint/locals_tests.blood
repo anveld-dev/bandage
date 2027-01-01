@@ -231,6 +231,13 @@ test "a name after `is` counts where the test held" {
     ])
 }
 
+test "a local named `is` is read right after `assert`" {
+    check([
+        ("let is = 1\nassert is == 1", ""),
+        ("let is = 1\nassert q is .Some(x) && g(x)", "local:is"),
+    ])
+}
+
 test "a parameter of a closure that nothing reads" {
     check([
         ("g { a => 1 }", "input:a"),

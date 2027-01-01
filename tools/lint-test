@@ -1263,6 +1263,50 @@ def check_fixes(base):
     print("five previews, byte-for-byte edits, second passes and rejected workspace passed")
 
 
+def check_refused_fixes(root):
+    main = project(root, """pub fn main() {
+    let _ = pick(true, .Some("a")) + twice(4)
+}
+
+fn pick(yes: bool, given: Option<str>) -> u64 {
+    let out = "".clone()
+    if yes {
+        out = given ?? "".clone()
+    } else if given is .Some(text) {
+        out = text.clone()
+    }
+    out.len()
+}
+
+fn twice(n: u64) -> u64 { n.clone() + n }
+""")
+    sibling = root / "sibling.blood"
+    sibling.write_text("namespace app\nfn thrice(n: u64) -> u64 { n.clone() * 3 }\ntest \"t\" { assert thrice(2) == 6 }\n")
+    run(root, "blood", "check")
+    before = (main.read_text(), sibling.read_text())
+    planned = lint(root, "--fix", "--dry-run", "--fail-on", "never")["fixes"]
+    in_pick = [f for f in planned if f["path"] == "main.blood" and f["line"] < 15]
+    assert in_pick and len(planned) == len(in_pick) + 2, planned
+
+    def fix(*args):
+        return subprocess.run([exe, "lint", "--fix", "--fail-on", "never", *args], cwd=root, text=True,
+                              encoding="utf-8", capture_output=True, timeout=90, env=tool_env())
+    result = fix("--json")
+    assert result.returncode == 0, result
+    written = json.loads(result.stdout)["fixes"]
+    assert [f["path"] for f in written] == ["main.blood", "sibling.blood"] and all(f["applied"] for f in written), written
+    assert main.read_text() == before[0].replace("n.clone() + n", "n + n")
+    assert sibling.read_text() == before[1].replace("n.clone()", "n")
+    assert f"Left out {len(in_pick)} of {len(in_pick) + 1} fixes in main.blood" in result.stderr, result.stderr
+    run(root, "blood", "check")
+
+    after = main.read_bytes()
+    failed = fix()
+    assert failed.returncode == 2 and "No fixes written" in failed.stderr and "\n --> main.blood:" in failed.stderr, failed.stderr
+    assert main.read_bytes() == after
+    print("refused fixes are left out and the others written")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / ("bandage.exe" if os.name == "nt" else "bandage"))
@@ -1297,3 +1341,4 @@ if __name__ == "__main__":
         check_config(base / "policy")
         check_guardrails(base)
         check_fixes(base)
+        check_refused_fixes(base / "refused")

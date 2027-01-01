@@ -76,9 +76,10 @@ would remain after the edits. Add `--json` to get old and new text, UTF-8 byte r
 (end excluded) and an `applied` flag in `fixes`.
 
 The preview works offline without Blood. To apply edits, put `blood` on your `PATH`.
-Bandage checks a temporary copy of the sources and lockfile. If the copy needs files
-outside the workspace or your sources change during validation, the edit can fail.
-Review the diff and run your tests.
+Bandage checks a temporary copy of the sources and lockfile. If the compiler refuses a
+fix, Bandage leaves out the fixes in that definition, writes the others and says how many
+it left out. If the copy needs files outside the workspace or your sources change during
+validation, nothing is written. Review the diff and run your tests.
 
 Bandage skips suppressed and baselined findings, files marked `@generated` or
 `DO NOT EDIT` in the leading comments, and edits that would remove comments.

@@ -6,6 +6,11 @@
 - `allow` in `blood-lint.json` can name the 15 lint rules that are new in Blood 0.0.29. Bandage doesn't have
   them yet and used to stop at their names with "unknown lint".
 - Runs on Windows when built from source, thanks to the port by t5k6 (#6).
+- `test-only-definition` no longer reports functions that a program calls from the window loop of Blood's UI
+  package, as in `r.next(mut app, { .. })`.
+- `bandage lint --fix` leaves out the fixes that `blood check` refuses and writes the others. Before, one
+  refused fix stopped all of them. The compiler's message keeps its line breaks.
+- `unused-local` no longer reports a local named `is` that is read right after `assert`.
 
 ## 0.3.2 (2026-12-30)
 
