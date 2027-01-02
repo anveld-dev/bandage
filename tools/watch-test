@@ -68,15 +68,22 @@ def sources(root):
     return sorted(p for p in root.rglob("*") if p.suffix in (".blood", ".🩸")
                   and p.name not in ("package.blood", "workspace.blood") and p.is_file())
 
+refused = []  # For how long, in seconds.
+
 def patient(change, *args, **options):
-    """Windows refuses to move or delete a file while bandage reads it. That passes, unless bandage never closes it."""
-    end = time.monotonic() + 5
-    while True:
-        try: return change(*args, **options)
-        except OSError as e:
-            # Access denied, in use by another process, directory not empty. Other systems have no such number.
-            if getattr(e, "winerror", None) not in (5, 32, 145) or time.monotonic() > end: raise
-        time.sleep(.01)
+    """Windows refuses to move or delete a file while bandage reads it. That has to pass soon, or people can't save."""
+    first = None
+    try:
+        while True:
+            try: return change(*args, **options)
+            except OSError as e:
+                # Access denied, in use by another process, directory not empty. Other systems have no such number.
+                if getattr(e, "winerror", None) not in (5, 32, 145): raise
+                first = first or time.monotonic()
+                if time.monotonic() - first > .25: raise
+            time.sleep(.01)
+    finally:
+        if first: refused.append(time.monotonic() - first)
 
 def write(path, data): patient(path.write_bytes, data)
 def move(path, to): patient(os.replace, path, to)
@@ -153,6 +160,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max(4, (os.cpu_count() or 4) // 4)) as pool:
         found = [w for ws in pool.map(lambda s: differs(files, s), range(args.seed, args.seed + args.projects)) for w in ws]
     print("\n".join(found[:20] + [f"{args.projects} projects, {len(found)} with differences"]))
+    if refused: print(f"{len(refused)} edits refused at first, for {max(refused) * 1000:.0f} ms at most")
     sys.exit(1 if found else 0)
 
 main()
