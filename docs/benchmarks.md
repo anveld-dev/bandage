@@ -51,16 +51,25 @@ For eight-worker medians on Blood, run `tools/lint-bench --blood-root DIR`.
 
 ## Lint
 
-Blood 0.0.29 has 15 new lint rules and reports more with `bool-param-flag` and `lex-banned-suffix`. Bandage
-doesn't follow these changes yet, so it matched 18,420 of 22,750 findings there. Of the 4,330 it missed, all but
-nine come from them.
+On Blood 0.0.30, Bandage matched **22,717 of 22,746** compiler findings by rule, relative path, line and count.
+Of the 29 it missed:
+
+- 22 are namespace rules for Blood's own repository. Bandage reports the same files and namespaces, but a few
+  lines away where the first type has a `@derive`.
+- Four are `cache-key-zero-hash-in-hash`.
+- Two are `trivial-alias` for functions that forward to generated code.
+- One is a `len` method that only tests use.
+
+It also reported 1,755 findings that Blood didn't: 1,726 `needless-clone`, the same 22 namespace findings on their
+other lines, four `reverse-pop-drain`, two `trivial-alias` and one `clone-in-loop`. We applied 1,351 of those
+`needless-clone` suggestions to a copy of Blood's source, and it still passed `blood check`.
 
 On Blood 0.0.28, Bandage matched **21,404 of 21,408** compiler findings by rule, relative
 path, line and count. Blood reported findings for 46 rules. Both tools read the project's
 `blood-lint.json`, which enables naming, cache-key and repository checks. Bandage missed two
 `clone-in-loop` and two `unused-fails` findings.
 
-It also reported 1,703 findings that Blood didn't: 1,698 `needless-clone`, one
+There, it also reported 1,703 findings that Blood didn't: 1,698 `needless-clone`, one
 `clone-in-loop` and four `reverse-pop-drain`. We haven't reviewed these one by one.
 They're the same kinds as on Blood 0.0.26, where we did.
 

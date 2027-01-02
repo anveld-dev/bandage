@@ -3,8 +3,20 @@
 ## Unreleased
 
 - Built with Blood 0.0.30.
-- `allow` in `blood-lint.json` can name the 15 lint rules that are new in Blood 0.0.29. Bandage doesn't have
-  them yet and used to stop at their names with "unknown lint".
+- `bandage lint` has the 15 lint rules that were new in Blood 0.0.29. `omitted-default-field` is on by default.
+  It finds struct patterns that leave out a field with a default and don't say so with `..`.
+- With `lexicon`: `too-many-params`, `enum-none-variant`, `forwarding-twin`, `default-boilerplate`, `trivial-alias`,
+  `result-str-return`, `str-to-bytes-forwarder`, `trivial-is-predicate`, `shared-core-fan-in`, `into-param-order`
+  and `lex-try-parse`. `lex-banned-suffix` also finds `_opt`.
+- With `blood_repo`: `retired-codename-prefix`, `mixed-namespace-dir` and `multi-namespace-file`.
+- `bool-param-flag` also checks the operations of public services and traits, and no longer checks test files.
+  With `lexicon` it checks private functions and operations too.
+- `lex-stutter-type` no longer suggests names that are taken, such as `Vec` for `bit.BitVec`.
+- `needless-clone` no longer suggests passing borrowed text where Blood then reports `view_escapes`.
+- `unused-needs` knows that `std.test.wait_until` needs `Clock`.
+- `unused-fails` follows a `Result` through functions that pass on failures, such as `std.sync.Shared.with_mutex`,
+  and the error of `fail err` where `err` comes from an `Option` or a `Result`.
+- `clone-in-loop` follows functions in other files that return `str`, `Vec`, `Map` or `Set`.
 - Runs on Windows when built from source, thanks to the port by t5k6 (#6).
 
 ## 0.3.2 (2026-12-30)

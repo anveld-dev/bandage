@@ -2,7 +2,9 @@ namespace bandage.lint
 
 /// All families read the same file-local token table. Hits own only what will be reported.
 pub fn scan(c: Code, mut effects: bandage.lint.effects.Links, mut borrows: bandage.lint.cloning.Borrows,
-            mut layouts: bandage.lint.types.Layouts, mut receivers: Queries) -> Vec<Hit> {
+            mut layouts: bandage.lint.types.Layouts, mut receivers: Queries,
+            mut patterns: bandage.lint.patterns.Patterns,
+            mut api_bloat: bandage.lint.api_bloat.Facts) -> Vec<Hit> {
     let out: Vec<Hit> = []
     bandage.lint.locals.scan(c, mut out)
     bandage.lint.failures.scan(c, mut out)
@@ -14,6 +16,13 @@ pub fn scan(c: Code, mut effects: bandage.lint.effects.Links, mut borrows: banda
     bandage.lint.cloning.scan(c, mut out, mut borrows)
     bandage.lint.collections.scan(c, mut receivers.direct, mut out)
     bandage.lint.naming.scan(c, mut out)
+    bandage.lint.patterns.collect(c, mut patterns)
+    if c.config.lexicon || c.config.blood_repo {
+        bandage.lint.canon.scan(c, mut out)
+    }
+    if c.config.lexicon {
+        bandage.lint.api_bloat.collect(c, mut out, mut api_bloat)
+    }
     if c.config.cache_keys && !c.in_tests {
         bandage.lint.keys.scan(c, mut receivers, mut out)
     }

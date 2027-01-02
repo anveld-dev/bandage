@@ -42,6 +42,8 @@ pub struct File {
     pub effects: bandage.lint.effects.Links = bandage.lint.effects.Links.new()
     pub borrows: bandage.lint.cloning.Borrows = bandage.lint.cloning.Borrows.new()
     pub receivers: bandage.lint.Queries = bandage.lint.Queries {}
+    pub patterns: bandage.lint.patterns.Patterns = bandage.lint.patterns.Patterns.new()
+    pub api_bloat: bandage.lint.api_bloat.Facts = bandage.lint.api_bloat.Facts.new()
     pub lints: Vec<bandage.lint.Hit> = []
     pub fault: Option<bandage.lex.Fault>
     /// Kept with a fault, or to verify source bytes before an explicitly requested repair.
@@ -806,6 +808,8 @@ priv fn read_batch(c: Context, paths: [str], from: u64) -> (Batch, bandage.names
         f.effects.mark_used(mut used)
         f.layouts.mark_used(mut used)
         f.borrows.mark_used(mut used)
+        f.patterns.mark_used(mut used)
+        f.api_bloat.mark_used(mut used)
     }
     (b, bandage.names.Part.of(names, used, c.shares))
 }
@@ -867,7 +871,7 @@ priv fn read_file(c: Context, path: str, source: bandage.source.Text, pkg: u32, 
         let input = bandage.lint.Input { source: source.text, path, calls: said.calls.view_of() }
         f.lints = bandage.lint.scan(bandage.lint.Code {
             t: bandage.tokens.Tokens.of(lexed, names), parsed: f.parsed, lexed, input, in_tests, config: c.config
-        }, mut f.effects, mut f.borrows, mut f.layouts, mut f.receivers)
+        }, mut f.effects, mut f.borrows, mut f.layouts, mut f.receivers, mut f.patterns, mut f.api_bloat)
         if f.ignored {
             // Report generated code in closed-world mode. Only the generator should edit it.
             for i in 0..f.lints.len() { f.lints[i].edit = .None }

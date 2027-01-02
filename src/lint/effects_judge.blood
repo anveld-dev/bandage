@@ -661,7 +661,23 @@ priv fn Judge.raised_in(mut j: Judge, p: bandage.project.Project, g: bandage.gra
         let result = path_at(sig, arrow)
         return if arrow < sig.len() && last_of(result) == bandage.lex.RESULT && !of.returns_result { j.raised_at(p, g, sig, next_of_list(sig, arrow + result.len() * 2), n, of, among) } else { among }
     }
-    if fails == sig.len() { return if a.is_handed { among } else { 0 } }
+    if fails == sig.len() {
+        if a.is_handed { return among }
+        // A forwarding function (`fails E`) can still return a `Result` or a generic return type
+        // parameter `R` (e.g. `Shared.with_mutex<T, Result<(), Error>>`) whose outer `?` unwraps a failure.
+        let result = path_at(sig, arrow)
+        if result.len() == 0 { return 0 }
+        if last_of(result) == bandage.lex.RESULT {
+            return if of.returns_result { 0 } else { j.raised_at(p, g, sig, next_of_list(sig, arrow + result.len() * 2), n, of, among) }
+        }
+        if result.len() == 1 {
+            for w in sig {
+                if w == bandage.lex.GT { break }
+                if w == result[0] { return among }
+            }
+        }
+        return 0
+    }
     if fails < sig.len() {
         let bits: u64 = 0
         let i = fails

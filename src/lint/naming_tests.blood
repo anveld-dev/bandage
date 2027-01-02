@@ -165,8 +165,13 @@ test "LexStutterError and LexStutterType: distinguish error stutters, type stutt
     let secondary = run_at("namespace sql\npub enum SqlParseError { Bad }\npub enum Error { Busy }\npub enum EditError { Bad }\n", "pkg/sql/err.blood")
     assert count_rule(secondary, .LexStutterError) == 0 && count_rule(secondary, .LexStutterType) == 0
 
-    let types = run_at("namespace noise\npub enum NoiseBasis { Perlin }\npub struct NoiseField {}\npub trait NoiseGen {}\npub service NoiseSvc {}\npub type NoiseRate = u64 where self > 0\n", "pkg/noise/n.blood")
+    let types = run_at("namespace noise\npub enum NoiseBasis { Perlin }\npub struct NoiseField {}\npub trait NoiseShape {}\npub service NoiseSvc {}\npub type NoiseRate = u64 where self > 0\n", "pkg/noise/n.blood")
     assert count_rule(types, .LexStutterType) == 5
+
+    // Without the prefix these would hide a type that every file knows.
+    let taken = run_at("namespace bit\npub struct BitVec {}\npub struct BitSelf {}\npub enum BitResult { Done }\npub trait BitGen {}\npub service BitArena {}\n", "pkg/bit/b.blood")
+    assert count_rule(taken, .LexStutterType) == 0
+    assert count_rule(run_at("namespace math\npub struct MathVec2 {}\n", "pkg/math/v.blood"), .LexStutterType) == 1
 
     // Exact noun, non-boundary word, companion under uppercase type, private, and single-char ns skip.
     let clean = "namespace image\npub struct Image {}\npub struct Imager {}\npriv struct ImageBuf {}\npub struct Foo {}\npub struct Foo.FooBar {}\n"
@@ -417,6 +422,33 @@ test "naming rules tolerate malformed and incomplete syntax without panicking" {
         let _ = run_raw(src, "pkg/http/malformed.blood", true, false)
     }
     assert malformed.len() == 6
+}
+
+test "LexBannedSuffix _opt extension and LexTryParse" {
+    let opt_src = "namespace demo
+pub fn lookup_opt(k: str) -> Option<u64> { .None }
+pub fn find_byte_opt(s: str) -> Option<u64> { .None }
+pub fn index_of_opt(s: str) -> Option<u64> { .None }
+pub fn c_lookup_opt(k: str) -> Option<u64> { .None }
+priv fn priv_opt(k: str) -> Option<u64> { .None }
+"
+    // lookup_opt flags LexBannedSuffix; find_byte_opt and index_of_opt flag RetiredStdAlias instead; c_* and priv stay silent.
+    assert count_rule(run_at(opt_src, "pkg/demo/a.blood"), .LexBannedSuffix) == 1
+    assert count_rule(run_raw(opt_src, "pkg/demo/a.blood", false, false), .LexBannedSuffix) == 0
+
+    let tp_src = "namespace demo
+pub fn try_parse(s: str) -> Option<u64> { .None }
+pub fn try_parse_int(s: str) -> Option<i64> { .None }
+pub fn parse_int(s: str) -> Option<i64> { .None }
+priv fn try_parse_priv(s: str) -> Option<u64> { .None }
+pub fn c_try_parse(s: str) -> Option<u64> { .None }
+@export(\"tp\")
+pub fn try_parse_export(s: str) -> Option<u64> { .None }
+pub fn try_parse_intrin(s: str) -> Option<u64> = @intrinsic(\"x\")
+"
+    assert count_rule(run_at(tp_src, "pkg/demo/tp.blood"), .LexTryParse) == 2
+    assert count_rule(run_raw(tp_src, "pkg/demo/tp.blood", false, false), .LexTryParse) == 0
+    assert count_rule(run_at(tp_src, "pkg/demo/tp_tests.blood"), .LexTryParse) == 0
 }
 
 test "rules for the folders of the Blood repository are off elsewhere" {

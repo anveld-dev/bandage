@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare bandage with the compiler on a workspace that `blood check` accepts.
 
-usage: tools/oracle WORKSPACE [--dead FILE | --lint | --lint-json FILE] [--closed-world | --open-world] [--missed] [--check-coverage]
+usage: tools/oracle WORKSPACE [--dead FILE | --lint | --lint-json FILE] [--closed-world | --open-world] [--missed] [--check-coverage | --exact]
 
 Exit 1 if bandage reports a dead or test-only definition the compiler considers live, or a
 test-only definition as dead. Count matches separately for each verdict. --dead FILE reads a
@@ -11,7 +11,8 @@ saved `blood lint --dead` instead of running it. The world flags override the wo
 It still prints extra findings, so that an independent review can check them.
 
 With --lint compare the two lint reports by rule, relative path and line, counting repeated
-occurrences. --lint-json FILE uses saved output from blood lint --json.
+occurrences. --lint-json FILE uses saved output from blood lint --json. --exact exits 1 on any
+difference there, missing or extra.
 """
 import argparse, collections, json, os, pathlib, re, subprocess, sys, tempfile
 
@@ -89,6 +90,7 @@ def lint_locations(args, bandage):
         for label, rows in (("missed", missing), ("extra", extra)):
             for (rule, path, line), count in sorted(rows.items()):
                 print(f"  {label}  {rule}  {path}:{line}  ({count})")
+    if args.exact: return int(bool(missing or extra))
     return int(bool(missing if args.check_coverage else extra))
 
 def main():
@@ -102,8 +104,11 @@ def main():
     mode.add_argument("--closed-world", dest="world", action="store_const", const="--closed-world", help="check library APIs and generated definitions (default)")
     mode.add_argument("--open-world", dest="world", action="store_const", const="--open-world", help="keep library APIs and skip generated definitions")
     ap.add_argument("--missed", action="store_true", help="list missed definitions or differing lint locations")
-    ap.add_argument("--check-coverage", action="store_true", help="check for missing or misclassified compiler findings instead of extra reports")
+    strict = ap.add_mutually_exclusive_group()
+    strict.add_argument("--check-coverage", action="store_true", help="check for missing or misclassified compiler findings instead of extra reports")
+    strict.add_argument("--exact", action="store_true", help="with --lint or --lint-json, check for both missing and extra findings")
     args = ap.parse_args()
+    if args.exact and not (args.lint or args.lint_json): ap.error("--exact needs --lint or --lint-json")
     bandage = binary()
     if args.lint or args.lint_json: return lint_locations(args, bandage)
     # A finding on a whole file has no names to look up, so its definitions are asked for one by one.

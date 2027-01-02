@@ -44,7 +44,7 @@ pub struct LoopCheck {
 /// A bit per positional argument. Longer signatures and labels can still be checked
 /// locally, where the tokens are available.
 @derive(Copy)
-pub struct Slots { pub reads: u32 = 0, pub views: u32 = 0 }
+pub struct Slots { pub reads: u32 = 0, pub views: u32 = 0, pub text: u32 = 0 }
 
 /// The graph names the service. Its operations have their own signatures.
 @derive(Copy)
@@ -57,6 +57,7 @@ pub struct Call {
     pub required: u32
     pub method: bool
     pub steady: bool
+    pub borrowed_text: bool = false
     /// Index plus one of a Copy check which takes priority over this advice.
     pub guard: u32 = 0
     pub hit: bandage.lint.Hit
@@ -98,7 +99,7 @@ priv fn fast_advance_word(t: bandage.tokens.Tokens, w: u32, close: u32) -> u32 {
     if after == close { close } else if t.sym(after) == bandage.lex.COMMA { after + 1 } else { NONE }
 }
 
-priv fn Scan.input_slots(s: Scan, open: u32, limit: u32) -> Slots {
+priv fn Scan.input_slots(s: Scan, open: u32, limit: u32, intrinsic: bool) -> Slots {
     let t = s.c.t
     if t.sym(open) != bandage.lex.LPAREN { return Slots {} }
     let close = t.partner(open)
@@ -121,7 +122,10 @@ priv fn Scan.input_slots(s: Scan, open: u32, limit: u32) -> Slots {
                 fast_next = fast_advance_word(t, ty + 1, close)
             } else if ty < close && t.is_word(ty) {
                 let end = t.path_end(ty)
-                if !s.is_copy_word(ty, end, 0) { bits.reads |= bit }
+                if !s.is_copy_word(ty, end, 0) {
+                    bits.reads |= bit
+                    if !intrinsic && s.is_text_param_word(ty, end, 0) { bits.text |= bit }
+                }
                 if end < close {
                     let after = end + 1
                     if after == close { fast_next = close }
@@ -168,7 +172,7 @@ fn Scan.signatures(mut s: Scan, mut b: Borrows) {
                 let arrow = t.after(open)
                 if arrow + 1 >= item.to || t.sym(arrow) != bandage.lex.ARROW || t.text(arrow + 1) != "bool" { continue }
             }
-            b.slots[k] = s.input_slots(open, item.to)
+            b.slots[k] = s.input_slots(open, item.to, s.is_intrinsic_fn(k.to_u32()))
             continue
         }
         if t.sym(open) != bandage.lex.LBRACE { continue }
@@ -176,7 +180,7 @@ fn Scan.signatures(mut s: Scan, mut b: Borrows) {
         let end = t.partner(open)
         while i < end {
             if t.sym(i) == bandage.lex.FN && t.is_word(i + 1) {
-                let inputs = s.input_slots(i + 2, end)
+                let inputs = s.input_slots(i + 2, end, false)
                 if inputs.reads != 0 { b.operations.push(Operation { service: k.to_u32(), name: t.sym(i + 1), inputs }) }
             }
             i = t.past(i)
@@ -234,7 +238,7 @@ fn Scan.pending(s: Scan, site: Site, place: Place, w: Word, via: Option<Word>, m
     while at <= name { path.push(t.sym(at)); at += 2 }
     b.calls.push(Call {
         item: s.item_index_fast(open).to_u32(), line: t.line(if method { name } else { first }), path, required: call.required, method
-        steady: !s.is_disturbed_read(w, s.open, s.to), hit
+        steady: !s.is_disturbed_read(w, s.open, s.to), borrowed_text: !repeated && s.is_borrowed_text(w, place), hit
     })
 }
 
@@ -271,7 +275,7 @@ priv fn Scan.pending_receiver(s: Scan, site: Site, place: Place, w: Word, mut ca
     }
     b.calls.push(Call {
         item: s.item_index_fast(method).to_u32(), line: t.line(method), path: [t.sym(method)], required: 1, method: true
-        steady: !s.is_disturbed_read(w, s.open, s.to), hit
+        steady: !s.is_disturbed_read(w, s.open, s.to), borrowed_text: s.is_borrowed_text(w, place), hit
     })
 }
 
@@ -310,4 +314,423 @@ fn Scan.same_receiver(s: Scan, first: u32, name: u32) -> bool {
         i += 1
     }
     true
+}
+
+/// Whether `ty..=end` is `str` or a local type alias / refinement over `str`.
+fn Scan.is_text_param_word(s: Scan, ty: u32, end: u32, depth: u32) -> bool {
+    if depth > 8 { return true }
+    let t = s.c.t
+    if ty == end && t.sym(ty) == bandage.lex.STR { return true }
+    let .Some(own) = s.own_type_end(ty, end) else { return false }
+    let item = s.c.parsed.items[own.to_u64()]
+    if !(item.kind is .Alias) { return false }
+    let i = t.path_end(item.name_at) + 1
+    while i < item.to && t.sym(i) != bandage.lex.ASSIGN {
+        i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+    }
+    if i + 1 >= item.to || t.sym(i) != bandage.lex.ASSIGN { return false }
+    let rhs = i + 1
+    if !t.is_word(rhs) { return false }
+    s.is_text_param_word(rhs, t.path_end(rhs), depth + 1)
+}
+
+/// Whether `item_idx` is declared as `= @intrinsic(...)`.
+fn Scan.is_intrinsic_fn(s: Scan, item_idx: u32) -> bool {
+    let t = s.c.t
+    let item = s.c.parsed.items[item_idx.to_u64()]
+    let i = t.path_end(item.name_at) + 1
+    if t.sym(i) == bandage.lex.LT { i = skip_generics(t, i, item.to); if i == NONE { return false } }
+    if i >= item.to || t.sym(i) != bandage.lex.LPAREN { return false }
+    i = t.after(i)
+    while i < item.to {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LBRACE || sym == bandage.lex.SEMI { return false }
+        if sym == bandage.lex.ASSIGN {
+            return i + 2 < item.to && t.sym(i + 1) == bandage.lex.AT && t.text(i + 2) == "intrinsic"
+        }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    false
+}
+
+/// Whether a direct borrow argument at `type_at` is a plain `str` (non-`view`, non-intrinsic) parameter.
+fn Scan.is_direct_text_borrow(s: Scan, open: u32, type_at: u32, arg_ty: Type, arg_from: u32, arg_to: u32) -> bool {
+    let t = s.c.t
+    if type_at == open {
+        if !is_std_borrower(t, open) { return false }
+        if s.is_str_type(arg_ty) { return true }
+        if !(arg_ty is .Unknown) { return false }
+        // `std.sys.Fs.write(path, bytes)` takes bytes in slot 1, not `str`.
+        if t.text(open - 1) is "write" | "write_at" | "write_atomic" | "append" {
+            if s.argument(open, arg_from, arg_to) is .Some(arg) && arg.index > 0 { return false }
+        }
+        return true
+    }
+    if t.sym(type_at) is bandage.lex.VIEW | bandage.lex.LBRACKET { return false }
+    if s.callee(open) is .Some(callee) && s.is_intrinsic_fn(callee.item) { return false }
+    t.is_word(type_at) && s.is_text_param_word(type_at, t.path_end(type_at), 0)
+}
+
+/// Whether a local function's signature may borrow text from its arguments
+/// (matching `copy_callee_has_from_in_sig` and `copy_fn_may_infer_text_borrow`).
+priv fn Scan.fn_may_borrow_text(s: Scan, callee: Callee) -> bool {
+    let t = s.c.t
+    let item = s.c.parsed.items[callee.item.to_u64()]
+    let i = t.after(callee.params)
+    // Only calls whose return type is `str` / `view str` / refined `str` set `borrowed_str`.
+    if i >= item.to || t.sym(i) != bandage.lex.ARROW { return false }
+    let ret = i + 1
+    if ret < item.to && t.sym(ret) == bandage.lex.VIEW { ret += 1 }
+    if ret >= item.to || !t.is_word(ret) { return false }
+    let ret_end = t.path_end(ret)
+    if t.sym(ret_end + 1) == bandage.lex.LT || !s.is_text_param_word(ret, ret_end, 0) { return false }
+    let has_from = false
+    let non_empty_from = false
+    while i < item.to {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LBRACE || sym == bandage.lex.SEMI { break }
+        if sym == bandage.lex.ASSIGN {
+            if i + 4 < item.to && t.sym(i + 1) == bandage.lex.AT && t.text(i + 2) == "intrinsic"
+                && t.sym(i + 3) == bandage.lex.LPAREN && t.kind(i + 4) is .Str {
+                let name = t.text(i + 4)
+                return name is "\"str_slice\"" | "\"buf_str_view\"" | "\"lend\""
+            }
+            return true
+        }
+        if sym == bandage.lex.FROM && i + 1 < item.to && t.sym(i + 1) == bandage.lex.LBRACE {
+            has_from = true
+            let close = t.partner(i + 1)
+            if close > i + 2 { non_empty_from = true }
+            i = close + 1
+            continue
+        }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    if has_from { return non_empty_from }
+    let close = t.partner(callee.params)
+    let p = callee.params + 1
+    while p < close {
+        let ps = t.sym(p)
+        if ps == bandage.lex.MUT { return true }
+        let name_at = if ps == bandage.lex.MOVE { p + 1 } else { p }
+        if name_at + 2 >= close || t.sym(name_at + 1) != bandage.lex.COLON { return true }
+        let ty = name_at + 2
+        if t.sym(ty) == bandage.lex.MUT { return true }
+        if !s.is_scalar_param_type(ty) { return true }
+        p = next_part(t, p, close)
+    }
+    false
+}
+
+/// Whether the parameter type at `ty` is a scalar (`Unit | Never | Bool | Int | Float`).
+priv fn Scan.is_scalar_param_type(s: Scan, ty: u32) -> bool {
+    let t = s.c.t
+    if t.sym(ty) == bandage.lex.LPAREN && t.sym(ty + 1) == bandage.lex.RPAREN { return true }
+    if t.sym(ty) == bandage.lex.BANG { return true }
+    t.is_word(ty) && t.path_end(ty) == ty && t.names.is_basic(t.sym(ty)) && t.sym(ty) != bandage.lex.STR
+}
+
+/// Whether an argument expression `from..to` is clearly a scalar value (for cross-file calls).
+priv fn Scan.is_scalar_arg_expr(s: Scan, from: u32, to: u32) -> bool {
+    let t = s.c.t
+    if from >= to { return false }
+    if t.sym(from) == bandage.lex.MUT { return false }
+    let at = if t.sym(from) == bandage.lex.MOVE { from + 1 } else { from }
+    if at + 1 == to {
+        let k = t.kind(at)
+        if k is .Number | .Char { return true }
+        let sym = t.sym(at)
+        if sym != NONE && (sym == s.sym_true || sym == s.sym_false) { return true }
+        if is_name(t, at) && s.binder(sym, at) is .Some(w) {
+            return s.is_scalar_type(s.type_of_word(w, 0))
+        }
+        return false
+    }
+    if at + 2 == to && t.sym(at) == bandage.lex.LPAREN && t.sym(at + 1) == bandage.lex.RPAREN { return true }
+    false
+}
+
+/// Whether `place` (rooted at `w`) may hold borrowed text (a slice or call result that may borrow),
+/// which ownership rejects with `view_escapes` at a plain `str` parameter.
+fn Scan.is_borrowed_text(s: Scan, w: Word, place: Place) -> bool {
+    let t = s.c.t
+    let field_sym = if place.end >= place.at + 3 && t.sym(place.at + 1) == bandage.lex.DOT {
+        t.sym(place.at + 2)
+    } else { NONE }
+    s.word_may_borrow_text(w, field_sym, 0)
+}
+
+priv fn Scan.word_may_borrow_text(s: Scan, w: Word, field_sym: u32, depth: u32) -> bool {
+    if depth > 8 { return true }
+    match w.role {
+        .Each => return s.is_str_iter(w.value, w.value_to, 0)
+        .Other => return s.pattern_may_borrow_text(w, depth + 1)
+        .Let => {
+            if s.expr_may_borrow_text(w.value, w.value_to, field_sym, depth + 1) { return true }
+        }
+        .Param | .Taken | .Changed | .Use | .Shown => {}
+    }
+    let sh = s.slots[w.sym.to_u64() & s.slot_mask]
+    if (sh.meta & SLOT_COUNT_MASK) > MOST_USES { return true }
+    if (sh.meta & SLOT_ASSIGN) == 0 { return false }
+    let t = s.c.t
+    let k = sh.head
+    while k != NONE {
+        let r = s.words[k.to_u64()]
+        k = r.next
+        if r.sym != w.sym || !(r.role is .Use) || r.at < w.from || r.at >= w.to { continue }
+        if t.sym(r.at + 1) != bandage.lex.ASSIGN { continue }
+        if !(s.binder(r.sym, r.at) is .Some(b) && b.at == w.at) { continue }
+        let rhs_from = r.at + 2
+        let rhs_to = s.end_of(rhs_from, s.groups[r.group.to_u64()].close)
+        if s.expr_may_borrow_text(rhs_from, rhs_to, field_sym, depth + 1) { return true }
+    }
+    false
+}
+
+/// For pattern-bound locals (`let .Some(x) = expr`, `match expr { .Some(x) => ... }`),
+/// conservatively treat bindings whose source is a call or slice as potentially borrowed text.
+priv fn Scan.pattern_may_borrow_text(s: Scan, w: Word, depth: u32) -> bool {
+    if w.value < w.value_to {
+        return s.expr_may_borrow_text(w.value, w.value_to, NONE, depth)
+    }
+    false
+}
+
+/// Check whether any `pat => arm` body inside `{ ... }` may borrow text.
+priv fn Scan.arms_may_borrow_text(s: Scan, open: u32, field_sym: u32, depth: u32) -> bool {
+    let t = s.c.t
+    let close = t.partner(open)
+    let cur = open + 1
+    while cur < close {
+        while cur < close && t.sym(cur) != bandage.lex.FAT_ARROW {
+            cur = if bandage.lex.is_open(t.sym(cur)) { t.after(cur) } else { cur + 1 }
+        }
+        if cur >= close { break }
+        let arm_from = cur + 1
+        let arm_end = arm_from
+        while arm_end < close {
+            let sym = t.sym(arm_end)
+            if sym == bandage.lex.COMMA { break }
+            if arm_end > arm_from && s.ends_line(arm_end) { break }
+            arm_end = if bandage.lex.is_open(sym) { t.after(arm_end) } else { arm_end + 1 }
+        }
+        if s.expr_may_borrow_text(arm_from, arm_end, field_sym, depth) { return true }
+        cur = if arm_end < close && t.sym(arm_end) == bandage.lex.COMMA { arm_end + 1 } else { arm_end }
+    }
+    false
+}
+
+/// Find the tail expression of a `{ ... }` block (between `open + 1` and `close`).
+priv fn Scan.block_tail_may_borrow_text(s: Scan, open: u32, close: u32, field_sym: u32, depth: u32) -> bool {
+    let t = s.c.t
+    let end = close
+    while end > open + 1 && t.sym(end - 1) == bandage.lex.SEMI { end -= 1 }
+    if end <= open + 1 { return false }
+    let i = open + 1
+    let last_start = i
+    while i < end {
+        let sym = t.sym(i)
+        if sym == bandage.lex.SEMI {
+            i += 1
+            if i < end { last_start = i }
+            continue
+        }
+        if i > last_start && s.ends_line(i) { last_start = i }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    s.expr_may_borrow_text(last_start, end, field_sym, depth)
+}
+
+priv fn Scan.expr_may_borrow_text(s: Scan, raw_from: u32, raw_to: u32, field_sym: u32, depth: u32) -> bool {
+    if depth > 8 { return true }
+    let t = s.c.t
+    let from = raw_from
+    let to = raw_to
+    while from < to {
+        if t.sym(from) == bandage.lex.MOVE { from += 1; continue }
+        if t.sym(to - 1) == bandage.lex.QUEST { to -= 1; continue }
+        if t.sym(from) == bandage.lex.LPAREN && t.after(from) == to { from += 1; to -= 1; continue }
+        break
+    }
+    if from >= to { return false }
+    if is_exit(t, from) || t.sym(from) == bandage.lex.CONTINUE { return false }
+    // Top-level coalesce `a ?? b`: the LHS evaluates to `Option<T>` (not `str`),
+    // so a call on the LHS does not set `borrowed_str` in `copy_collect_origins`.
+    let scan = from
+    while scan < to {
+        let sym = t.sym(scan)
+        if sym == bandage.lex.COALESCE {
+            return s.expr_may_borrow_text(scan + 1, to, field_sym, depth + 1)
+        }
+        scan = if bandage.lex.is_open(sym) { t.after(scan) } else { scan + 1 }
+    }
+    // Single token: literal, number, or local variable alias.
+    if from + 1 == to {
+        let k = t.kind(from)
+        if k is .Str | .Number | .Char { return false }
+        if is_name(t, from) && s.binder(t.sym(from), from) is .Some(w2) {
+            return s.word_may_borrow_text(w2, field_sym, depth + 1)
+        }
+        return false
+    }
+    // Block `{ ... }`.
+    if t.sym(from) == bandage.lex.LBRACE && t.after(from) == to {
+        return s.block_tail_may_borrow_text(from, to - 1, field_sym, depth + 1)
+    }
+    // `if cond { ... } else ...`
+    if t.sym(from) == bandage.lex.IF {
+        let i = from + 1
+        while i < to {
+            if t.sym(i) == bandage.lex.LBRACE {
+                let close = t.partner(i)
+                if close < to && s.block_tail_may_borrow_text(i, close, field_sym, depth + 1) { return true }
+                i = close + 1
+                continue
+            }
+            i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+        }
+        return false
+    }
+    // `match scrutinee { pat => arm, ... }`
+    if t.sym(from) == bandage.lex.MATCH {
+        let i = from + 1
+        while i < to && t.sym(i) != bandage.lex.LBRACE {
+            i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+        }
+        return i < to && t.sym(i) == bandage.lex.LBRACE && s.arms_may_borrow_text(i, field_sym, depth + 1)
+    }
+    // `provide { ... } { ... }`
+    if t.sym(from) == bandage.lex.PROVIDE {
+        let i = from + 1
+        while i < to && t.sym(i) != bandage.lex.LBRACE {
+            i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+        }
+        if i < to && t.sym(i) == bandage.lex.LBRACE {
+            let body = t.after(i)
+            if body < to && t.sym(body) == bandage.lex.LBRACE {
+                let close = t.partner(body)
+                if close < to { return s.block_tail_may_borrow_text(body, close, field_sym, depth + 1) }
+            }
+        }
+        return false
+    }
+    // `try expr catch { ... }`
+    if t.sym(from) == bandage.lex.TRY {
+        let i = from + 1
+        while i < to && t.sym(i) != bandage.lex.CATCH {
+            i = if bandage.lex.is_open(t.sym(i)) { t.after(i) } else { i + 1 }
+        }
+        if s.expr_may_borrow_text(from + 1, i, field_sym, depth + 1) { return true }
+        return i + 1 < to && t.sym(i) == bandage.lex.CATCH && t.sym(i + 1) == bandage.lex.LBRACE
+            && s.arms_may_borrow_text(i + 1, field_sym, depth + 1)
+    }
+    // `.clone()` produces an independent owned copy.
+    if ends_in(t, from, to) is .Some(m) && t.sym(m) == bandage.lex.CLONE { return false }
+    // Indexing or slicing `base[...]`
+    if t.sym(to - 1) == bandage.lex.RBRACKET {
+        let open = t.partner(to - 1)
+        if open > from {
+            let k = open + 1
+            while k < to - 1 {
+                let sym = t.sym(k)
+                if sym == bandage.lex.DOTDOT { return true }
+                k = if bandage.lex.is_open(sym) { t.after(k) } else { k + 1 }
+            }
+            return s.expr_may_borrow_text(from, open, NONE, depth + 1)
+        }
+        return false
+    }
+    // Struct literal `Rec { name: s[0..4] }`
+    if t.sym(to - 1) == bandage.lex.RBRACE {
+        let open = t.partner(to - 1)
+        if open > from && is_literal(t, open) {
+            let cur = open + 1
+            while cur < to - 1 {
+                let end = s.struct_item_end(cur, to - 1)
+                if t.sym(cur) == bandage.lex.DOTDOT {
+                    if s.expr_may_borrow_text(cur + 1, end, field_sym, depth + 1) { return true }
+                } else if t.is_word(cur) {
+                    let matches = field_sym == NONE || t.sym(cur) == field_sym
+                    if matches {
+                        if cur + 1 < end && t.sym(cur + 1) == bandage.lex.COLON {
+                            if s.expr_may_borrow_text(cur + 2, end, NONE, depth + 1) { return true }
+                        } else if s.expr_may_borrow_text(cur, end, NONE, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+                cur = if end < to - 1 && t.sym(end) == bandage.lex.COMMA { end + 1 } else { end }
+            }
+            return false
+        }
+    }
+    // Plain place projection `a.b.c`.
+    if place_before(t, to) is .Some(p) && p.at == from {
+        if s.binder(t.sym(p.at), p.at) is .Some(w2) {
+            let next_field = if p.end >= p.at + 3 && t.sym(p.at + 1) == bandage.lex.DOT && t.is_word(p.at + 2) {
+                t.sym(p.at + 2)
+            } else { NONE }
+            return s.word_may_borrow_text(w2, next_field, depth + 1)
+        }
+        return false
+    }
+    // Function or method call `f(args...)` / `recv.m(args...)`.
+    if t.sym(to - 1) == bandage.lex.RPAREN {
+        let open = t.partner(to - 1)
+        if open > from {
+            // A call whose result is projected by `.field` returns a struct/tuple, not `str`,
+            // so `copy_ty_is_text` on the call's destination temp is false.
+            if field_sym != NONE { return false }
+            let name = call_name_before(t, open, from)
+            // Variant / tuple-struct constructor `.Some(x)` or `Foo(x)` is `Op.Make`, not a call.
+            if name != NONE && t.tokens[name.to_u64()].is_upper() {
+                let close = to - 1
+                let arg_at = open + 1
+                while arg_at < close {
+                    let arg_end = part_end(t, arg_at, close)
+                    let val_at = if t.is_word(arg_at) && t.sym(arg_at + 1) == bandage.lex.COLON { arg_at + 2 } else { arg_at }
+                    if s.expr_may_borrow_text(val_at, arg_end, NONE, depth + 1) { return true }
+                    arg_at = after_part(t, arg_end)
+                }
+                return false
+            }
+            // `str.concat(...)` lowers to `@intrinsic("str_concat")`, which returns an owned `str`.
+            if name != NONE && name > from + 1 && t.sym(name - 1) == bandage.lex.DOT && t.text(name) == "concat" {
+                return false
+            }
+            if s.callee(open, true) is .Some(callee) {
+                return s.fn_may_borrow_text(callee)
+            }
+            // Service operations (`std.sys.Fs.*`, `std.sys.Env.*`, etc.) do not infer text borrows.
+            if name != NONE && name >= from + 2 && t.sym(name - 1) == bandage.lex.DOT && t.tokens[(name - 2).to_u64()].is_upper() {
+                let first = first_word(t, name)
+                if t.sym(first) == bandage.lex.STD && t.text(name - 2) is "Fs" | "Env" | "Stdio" | "Process" {
+                    return false
+                }
+            }
+            // Check if a method call on a receiver expression.
+            if name != NONE && name > from + 1 && t.sym(name - 1) == bandage.lex.DOT {
+                let first = first_word(t, name)
+                let is_recv = (first > from && t.sym(first - 1) == bandage.lex.DOT)
+                    || (first == from && s.binder(t.sym(first), first) is .Some(_))
+                if is_recv {
+                    // Method call on a non-scalar receiver has a non-scalar argument.
+                    if !s.is_scalar_arg_expr(from, name - 1) { return true }
+                }
+            }
+            // Free / cross-file call: 0 args or all scalar args cannot infer a text borrow.
+            let close = to - 1
+            if close == open + 1 { return false }
+            let arg_at = open + 1
+            while arg_at < close {
+                let arg_end = part_end(t, arg_at, close)
+                let val_at = if t.is_word(arg_at) && t.sym(arg_at + 1) == bandage.lex.COLON { arg_at + 2 } else { arg_at }
+                if !s.is_scalar_arg_expr(val_at, arg_end) { return true }
+                arg_at = after_part(t, arg_end)
+            }
+            return false
+        }
+    }
+    false
 }

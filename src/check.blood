@@ -119,6 +119,7 @@ priv fn lint_rules(p: bandage.project.Project, mut sink: bandage.finding.Sink) {
             } else { sink.lint(file.path, h, i, h.message) }
         }
     }
+    if p.config.blood_repo { check_namespace_path(p, mut sink) }
 }
 
 /// Leaves only the number of `high-complexity` warnings. A large project has thousands, which would bury
@@ -156,7 +157,9 @@ priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.
     let calls = lint && for f in p.files { if f.borrows.has_calls() { break true } } else { false }
     let layouts = lint && for f in p.files { if f.layouts.pending() { break true } } else { false }
     let receivers = lint && for f in p.files { if f.receivers.pending() { break true } } else { false }
-    let linked_lints = effects || calls || layouts || receivers
+    let patterns = lint && for f in p.files { if f.patterns.pending() { break true } } else { false }
+    let api_bloat = lint && config.lexicon && for f in p.files { if f.api_bloat.has_candidates() { break true } } else { false }
+    let linked_lints = effects || calls || layouts || receivers || patterns || api_bloat
     if !dead && !arch && !linked_lints { return (hard_functions(p), []) }
     let run_dead = dead && has_dead_rules(p, config)
     let run_deps = dead && has_deps_rules(config)
@@ -173,7 +176,7 @@ priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.
     }
     catalog.finish(p, g)
     // Keep the reachability walk on the calling thread while the other checks run.
-    let (unlisted, cycles, hard, notes, (unused, late), copied, sized, found) = all {
+    let (unlisted, cycles, hard, notes, (unused, late), (copied, bloated), sized, found) = all {
         found_by(config, run_deps, { mut sink => bandage.deps.check(p, g, config, mut sink) })
         found_by(config, run_arch, { mut sink => bandage.arch.check(p, g, config, mut sink) })
         hard_functions(p)
@@ -182,17 +185,22 @@ priv fn graph_rules(p: bandage.project.Project, mut saved: Option<bandage.graph.
             found_by(config, effects, { mut sink => bandage.check.effects.judge(p, g, catalog, mut sink) })
             found_by(config, effects, { mut sink => bandage.check.effects.judge_late(p, g, catalog, mut sink) })
         }
-        found_by(config, calls || receivers, { mut sink =>
-            if calls { borrowed_arguments(p, g, mut sink) }
-            if receivers { check_receivers(p, g, mut sink) }
-        })
+        all {
+            found_by(config, calls || receivers || patterns, { mut sink =>
+                if calls { borrowed_arguments(p, g, mut sink) }
+                if receivers { check_receivers(p, g, mut sink) }
+                if patterns { check_patterns(p, g, mut sink) }
+            })
+            found_by(config, api_bloat, { mut sink => judge_api_bloat(p, g, mut sink) })
+        }
         found_by(config, layouts, { mut sink => check_layouts(p, g, mut sink) })
         found_by(config, run_dead, { mut sink => run_dead_and_untested(p, g, config, mut sink) })
     }
-    found.reserve(unused.len() + late.len() + copied.len() + sized.len() + unlisted.len() + cycles.len() + hard.len())
+    found.reserve(unused.len() + late.len() + copied.len() + bloated.len() + sized.len() + unlisted.len() + cycles.len() + hard.len())
     found.append_move(move unused)
     found.append_move(move late)
     found.append_move(move copied)
+    found.append_move(move bloated)
     found.append_move(move sized)
     found.append_move(move unlisted)
     found.append_move(move cycles)

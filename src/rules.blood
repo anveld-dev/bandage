@@ -68,6 +68,11 @@ pub enum Rule {
     LexStutterType, LexBannedSuffix, LexOfPrefix, LexMakeConstructor, DeriveOutputConcat,
     CacheKeySortInHash, CacheKeyDomainLiteral, CacheKeyDuplicateDomain, CacheKeyRawBlake3, CacheKeyPushStrInHash,
     CacheKeyZeroHashInHash, CacheKeyTruncatedDigest, CacheKeySilentSomePack,
+    TooManyParams, ResultStrReturn, EnumNoneVariant, RetiredCodenamePrefix,
+    ForwardingTwin, StrToBytesForwarder, TrivialAlias, TrivialIsPredicate,
+    DefaultBoilerplate, IntoParamOrder, LexTryParse, SharedCoreFanIn,
+    MultiNamespaceFile, MixedNamespaceDir,
+    OmittedDefaultField,
 }
 
 pub struct Info {
@@ -84,9 +89,9 @@ pub struct Info {
     pub problems: str
 }
 
-pub const COUNT: u64 = 92
+pub const COUNT: u64 = 107
 
-pub const TABLE: [Info; 92] = [
+pub const TABLE: [Info; 107] = [
     Info {
         rule: .UnusedFile, code: "unused-file", group: .Dead, default: .Off
         finds: "A file where no definition is reachable."
@@ -823,6 +828,126 @@ pub const TABLE: [Info; 92] = [
         example: "if opt is .Some(value) { pack(mut buf, value) }"
         problems: "Compiler and pkg/core production files with cache_keys enabled. An enclosing record may already use a presence bitmap."
     },
+    Info {
+        rule: .TooManyParams, code: "too-many-params", group: .Lint, default: .Advice
+        finds: "A function takes 12 or more parameters."
+        why: "Long parameter lists are hard to read and easy to transpose at call sites."
+        fix: "Group related parameters into a named struct or split the function into smaller steps."
+        example: "fn f(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8) {}"
+        problems: "Low-level builders and generated helpers sometimes pass many independent arguments."
+    },
+    Info {
+        rule: .ResultStrReturn, code: "result-str-return", group: .Lint, default: .Advice
+        finds: "A public function or operation returns Result<_, str>."
+        why: "String errors cannot be matched exhaustively by callers and hide failure modes."
+        fix: "Declare a typed error with fails { Error } or return Result<T, Error>."
+        example: "pub fn parse(s: str) -> Result<u64, str> { .Err(\"bad\") }"
+        problems: "Diagnostic adapters that only format messages may intentionally carry plain text."
+    },
+    Info {
+        rule: .EnumNoneVariant, code: "enum-none-variant", group: .Lint, default: .Advice
+        finds: "An enum other than std.Option defines a None variant."
+        why: "A None variant collides with Option.None in leading-dot syntax."
+        fix: "Use Option<T> or rename the variant to a domain name such as Absent or Hidden."
+        example: "enum Mode { None, Fast }"
+        problems: "Enums mirroring external protocols or specifications may intentionally name a None state."
+    },
+    Info {
+        rule: .RetiredCodenamePrefix, code: "retired-codename-prefix", group: .Lint, default: .Advice
+        finds: "A declaration's leaf name starts with a retired codename prefix (k2_, qv2_, or b2b_)."
+        why: "Historical codenames obscure what the declaration does today."
+        fix: "Drop the retired prefix and name the declaration after its current domain role."
+        example: "fn k2_check() {}"
+        problems: "Blood repository files with blood_repo enabled."
+    },
+    Info {
+        rule: .ForwardingTwin, code: "forwarding-twin", group: .Lint, default: .Advice
+        finds: "A public function only forwards to a same-package public function with fixed default arguments."
+        why: "Duplicate entry points expand the public API surface when defaulted parameters suffice."
+        fix: "Give the target function defaulted parameters and drop the forwarding twin."
+        example: "pub fn open(p: str) { open_with(p, 0) }"
+        problems: "Convenience wrappers that carry distinct documentation or domain contracts may be intentional."
+    },
+    Info {
+        rule: .StrToBytesForwarder, code: "str-to-bytes-forwarder", group: .Lint, default: .Advice
+        finds: "A public function only forwards str parameter(s) to a same-package public [u8] function."
+        why: "In Blood, str borrows directly as [u8] without needing a separate wrapper."
+        fix: "Call the [u8] function directly and drop the str wrapper."
+        example: "pub fn hash_str(s: str) -> u64 { hash_bytes(s) }"
+        problems: "Public APIs kept for symmetry or documentation clarity may prefer both names."
+    },
+    Info {
+        rule: .TrivialAlias, code: "trivial-alias", group: .Lint, default: .Advice
+        finds: "A public function only forwards every parameter unchanged to a same-package public function."
+        why: "Two identical public entry points make the API harder to learn and search."
+        fix: "Remove the alias and call the target function directly."
+        example: "pub fn len_of(s: str) -> u64 { size_of(s) }"
+        problems: "Compatibility aliases kept during a migration may be intentional."
+    },
+    Info {
+        rule: .TrivialIsPredicate, code: "trivial-is-predicate", group: .Lint, default: .Advice
+        finds: "A pure 1-parameter bool function only checks `x is .Variant` on a public enum variant."
+        why: "Callers can already write `x is .Variant` directly without learning a helper name."
+        fix: "Drop the helper and let callers use `x is .Variant`."
+        example: "pub fn Mode.is_fast(m: Mode) -> bool { m is .Fast }"
+        problems: "Predicates used as function values or callbacks may still be useful."
+    },
+    Info {
+        rule: .DefaultBoilerplate, code: "default-boilerplate", group: .Lint, default: .Advice
+        finds: "A public default constructor, DEFAULT_* constant, or 1-field with_* setter duplicates struct defaults or struct update."
+        why: "Blood's defaulted fields and `T { field: v, ..base }` update syntax already cover these patterns."
+        fix: "Let callers construct `T {}` or update fields directly, or put the default on the field or parameter."
+        example: "pub fn Opts.default() -> Opts { Opts {} }"
+        problems: "Struct-update syntax requires all fields to be public."
+    },
+    Info {
+        rule: .IntoParamOrder, code: "into-param-order", group: .Lint, default: .Advice
+        finds: "A public *_into, pack, or drain function places an options parameter before a mut sink."
+        why: "Placing options after the mut sink allows the options parameter to have a default value."
+        fix: "Move the options parameter after the mut sink as a defaulted trailing parameter."
+        example: "pub fn encode_into(v: u8, opts: Options, mut out: Vec<u8>) {}"
+        problems: "Changing parameter order is a breaking API change for existing callers."
+    },
+    Info {
+        rule: .LexTryParse, code: "lex-try-parse", group: .Lint, default: .Advice
+        finds: "A public function is named try_parse or try_parse_*."
+        why: "The try_* prefix is reserved for immediate non-blocking, non-allocating attempts."
+        fix: "Use parse with fails or Option instead of try_parse."
+        example: "pub fn try_parse_int(s: str) -> Option<i64> { .None }"
+        problems: "Names shared with external conventions may intentionally keep try_parse."
+    },
+    Info {
+        rule: .SharedCoreFanIn, code: "shared-core-fan-in", group: .Lint, default: .Advice
+        finds: "A non-public helper function is thinly wrapped by 3 or more same-package public functions."
+        why: "Many thin public wrappers around one helper often indicate options that belong on a single entry point."
+        fix: "Consolidate into fewer entry points with defaulted parameters or an options struct."
+        example: "priv fn run_core(x: u8, mode: u8) {}\npub fn run_a(x: u8) { run_core(x, 0) }"
+        problems: "Separate entry points may still be clearer when each carries a distinct contract."
+    },
+    Info {
+        rule: .MultiNamespaceFile, code: "multi-namespace-file", group: .Lint, default: .Advice
+        finds: "A production file declares items in more than one namespace."
+        why: "Mixing namespaces in one file makes module layout harder to navigate."
+        fix: "Split the file so each file belongs to one namespace."
+        example: "namespace a\npub fn f() {}\nnamespace b\npub fn g() {}"
+        problems: "Blood repository production files with blood_repo enabled."
+    },
+    Info {
+        rule: .MixedNamespaceDir, code: "mixed-namespace-dir", group: .Lint, default: .Advice
+        finds: "A directory contains production files declaring different namespaces."
+        why: "Keeping one namespace per directory makes source paths predictably match module names."
+        fix: "Move files with a different namespace into their own directory or align their namespace."
+        example: "pkg/a/x.blood (namespace a) and pkg/a/y.blood (namespace b)"
+        problems: "Blood repository production files with blood_repo enabled."
+    },
+    Info {
+        rule: .OmittedDefaultField, code: "omitted-default-field", group: .Lint, default: .Advice
+        finds: "A braced struct pattern with written fields in `let`, `for` or `match` that omits a defaulted field without `..`."
+        why: "Field defaults apply to construction, not destructuring. Adding a defaulted field to a struct can silently bypass destructuring sites that do not write `..`."
+        fix: "Bind or ignore the omitted fields, or add `..` to skip remaining fields."
+        example: "struct Config { a: u64, c: u64 = 10 }\nfn f(x: Config) -> u64 { let Config { a } = x; a }"
+        problems: "Zero-field `Foo {}`, bare patterns, `catch` arms and `is` filters are left alone."
+    },
 ]
 
 pub fn Rule.index(r: Rule) -> u64 {
@@ -919,6 +1044,21 @@ pub fn Rule.index(r: Rule) -> u64 {
         .CacheKeyZeroHashInHash => 89
         .CacheKeyTruncatedDigest => 90
         .CacheKeySilentSomePack => 91
+        .TooManyParams => 92
+        .ResultStrReturn => 93
+        .EnumNoneVariant => 94
+        .RetiredCodenamePrefix => 95
+        .ForwardingTwin => 96
+        .StrToBytesForwarder => 97
+        .TrivialAlias => 98
+        .TrivialIsPredicate => 99
+        .DefaultBoilerplate => 100
+        .IntoParamOrder => 101
+        .LexTryParse => 102
+        .SharedCoreFanIn => 103
+        .MultiNamespaceFile => 104
+        .MixedNamespaceDir => 105
+        .OmittedDefaultField => 106
     }
 }
 

@@ -1550,7 +1550,7 @@ priv fn Scan.element(s: Scan, w: Word, depth: u32) -> Type {
     if t.sym(end) == bandage.lex.VEC && t.sym(end + 1) == bandage.lex.LT { .At(end + 2) } else { .Unknown }
 }
 
-priv fn Scan.is_str_iter(s: Scan, value: u32, to: u32, depth: u32) -> bool {
+fn Scan.is_str_iter(s: Scan, value: u32, to: u32, depth: u32) -> bool {
     let t = s.c.t
     let last = to
     while last > value && t.sym(last - 1) == bandage.lex.QUEST { last -= 1 }
@@ -1698,7 +1698,7 @@ priv fn Scan.is_view_or_callable(s: Scan, at: u32) -> bool {
 }
 
 /// Whether `ty` is a primitive `bool`, integer, char, or float type (`copy_temps_fresh` scalars).
-priv fn Scan.is_scalar_type(s: Scan, ty: Type) -> bool {
+fn Scan.is_scalar_type(s: Scan, ty: Type) -> bool {
     match ty {
         .Number => true
         .At(at) => {
@@ -1717,7 +1717,7 @@ priv fn has_lower(text: view str) -> bool {
 }
 
 /// End of one field or `..base` item inside a struct/braced-enum initializer.
-priv fn Scan.struct_item_end(s: Scan, from: u32, close: u32) -> u32 {
+fn Scan.struct_item_end(s: Scan, from: u32, close: u32) -> u32 {
     let t = s.c.t
     let i = from
     while i < close {
@@ -2110,7 +2110,7 @@ fn Scan.shown(s: Scan, place: Place) -> str {
 }
 
 /// Whether the brace at `open` may give the fields of a value, and not the statements after a constant.
-priv fn is_literal(t: bandage.tokens.Tokens, open: u32) -> bool {
+fn is_literal(t: bandage.tokens.Tokens, open: u32) -> bool {
     t.tokens[(open - 1).to_u64()].is_upper() && (t.sym(open + 1) == bandage.lex.DOTDOT || t.sym(open + 2) is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.RBRACE)
 }
 
@@ -2154,7 +2154,7 @@ priv fn Scan.redundant(s: Scan, site: Site, place: Place, w: Word, ty: Type, mut
 }
 
 /// Token index of the callee name before `(` at `open` (peeling optional `<...>`), or `NONE`.
-priv fn call_name_before(t: bandage.tokens.Tokens, open: u32, floor: u32) -> u32 {
+fn call_name_before(t: bandage.tokens.Tokens, open: u32, floor: u32) -> u32 {
     if open == 0 || t.sym(open) != bandage.lex.LPAREN { return NONE }
     if t.is_word(open - 1) { return open - 1 }
     if t.sym(open - 1) is bandage.lex.GT | bandage.lex.SHR {
@@ -2431,8 +2431,9 @@ priv fn Scan.only_read(s: Scan, site: Site, place: Place, w: Word, ty: Type, cla
     // The parameter says what the value is where nothing before the call does.
     let kind = if !(class is .Unknown) { class } else if lent is .Some(at) && at != group.open { s.class_at(at, 0) } else { later ?? .Unknown }
     if kind is .Copies { return }
+    let direct_borrowed = lent is .Some(at) && s.is_direct_text_borrow(group.open, at, ty, place.at, end) && s.is_borrowed_text(w, place)
     if in_loop && (kind is .Owns || lent is .Some(_)) && s.shares_closure(site.group, w.group) && s.is_same_each_turn(site, place, w, turn) {
-        let hint = if lent is .Some(_) { "The function it is passed to only borrows it, so pass it as it is." } else { "Copy it once before the loop, or read it without a copy." }
+        let hint = if lent is .Some(_) && !direct_borrowed { "The function it is passed to only borrows it, so pass it as it is." } else { "Copy it once before the loop, or read it without a copy." }
         c.flag(.CloneInLoop, place.at, "`${s.shown(place)}` can be copied repeatedly in this loop. $hint", mut out)
         return
     }
@@ -2448,6 +2449,7 @@ priv fn Scan.only_read(s: Scan, site: Site, place: Place, w: Word, ty: Type, cla
         if in_loop { s.judge_loop_value(site, place, w, ty, class, turn, mut cache, mut out, mut b) }
         return
     }
+    if direct_borrowed { return }
     let call = ReadCall { open: group.open }
     if s.conflicts(w, first_word(t, group.open - 1), group.close, true, mut call, mut cache) { return }
     if (t.sym(type_at) is bandage.lex.VIEW | bandage.lex.LBRACKET) && s.is_disturbed_read(w, s.open, s.to) { return }

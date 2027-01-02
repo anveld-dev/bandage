@@ -508,3 +508,35 @@ test "code with layers and catches that is cut off stops nothing either" {
     }
     assert bandage.lint.sample("namespace app\n$DENSER", { c, mut out => scan(c, mut out) }).len() > 0
 }
+
+test "std.test.wait_until with trailing closure uses Clock" {
+    assert found("fn wait_ok(t: std.time.Duration) -> bool needs { std.sys.Clock } { std.test.wait_until(t) { true } }") == ""
+    assert found("fn wait_extra(t: std.time.Duration) -> bool needs { std.sys.Clock, std.sys.Fs } { std.test.wait_until(t) { true } }") == "needs:Fs"
+}
+
+test "forwarding fails E returning generic R propagates error through outer ?" {
+    let src = "struct Err {}\nstruct Other {}\nfn run_r<R>(f: () -> R fails E) -> R fails E { f()? }\nfn run_bool(f: () -> bool fails E) -> bool fails E { f()? }\nfn ok() fails { Err } { run_r<Result<(), Err>>() { .Err(Err {}) }? }\nfn unused() fails { Err } { let _ = run_bool() { true }? }"
+    assert found(src) == "fails:Err"
+}
+
+test "fail err from Option or Result pattern only marks its inner error type" {
+    let src = """
+struct NativeFault {}
+struct NotFound {}
+struct IoFailed {}
+fn f() fails { NativeFault, NotFound, IoFailed } {
+    let first_fault: Option<NativeFault> = .None
+    let read_res: Result<u64, NativeFault> = .Ok(1)
+    match move read_res {
+        .Ok(_) => ()
+        .Err(err) => {
+            if first_fault is .None { first_fault = .Some(err) }
+        }
+    }
+    if move first_fault is .Some(err) {
+        fail err
+    }
+}
+"""
+    assert found(src) == "fails:IoFailed fails:NotFound"
+}

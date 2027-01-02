@@ -1,0 +1,87 @@
+/// Tests for `omitted-default-field`.
+namespace bandage.check
+
+priv const DEFAULT_DEFS: str = """
+namespace demo
+@derive(Copy)
+pub struct Config { pub a: u64, pub b: u64, pub c: u64 = 10, pub d: u64 = 20 }
+@derive(Copy)
+pub struct Plain { pub x: u64, pub y: u64 }
+@derive(Copy)
+pub struct OneDef { pub v: u64 = 1 }
+@derive(Copy)
+pub struct TwoDef { pub a: u64, pub v: u64 = 1 }
+@derive(Copy)
+pub struct Outer { pub inner: TwoDef, pub tag: u64 }
+@derive(Copy)
+pub enum Wrap { Empty, Item { item: TwoDef } }
+@derive(Copy)
+pub struct Boom { pub code: u64, pub note: u64 = 0 }
+@repr(union)
+pub struct RawUnion { pub a: u64, pub b: u64 = 0 }
+pub trait ReadA { fn read_a(x: Self) -> u64 }
+"""
+
+priv fn omitted_hits(files: Vec<(str, str)>, policy: Option<str> = .None) -> Vec<str> {
+    let config = bandage.config.parse("", policy) ?? bandage.config.Config.new()
+    let report = check(files, config, [.Lint]) ?? return []
+    let out: Vec<str> = []
+    for f in report.findings {
+        if f.rule is .OmittedDefaultField {
+            out.push("${f.path}:${f.line}:${f.severity.word()}:${f.message}")
+        }
+    }
+    out
+}
+
+priv fn omitted_count(body: str) -> u64 {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"demo\" }")
+        ("defs.blood", DEFAULT_DEFS)
+        ("main.blood", "namespace demo\n$body")
+    ]
+    omitted_hits(files).len()
+}
+
+test "omitted-default-field reports single and multiple omitted defaults across files" {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"demo\" }")
+        ("defs.blood", DEFAULT_DEFS)
+        ("main.blood", """
+namespace demo
+pub fn one(x: Config) -> u64 { let Config { c } = x; c }
+pub fn two(x: Config) -> u64 { let Config { a, b } = x; a + b }
+""")
+    ]
+    assert omitted_hits(files) == [
+        "main.blood:2:advice:struct pattern on `demo.Config` omits defaulted field `d` without `..`"
+        "main.blood:3:advice:struct pattern on `demo.Config` omits defaulted fields `c`, `d` without `..`"
+    ]
+    assert omitted_hits(files, .Some("{\"allow\":[\"omitted_default_field\"]}")) == []
+}
+
+test "omitted-default-field covers let, for, match, nesting, Self, and ignores clean patterns" {
+    assert omitted_count("pub fn f(x: Config) -> u64 { match x { Config { a, b, c } => a + b + c } }") == 1
+    assert omitted_count("pub fn f(x: Config) -> u64 { match x { Config { a: 0, b, c } => b + c, Config { a, .. } => a } }") == 1
+    assert omitted_count("pub fn f(xs: [Config]) -> u64 { let s: u64 = 0; for Config { a, b, c } in xs { s += a + b + c }; s }") == 1
+    assert omitted_count("pub fn f(w: Wrap) -> u64 { let Wrap.Item { item: TwoDef { a } } = w else { return 0 }; a }") == 1
+    assert omitted_count("pub fn f(t: (u64, TwoDef)) -> u64 { let (n, TwoDef { a }) = t; n + a }") == 1
+    assert omitted_count("pub fn f(o: Outer) -> u64 { let Outer { inner: TwoDef { a }, tag } = o; a + tag }") == 1
+    assert omitted_count("pub fn f(x: Config) -> u64 { match x { Config { a: 0, b, c } | Config { a: _, b, c, .. } => b + c } }") == 1
+    assert omitted_count("impl ReadA for Config { fn read_a(x: Self) -> u64 { let Self { a, b, c } = x; a + b + c } }") == 1
+
+    // Clean cases: all defaults covered, `..`, zero fields, bare pattern, construction, catch, is, union, multi-line match arm body.
+    assert omitted_count("pub fn f(x: Config) -> u64 { let Config { c, d } = x; c + d }") == 0
+    assert omitted_count("pub fn f(x: OneDef) -> u64 { let OneDef {} = x; 0 }") == 0
+    assert omitted_count("pub fn f(x: Config) -> u64 { let Config {} = x; 0 }") == 0
+    assert omitted_count("pub fn f(x: OneDef) -> u64 { match x { OneDef => 0 } }") == 0
+    assert omitted_count("pub fn f() -> Config { Config { a: 1, b: 2 } }") == 0
+    assert omitted_count("pub fn f(x: Config) -> u64 { let Config { a, b, .. } = x; a + b }") == 0
+    assert omitted_count("pub fn f(x: Config) -> u64 { let Config { a, b, c, d } = x; a + b + c + d }") == 0
+    assert omitted_count("pub fn f(x: Config) -> u64 { let Config { a, b, c: _, d: _ } = x; a + b }") == 0
+    assert omitted_count("pub fn f(x: Plain) -> u64 { let Plain { x: a } = x; a }") == 0
+    assert omitted_count("pub fn f(w: Wrap) -> bool { w is Wrap.Item { item: TwoDef { a: 1 } } }") == 0
+    assert omitted_count("pub fn f(u: RawUnion) -> u64 { let RawUnion { a } = u; a }") == 0
+    assert omitted_count("pub fn boom() -> u64 fails { Boom } { fail Boom { code: 1 } }\npub fn f() -> u64 { try { boom()? } catch { Boom { code } => code } }") == 0
+    assert omitted_count("pub fn f(r: Result<u64, u64>) -> Result<Config, u64> {\n    match r {\n        .Ok(v) => Result<Config, u64>.Ok(Config { a: v, b: 1 })\n        .Err(e) => Result<Config, u64>.Err(e)\n    }\n}") == 0
+}

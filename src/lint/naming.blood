@@ -19,6 +19,7 @@ priv struct Mask {
     banned_suf: bool
     of_prefix: bool
     make_ctor: bool
+    try_parse: bool
     derive_out: bool
     feature_other: bool
     ambient_libc: bool
@@ -26,7 +27,7 @@ priv struct Mask {
 
 priv fn Mask.any_std(m: Mask) -> bool {
     m.knob || m.err_other || m.multi_gen || m.endian || m.retired || m.st_err || m.st_type
-        || m.banned_suf || m.of_prefix || m.make_ctor || m.derive_out
+        || m.banned_suf || m.of_prefix || m.make_ctor || m.try_parse || m.derive_out
 }
 
 priv fn Mask.any(m: Mask) -> bool { m.any_std() || m.feature_other || m.ambient_libc }
@@ -114,6 +115,7 @@ pub fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
         banned_suf: c.enabled(.LexBannedSuffix)
         of_prefix: c.enabled(.LexOfPrefix)
         make_ctor: c.enabled(.LexMakeConstructor)
+        try_parse: c.enabled(.LexTryParse)
         derive_out: c.enabled(.DeriveOutputConcat)
         feature_other: c.enabled(.FeatureOther)
         ambient_libc: c.enabled(.AmbientLibc)
@@ -123,11 +125,8 @@ pub fn scan(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
     for item in c.parsed.items {
         if m.feature_other { scan_item_feature_other(c, item, n_tokens, mut out) }
         if item.kind is .Impl | .Test { continue }
+        let .Some(name_to) = item_name_to(c, item, n_tokens) else { continue }
         let path = c.parsed.path(item)
-        if path.len() == 0 { continue }
-        let leaf_at = item.name_at + (path.len().to_u32() - 1) * 2
-        let name_to = leaf_at + 1
-        if leaf_at >= n_tokens || name_to > item.to { continue }
         let full = full_name_of(c, item, path)
         let head = item_head(c.t, item)
         if m.knob && !full.is_blood(c.t.names) { check_knob_type(c, item, full, head, mut out) }
@@ -262,8 +261,35 @@ priv fn has_local_owner(p: bandage.syntax.Parsed, ns: u32, sym: u32) -> bool {
 
 /// True when token `i` is the unescaped keyword `kw` (not `r#kw`).
 @inline(always)
-priv fn is_kw(t: bandage.tokens.Tokens, i: u32, kw: u32) -> bool {
+pub fn is_kw(t: bandage.tokens.Tokens, i: u32, kw: u32) -> bool {
     i.to_u64() < t.tokens.len() && t.tokens[i.to_u64()].sym == kw && !t.tokens[i.to_u64()].raw()
+}
+
+/// Whether `item` carries `@export` or `@c_fn`.
+pub fn has_export_attr(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    for a in c.parsed.attrs(item) { if a is bandage.lex.EXPORT | bandage.lex.C_FN { return true } }
+    false
+}
+
+/// Whether a function ends with a body `{ ... }` rather than a signature or `= @intrinsic(..)`.
+pub fn has_body(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
+    let last = item.to - 1
+    t.sym(last) == bandage.lex.RBRACE && !(t.sym(t.partner(last) - 1) is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM)
+}
+
+/// Whether `label` names a runtime or package-internal namespace.
+pub fn is_internal_or_rt(label: view str) -> bool {
+    label == "std.rt" || label.starts_with("std.rt.") || label.ends_with(".internal") || label.contains(".internal.")
+}
+
+/// First token after `item`'s declared name path, or `.None` if malformed/out of range.
+pub fn item_name_to(c: bandage.lint.Code, item: bandage.syntax.Item, n_tokens: u32) -> Option<u32> {
+    let path = c.parsed.path(item)
+    if path.len() == 0 { return .None }
+    let leaf_at = item.name_at + (path.len().to_u32() - 1) * 2
+    let name_to = leaf_at + 1
+    if leaf_at >= n_tokens || name_to > item.to { return .None }
+    .Some(name_to)
 }
 
 /// Advance past one token or balanced bracket group, always making forward progress.
@@ -288,8 +314,18 @@ priv fn skip_attr(t: bandage.tokens.Tokens, at: u32, limit: u32) -> u32 {
     if i > at { i } else { at + 1 }
 }
 
+/// Whether `lexicon` covers `item`: outside `blood`/`blood.*` when `lexicon` is set,
+/// and inside `blood`/`blood.*` only when `blood_repo` is also set.
+pub fn lexicon_covers(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    if !c.config.lexicon { return false }
+    if c.config.blood_repo { return true }
+    let path = c.parsed.path(item)
+    if path.len() == 0 { return true }
+    !full_name_of(c, item, path).is_blood(c.t.names)
+}
+
 /// First post-attribute token of `item`, matching the compiler's `DeclSitePart.Header` anchor.
-priv fn item_head(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> u32 {
+pub fn item_head(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> u32 {
     let i = item.from
     while i < item.name_at && t.sym(i) == bandage.lex.AT {
         i = skip_attr(t, i, item.name_at)
@@ -298,7 +334,7 @@ priv fn item_head(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> u32 {
 }
 
 /// Skip an item's `<...>` generic list starting at `at`, stopping at malformed boundaries.
-priv fn after_generics(t: bandage.tokens.Tokens, at: u32, limit: u32) -> u32 {
+pub fn after_generics(t: bandage.tokens.Tokens, at: u32, limit: u32) -> u32 {
     if at >= limit || t.sym(at) != bandage.lex.LT { return at }
     let depth: u32 = 0
     let i = at
@@ -316,7 +352,7 @@ priv fn after_generics(t: bandage.tokens.Tokens, at: u32, limit: u32) -> u32 {
 }
 
 /// Locate the `{` opening an item's body after `at`, or `.None` for bodiless declarations.
-priv fn find_body_brace(t: bandage.tokens.Tokens, at: u32, limit: u32) -> Option<u32> {
+pub fn find_body_brace(t: bandage.tokens.Tokens, at: u32, limit: u32) -> Option<u32> {
     let i = after_generics(t, at, limit)
     while i < limit {
         let s = t.sym(i)
@@ -342,7 +378,7 @@ priv fn find_body_brace(t: bandage.tokens.Tokens, at: u32, limit: u32) -> Option
 }
 
 /// Whether `extern` precedes the item keyword (ignoring attribute arguments).
-priv fn is_extern_item(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
+pub fn is_extern_item(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
     let i = item.from
     while i < item.name_at {
         if t.sym(i) == bandage.lex.AT { i = skip_attr(t, i, item.name_at); continue }
@@ -432,7 +468,7 @@ priv fn skip_field_rest(t: bandage.tokens.Tokens, from: u32, limit: u32) -> u32 
 /// Advance past member separators, attributes, and visibility; return `(start, next, is_priv)`.
 /// `start` is the first token of the member declaration (before attributes and visibility),
 /// matching `SurfaceField.span.lo` and member `SurfaceItem.span.lo` in the compiler.
-priv fn member_prefix(t: bandage.tokens.Tokens, at: u32, close: u32) -> (u32, u32, bool) {
+pub fn member_prefix(t: bandage.tokens.Tokens, at: u32, close: u32) -> (u32, u32, bool) {
     let i = at
     while i < close && t.sym(i) is bandage.lex.COMMA | bandage.lex.SEMI { i += 1 }
     let start = i
@@ -607,6 +643,14 @@ priv fn retired_alias_replacement(full: FullName, names: bandage.lex.Names) -> O
 
 priv fn ascii_lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 
+/// Whether every file already knows a type by this name, so that a rename to it would hide that type.
+/// These are the compiler's `PRELUDE_ITEMS` and `Self`.
+priv fn is_taken_type(name: view str) -> bool {
+    name is "Self" | "Box" | "Show" | "Map" | "Set" | "NotFound" | "Malformed" | "Eq" | "Ordering" | "Ord" | "Hash"
+        | "Default" | "Option" | "Result" | "Vec" | "Portable" | "Shareable" | "Copy" | "Clone" | "Discard" | "Storable"
+        | "Arena" | "Shared" | "Mutex" | "Atomic" | "Gen"
+}
+
 priv fn check_lex_stutter(c: bandage.lint.Code, full: FullName, kw: str, anchor: u32, m: Mask, mut out: Vec<bandage.lint.Hit>) {
     let n = full.len()
     if n < 2 { return }
@@ -631,7 +675,7 @@ priv fn check_lex_stutter(c: bandage.lint.Code, full: FullName, kw: str, anchor:
         }
         return
     }
-    if m.st_type && !leaf.ends_with("Error") && !leaf.ends_with("Fault") {
+    if m.st_type && !leaf.ends_with("Error") && !leaf.ends_with("Fault") && !is_taken_type(leaf[rest_off..]) {
         let label = full.format(c.t.names)
         // `rest_off` is verified ASCII (all prefix bytes matched lowercase ASCII `pb` and `lb[rest_off]` is 'A'..'Z').
         let stripped = leaf[rest_off..]
@@ -671,7 +715,7 @@ priv fn params_forward_fails(t: bandage.tokens.Tokens, from: u32, close: u32) ->
 }
 
 /// Skip the return type after `->`, returning the token index where following clauses or body begin.
-priv fn skip_return_type(t: bandage.tokens.Tokens, start: u32, limit: u32) -> u32 {
+pub fn skip_return_type(t: bandage.tokens.Tokens, start: u32, limit: u32) -> u32 {
     let i = start
     let angle: u32 = 0
     while i < limit {
@@ -809,6 +853,10 @@ priv fn check_fn_name_rules(
     }
 }
 
+priv fn has_export_or_intrinsic(c: bandage.lint.Code, item: bandage.syntax.Item) -> bool {
+    has_export_attr(c, item) || !has_body(c.t, item)
+}
+
 priv fn check_fn(
     c: bandage.lint.Code,
     item: bandage.syntax.Item,
@@ -821,6 +869,10 @@ priv fn check_fn(
 ) {
     if std_on { check_fn_name_rules(c, full, head, name_to, item.to, m, mut out) }
     let leaf = full.leaf(c.t.names)
+    if std_on && m.try_parse && (leaf == "try_parse" || leaf.starts_with("try_parse_")) && !has_export_or_intrinsic(c, item) {
+        let label = full.format(c.t.names)
+        c.flag(.LexTryParse, head, "public function `$label` uses `try_parse` instead of `parse`; use `parse` with `fails` or `Option`", mut out)
+    }
     let want_banned = std_on && m.banned_suf
     let want_fail_sig = want_banned && leaf.ends_with("_fail") && !leaf.starts_with("c_")
     let want_make = std_on && m.make_ctor && (leaf == "make" || leaf.starts_with("make_"))
@@ -870,6 +922,9 @@ priv fn check_lex_banned_suffix(c: bandage.lint.Code, full: FullName, anchor: u3
         ("_fast", "drop `_fast`; name the semantic behavior instead of the speed")
     } else if leaf.ends_with("_v2") {
         ("_v2", "drop `_v2`; name the difference without version numbers")
+    } else if leaf.ends_with("_opt") {
+        if leaf is "find_byte_opt" | "index_of_opt" { return }
+        ("_opt", "drop `_opt` and return `Option` from the bare name (or use `*_if_some` for setters skipping `.None`)")
     } else {
         return
     }
@@ -918,7 +973,7 @@ priv fn check_ops_body(
 }
 
 /// Skip the return type, clauses, optional `= "symbol"`, and optional default `{ ... }` body of a service/trait op.
-priv fn skip_op_tail(t: bandage.tokens.Tokens, from: u32, close: u32) -> (u32, bool) {
+pub fn skip_op_tail(t: bandage.tokens.Tokens, from: u32, close: u32) -> (u32, bool) {
     let k = from
     let has_symbol = false
     while k < close {

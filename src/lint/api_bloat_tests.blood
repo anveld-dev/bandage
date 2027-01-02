@@ -1,0 +1,104 @@
+namespace bandage.lint.api_bloat_tests
+
+priv fn run_files(files: Vec<(str, str)>, lexicon: bool, blood_repo: bool = false) -> Vec<bandage.finding.Finding> needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    let cfg = bandage.config.Config.new()
+    cfg.lexicon = lexicon
+    cfg.blood_repo = blood_repo
+    let all: Vec<(str, str)> = [("package.blood", "Package { name: \"demo\" }\n")]
+    for (p, s) in files { all.push((p.clone(), s.clone())) }
+    provide { bandage.source.Held(all.clone()) } {
+        bandage.check.run(bandage.project.build(bandage.source.of(all), cfg, [.Lint])?).findings
+    }
+}
+
+priv fn count_rule(hits: Vec<bandage.finding.Finding>, rule: bandage.rules.Rule) -> u64 {
+    let n: u64 = 0
+    for h in hits { if h.rule == rule { n += 1 } }
+    n
+}
+
+test "DefaultBoilerplate flags DEFAULT_* const, trivial default() ctor, and 1-field with_* setter" {
+    let src = "namespace demo
+pub const DEFAULT_LIMIT: u64 = 10
+priv const DEFAULT_PRIV: u64 = 10
+pub struct Opts { pub a: u64 = 1, pub b: bool = false }
+pub struct Partial { pub a: u64 = 1, pub b: bool }
+pub struct Sealed { pub a: u64 = 1, priv b: bool = false }
+pub linear struct Lin { pub a: u64 = 1 }
+pub fn Opts.default() -> Opts { Opts {} }
+pub fn Partial.default() -> Partial { Partial {} }
+pub fn Sealed.default() -> Sealed { Sealed {} }
+pub fn Lin.default() -> Lin { Lin {} }
+pub fn Opts.with_a(o: Opts, a: u64) -> Opts { Opts { a, ..o } }
+pub fn Sealed.with_a(o: Sealed, a: u64) -> Sealed { Sealed { a, ..o } }
+pub fn Lin.with_a(move o: Lin, a: u64) -> Lin { Lin { a, ..o } }
+"
+    provide { std.tasks.PoolTasks } {
+        let hits = run_files([("src/a.blood", src.clone())], true)?
+        assert count_rule(hits, .DefaultBoilerplate) == 3
+        assert count_rule(run_files([("src/a.blood", src)], false)?, .DefaultBoilerplate) == 0
+    }
+}
+
+test "TrivialIsPredicate flags pure 1-param bool is .Variant on public variants" {
+    let src = "namespace demo
+pub enum Mode { FastMode, priv SecretMode, Data(u64) }
+pub fn Mode.is_fast_mode(m: Mode) -> bool { m is .FastMode }
+pub fn Mode.is_data(m: Mode) -> bool { m is .Data(_) }
+pub fn Mode.is_secret_mode(m: Mode) -> bool { m is .SecretMode }
+pub fn Mode.is_fast(m: Mode) -> bool { m is .FastMode }
+priv fn Mode.is_fast_priv(m: Mode) -> bool { m is .FastMode }
+"
+    provide { std.tasks.PoolTasks } {
+        let hits = run_files([("src/a.blood", src.clone())], true)?
+        assert count_rule(hits, .TrivialIsPredicate) == 2
+        assert count_rule(run_files([("src/a.blood", src)], false)?, .TrivialIsPredicate) == 0
+    }
+}
+
+test "StrToBytesForwarder, TrivialAlias, and ForwardingTwin respect precedence and exemptions" {
+    let src = "namespace demo
+pub fn hash_bytes(b: [u8]) -> u64 { 0 }
+pub fn hash_str(s: str) -> u64 { hash_bytes(s) }
+pub fn hash_str_let(s: str) -> u64 { let bs: [u8] = s; hash_bytes(bs) }
+pub fn alias_bytes(b: [u8]) -> u64 { hash_bytes(b) }
+pub fn view_diff(b: view [u8]) -> u64 { hash_bytes(b) }
+pub fn open_with(p: str, retries: u32, opt: Option<str> = .None) -> u64 { 0 }
+pub fn open(p: str) -> u64 { open_with(p, 3) }
+pub fn open_none(p: str, retries: u32) -> u64 { open_with(p, retries, Option<str>.None) }
+pub struct Buf { pub n: u64 = 0 }
+pub fn Buf.with_capacity(n: u64) -> Buf { Buf { n } }
+pub fn Buf.new() -> Buf { Buf.with_capacity(0) }
+pub fn read_raw(b: [u8], width: u32) -> u64 { 0 }
+pub fn read_u32(b: [u8]) -> u64 { read_raw(b, 4) }
+"
+    provide { std.tasks.PoolTasks } {
+        let hits = run_files([("src/a.blood", src.clone())], true)?
+        assert count_rule(hits, .StrToBytesForwarder) == 2
+        assert count_rule(hits, .TrivialAlias) == 1
+        assert count_rule(hits, .ForwardingTwin) == 2
+        assert count_rule(run_files([("src/a.blood", src)], false)?, .ForwardingTwin) == 0
+    }
+}
+
+test "SharedCoreFanIn flags private helper wrapped by 3+ public functions and ignores 2 or field-access setup" {
+    let src = "namespace demo
+pub struct St { pub cur: u32 = 0 }
+priv fn core_a(x: u32, mode: u32) -> u32 { x + mode }
+pub fn w1(x: u32) -> u32 { core_a(x, 1) }
+pub fn w2(x: u32) -> u32 { core_a(x, 2) }
+pub fn w3(x: u32) -> u32 { core_a(x, 3) }
+priv fn core_b(x: u32, mode: u32) -> u32 { x + mode }
+pub fn b1(x: u32) -> u32 { core_b(x, 1) }
+pub fn b2(x: u32) -> u32 { core_b(x, 2) }
+priv fn core_c(s: St, cur: u32, dir: u32) -> u32 { cur + dir }
+pub fn c1(s: St) -> u32 { let cur = s.cur; core_c(s, cur, 1) }
+pub fn c2(s: St) -> u32 { let cur = s.cur; core_c(s, cur, 2) }
+pub fn c3(s: St) -> u32 { let cur = s.cur; core_c(s, cur, 3) }
+"
+    provide { std.tasks.PoolTasks } {
+        let hits = run_files([("src/a.blood", src.clone())], true)?
+        assert count_rule(hits, .SharedCoreFanIn) == 1
+        assert count_rule(run_files([("src/a.blood", src)], false)?, .SharedCoreFanIn) == 0
+    }
+}

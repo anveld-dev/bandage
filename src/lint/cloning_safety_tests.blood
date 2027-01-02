@@ -208,3 +208,90 @@ pub fn f(n: u64) -> u64 {
         "caller.blood:14 advice",
     ]
 }
+
+test "needless-clone stays quiet on borrowed str slices and borrowing calls passed to bare str params" {
+    let defs = "namespace app
+pub struct Parts { pub first: str, pub n: u64 }
+pub struct Rec { pub name: str }
+pub fn cut_parts(s: str, sep: str) -> Parts { Parts { first: s.clone(), n: sep.len() } }
+pub fn ext_lend(s: str) -> str { s[0u64..4u64] }
+pub fn peek_v(s: view str) -> u64 { s.len() }
+pub fn peek_rec(r: Rec) -> u64 { r.name.len() }
+"
+    let caller = "namespace app
+fn lend_from(s: str) -> str from { s } { s[0u64..4u64] }
+fn lend_infer(s: str) -> str { s[0u64..4u64] }
+fn make_str() -> str { \"a,b\" }
+fn make_n(n: u64) -> str { if n == 0u64 { \"a\" } else { \"b\" } }
+fn join_owned(a: str, b: str) -> str from {} { \"a,b\" }
+fn push_str(mut out: str, s: str) = @intrinsic(\"str_push\")
+fn opt_str(s: str) -> Option<str> { .Some(s) }
+fn make_rec(s: str) -> Rec { Rec { name: s } }
+
+pub fn quiet_cases(s: str, o: str, c: bool, n: u64) -> u64 {
+    let p1 = s[0u64..4u64]
+    let _ = cut_parts(p1.clone(), \",\")
+    let a = p1
+    let _ = cut_parts(a.clone(), \",\")
+    let p2 = { let _ = 0u64; s[0u64..4u64] }
+    let _ = cut_parts(p2.clone(), \",\")
+    let p3 = if c { s[0u64..4u64] } else { o }
+    let _ = cut_parts(p3.clone(), \",\")
+    let p4 = match n { 0u64 => s[0u64..4u64], _ => o }
+    let _ = cut_parts(p4.clone(), \",\")
+    let p5: str = \"a,b\"
+    if c { p5 = s[0u64..4u64] }
+    let _ = cut_parts(p5.clone(), \",\")
+    let r = Rec { name: s[0u64..4u64] }
+    let _ = cut_parts(r.name.clone(), \",\")
+    let p6 = lend_from(s)
+    let _ = cut_parts(p6.clone(), \",\")
+    let p7 = lend_infer(s)
+    let _ = cut_parts(p7.clone(), \",\")
+    let p8 = ext_lend(s)
+    let _ = cut_parts(p8.clone(), \",\")
+    let p9 = \"a,b,c\"[0u64..3u64]
+    let _ = cut_parts(p9.clone(), \",\")
+    p1.len() + a.len() + p2.len() + p3.len() + p4.len() + p5.len() + r.name.len() + p6.len() + p7.len() + p8.len() + p9.len()
+}
+
+pub fn flagged_cases(mut out: str, s: str, n: u64) -> u64 {
+    let _ = cut_parts(s.clone(), \",\")
+    let lit: str = \"a,b\"
+    let _ = cut_parts(lit.clone(), \",\")
+    let sl = s[0u64..4u64]
+    let owned = sl.clone()
+    let _ = cut_parts(owned.clone(), \",\")
+    let o1 = make_str()
+    let _ = cut_parts(o1.clone(), \",\")
+    let o2 = make_n(n)
+    let _ = cut_parts(o2.clone(), \",\")
+    let o3 = join_owned(s, lit)
+    let _ = cut_parts(o3.clone(), \",\")
+    let _ = peek_v(sl.clone())
+    let rec = Rec { name: s[0u64..4u64] }
+    let _ = peek_rec(rec.clone())
+    push_str(mut out, sl.clone())
+    let o4 = opt_str(s) ?? lit
+    let _ = cut_parts(o4.clone(), \",\")
+    let rec2 = make_rec(s)
+    let _ = cut_parts(rec2.name.clone(), \",\")
+    s.len() + lit.len() + sl.len() + owned.len() + o1.len() + o2.len() + o3.len() + rec.name.len() + o4.len() + rec2.name.len()
+}
+"
+    let got = workspace_needless([("defs.blood", defs), ("caller.blood", caller)])
+    // All 11 quiet_cases stay silent; all 11 flagged_cases report needless-clone advice.
+    assert got == [
+        "caller.blood:39 advice",
+        "caller.blood:41 advice",
+        "caller.blood:44 advice",
+        "caller.blood:46 advice",
+        "caller.blood:48 advice",
+        "caller.blood:50 advice",
+        "caller.blood:51 advice",
+        "caller.blood:53 advice",
+        "caller.blood:54 advice",
+        "caller.blood:56 advice",
+        "caller.blood:58 advice",
+    ]
+}

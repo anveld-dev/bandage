@@ -1,0 +1,549 @@
+/// Workspace resolution and judging for opt-in `lexicon` API-bloat and shared-core rules.
+namespace bandage.check
+
+priv const SCALAR_OR_ENDIAN_SLOTS: [str; 12] = [
+    "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "le", "be",
+]
+
+priv const SHARED_CORE_FAN_IN_MIN: u64 = 3
+priv const SHARED_CORE_MAX_SHOWN: u64 = 5
+
+/// Run all enabled API-bloat and shared-core checks across the workspace.
+pub fn judge_api_bloat(p: bandage.project.Project, g: bandage.graph.Graph, mut sink: bandage.finding.Sink) {
+    if !p.config.lexicon { return }
+    let want_str_bytes = !(p.config.severity_of(.StrToBytesForwarder) is .Off)
+    let want_alias = !(p.config.severity_of(.TrivialAlias) is .Off)
+    let want_twin = !(p.config.severity_of(.ForwardingTwin) is .Off)
+    let want_is_pred = !(p.config.severity_of(.TrivialIsPredicate) is .Off)
+    let want_def_boil = !(p.config.severity_of(.DefaultBoilerplate) is .Off)
+    let want_shared = !(p.config.severity_of(.SharedCoreFanIn) is .Off)
+    if !want_str_bytes && !want_alias && !want_twin && !want_is_pred && !want_def_boil && !want_shared { return }
+
+    let resolve = bandage.graph.Resolver.new()
+    let path: Vec<u32> = []
+    let fan_in: Map<u32, Vec<str>> = Map.new()
+
+    for fi in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[fi]
+        let facts: view bandage.lint.api_bloat.Facts = file.api_bloat
+        if !facts.has_candidates() { continue }
+        let ids: [u32] = p.ids[file.batch.to_u64()].view_of()
+
+        if want_def_boil {
+            for cand in facts.default_ctors {
+                let here = g.nodes[(g.first[fi] + cand.item).to_u64()]
+                load_path(ids, facts.syms.view_of(), cand.path_from, cand.path_to, mut path)
+                if resolve.exact(g, path.view_of(), here) is .Some(sn_id) {
+                    let sn = g.nodes[sn_id.to_u64()]
+                    if sn.kind is .Struct {
+                        if find_struct(p.files[sn.file.to_u64()].api_bloat.structs.view_of(), sn.item) is .Some(sf) {
+                            if !sf.is_linear && sf.all_pub && sf.all_defaulted {
+                                emit_lint_hit(mut sink, file.path, .DefaultBoilerplate, cand.line, cand.owner,
+                                    "public function `${cand.label}` only returns an all-defaulted struct literal; drop `${cand.label}` and let callers construct `T {}` directly")
+                            }
+                        }
+                    }
+                }
+            }
+            for cand in facts.with_setters {
+                let here = g.nodes[(g.first[fi] + cand.item).to_u64()]
+                load_path(ids, facts.syms.view_of(), cand.path_from, cand.path_to, mut path)
+                if resolve.exact(g, path.view_of(), here) is .Some(sn_id) {
+                    let sn = g.nodes[sn_id.to_u64()]
+                    if sn.kind is .Struct {
+                        if find_struct(p.files[sn.file.to_u64()].api_bloat.structs.view_of(), sn.item) is .Some(sf) {
+                            if !sf.is_linear && sf.all_pub {
+                                emit_lint_hit(mut sink, file.path, .DefaultBoilerplate, cand.line, cand.owner,
+                                    "public function `${cand.label}` is a trivial single-field struct-update setter; drop `${cand.label}` and let callers write `T { ${cand.field}: value, ..base }` directly")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if want_is_pred {
+            for cand in facts.is_preds {
+                let here = g.nodes[(g.first[fi] + cand.item).to_u64()]
+                load_path(ids, facts.syms.view_of(), cand.path_from, cand.path_to, mut path)
+                if resolve.exact(g, path.view_of(), here) is .Some(en_id) {
+                    let en = g.nodes[en_id.to_u64()]
+                    if en.kind is .Enum {
+                        let efile: view bandage.project.File = p.files[en.file.to_u64()]
+                        if find_enum(efile.api_bloat.enums.view_of(), en.item) is .Some(ef) {
+                            let want_sym = ids[cand.variant_sym.to_u64()]
+                            let eids: view Vec<u32> = p.ids[efile.batch.to_u64()]
+                            let is_pub = for vi in ef.var_from..ef.var_to {
+                                if eids[efile.api_bloat.enum_pub_vars[vi.to_u64()].to_u64()] == want_sym { break true }
+                            } else { false }
+                            if is_pub {
+                                emit_lint_hit(mut sink, file.path, .TrivialIsPredicate, cand.line, cand.owner,
+                                    "public function `${cand.label}` only checks `is .${cand.variant_name}`; drop `${cand.label}` and let callers write `x is .${cand.variant_name}` directly")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if want_str_bytes || want_alias || want_twin || want_shared {
+            for cand in facts.forwards {
+                let here = g.nodes[(g.first[fi] + cand.item).to_u64()]
+                let .Some(caller_sig) = find_fn(facts.fns.view_of(), cand.item) else { continue }
+                let .Some(callee_id) = resolve_callee(p, g, mut resolve, file, ids, here, caller_sig, cand, mut path) else { continue }
+                let cn = g.nodes[callee_id.to_u64()]
+                if !(cn.kind is .Fn) { continue }
+                let cfile: view bandage.project.File = p.files[cn.file.to_u64()]
+                if cfile.pkg != file.pkg { continue }
+                let .Some(callee_sig) = find_fn(cfile.api_bloat.fns.view_of(), cn.item) else { continue }
+                let callee_label = cfile.parsed.full_name(p.names, cfile.parsed.items[cn.item.to_u64()])
+                if callee_label == "" || callee_label == cand.label { continue }
+
+                if callee_sig.is_pub {
+                    if cand.is_direct_fwd && !bandage.lint.naming.is_internal_or_rt(callee_label) && (want_str_bytes || want_alias || want_twin) {
+                        judge_public_forward(
+                            p, g, mut resolve, file, cfile, here, cn, caller_sig, callee_sig,
+                            cand, callee_label, want_str_bytes, want_alias, want_twin, mut sink,
+                        )
+                    }
+                } else if want_shared && cand.is_shared_core && callee_sig.is_covered {
+                    if !adds_scalar_or_endian_slot(cand.label, callee_label)
+                        && shared_core_args_ok(g, mut resolve, ids, facts, here, cand, mut path) {
+                        let list = fan_in.remove(callee_id) ?? []
+                        list.push(cand.label.clone())
+                        fan_in.insert(callee_id, move list)
+                    }
+                }
+            }
+        }
+    }
+
+    if want_shared && fan_in.len() > 0 {
+        for (callee_id, wrappers) in fan_in.entries() {
+            let unique: Vec<str> = [w.clone() for w in wrappers]
+            unique.sort()
+            unique.dedup()
+            if unique.len() < SHARED_CORE_FAN_IN_MIN { continue }
+            let cn = g.nodes[callee_id.to_u64()]
+            let cfile: view bandage.project.File = p.files[cn.file.to_u64()]
+            let .Some(callee_sig) = find_fn(cfile.api_bloat.fns.view_of(), cn.item) else { continue }
+            let citem = cfile.parsed.items[cn.item.to_u64()]
+            let callee_label = cfile.parsed.full_name(p.names, citem)
+            let shown = std.num.min(unique.len(), SHARED_CORE_MAX_SHOWN)
+            let list = ""
+            for i in 0..shown {
+                if i > 0 { list.push(", ") }
+                list.push("`${unique[i]}`")
+            }
+            if unique.len() > shown { list.push(", +${unique.len() - shown} more") }
+            emit_lint_hit(mut sink, cfile.path, .SharedCoreFanIn, callee_sig.head_line, callee_label,
+                "private helper `$callee_label` is thinly wrapped by ${unique.len()} public functions ($list); consider consolidating into fewer entry points")
+        }
+    }
+}
+
+pub fn emit_lint_hit(mut sink: bandage.finding.Sink, path: str, rule: bandage.rules.Rule, line: u32, name: str, message: str) {
+    let hit = bandage.lint.Hit { rule, line, name: name.clone(), message: message.clone(), edit: .None, advisory: false }
+    sink.lint(path, hit, 0, message)
+}
+
+priv fn load_path(ids: [u32], syms: [u32], from: u32, to: u32, mut out: Vec<u32>) {
+    out.clear()
+    for i in from..to { out.push(ids[syms[i.to_u64()].to_u64()]) }
+}
+
+priv fn bsearch_item(n: u64, key_at: |u64| -> u32, item: u32) -> Option<u64> {
+    let (lo, hi) = (0u64, n)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if key_at(mid) < item { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n && key_at(lo) == item { .Some(lo) } else { .None }
+}
+
+priv fn find_struct(rows: [bandage.lint.api_bloat.StructFact], item: u32) -> Option<bandage.lint.api_bloat.StructFact> {
+    if bsearch_item(rows.len(), { i => rows[i].item }, item) is .Some(i) { .Some(rows[i]) } else { .None }
+}
+
+priv fn find_enum(rows: [bandage.lint.api_bloat.EnumFact], item: u32) -> Option<bandage.lint.api_bloat.EnumFact> {
+    if bsearch_item(rows.len(), { i => rows[i].item }, item) is .Some(i) { .Some(rows[i]) } else { .None }
+}
+
+priv fn find_fn(rows: [bandage.lint.api_bloat.FnSigFact], item: u32) -> Option<bandage.lint.api_bloat.FnSigFact> {
+    if bsearch_item(rows.len(), { i => rows[i].item }, item) is .Some(i) { .Some(rows[i]) } else { .None }
+}
+
+priv fn resolve_callee(
+    p: bandage.project.Project,
+    g: bandage.graph.Graph,
+    mut resolve: bandage.graph.Resolver,
+    file: bandage.project.File,
+    ids: [u32],
+    here: bandage.graph.Node,
+    caller_sig: bandage.lint.api_bloat.FnSigFact,
+    cand: bandage.lint.api_bloat.ForwardCand,
+    mut path: Vec<u32>,
+) -> Option<u32> {
+    if !cand.is_method {
+        load_path(ids, file.api_bloat.syms.view_of(), cand.callee_from, cand.callee_to, mut path)
+        return resolve.exact(g, path.view_of(), here)
+    }
+    let method_sym = ids[file.api_bloat.syms[cand.callee_from.to_u64()].to_u64()]
+    // Try resolving via receiver parameter's declared nominal type (or `std.text` for `str`).
+    if cand.recv_param >= 0 {
+        let pi = caller_sig.param_from.to_u64() + cand.recv_param.to_u64()
+        if pi < caller_sig.param_to.to_u64() {
+            let pf = file.api_bloat.params[pi]
+            if pf.is_str {
+                if p.names.find("text") is .Some(text_sym) {
+                    path.clear()
+                    path.push(bandage.lex.STD)
+                    path.push(text_sym)
+                    path.push(method_sym)
+                    if resolve.exact(g, path.view_of(), here) is .Some(mnode) { return .Some(mnode) }
+                }
+            }
+            path.clear()
+            let i = pf.ty_from
+            while i < pf.ty_to && file.api_bloat.ty_syms[i.to_u64()] == bandage.lex.VIEW { i += 1 }
+            while i < pf.ty_to {
+                let s = file.api_bloat.ty_syms[i.to_u64()]
+                if (s & 0x8000_0000u32) != 0 { break }
+                if s == bandage.lex.DOT { i += 1; continue }
+                if s == bandage.lex.LT { break }
+                if i < pf.ty_to && s != bandage.lex.LBRACKET && s != bandage.lex.LPAREN {
+                    path.push(ids[s.to_u64()])
+                } else { break }
+                i += 1
+            }
+            if path.len() > 0 {
+                if resolve.exact(g, path.view_of(), here) is .Some(type_node_id) {
+                    let tn = g.nodes[type_node_id.to_u64()]
+                    let tf: view bandage.project.File = p.files[tn.file.to_u64()]
+                    let ti = tf.parsed.items[tn.item.to_u64()]
+                    path.clear()
+                    for sym in tf.parsed.namespaces[ti.ns.to_u64()] { path.push(sym) }
+                    for sym in tf.parsed.path(ti) { path.push(sym) }
+                    path.push(method_sym)
+                    if resolve.exact(g, path.view_of(), here) is .Some(mnode) { return .Some(mnode) }
+                }
+            }
+        }
+    }
+    // Fallback: unique resolved method use in `here` with matching leaf symbol.
+    let found: Option<u32> = .None
+    for link in g.uses_of(here) {
+        if !link.resolved(g) { continue }
+        let n = g.nodes[link.node.to_u64()]
+        if !(n.kind is .Fn) { continue }
+        let nf: view bandage.project.File = p.files[n.file.to_u64()]
+        let npath = nf.parsed.path(nf.parsed.items[n.item.to_u64()])
+        if npath.len() < 2 || npath[npath.len() - 1] != method_sym { continue }
+        if found is .Some(prev) && prev != link.node { return .None }
+        found = .Some(link.node)
+    }
+    found
+}
+
+priv fn shared_core_args_ok(
+    g: bandage.graph.Graph,
+    mut resolve: bandage.graph.Resolver,
+    ids: [u32],
+    facts: bandage.lint.api_bloat.Facts,
+    here: bandage.graph.Node,
+    cand: bandage.lint.api_bloat.ForwardCand,
+    mut path: Vec<u32>,
+) -> bool {
+    for ai in cand.arg_from..cand.arg_to {
+        let arg = facts.args[ai.to_u64()]
+        if arg.kind != 5 { continue }
+        load_path(ids, facts.syms.view_of(), arg.idx, arg.extra, mut path)
+        if resolve.exact(g, path.view_of(), here) is .Some(nid) {
+            if g.nodes[nid.to_u64()].kind is .Const { continue }
+        }
+        if path.len() >= 2 {
+            if resolve.exact(g, path[0..path.len() - 1], here) is .Some(en_id) {
+                if g.nodes[en_id.to_u64()].kind is .Enum { continue }
+            }
+        }
+        return false
+    }
+    true
+}
+
+priv fn judge_public_forward(
+    p: bandage.project.Project,
+    g: bandage.graph.Graph,
+    mut resolve: bandage.graph.Resolver,
+    file: bandage.project.File,
+    cfile: bandage.project.File,
+    here: bandage.graph.Node,
+    cn: bandage.graph.Node,
+    caller_sig: bandage.lint.api_bloat.FnSigFact,
+    callee_sig: bandage.lint.api_bloat.FnSigFact,
+    cand: bandage.lint.api_bloat.ForwardCand,
+    callee_label: str,
+    want_str_bytes: bool,
+    want_alias: bool,
+    want_twin: bool,
+    mut sink: bandage.finding.Sink,
+) {
+    if callee_sig.has_requires || caller_sig.forwards_fails != callee_sig.forwards_fails { return }
+    if !cand.type_args_identity { return }
+    let cids: [u32] = p.ids[file.batch.to_u64()].view_of()
+    let kids: [u32] = p.ids[cfile.batch.to_u64()].view_of()
+    let cfacts: view bandage.lint.api_bloat.Facts = file.api_bloat
+    let kfacts: view bandage.lint.api_bloat.Facts = cfile.api_bloat
+
+    if !generics_eq(g, mut resolve, cids, cfacts, here, caller_sig, kids, kfacts, cn, callee_sig) { return }
+    if !same_ty(g, mut resolve, cids, cfacts.ty_syms.view_of(), here, caller_sig.ret_from, caller_sig.ret_to,
+                kids, kfacts.ty_syms.view_of(), cn, callee_sig.ret_from, callee_sig.ret_to) { return }
+    if !clause_sets_eq(g, mut resolve, cids, cfacts, here, caller_sig.needs_from, caller_sig.needs_to,
+                       kids, kfacts, cn, callee_sig.needs_from, callee_sig.needs_to) { return }
+    if !clause_sets_eq(g, mut resolve, cids, cfacts, here, caller_sig.fails_from, caller_sig.fails_to,
+                       kids, kfacts, cn, callee_sig.fails_from, callee_sig.fails_to) { return }
+
+    let cp_len = (caller_sig.param_to - caller_sig.param_from).to_u64()
+    let kp_len = (callee_sig.param_to - callee_sig.param_from).to_u64()
+    let args_len = (cand.arg_to - cand.arg_from).to_u64()
+
+    // 1. StrToBytesForwarder and 2. TrivialAlias (equal arity).
+    if cp_len == kp_len && args_len == cp_len {
+        let str_to_bytes: u64 = 0
+        for i in 0..cp_len {
+            let cp = cfacts.params[caller_sig.param_from.to_u64() + i]
+            let kp = kfacts.params[callee_sig.param_from.to_u64() + i]
+            if cp.has_default && !kp.has_default { return }
+            let arg = cfacts.args[cand.arg_from.to_u64() + i]
+            if !(arg.kind is 0 | 1) || arg.idx.to_u64() != i { return }
+            if cp.binder != kp.binder { return }
+            if cp.binder == 0 && cp.is_str && kp.is_u8_slice {
+                str_to_bytes += 1
+            } else if !same_ty(g, mut resolve, cids, cfacts.ty_syms.view_of(), here, cp.ty_from, cp.ty_to,
+                               kids, kfacts.ty_syms.view_of(), cn, kp.ty_from, kp.ty_to) {
+                return
+            }
+        }
+        if str_to_bytes >= 1 {
+            if want_str_bytes {
+                emit_lint_hit(mut sink, file.path, .StrToBytesForwarder, cand.line, cand.owner,
+                    "public function `${cand.label}` only forwards `str` to `[u8]` on `$callee_label`; call `$callee_label` directly")
+            }
+            return
+        }
+        if cand.has_alias { return }
+        if want_alias {
+            emit_lint_hit(mut sink, file.path, .TrivialAlias, cand.line, cand.owner,
+                "public function `${cand.label}` is a trivial alias for `$callee_label`; remove `${cand.label}` and call `$callee_label` directly")
+        }
+        return
+    }
+
+    // 3. ForwardingTwin (callee takes more params; >= 1 filled default/constant arg).
+    if !want_twin || cand.has_alias { return }
+    if kp_len <= cp_len || args_len <= cp_len || args_len > kp_len { return }
+    for j in args_len..kp_len {
+        if !kfacts.params[callee_sig.param_from.to_u64() + j].has_default { return }
+    }
+    let next_param: u64 = 0
+    let filled: u64 = 0
+    let first_filled_zero = false
+    let non_trailing_fill = false
+    for ai in 0..args_len {
+        let arg = cfacts.args[cand.arg_from.to_u64() + ai]
+        let kp = kfacts.params[callee_sig.param_from.to_u64() + ai]
+        if arg.kind == 0 {
+            if arg.idx.to_u64() != next_param || next_param >= cp_len { return }
+            let cp = cfacts.params[caller_sig.param_from.to_u64() + next_param]
+            if cp.binder != kp.binder { return }
+            if !same_ty(g, mut resolve, cids, cfacts.ty_syms.view_of(), here, cp.ty_from, cp.ty_to,
+                        kids, kfacts.ty_syms.view_of(), cn, kp.ty_from, kp.ty_to) {
+                return
+            }
+            if filled > 0 { non_trailing_fill = true }
+            next_param += 1
+        } else if arg.kind == 3 && !arg.is_mut {
+            if filled == 0 { first_filled_zero = arg.extra != 0 }
+            filled += 1
+        } else {
+            return
+        }
+    }
+    if next_param != cp_len || filled == 0 { return }
+    if leaf_of(cand.label) == "new" && leaf_of(callee_label) == "with_capacity" && filled == 1 && first_filled_zero {
+        return
+    }
+    if adds_scalar_or_endian_slot(cand.label, callee_label) { return }
+    let hint = if non_trailing_fill {
+        "move the fixed parameter(s) to trailing defaulted position(s) on `$callee_label` and drop `${cand.label}`"
+    } else {
+        "give `$callee_label` defaulted parameter(s) and drop `${cand.label}`"
+    }
+    emit_lint_hit(mut sink, file.path, .ForwardingTwin, cand.line, cand.owner,
+        "public function `${cand.label}` only forwards to `$callee_label` with fixed default arguments; $hint")
+}
+
+priv fn generics_eq(
+    g: bandage.graph.Graph,
+    mut resolve: bandage.graph.Resolver,
+    aids: [u32], afacts: bandage.lint.api_bloat.Facts, ahere: bandage.graph.Node, asig: bandage.lint.api_bloat.FnSigFact,
+    bids: [u32], bfacts: bandage.lint.api_bloat.Facts, bhere: bandage.graph.Node, bsig: bandage.lint.api_bloat.FnSigFact,
+) -> bool {
+    if asig.gen_count != bsig.gen_count || asig.gen_linear_mask != bsig.gen_linear_mask { return false }
+    let a_bounds = (asig.bound_to - asig.bound_from).to_u64()
+    let b_bounds = (bsig.bound_to - bsig.bound_from).to_u64()
+    if a_bounds != b_bounds { return false }
+    if a_bounds == 0 { return true }
+    let pa: Vec<u32> = []
+    let pb: Vec<u32> = []
+    for i in asig.bound_from..asig.bound_to {
+        let ba = afacts.bounds[i.to_u64()]
+        load_path(aids, afacts.syms.view_of(), ba.target_from, ba.target_to, mut pa)
+        let ra = resolve.exact(g, pa.view_of(), ahere)
+        let hit = for j in bsig.bound_from..bsig.bound_to {
+            let bb = bfacts.bounds[j.to_u64()]
+            if ba.param_idx != bb.param_idx { continue }
+            load_path(bids, bfacts.syms.view_of(), bb.target_from, bb.target_to, mut pb)
+            let rb = resolve.exact(g, pb.view_of(), bhere)
+            let target_eq = match (ra, rb) {
+                (.Some(x), .Some(y)) => x == y
+                (.None, .None) => pa == pb
+                _ => false
+            }
+            if target_eq && same_ty(g, mut resolve, aids, afacts.ty_syms.view_of(), ahere, ba.arg_from, ba.arg_to,
+                                    bids, bfacts.ty_syms.view_of(), bhere, bb.arg_from, bb.arg_to) {
+                break true
+            }
+        } else { false }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn clause_sets_eq(
+    g: bandage.graph.Graph,
+    mut resolve: bandage.graph.Resolver,
+    aids: [u32], afacts: bandage.lint.api_bloat.Facts, ahere: bandage.graph.Node, afrom: u32, ato: u32,
+    bids: [u32], bfacts: bandage.lint.api_bloat.Facts, bhere: bandage.graph.Node, bfrom: u32, bto: u32,
+) -> bool {
+    if afrom == ato && bfrom == bto { return true }
+    if afrom == ato || bfrom == bto { return false }
+    let pa: Vec<u32> = []
+    let sa: Set<u64> = Set.new()
+    for i in afrom..ato {
+        let r = afacts.clause_paths[i.to_u64()]
+        load_path(aids, afacts.syms.view_of(), r.from, r.to, mut pa)
+        let key: u64 = if resolve.exact(g, pa.view_of(), ahere) is .Some(n) { n.to_u64() } else { 0x8000_0000_0000_0000u64 | pa[pa.len() - 1].to_u64() }
+        let _ = sa.insert(key)
+    }
+    let sb: Set<u64> = Set.new()
+    for i in bfrom..bto {
+        let r = bfacts.clause_paths[i.to_u64()]
+        load_path(bids, bfacts.syms.view_of(), r.from, r.to, mut pa)
+        let key: u64 = if resolve.exact(g, pa.view_of(), bhere) is .Some(n) { n.to_u64() } else { 0x8000_0000_0000_0000u64 | pa[pa.len() - 1].to_u64() }
+        let _ = sb.insert(key)
+    }
+    if sa.len() != sb.len() { return false }
+    for k in sa.items_view() { if !sb.contains(k) { return false } }
+    true
+}
+
+priv fn is_type_ident_sym(gsym: u32) -> bool {
+    gsym.to_u64() >= bandage.lex.SEEDS || gsym is bandage.lex.STD | bandage.lex.VEC | bandage.lex.OPTION | bandage.lex.RESULT
+        | bandage.lex.D_COPY | bandage.lex.D_DEFAULT | bandage.lex.D_EQ | bandage.lex.D_ORD
+        | bandage.lex.D_HASH | bandage.lex.D_SHOW | bandage.lex.SELF_TYPE
+}
+
+/// Canonicalize a normalized type token slice by resolving nominal paths to graph nodes.
+priv fn canon_ty(
+    g: bandage.graph.Graph,
+    mut resolve: bandage.graph.Resolver,
+    ids: [u32],
+    ty_syms: [u32],
+    here: bandage.graph.Node,
+    from: u32,
+    to: u32,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    let path: Vec<u32> = []
+    let i = from
+    while i < to {
+        let s = ty_syms[i.to_u64()]
+        if (s & 0x8000_0000u32) != 0 {
+            out.push(s)
+            i += 1
+            continue
+        }
+        let gsym = ids[s.to_u64()]
+        // Check if this starts a word or dotted word chain (not punctuation).
+        if is_type_ident_sym(gsym) {
+            path.clear()
+            path.push(gsym)
+            let j = i + 1
+            while j + 1 < to && ty_syms[j.to_u64()] == bandage.lex.DOT {
+                let ns = ty_syms[(j + 1).to_u64()]
+                if (ns & 0x8000_0000u32) != 0 { break }
+                path.push(ids[ns.to_u64()])
+                j += 2
+            }
+            if resolve.exact(g, path.view_of(), here) is .Some(nid) {
+                out.push(0x4000_0000u32 | nid)
+            } else if path.len() == 1 && resolve.exact(g, [bandage.lex.STD, path[0]], here) is .Some(nid) {
+                out.push(0x4000_0000u32 | nid)
+            } else {
+                for seg in path { out.push(seg) }
+            }
+            i = j
+            continue
+        }
+        out.push(gsym)
+        i += 1
+    }
+}
+
+priv fn same_ty(
+    g: bandage.graph.Graph,
+    mut resolve: bandage.graph.Resolver,
+    aids: [u32], asyms: [u32], ahere: bandage.graph.Node, afrom: u32, ato: u32,
+    bids: [u32], bsyms: [u32], bhere: bandage.graph.Node, bfrom: u32, bto: u32,
+) -> bool {
+    if afrom == ato && bfrom == bto { return true }
+    let ca: Vec<u32> = []
+    let cb: Vec<u32> = []
+    canon_ty(g, mut resolve, aids, asyms, ahere, afrom, ato, mut ca)
+    canon_ty(g, mut resolve, bids, bsyms, bhere, bfrom, bto, mut cb)
+    ca == cb
+}
+
+priv fn leaf_of(label: view str) -> view str {
+    let start: u64 = 0
+    let b: [u8] = label
+    for i in 0..b.len() { if b[i] == '.' { start = i + 1 } }
+    label[start..label.len()]
+}
+
+priv fn leaf_has_slot(leaf: view str, slot: view str) -> bool {
+    let b: [u8] = leaf
+    let sb: [u8] = slot
+    let start: u64 = 0
+    for i in 0..=b.len() {
+        if i == b.len() || b[i] == '_' {
+            if i - start == sb.len() {
+                let ok = for k in 0..sb.len() { if b[start + k] != sb[k] { break false } } else { true }
+                if ok { return true }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn adds_scalar_or_endian_slot(caller: view str, callee: view str) -> bool {
+    let cl = leaf_of(caller)
+    let kl = leaf_of(callee)
+    for slot in SCALAR_OR_ENDIAN_SLOTS {
+        if leaf_has_slot(cl, slot) && !leaf_has_slot(kl, slot) { return true }
+    }
+    false
+}

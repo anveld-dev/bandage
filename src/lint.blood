@@ -88,8 +88,12 @@ pub fn Code.enabled(c: Code, rule: bandage.rules.Rule) -> bool {
         .AmbientLibc => c.config.blood_repo && (c.input.path.starts_with("pkg/http/") || c.input.path.starts_with("pkg/ui/"))
         .MultiLetterGeneric => c.config.blood_repo && !c.in_tests && c.input.path.starts_with("std/")
         .BannedKnobName | .ErrorOtherVariant | .EndianSuffixMissing | .RetiredStdAlias
-        | .LexStutterError | .LexStutterType | .LexBannedSuffix | .LexOfPrefix | .LexMakeConstructor | .DeriveOutputConcat =>
+        | .LexStutterError | .LexStutterType | .LexBannedSuffix | .LexOfPrefix | .LexMakeConstructor | .DeriveOutputConcat
+        | .TooManyParams | .ResultStrReturn | .EnumNoneVariant | .ForwardingTwin | .StrToBytesForwarder
+        | .TrivialAlias | .TrivialIsPredicate | .DefaultBoilerplate | .IntoParamOrder | .LexTryParse | .SharedCoreFanIn =>
             c.config.lexicon && !c.in_tests
+        .RetiredCodenamePrefix | .MultiNamespaceFile | .MixedNamespaceDir =>
+            c.config.blood_repo && !c.in_tests
         _ => true
     }
 }

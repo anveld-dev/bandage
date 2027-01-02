@@ -1,0 +1,116 @@
+namespace bandage.lint.canon_tests
+
+priv fn run_with(src: str, path: str, lexicon: bool, blood_repo: bool) -> Vec<bandage.finding.Finding> needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    let cfg = bandage.config.Config.new()
+    cfg.lexicon = lexicon
+    cfg.blood_repo = blood_repo
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"demo\" }\n"),
+        (path.clone(), src.clone()),
+    ]
+    provide { bandage.source.Held(files.clone()) } {
+        bandage.check.run(bandage.project.build(bandage.source.of(files), cfg, [.Lint])?).findings
+    }
+}
+
+priv fn count_rule(hits: Vec<bandage.finding.Finding>, rule: bandage.rules.Rule) -> u64 {
+    let n: u64 = 0
+    for h in hits { if h.rule == rule { n += 1 } }
+    n
+}
+
+test "TooManyParams flags >=12 params, exempts 11, intrinsics, exports, tests, and stays off without lexicon" {
+    let src = "namespace demo
+pub fn twelve(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8) {}
+priv fn twelve_priv(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8) {}
+pub fn eleven(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8) {}
+@export(\"c_twelve\")
+pub fn exported(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8) {}
+pub fn intrin(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8) = @intrinsic(\"x\")
+"
+    provide { std.tasks.PoolTasks } {
+        assert count_rule(run_with(src, "src/a.blood", true, false)?, .TooManyParams) == 2
+        assert count_rule(run_with(src, "src/a.blood", false, false)?, .TooManyParams) == 0
+        assert count_rule(run_with(src, "src/a_tests.blood", true, false)?, .TooManyParams) == 0
+        // blood.* needs blood_repo too.
+        let bsrc = "namespace blood.demo\npub fn twelve(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8) {}\n"
+        assert count_rule(run_with(bsrc, "compiler/a.blood", true, false)?, .TooManyParams) == 0
+        assert count_rule(run_with(bsrc, "compiler/a.blood", true, true)?, .TooManyParams) == 1
+    }
+}
+
+test "EnumNoneVariant flags None on non-std.Option enums and stays off without lexicon" {
+    let src = "namespace demo
+pub enum Mode { None, Fast }
+priv enum Hidden { None, Slow }
+pub enum Clean { Absent, Fast }
+"
+    provide { std.tasks.PoolTasks } {
+        assert count_rule(run_with(src, "src/a.blood", true, false)?, .EnumNoneVariant) == 2
+        assert count_rule(run_with(src, "src/a.blood", false, false)?, .EnumNoneVariant) == 0
+        assert count_rule(run_with(src, "src/a_tests.blood", true, false)?, .EnumNoneVariant) == 0
+        let std_opt = "namespace std\npub enum Option<T> { None, Some(T) }\n"
+        assert count_rule(run_with(std_opt, "std/option.blood", true, false)?, .EnumNoneVariant) == 0
+    }
+}
+
+test "ResultStrReturn flags public Result<_, str> functions and ops, respects exemptions" {
+    let src = "namespace demo
+pub fn bad1(s: str) -> Result<u64, str> { .Err(\"x\") }
+pub fn bad2(s: str) -> std.Result<u64, str> { .Err(\"x\") }
+priv fn priv_ok(s: str) -> Result<u64, str> { .Err(\"x\") }
+pub fn typed_ok(s: str) -> Result<u64, u32> { .Err(1) }
+@export(\"c_res\")
+pub fn exp_ok(s: str) -> Result<u64, str> { .Err(\"x\") }
+pub service Svc {
+    fn op_bad() -> Result<u64, str>
+    priv fn op_priv() -> Result<u64, str>
+    fn op_sym() -> Result<u64, str> = \"c_op\"
+}
+extern service Ext {
+    fn op_ext() -> Result<u64, str>
+}
+"
+    provide { std.tasks.PoolTasks } {
+        assert count_rule(run_with(src, "src/a.blood", true, false)?, .ResultStrReturn) == 3
+        assert count_rule(run_with(src, "src/a.blood", false, false)?, .ResultStrReturn) == 0
+        // Local shadowing Result enum stays silent for bare Result<_, str>.
+        let shadow = "namespace demo\npub enum Result<T, E> { Ok(T), Err(E) }\npub fn f() -> Result<u64, str> { .Err(\"x\") }\n"
+        assert count_rule(run_with(shadow, "src/a.blood", true, false)?, .ResultStrReturn) == 0
+    }
+}
+
+test "IntoParamOrder flags options before mut sink on *_into/pack/drain" {
+    let src = "namespace demo
+pub struct ParseOptions { pub strict: bool = false }
+pub fn decode_into(x: [u8], options: ParseOptions, mut out: Vec<u8>) {}
+pub fn pack(x: [u8], cfg: ParseOptions, mut out: Vec<u8>) {}
+pub fn drain(x: [u8], opts: u32, mut out: Vec<u8>) {}
+pub fn good_into(x: [u8], mut out: Vec<u8>, options: ParseOptions = ParseOptions {}) {}
+pub fn push_into(x: [u8], options: ParseOptions, mut out: Vec<u8>) {}
+pub fn write_into(x: [u8], options: ParseOptions, mut out: Vec<u8>) {}
+pub fn decode_in_place(x: [u8], options: ParseOptions, mut out: Vec<u8>) {}
+priv fn priv_into(x: [u8], options: ParseOptions, mut out: Vec<u8>) {}
+"
+    provide { std.tasks.PoolTasks } {
+        assert count_rule(run_with(src, "src/a.blood", true, false)?, .IntoParamOrder) == 3
+        assert count_rule(run_with(src, "src/a.blood", false, false)?, .IntoParamOrder) == 0
+    }
+}
+
+test "RetiredCodenamePrefix flags k2_, qv2_, b2b_ only with blood_repo" {
+    let src = "namespace blood.demo
+pub fn k2_run() {}
+priv struct qv2_state { x: u64 }
+pub const b2b_flag: u64 = 1
+@export(\"k2_exp\")
+pub fn k2_exported() {}
+pub fn k2_intrin() = @intrinsic(\"x\")
+pub fn clean_run() {}
+"
+    provide { std.tasks.PoolTasks } {
+        assert count_rule(run_with(src, "compiler/a.blood", false, true)?, .RetiredCodenamePrefix) == 3
+        assert count_rule(run_with(src, "compiler/a.blood", true, false)?, .RetiredCodenamePrefix) == 0
+        assert count_rule(run_with(src, "compiler/a_tests.blood", false, true)?, .RetiredCodenamePrefix) == 0
+    }
+}

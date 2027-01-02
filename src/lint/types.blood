@@ -72,7 +72,7 @@ priv fn Known.read(mut k: Known, c: bandage.lint.Code) {
 
 /// Whether the function item is declared `= @intrinsic(..)`.
 priv fn is_intrinsic_decl(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
-    if has_body(t, item) { return false }
+    if bandage.lint.naming.has_body(t, item) { return false }
     let i = path_end(t, item.name_at)
     while i < item.to {
         if t.sym(i) == bandage.lex.ASSIGN && i + 2 < item.to && t.sym(i + 1) == bandage.lex.AT && t.text(i + 2) == "intrinsic" { return true }
@@ -206,10 +206,14 @@ priv fn type_end(t: bandage.tokens.Tokens, from: u32, limit: u32) -> u32 {
 
 /// Reports flags and texts that a caller can swap unnoticed.
 priv fn signatures(c: bandage.lint.Code, mut out: Vec<bandage.lint.Hit>) {
-    let bools: Option<u32> = if c.enabled(.BoolParamFlag) { c.t.names.find("bool") } else { .None }
+    let is_test = c.in_tests || bandage.source.is_test_path(c.input.path, true)
+    let bools: Option<u32> = if !is_test && c.enabled(.BoolParamFlag) { c.t.names.find("bool") } else { .None }
     let texts = !c.in_tests && c.enabled(.SwappableStrParams)
     if bools is .None && !texts { return }
-    for item in c.parsed.items { if item.kind is .Fn { signature(c, item, bools, texts, mut out) } }
+    for item in c.parsed.items {
+        if item.kind is .Fn { signature(c, item, bools, texts, mut out) }
+        else if bools is .Some(b) && item.kind is .Service | .Trait { op_bool_flags(c, item, b, mut out) }
+    }
 }
 
 priv fn signature(c: bandage.lint.Code, item: bandage.syntax.Item, bools: Option<u32>, texts: bool, mut out: Vec<bandage.lint.Hit>) {
@@ -225,18 +229,66 @@ priv fn signature(c: bandage.lint.Code, item: bandage.syntax.Item, bools: Option
         longest = std.num.max(longest, run)
     }
     let most = std.num.max(flags, places)
-    if most >= 2 && !(item.vis is .Priv) {
+    if most >= 2 && bandage.lint.naming.has_body(t, item) && !bandage.lint.naming.has_export_attr(c, item)
+        && (!(item.vis is .Priv) || bandage.lint.naming.lexicon_covers(c, item)) {
         c.flag(.BoolParamFlag, name_to - 1, "$most `bool` parameters can be swapped by mistake and still compile. Use an enum, or a struct that names each flag.", mut out)
     }
-    if texts && longest >= 4 && has_body(t, item) {
+    if texts && longest >= 4 && bandage.lint.naming.has_body(t, item) {
         c.flag(.SwappableStrParams, name_to - 1, "$longest `str` parameters in a row can be swapped by mistake and still compile. Group them in a struct or give them types of their own.", mut out)
     }
 }
 
-/// Whether the function does not end with its signature, as in `fn f() fails { E }`, or with `= @intrinsic(..)`.
-priv fn has_body(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
-    let last = item.to - 1
-    t.sym(last) == bandage.lex.RBRACE && !(t.sym(t.partner(last) - 1) is bandage.lex.NEEDS | bandage.lex.FAILS | bandage.lex.FROM)
+priv fn op_bool_flags(c: bandage.lint.Code, item: bandage.syntax.Item, bool_sym: u32, mut out: Vec<bandage.lint.Hit>) {
+    let t = c.t
+    if item.kind is .Service && bandage.lint.naming.is_extern_item(t, item) { return }
+    let check_priv = bandage.lint.naming.lexicon_covers(c, item)
+    if item.vis is .Priv && !check_priv { return }
+    let name_to = path_end(t, item.name_at)
+    let .Some(open) = bandage.lint.naming.find_body_brace(t, name_to, item.to) else { return }
+    let close = t.partner(open)
+    if close <= open || close >= item.to { return }
+    let i = open + 1
+    while i < close {
+        let (op_start, at, is_priv) = op_member_prefix(t, i, close)
+        i = at
+        if i + 1 < close && t.sym(i) == bandage.lex.FN && !t.tokens[i.to_u64()].raw() && t.is_word(i + 1) {
+            let op_at = i + 1
+            let p_open = bandage.lint.naming.after_generics(t, op_at + 1, close)
+            let k = p_open
+            let (flags, places): (u32, u32) = (0, 0)
+            if p_open < close && t.sym(p_open) == bandage.lex.LPAREN {
+                if !is_priv || check_priv {
+                    for p in params_of(c, op_at + 1, close) {
+                        let sym = if p.to == p.from + 1 { t.sym(p.from) } else { bandage.lex.BLANK }
+                        if sym == bool_sym { if p.by == bandage.lex.MUT { places += 1 } else { flags += 1 } }
+                    }
+                }
+                k = t.past(p_open)
+            }
+            let (next_i, has_symbol) = bandage.lint.naming.skip_op_tail(t, k, close)
+            let most = std.num.max(flags, places)
+            if most >= 2 && !has_symbol && (!is_priv || check_priv) {
+                c.flag(.BoolParamFlag, op_start, "$most `bool` parameters can be swapped by mistake and still compile. Use an enum, or a struct that names each flag.", mut out)
+            }
+            i = if next_i > i { next_i } else { i + 1 }
+        } else if i < close {
+            i = t.past(i)
+        }
+    }
+}
+
+priv fn op_member_prefix(t: bandage.tokens.Tokens, from: u32, close: u32) -> (u32, u32, bool) {
+    let i = from
+    while i < close && t.sym(i) == bandage.lex.AT { i = past_attr(t, i) }
+    let start = i
+    let is_priv = false
+    while i < close && !t.tokens[i.to_u64()].raw() {
+        let s = t.sym(i)
+        if s == bandage.lex.PRIV { is_priv = true; i += 1 }
+        else if s is bandage.lex.PUB | bandage.lex.EXTERN { i += 1 }
+        else { break }
+    }
+    (start, i, is_priv)
 }
 
 /// Judges each type that can be judged by its file. The others are left in `layouts`, with all that types elsewhere may ask.

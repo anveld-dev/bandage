@@ -36,8 +36,8 @@ bandage watch    # see what changed after each save
 
 ## Lint and fix
 
-`bandage lint` checks your whole project. It supports the 64 lint rules of
-Blood 0.0.28, but not yet the 15 that are new in 0.0.29, and picks up your `blood-lint.json`.
+`bandage lint` checks your whole project. It supports the 79 lint rules of
+Blood 0.0.30 and picks up your `blood-lint.json`.
 
 ```sh
 bandage lint src/cart.blood --fix --dry-run  # preview fixes in one file
@@ -47,8 +47,8 @@ bandage lint src/cart.blood --fix            # apply them
 You only need Blood to apply fixes. Bandage runs `blood check` on a copy first.
 If the check fails, your files stay untouched.
 
-On the source of Blood 0.0.28, Bandage matched **21,404 of 21,408 lint findings**.
-After an edit, Bandage took **358 ms** without a cache and `blood lint` took
+On the source of Blood 0.0.30, Bandage matched **22,717 of 22,746 lint findings**.
+After an edit to Blood 0.0.28, Bandage took **358 ms** without a cache and `blood lint` took
 **60.94 s** with a warm cache ([best of eight runs](docs/benchmarks.md#speed)).
 
 ## Common questions

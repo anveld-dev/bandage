@@ -288,3 +288,32 @@ fn f(nums: Vec<u64>, pts: Vec<lib.Point>, bares: Vec<lib.Bare>, flags: Vec<bool>
     ]
     assert loop_clone_lines(files) == []
 }
+
+test "cloning loop: cross-file functions returning Vec or str fire clone-in-loop" {
+    let helper = """
+namespace app
+pub fn make_bytes() -> Vec<u8> { [1u8, 2u8] }
+pub fn make_text() -> str { "hello" }
+pub fn use_both(a: Vec<u8>, b: str) -> u64 { a.len() + b.len() }
+"""
+    let main = """
+namespace app
+fn f(flags: Vec<bool>) {
+    let b1 = make_bytes()
+    let b2 = make_bytes()
+    let t1 = make_text()
+    let t2 = make_text()
+    for flag in flags {
+        let bv = if flag { b1.clone() } else { b2.clone() }
+        let tv = if flag { t1.clone() } else { t2.clone() }
+        let _ = use_both(bv, tv)
+    }
+}
+"""
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\" }")
+        ("helper.blood", helper)
+        ("main.blood", main)
+    ]
+    assert loop_clone_lines(files) == [8, 8, 9, 9]
+}

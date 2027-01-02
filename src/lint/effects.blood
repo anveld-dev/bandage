@@ -822,17 +822,34 @@ fn World.read_names(mut w: World, c: bandage.lint.Code, body: Body) {
     let tokens = c.t.tokens.view_of()
     // Inside the pattern of a `let` or a `for`.
     let in_pattern = false
+    let match_types: Vec<(u32, u32)> = []
     for i in body.from..body.to {
+        while match_types.len() > 0 && i >= match_types[match_types.len() - 1].0 { match_types.truncate(match_types.len() - 1) }
         let t = tokens[i.to_u64()]
         if !(t.kind() is .Word) {
-            if t.sym == bandage.lex.FAT_ARROW { w.read_pattern(c, body, i) } else if t.sym == bandage.lex.ASSIGN { in_pattern = false }
+            if t.sym == bandage.lex.FAT_ARROW {
+                let scrut = if match_types.len() > 0 { match_types[match_types.len() - 1].1 } else { 0 }
+                w.read_pattern(c, body, i, scrut)
+            } else if t.sym == bandage.lex.ASSIGN { in_pattern = false }
             continue
         }
         if is_member(tokens, i) { continue }
         if !t.raw() {
             if t.sym is bandage.lex.LET | bandage.lex.FOR { in_pattern = true; continue }
             if t.sym == bandage.lex.IN { in_pattern = false; continue }
-            if t.sym == bandage.lex.IS { w.read_tested(c, i + 1); continue }
+            if t.sym == bandage.lex.MATCH {
+                let s = if c.t.sym(i + 1) == bandage.lex.MOVE { i + 2 } else { i + 1 }
+                if c.t.is_word(s) && c.t.sym(s + 1) == bandage.lex.LBRACE {
+                    let st = w.type_of(c.t.sym(s))
+                    if st != 0 { match_types.push((c.t.partner(s + 1), st)) }
+                }
+                continue
+            }
+            if t.sym == bandage.lex.IS {
+                let st = if i > body.from && c.t.is_word(i - 1) && !is_member(tokens, i - 1) { w.type_of(c.t.sym(i - 1)) } else { 0 }
+                w.read_tested(c, i + 1, st)
+                continue
+            }
         }
         let next = c.t.sym(i + 1)
         if next is bandage.lex.LPAREN | bandage.lex.DOT | bandage.lex.LT { continue }
@@ -880,15 +897,54 @@ priv fn written_type(c: bandage.lint.Code, i: u32) -> u32 {
     if c.t.sym(open) == bandage.lex.LPAREN && (c.t.starts_line(c.t.after(open)) || c.t.sym(c.t.after(open)) == bandage.lex.SEMI) { at } else { 0 }
 }
 
+/// Extracts the payload type token for `.Some(v)` on `Option<T>` or `.Ok(v)`/`.Err(e)` on `Result<T, E>`.
+priv fn payload_type_in(c: bandage.lint.Code, scrut_type: u32, variant: view str) -> u32 {
+    if scrut_type == 0 { return 0 }
+    let end = type_end(c, scrut_type)
+    let outer = c.t.sym(end)
+    if c.t.sym(end + 1) != bandage.lex.LT { return 0 }
+    if variant == "Some" && outer == bandage.lex.OPTION { return end + 2 }
+    if outer != bandage.lex.RESULT { return 0 }
+    if variant == "Ok" { return end + 2 }
+    if variant == "Err" {
+        let at = end + 2
+        let depth: u32 = 0
+        while at.to_u64() < c.t.tokens.len() {
+            let sym = c.t.sym(at)
+            if depth == 0 && sym == bandage.lex.COMMA { return at + 1 }
+            if depth == 0 && sym is bandage.lex.GT | bandage.lex.SHR { return 0 }
+            if sym == bandage.lex.LT { depth += 1 }
+            else if sym == bandage.lex.GT { depth -= 1 }
+            else if sym == bandage.lex.SHR { if depth < 2 { return 0 }; depth -= 2 }
+            else if bandage.lex.is_open(sym) { at = c.t.after(at); continue }
+            at += 1
+        }
+    }
+    0
+}
+
 /// Notes the names in the pattern at `at`, after an `is`.
-priv fn World.read_tested(mut w: World, c: bandage.lint.Code, at: u32) {
+priv fn World.read_tested(mut w: World, c: bandage.lint.Code, at: u32, scrut_type: u32) {
     let i = at
     loop {
-        while c.t.sym(i) == bandage.lex.DOT || c.t.is_word(i) && !(c.t.sym(i) == bandage.lex.IF) { i += 1; if c.t.is_word(i) && c.t.is_word(i - 1) { return } }
+        let var_at: u32 = 0
+        while c.t.sym(i) == bandage.lex.DOT || c.t.is_word(i) && !(c.t.sym(i) == bandage.lex.IF) {
+            if c.t.is_word(i) { var_at = i }
+            i += 1
+            if c.t.is_word(i) && c.t.is_word(i - 1) { return }
+        }
         if c.t.sym(i) is bandage.lex.LPAREN | bandage.lex.LBRACE && !c.t.starts_line(i) {
-            for k in i + 1..c.t.partner(i) {
+            let close = c.t.partner(i)
+            let is_pat_brace = c.t.sym(i) == bandage.lex.LPAREN
+                || (i + 1 < close && (c.t.sym(i + 1) is bandage.lex.RBRACE | bandage.lex.DOTDOT
+                    || (c.t.is_word(i + 1) && c.t.sym(i + 2) is bandage.lex.COLON | bandage.lex.COMMA | bandage.lex.RBRACE)))
+            if !is_pat_brace { return }
+            let inner_ty = if c.t.sym(i) == bandage.lex.LPAREN && close == i + 2 && var_at != 0 {
+                payload_type_in(c, scrut_type, c.t.text(var_at))
+            } else { 0 }
+            for k in i + 1..close {
                 let is_name = c.t.is_word(k) && !c.t.tokens[k.to_u64()].is_upper()
-                if is_name && !(c.t.sym(k + 1) is bandage.lex.LPAREN | bandage.lex.DOT) { w.bind(c, c.t.sym(k), false, 0) }
+                if is_name && !(c.t.sym(k + 1) is bandage.lex.LPAREN | bandage.lex.DOT) { w.bind(c, c.t.sym(k), false, inner_ty) }
             }
             i = c.t.after(i)
         }
@@ -898,11 +954,16 @@ priv fn World.read_tested(mut w: World, c: bandage.lint.Code, at: u32) {
 }
 
 /// Gathers the names in the pattern or the parameters before the arrow at `arrow`, which start on its line or at a brace.
-priv fn World.read_pattern(mut w: World, c: bandage.lint.Code, body: Body, arrow: u32) {
+priv fn World.read_pattern(mut w: World, c: bandage.lint.Code, body: Body, arrow: u32, scrut_type: u32) {
     let i = arrow
     while i > body.from + 1 && arrow - i < 64 && !(c.t.sym(i - 1) is bandage.lex.FAT_ARROW | bandage.lex.SEMI) {
         i -= 1
-        if c.t.is_word(i) && !(c.t.sym(i + 1) is bandage.lex.LPAREN | bandage.lex.DOT | bandage.lex.LBRACE) && !is_member(c.t.tokens.view_of(), i) { w.bind(c, c.t.sym(i), true, 0) }
+        if c.t.is_word(i) && !(c.t.sym(i + 1) is bandage.lex.LPAREN | bandage.lex.DOT | bandage.lex.LBRACE) && !is_member(c.t.tokens.view_of(), i) {
+            let inner_ty: u32 = if scrut_type != 0 && i >= 2 && c.t.sym(i - 1) == bandage.lex.LPAREN && c.t.sym(i + 1) == bandage.lex.RPAREN && c.t.is_word(i - 2) {
+                payload_type_in(c, scrut_type, c.t.text(i - 2))
+            } else { 0 }
+            w.bind(c, c.t.sym(i), true, inner_ty)
+        }
         if c.t.starts_line(i) { return }
     }
 }
@@ -985,7 +1046,9 @@ pub fn std_needs(area: view str, kind: view str, name: view str) -> view str {
         "Log" | "log" => "Log"
         "tasks" => if name is "scope_cancelled" | "scope_watches" { "" } else { "Tasks Clock" }
         "test" => match kind {
-            "" => if name is "assert_eq" | "assert_eq_str" | "assert_msg" | "fail_msg" | "fail_msg_tag" | "expect" | "expect_at" | "skip" { "Asserts" } else { "Asserts Fs Env Process" }
+            "" => if name == "wait_until" { "Clock" }
+                else if name is "assert_eq" | "assert_eq_str" | "assert_msg" | "fail_msg" | "fail_msg_tag" | "expect" | "expect_at" | "skip" { "Asserts" }
+                else { "Asserts Fs Env Process" }
             "TempDir" => if name is "path" | "join" | "keep" { "" } else { "Fs Env" }
             "MemFs" => ""
             _ => "?"
@@ -1057,7 +1120,20 @@ priv fn raise(mut w: World, c: bandage.lint.Code, body: Body, at: u32, nest: Nes
     // The last word can be a variant, or a function that returns any failure.
     let is_type = tokens[last.to_u64()].is_upper()
     if is_type && (w.is_own_type(c, tokens, at, last, body.ns) || (last > at && w.has_variant(c, tokens, at, last - 2, body.ns, c.t.sym(last)) is .Some(true))) { use.raise_other(true); return }
-    if is_type || c.t.sym(last + 1) != bandage.lex.LPAREN || w.is_local(c, body, c.t.sym(at)) { use.raise_other(false); return }
+    if last == at && w.is_local(c, body, c.t.sym(at)) {
+        let of = w.type_of(c.t.sym(at))
+        if of != 0 && c.t.is_word(of) && !w.is_own_param(c, body, c.t.sym(of)) && !w.is_std_value(c, body, Callee { first: of, last: of }) {
+            let end = type_end(c, of)
+            let p = of
+            let marked = use.fails.mark(c.t.sym(p))
+            while p < end { p += 2; if use.fails.mark(c.t.sym(p)) { marked = true } }
+            if marked { return }
+            if w.is_own_type(c, tokens, of, end, body.ns) { use.raise_other(true); return }
+        }
+        use.raise_other(false)
+        return
+    }
+    if is_type || c.t.sym(last + 1) != bandage.lex.LPAREN { use.raise_other(false); return }
     if w.find(c, tokens, at, last, body.ns) is .Some(d) && w.decls[d].kind is .Fn { raise_result(w, c, d, w.decls[d].returns, mut use); return }
     if c.t.sym(at) == bandage.lex.STD {
         // If it is not listed as that, some name here is another one for it.
@@ -1267,6 +1343,22 @@ priv fn passed_on(mut w: World, c: bandage.lint.Code, body: Body, end: u32, mut 
     use.fails.use_all()
 }
 
+/// Whether `sym` is a generic type parameter declared on `decl`.
+priv fn is_decl_type_param(c: bandage.lint.Code, decl: bandage.syntax.Item, sym: u32) -> bool {
+    if !(decl.kind is .Fn) || !has_generics(c, decl) { return false }
+    let start = decl.name_at + (c.parsed.path(decl).len() * 2 - 1).to_u32()
+    let end = past_generics(c, start, decl.to)
+    let i = start + 1
+    while i < end {
+        if c.t.sym(i) == sym { return true }
+        while i < end && c.t.sym(i) != bandage.lex.COMMA {
+            i = if bandage.lex.is_open(c.t.sym(i)) { c.t.after(i) } else { i + 1 }
+        }
+        i += 1
+    }
+    false
+}
+
 /// Notes how the function `first..=last` may fail, or what its `Result` may have in it.
 priv fn fails_of_call(mut w: World, c: bandage.lint.Code, body: Body, f: Callee, mut use: Use) {
     let tokens = c.t.tokens.view_of()
@@ -1274,7 +1366,12 @@ priv fn fails_of_call(mut w: World, c: bandage.lint.Code, body: Body, f: Callee,
     let (first, last) = (f.first, f.last)
     if w.find(c, tokens, first, last, body.ns) is .Some(d) {
         if w.decls[d].open == 0 { use.fails.use_all() }
-        else if w.decls[d].fails != 0 || w.decls[d].forwards { raises(w, c, d, mut use) }
+        else if w.decls[d].fails != 0 { raises(w, c, d, mut use) }
+        else if w.decls[d].forwards {
+            raises(w, c, d, mut use)
+            if failure_in(c, w.decls[d].returns) is .Some(at) { raise_result(w, c, d, at, mut use) }
+            else if w.decls[d].returns != 0 && c.t.is_word(w.decls[d].returns) && is_decl_type_param(c, c.parsed.items[w.decls[d].item.to_u64()], c.t.sym(w.decls[d].returns)) { use.fails.use_all() }
+        }
         else if failure_in(c, w.decls[d].returns) is .Some(at) { raise_result(w, c, d, at, mut use) }
         // The `?` after an `Option` returns `.None`.
         else if c.t.sym(w.decls[d].returns) != bandage.lex.OPTION { use.fails.use_all() }

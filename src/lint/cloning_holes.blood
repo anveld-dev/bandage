@@ -254,6 +254,7 @@ priv fn Scan.judge_hole_site(s: Scan, ht: bandage.tokens.Tokens, dot: u32, owner
     // 1. Standard library borrower (e.g. `std.path.parent(x.clone())`).
     if is_std_borrower(ht, call_open) {
         let repeated = can_loop && s.is_same_each_turn(Site { dot: owner, group: owner_g }, Place { at: owner, end: owner + 1 }, w, turn)
+        if !repeated && (s.is_str_type(ty) || ty is .Unknown) && s.is_borrowed_text(w, Place { at: w.at, end: w.at + 1 }) { return }
         if repeated || c.enabled(.NeedlessClone) { emit_hole_hit(s, ht, place, call_name, owner, line, repeated, mut cache, mut out) }
         return
     }
@@ -268,6 +269,9 @@ priv fn Scan.judge_hole_site(s: Scan, ht: bandage.tokens.Tokens, dot: u32, owner
         }
         if !c.enabled(.NeedlessClone) { return }
         if (t.sym(type_at) is bandage.lex.VIEW | bandage.lex.LBRACKET) && s.is_disturbed_read(w, s.open, s.to) { return }
+        if !(t.sym(type_at) is bandage.lex.VIEW | bandage.lex.LBRACKET) && !s.is_intrinsic_fn(callee.item)
+            && t.is_word(type_at) && s.is_text_param_word(type_at, t.path_end(type_at), 0)
+            && s.is_borrowed_text(w, Place { at: w.at, end: w.at + 1 }) { return }
         emit_hole_hit(s, ht, place, call_name, owner, line, false, mut cache, mut out)
         return
     }
@@ -295,6 +299,6 @@ priv fn Scan.judge_hole_site(s: Scan, ht: bandage.tokens.Tokens, dot: u32, owner
     while at <= call_name { path.push(ht.sym(at)); at += 2 }
     b.calls.push(Call {
         item: s.item_index_fast(owner).to_u32(), line: ht.line(if method { call_name } else { first }), path, required: 1u32 << index, method
-        steady: !s.is_disturbed_read(w, s.open, s.to), hit
+        steady: !s.is_disturbed_read(w, s.open, s.to), borrowed_text: !repeated && s.is_borrowed_text(w, Place { at: w.at, end: w.at + 1 }), hit
     })
 }

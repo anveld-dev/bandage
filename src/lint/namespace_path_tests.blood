@@ -1,0 +1,57 @@
+namespace bandage.lint.namespace_path_tests
+
+priv fn run_repo(files: Vec<(str, str)>, blood_repo: bool) -> Vec<bandage.finding.Finding> needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    let cfg = bandage.config.Config.new()
+    cfg.blood_repo = blood_repo
+    let all: Vec<(str, str)> = [("package.blood", "Package { name: \"demo\" }\n")]
+    for (p, s) in files { all.push((p.clone(), s.clone())) }
+    provide { bandage.source.Held(all.clone()) } {
+        bandage.check.run(bandage.project.build(bandage.source.of(all), cfg, [.Lint])?).findings
+    }
+}
+
+priv fn count_rule(hits: Vec<bandage.finding.Finding>, rule: bandage.rules.Rule) -> u64 {
+    let n: u64 = 0
+    for h in hits { if h.rule == rule { n += 1 } }
+    n
+}
+
+test "MultiNamespaceFile flags files with 2+ namespaces under blood_repo roots only" {
+    let multi = "namespace a\npub fn f() {}\nnamespace b\npub fn g() {}\n"
+    let single = "namespace a\npub fn f() {}\n"
+    provide { std.tasks.PoolTasks } {
+        assert count_rule(run_repo([("pkg/x/m.blood", multi.clone()), ("pkg/x/s.blood", single)], true)?, .MultiNamespaceFile) == 2
+        assert count_rule(run_repo([("pkg/x/m.blood", multi.clone())], false)?, .MultiNamespaceFile) == 0
+        // Non-blood_repo root and test/examples paths stay silent.
+        assert count_rule(run_repo([("src/m.blood", multi.clone())], true)?, .MultiNamespaceFile) == 0
+        assert count_rule(run_repo([("pkg/x/m_tests.blood", multi.clone())], true)?, .MultiNamespaceFile) == 0
+        assert count_rule(run_repo([("pkg/x/examples/m.blood", multi)], true)?, .MultiNamespaceFile) == 0
+    }
+}
+
+test "MixedNamespaceDir flags non-plurality namespaces, or all on a tie" {
+    provide { std.tasks.PoolTasks } {
+        // Plurality: 2 files in `a`, 1 file in `b` -> only `b` is flagged (1 finding).
+        let plurality: Vec<(str, str)> = [
+            ("pkg/mix/f1.blood", "namespace a\npub fn f1() {}\n"),
+            ("pkg/mix/f2.blood", "namespace a\npub fn f2() {}\n"),
+            ("pkg/mix/f3.blood", "namespace b\npub fn f3() {}\n"),
+        ]
+        assert count_rule(run_repo(plurality, true)?, .MixedNamespaceDir) == 1
+        assert count_rule(run_repo(plurality, false)?, .MixedNamespaceDir) == 0
+
+        // Tie: 1 file in `a`, 1 file in `b` -> both are flagged (2 findings).
+        let tied: Vec<(str, str)> = [
+            ("pkg/tie/f1.blood", "namespace a\npub fn f1() {}\n"),
+            ("pkg/tie/f2.blood", "namespace b\npub fn f2() {}\n"),
+        ]
+        assert count_rule(run_repo(tied, true)?, .MixedNamespaceDir) == 2
+
+        // Clean directory: all files in `a` -> 0 findings.
+        let clean: Vec<(str, str)> = [
+            ("pkg/ok/f1.blood", "namespace a\npub fn f1() {}\n"),
+            ("pkg/ok/f2.blood", "namespace a\npub fn f2() {}\n"),
+        ]
+        assert count_rule(run_repo(clean, true)?, .MixedNamespaceDir) == 0
+    }
+}

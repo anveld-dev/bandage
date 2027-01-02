@@ -219,6 +219,11 @@ pub fn main() { let v: Vec<u8> = []; while v.len() < 30 { v.push(1) }; assert v.
     "todo_left_in_prod": """\
 @todo(\"b1234\") fn wip(x: u64) -> u64 { x }
 pub fn main() { assert wip(3) == 3 }""",
+    "omitted_default_field": """\
+@derive(Copy)
+struct Config { a: u64, c: u64 = 10 }
+fn read_a(x: Config) -> u64 { let Config { a } = x; a }
+pub fn main() { assert read_a(Config { a: 1 }) == 1 }""",
 }
 
 CLEAN = {
@@ -357,6 +362,29 @@ fn pack(x: Option<str>, mut out: Vec<u8>) { if x is .Some(v) { bind.Pack.pack(v,
     "pkg/core/hash.blood": """namespace core
 const KEY_DOMAIN: str = "blood.bandage.v1"
 """,
+    "pkg/style/api.blood": """namespace style
+pub const DEFAULT_LIMIT: u64 = 10
+pub struct Opts { pub a: u64 = 1 }
+pub enum Mode { None, Fast }
+pub fn Mode.is_fast(m: Mode) -> bool { m is .Fast }
+pub fn Opts.default() -> Opts { Opts {} }
+pub fn try_parse_num(s: str) -> Option<u64> { .None }
+pub fn res_str(s: str) -> Result<u64, str> { .Err("bad") }
+pub fn many(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8, j: u8, k: u8, l: u8) {}
+pub fn decode_into(x: [u8], options: Opts, mut out: Vec<u8>) {}
+pub fn hash_bytes(b: [u8]) -> u64 { 0 }
+pub fn hash_str(s: str) -> u64 { hash_bytes(s) }
+pub fn hash_alias(b: [u8]) -> u64 { hash_bytes(b) }
+pub fn open_with(p: str, n: u32) -> u64 { 0 }
+pub fn open(p: str) -> u64 { open_with(p, 0) }
+priv fn core_step(x: u32, m: u32) -> u32 { x + m }
+pub fn step_a(x: u32) -> u32 { core_step(x, 1) }
+pub fn step_b(x: u32) -> u32 { core_step(x, 2) }
+pub fn step_c(x: u32) -> u32 { core_step(x, 3) }
+pub fn k2_legacy() {}
+namespace style.extra
+pub fn extra_item() {}
+""",
 }
 
 REPO_RULES = {
@@ -364,9 +392,16 @@ REPO_RULES = {
     "error-other-variant", "feature-other", "lex-banned-suffix", "lex-make-constructor",
     "lex-of-prefix", "lex-stutter-error", "lex-stutter-type", "multi-letter-generic",
     "retired-std-alias", "wildcard-enum-match",
+    "too-many-params", "result-str-return", "enum-none-variant", "retired-codename-prefix",
+    "forwarding-twin", "str-to-bytes-forwarder", "trivial-alias", "trivial-is-predicate",
+    "default-boilerplate", "into-param-order", "lex-try-parse", "shared-core-fan-in",
+    "multi-namespace-file", "mixed-namespace-dir",
 }
 # Those that `blood_repo` turns on. The others are naming conventions and need `lexicon`.
-FOLDER_RULES = {"ambient-libc", "feature-other", "multi-letter-generic", "wildcard-enum-match"}
+FOLDER_RULES = {
+    "ambient-libc", "feature-other", "multi-letter-generic", "wildcard-enum-match",
+    "retired-codename-prefix", "multi-namespace-file", "mixed-namespace-dir",
+}
 KEY_RULES = {"cache-key-" + code for code in (
     "domain-literal", "duplicate-domain", "push-str-in-hash", "raw-blake3", "silent-some-pack",
     "sort-in-hash", "truncated-digest", "zero-hash-in-hash",

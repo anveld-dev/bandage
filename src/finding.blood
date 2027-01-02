@@ -64,11 +64,11 @@ pub fn Finding.push_text(f: Finding, prefix: str, mut out: std.bytes.Bytes) {
 pub fn Finding.home(f: Finding) -> u64 { for i in 0..f.related.len() { if f.related[i].path == f.path && f.related[i].line == f.line { break i } } else { f.related.len() } }
 
 /// Collects findings, dropping the ones whose rule is off.
-pub struct Sink { priv severity: [bandage.rules.Severity; 92], priv is_set: [bool; 92], pub out: Vec<Finding> }
+pub struct Sink { priv severity: [bandage.rules.Severity; 107], priv is_set: [bool; 107], pub out: Vec<Finding> }
 
 pub fn Sink.new(config: bandage.config.Config) -> Sink {
-    let severity: [bandage.rules.Severity; 92] = [.Off; 92]
-    let is_set: [bool; 92] = [false; 92]
+    let severity: [bandage.rules.Severity; 107] = [.Off; 107]
+    let is_set: [bool; 107] = [false; 107]
     for i in 0..bandage.rules.COUNT {
         severity[i] = config.severity_of(bandage.rules.TABLE[i].rule)
         is_set[i] = config.is_set[i]

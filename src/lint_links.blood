@@ -46,9 +46,48 @@ priv fn copies(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: 
     for d in parsed.derives(parsed.items[n.item.to_u64()]) { if d == bandage.lex.D_COPY { break true } } else { false }
 }
 
+/// Whether a function or const's declared type is a built-in heap-owning type
+/// (`str`, `Vec<...>`, `Map<...>`, `Set<...>`) that `concrete_type` skips because
+/// it is built-in or generic.
+priv fn declared_owns_builtin(p: bandage.project.Project, source: bandage.graph.Node) -> bool {
+    let parsed: view bandage.syntax.Parsed = p.files[source.file.to_u64()].parsed
+    let item = parsed.items[source.item.to_u64()]
+    let words = parsed.subject(item)
+    if words.len() == 0 { return false }
+    let i: u64 = if source.kind is .Fn { 1 } else { 0 }
+    if source.kind is .Fn {
+        if i < words.len() && words[i] == bandage.lex.LT {
+            let depth: u32 = 1
+            i += 1
+            while i < words.len() && depth > 0 {
+                if words[i] == bandage.lex.LT { depth += 1 }
+                else if words[i] == bandage.lex.GT { depth -= 1 }
+                i += 1
+            }
+        }
+        while i < words.len() && words[i] != bandage.lex.ARROW { i += 1 }
+        if i + 1 >= words.len() { return false }
+        i += 1
+    } else if !(source.kind is .Const) { return false }
+    if words[i] is bandage.lex.VIEW | bandage.lex.MUT { return false }
+    if words[i] == bandage.lex.STR { return true }
+    if words[i] == bandage.lex.STD && i + 2 < words.len() && words[i + 1] == bandage.lex.DOT { i += 2 }
+    let sym = words[i]
+    sym == bandage.lex.VEC || p.names.text_of(sym) is "Map" | "Set" | "OrderedMap" | "VecDeque" | "BTreeMap" | "BTreeSet"
+}
+
 /// Whether the type owns heap storage according to its declaring file.
 priv fn owns_type(p: bandage.project.Project, g: bandage.graph.Graph, mut resolve: bandage.graph.Resolver,
                   here: bandage.graph.Node, origin: bandage.lint.cloning.Origin, mut path: Vec<u32>) -> bool {
+    if origin is .Constant | .Result {
+        if resolve.exact(g, path.view_of(), here) is .Some(found) {
+            let source = g.nodes[found.to_u64()]
+            if ((origin is .Constant && source.kind is .Const) || (origin is .Result && source.kind is .Fn))
+                && declared_owns_builtin(p, source) {
+                return true
+            }
+        }
+    }
     let .Some(n) = concrete_type(p, g, mut resolve, here, origin, mut path) else { return false }
     let classes = p.files[n.file.to_u64()].borrows.classes.view_of()
     n.item.to_u64() < classes.len() && classes[n.item.to_u64()] is .Owns
@@ -109,15 +148,15 @@ priv fn standard_inputs(p: bandage.project.Project, path: [u32]) -> Option<banda
     if path.len() != 3 || path[0] != bandage.lex.STD { return .None }
     let name = p.names.text_of(path[2])
     // The low bit is the first parameter. Numeric parameters need no clone.
-    let reads: u32 = match p.names.text_of(path[1]) {
-        "sys" if name == "write_text" => 0b11
-        "Tape" if name is "replaying" | "replaying_strict" | "used_draws" => 0b1
-        "tape" if name is "decode_token" | "check_exact" | "delete_span" | "replace_slot" => 0b1
-        "tape" if name == "shortlex_lt" => 0b11
-        "tape" if name == "replay_token" => 0b101
+    let (reads, text): (u32, u32) = match p.names.text_of(path[1]) {
+        "sys" if name == "write_text" => (0b11, 0b11)
+        "Tape" if name is "replaying" | "replaying_strict" | "used_draws" => (0b1, 0)
+        "tape" if name is "decode_token" | "check_exact" | "delete_span" | "replace_slot" => (0b1, 0)
+        "tape" if name == "shortlex_lt" => (0b11, 0)
+        "tape" if name == "replay_token" => (0b101, 0)
         _ => return .None
     }
-    .Some(bandage.lint.cloning.Slots { reads })
+    .Some(bandage.lint.cloning.Slots { reads, text })
 }
 
 /// Resolve the function first. A service operation's signature is stored on the service.
@@ -167,7 +206,8 @@ fn borrowed_arguments(p: bandage.project.Project, g: bandage.graph.Graph, mut si
             path.clear()
             for sym in q.path { path.push(ids[sym.to_u64()]) }
             let .Some(bits) = inputs(p, g, mut resolve, here, q, path.view_of()) else { continue }
-            if (bits.reads & q.required) != q.required || ((bits.views & q.required) != 0 && !q.steady) { continue }
+            if (bits.reads & q.required) != q.required || ((bits.views & q.required) != 0 && !q.steady)
+                || ((bits.text & q.required) != 0 && q.borrowed_text) { continue }
             sink.lint(file.path, q.hit, 0, q.hit.message)
         }
         if file.borrows.loops.len() == 0 { continue }
@@ -241,5 +281,47 @@ fn check_receivers(p: bandage.project.Project, g: bandage.graph.Graph, mut sink:
             if matches_receiver(p, g, kinds, d.on) { sink.lint(file.path, d.hit, 0, d.hit.message) }
         }
         q.hashes.judge({ on => matches_receiver(p, g, kinds, on) }, { h => sink.lint(file.path, h, 0, h.message) })
+    }
+}
+
+fn check_patterns(p: bandage.project.Project, g: bandage.graph.Graph, mut sink: bandage.finding.Sink) {
+    let resolve = bandage.graph.Resolver.new()
+    let path: Vec<u32> = []
+    let written: Vec<u32> = []
+    let missing: Vec<str> = []
+    for i in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[i]
+        if !file.patterns.pending() { continue }
+        let ids: view Vec<u32> = p.ids[file.batch.to_u64()]
+        for q in file.patterns.checks {
+            if q.item.to_u64() >= file.parsed.items.len() { continue }
+            let here = g.nodes[(g.first[i] + q.item).to_u64()]
+            path.clear()
+            for sym in q.path { path.push(ids[sym.to_u64()]) }
+            let .Some(target) = resolve.exact(g, path.view_of(), here) else { continue }
+            let n = g.nodes[target.to_u64()]
+            if !(n.kind is .Struct) { continue }
+            let tf: view bandage.project.File = p.files[n.file.to_u64()]
+            let decl_defaults = tf.patterns.defaults_of(n.item)
+            if decl_defaults.len() == 0 { continue }
+            let tids: view Vec<u32> = p.ids[tf.batch.to_u64()]
+            written.clear()
+            for f in q.fields { written.push(ids[f.to_u64()]) }
+            missing.clear()
+            for df in decl_defaults {
+                let gsym = tids[df.to_u64()]
+                let covered = for w in written { if w == gsym { break true } } else { false }
+                if !covered { missing.push("`${p.names.text_of(gsym)}`") }
+            }
+            if missing.len() == 0 { continue }
+            let type_name = g.name_of(p.names, target)
+            let joined = std.text.join(missing, ", ")
+            let noun = if missing.len() == 1 { "field" } else { "fields" }
+            let message = "struct pattern on `$type_name` omits defaulted $noun $joined without `..`"
+            let hit = bandage.lint.Hit {
+                rule: .OmittedDefaultField, line: q.line, name: q.owner.clone(), message, advisory: true, edit: .None
+            }
+            sink.lint(file.path, hit, 0, hit.message)
+        }
     }
 }

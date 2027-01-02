@@ -1,0 +1,384 @@
+/// `omitted-default-field`: advises when a braced struct pattern with at least one written
+/// field in `let`, `for`, or `match` omits a field that declares a default value, without `..`.
+namespace bandage.lint.patterns
+
+/// A struct item in this file that declares at least one defaulted field (excluding unions).
+@derive(Copy)
+pub struct StructDefaults {
+    pub item: u32
+    pub from: u32
+    pub to: u32
+}
+
+/// A braced struct pattern with >= 1 written field and no `..`, awaiting cross-file resolution.
+pub struct PatternCheck {
+    pub item: u32
+    pub line: u32
+    pub owner: str
+    pub path: Vec<u32>
+    pub fields: Vec<u32>
+}
+
+pub struct Patterns {
+    pub structs: Vec<StructDefaults> = []
+    pub defaults: Vec<u32> = []
+    pub checks: Vec<PatternCheck> = []
+}
+
+pub fn Patterns.new() -> Patterns { Patterns {} }
+
+pub fn Patterns.pending(p: Patterns) -> bool { p.checks.len() > 0 }
+
+pub fn Patterns.mark_used(p: Patterns, mut used: Vec<bool>) {
+    for sym in p.defaults { used[sym.to_u64()] = true }
+    for q in p.checks {
+        for sym in q.path { used[sym.to_u64()] = true }
+        for sym in q.fields { used[sym.to_u64()] = true }
+    }
+}
+
+/// Defaulted field symbols declared on struct `item`, or empty if none.
+pub fn Patterns.defaults_of(p: Patterns, item: u32) -> [u32] from { p } {
+    let (lo, hi) = (0u64, p.structs.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.structs[mid].item < item { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.structs.len() && p.structs[lo].item == item {
+        let s = p.structs[lo]
+        p.defaults.view_of()[s.from.to_u64()..s.to.to_u64()]
+    } else {
+        p.defaults.view_of()[0..0]
+    }
+}
+
+/// Collect struct default-field declarations and struct pattern sites in `c`.
+pub fn collect(c: bandage.lint.Code, mut p: Patterns) {
+    collect_struct_defaults(c, mut p)
+    if !c.enabled(.OmittedDefaultField) { return }
+    collect_pattern_checks(c, mut p)
+}
+
+priv fn is_union_struct(t: bandage.tokens.Tokens, item: bandage.syntax.Item) -> bool {
+    let i = item.from
+    while i < item.name_at {
+        if t.sym(i) == bandage.lex.REPR && i + 2 < item.name_at
+            && t.sym(i + 1) == bandage.lex.LPAREN && t.text(i + 2) == "union" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn collect_struct_defaults(c: bandage.lint.Code, mut p: Patterns) {
+    let t = c.t
+    let items = c.parsed.items.view_of()
+    for k in 0..items.len() {
+        let item = items[k]
+        if !(item.kind is .Struct) || is_union_struct(t, item) { continue }
+        let members = c.parsed.members_of(item)
+        if members.len() == 0 { continue }
+        let from = p.defaults.len().to_u32()
+        for m in 0..members.len() {
+            let mem = members[m]
+            let limit = if m + 1 < members.len() { members[m + 1].at } else { item.to }
+            if member_has_default(t, mem.at, limit) {
+                p.defaults.push(mem.name)
+            }
+        }
+        let to = p.defaults.len().to_u32()
+        if to > from { p.structs.push(StructDefaults { item: k.to_u32(), from, to }) }
+    }
+}
+
+priv fn member_has_default(t: bandage.tokens.Tokens, at: u32, limit: u32) -> bool {
+    if at + 2 >= limit || t.sym(at + 1) != bandage.lex.COLON { return false }
+    let i = at + 2
+    while i < limit {
+        let sym = t.sym(i)
+        if sym == bandage.lex.ASSIGN { return true }
+        if sym is bandage.lex.COMMA | bandage.lex.RBRACE { return false }
+        if sym == bandage.lex.LT {
+            i = skip_angles(t, i, limit)
+            continue
+        }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    false
+}
+
+priv fn skip_angles(t: bandage.tokens.Tokens, open: u32, limit: u32) -> u32 {
+    let i = open + 1
+    let depth: u32 = 1
+    while i < limit && depth > 0 {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LT { depth += 1; i += 1 }
+        else if sym == bandage.lex.GT { depth -= 1; i += 1 }
+        else if sym == bandage.lex.SHR {
+            if depth <= 2 { return i + 1 }
+            depth -= 2
+            i += 1
+        } else if sym is bandage.lex.SEMI | bandage.lex.ASSIGN | bandage.lex.LBRACE | bandage.lex.RBRACE {
+            return i
+        } else if bandage.lex.is_open(sym) {
+            i = t.after(i)
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// Extract the `for Type` path of an `impl` item for resolving `Self { ... }` patterns.
+priv fn impl_target_path(c: bandage.lint.Code, item: bandage.syntax.Item) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !(item.kind is .Impl) { return out }
+    let t = c.t
+    let i = item.from
+    while i < item.to {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LBRACE { break }
+        if sym == bandage.lex.FOR && !t.tokens[i.to_u64()].raw() && i + 1 < item.to && t.is_word(i + 1) {
+            let at = i + 1
+            let end = t.path_end(at)
+            let k = at
+            while k <= end { out.push(t.sym(k)); k += 2 }
+            break
+        }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    out
+}
+
+priv fn collect_pattern_checks(c: bandage.lint.Code, mut p: Patterns) {
+    let t = c.t
+    let items = c.parsed.items.view_of()
+    for f in c.parsed.funcs {
+        if f.body >= f.to || t.sym(f.body) != bandage.lex.LBRACE { continue }
+        let close = t.partner(f.body)
+        let impl_path = impl_target_path(c, items[f.item.to_u64()])
+        scan_body(c, f.body + 1, close, f.item, impl_path.view_of(), mut p)
+    }
+    for k in 0..items.len() {
+        let item = items[k]
+        if !(item.kind is .Test) { continue }
+        let i = item.name_at + 1
+        while i < item.to && t.sym(i) != bandage.lex.LBRACE { i += 1 }
+        if i < item.to && t.sym(i) == bandage.lex.LBRACE {
+            scan_body(c, i + 1, t.partner(i), k.to_u32(), [], mut p)
+        }
+    }
+}
+
+priv fn is_kw(t: bandage.tokens.Tokens, i: u32, sym: u32) -> bool {
+    t.sym(i) == sym && !t.tokens[i.to_u64()].raw() && (i == 0 || t.sym(i - 1) != bandage.lex.DOT)
+}
+
+priv fn scan_body(c: bandage.lint.Code, from: u32, to: u32, item_idx: u32, impl_path: [u32], mut p: Patterns) {
+    let t = c.t
+    let i = from
+    while i < to {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LET && is_kw(t, i, bandage.lex.LET) {
+            let pat_start = i + 1
+            if pat_start < to && is_kw(t, pat_start, bandage.lex.ASSERT) { pat_start += 1 }
+            let pat_end = find_top_level(t, pat_start, to, bandage.lex.ASSIGN, bandage.lex.SEMI)
+            if pat_end < to && t.sym(pat_end) == bandage.lex.ASSIGN {
+                scan_pattern(c, pat_start, pat_end, item_idx, impl_path, mut p)
+                i = pat_end + 1
+                continue
+            }
+        } else if sym == bandage.lex.FOR && is_kw(t, i, bandage.lex.FOR) {
+            let pat_start = i + 1
+            let pat_end = find_top_level(t, pat_start, to, bandage.lex.IN, bandage.lex.SEMI)
+            if pat_end < to && t.sym(pat_end) == bandage.lex.IN {
+                scan_pattern(c, pat_start, pat_end, item_idx, impl_path, mut p)
+                i = pat_end + 1
+                continue
+            }
+        } else if sym == bandage.lex.MATCH && is_kw(t, i, bandage.lex.MATCH) {
+            let open = find_match_brace(t, i + 1, to)
+            if open < to && t.sym(open) == bandage.lex.LBRACE {
+                let close = t.partner(open)
+                scan_body(c, i + 1, open, item_idx, impl_path, mut p)
+                scan_match_arms(c, open + 1, close, item_idx, impl_path, mut p)
+                i = close + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn find_top_level(t: bandage.tokens.Tokens, from: u32, to: u32, target: u32, stop: u32) -> u32 {
+    let i = from
+    while i < to {
+        let sym = t.sym(i)
+        if sym == target || sym == stop { return i }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    to
+}
+
+/// Find the `{` opening a `match` arm block, skipping `{ ... }` struct literals in the scrutinee.
+priv fn find_match_brace(t: bandage.tokens.Tokens, from: u32, to: u32) -> u32 {
+    let i = from
+    while i < to {
+        let sym = t.sym(i)
+        if sym == bandage.lex.LBRACE {
+            // A struct literal in the scrutinee is preceded by an uppercase word and contains `:`/`..`/`}` without `=>`.
+            let close = t.partner(i)
+            let is_arm_block = has_top_fat_arrow(t, i + 1, close) || close == i + 1
+            if is_arm_block { return i }
+            i = close + 1
+            continue
+        }
+        if sym == bandage.lex.SEMI { return to }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    to
+}
+
+priv fn has_top_fat_arrow(t: bandage.tokens.Tokens, from: u32, to: u32) -> bool {
+    let i = from
+    while i < to {
+        let sym = t.sym(i)
+        if sym == bandage.lex.FAT_ARROW { return true }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    false
+}
+
+priv fn scan_match_arms(c: bandage.lint.Code, from: u32, to: u32, item_idx: u32, impl_path: [u32], mut p: Patterns) {
+    let t = c.t
+    let cur = from
+    while cur < to {
+        // Find top-level `=>` for this arm.
+        let arrow = cur
+        while arrow < to && t.sym(arrow) != bandage.lex.FAT_ARROW {
+            arrow = if bandage.lex.is_open(t.sym(arrow)) { t.after(arrow) } else { arrow + 1 }
+        }
+        if arrow >= to { break }
+        // Stop pattern before a top-level `if` guard.
+        let pat_end = find_top_level(t, cur, arrow, bandage.lex.IF, bandage.lex.FAT_ARROW)
+        scan_pattern(c, cur, pat_end, item_idx, impl_path, mut p)
+        if pat_end < arrow { scan_body(c, pat_end + 1, arrow, item_idx, impl_path, mut p) }
+        // Find end of arm body.
+        let body_start = arrow + 1
+        let body_end = arm_body_end(t, body_start, to)
+        scan_body(c, body_start, body_end, item_idx, impl_path, mut p)
+        cur = if body_end < to && t.sym(body_end) == bandage.lex.COMMA { body_end + 1 } else { body_end }
+    }
+}
+
+priv fn arm_body_end(t: bandage.tokens.Tokens, from: u32, to: u32) -> u32 {
+    if from >= to { return to }
+    if t.sym(from) == bandage.lex.LBRACE {
+        return t.after(from)
+    }
+    let i = from
+    while i < to {
+        let sym = t.sym(i)
+        if sym == bandage.lex.COMMA { return i }
+        if sym == bandage.lex.LT && i > from && t.is_word(i - 1) {
+            i = skip_angles(t, i, to)
+            continue
+        }
+        if i > from && t.starts_line(i) {
+            let cont = sym is bandage.lex.AND | bandage.lex.OR | bandage.lex.COALESCE | bandage.lex.ELSE | bandage.lex.CATCH | bandage.lex.QUEST
+                || (sym == bandage.lex.DOT && i + 1 < to && t.is_word(i + 1) && !t.tokens[(i + 1).to_u64()].is_upper())
+            if !cont { return i }
+        }
+        i = if bandage.lex.is_open(sym) { t.after(i) } else { i + 1 }
+    }
+    to
+}
+
+priv fn scan_pattern(c: bandage.lint.Code, from: u32, to: u32, item_idx: u32, impl_path: [u32], mut p: Patterns) {
+    let t = c.t
+    let i = from
+    while i < to {
+        let sym = t.sym(i)
+        if sym is bandage.lex.LPAREN | bandage.lex.LBRACKET {
+            let close = t.partner(i)
+            scan_pattern(c, i + 1, close, item_idx, impl_path, mut p)
+            i = close + 1
+            continue
+        }
+        if sym == bandage.lex.DOT && i + 1 < to && t.is_word(i + 1) {
+            let after = i + 2
+            if after < to && t.sym(after) == bandage.lex.LBRACE {
+                let close = t.partner(after)
+                scan_braced_subpats(c, after + 1, close, item_idx, impl_path, mut p)
+                i = close + 1
+                continue
+            }
+            i = after
+            continue
+        }
+        if t.is_word(i) {
+            let end = t.path_end(i)
+            let after = end + 1
+            if after < to && t.sym(after) == bandage.lex.LBRACE {
+                let close = t.partner(after)
+                check_braced_struct_pat(c, i, end, after, close, item_idx, impl_path, mut p)
+                i = close + 1
+                continue
+            }
+            i = after
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn scan_braced_subpats(c: bandage.lint.Code, from: u32, close: u32, item_idx: u32, impl_path: [u32], mut p: Patterns) {
+    let t = c.t
+    let cur = from
+    while cur < close {
+        let end = find_top_level(t, cur, close, bandage.lex.COMMA, bandage.lex.RBRACE)
+        if t.sym(cur) != bandage.lex.DOTDOT {
+            let at = if t.sym(cur) is bandage.lex.MUT | bandage.lex.MOVE { cur + 1 } else { cur }
+            if at + 2 <= end && t.is_word(at) && t.sym(at + 1) == bandage.lex.COLON {
+                scan_pattern(c, at + 2, end, item_idx, impl_path, mut p)
+            }
+        }
+        cur = if end < close && t.sym(end) == bandage.lex.COMMA { end + 1 } else { end }
+    }
+}
+
+priv fn check_braced_struct_pat(c: bandage.lint.Code, first: u32, end: u32, open: u32, close: u32,
+                                item_idx: u32, impl_path: [u32], mut p: Patterns) {
+    let t = c.t
+    let has_rest = false
+    let fields: Vec<u32> = []
+    let cur = open + 1
+    while cur < close {
+        let fend = find_top_level(t, cur, close, bandage.lex.COMMA, bandage.lex.RBRACE)
+        if t.sym(cur) == bandage.lex.DOTDOT {
+            has_rest = true
+        } else {
+            let at = if t.sym(cur) is bandage.lex.MUT | bandage.lex.MOVE { cur + 1 } else { cur }
+            if at < fend && t.is_word(at) {
+                fields.push(t.sym(at))
+                if at + 1 < fend && t.sym(at + 1) == bandage.lex.COLON {
+                    scan_pattern(c, at + 2, fend, item_idx, impl_path, mut p)
+                }
+            }
+        }
+        cur = if fend < close && t.sym(fend) == bandage.lex.COMMA { fend + 1 } else { fend }
+    }
+    if has_rest || fields.len() == 0 || !t.tokens[end.to_u64()].is_upper() { return }
+    let path: Vec<u32> = []
+    if first == end && t.sym(first) == bandage.lex.SELF_TYPE {
+        if impl_path.len() == 0 { return }
+        for sym in impl_path { path.push(sym) }
+    } else {
+        let k = first
+        while k <= end { path.push(t.sym(k)); k += 2 }
+    }
+    p.checks.push(PatternCheck {
+        item: item_idx, line: t.line(first), owner: c.owner(first), path, fields
+    })
+}

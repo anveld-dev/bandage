@@ -45,9 +45,56 @@ pub fn b3(a: bool, mut b: bool) {}
 pub fn b4(a: Option<bool>, b: [bool], c: bool) {}
 pub fn b5(f: |bool, bool| -> bool, b: bool) {}
 pub fn b6(a: Map<bool, bool>, b: (bool, bool), c: other.bool) {}"
-    assert named(.BoolParamFlag, src) == "a1 a2 a3 a4 a5 a6 Pt.a7"
-    assert named(.BoolParamFlag, src, "app_tests.blood") == "a1 a2 a3 a4 a5 a6 Pt.a7"
+    assert named(.BoolParamFlag, src) == "a1 a2 a3 a4 a5 a6 Pt.a7 b2"
+    assert named(.BoolParamFlag, src, "app_tests.blood") == ""
     assert said(.BoolParamFlag, "pub fn a(\n    x: bool, y: bool, z: bool\n) {}")[0].starts_with("2 3 `bool` parameters")
+}
+
+priv fn count_bool_flags(cfg: bandage.config.Config, text: str) -> u64 needs { std.tasks.Tasks } fails { bandage.project.Bad } {
+    let files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"demo\" }\n"),
+        ("src/a.blood", text.clone()),
+    ]
+    let r = provide { bandage.source.Held(files.clone()) } {
+        bandage.check.run(bandage.project.build(bandage.source.of(files), cfg, [.Lint])?)
+    }
+    let n: u64 = 0
+    for f in r.findings { if f.rule is .BoolParamFlag { n += 1 } }
+    n
+}
+
+test "bool-param-flag covers private functions and service/trait operations under lexicon" {
+    let src = "namespace demo
+priv fn p1(a: bool, b: bool) {}
+@export(\"c_f\")
+pub fn exported(a: bool, b: bool) {}
+pub fn intrin(a: bool, b: bool) = @intrinsic(\"x\")
+pub service Svc {
+    fn pub_op(a: bool, b: bool)
+    priv fn priv_op(a: bool, b: bool)
+    fn sym_op(a: bool, b: bool) = \"c_sym\"
+}
+extern service ExtSvc {
+    fn ext_op(a: bool, b: bool)
+}
+priv trait Hidden {
+    fn op(a: bool, b: bool)
+}
+"
+    let base = bandage.config.Config.new()
+    let lex = bandage.config.Config.new()
+    lex.lexicon = true
+    provide { std.tasks.PoolTasks } {
+        // Without lexicon: only Svc.pub_op fires (1).
+        assert count_bool_flags(base, src)? == 1
+        // With lexicon: p1, Svc.pub_op, Svc.priv_op, Hidden.op fire (4). exported, intrin, sym_op, ext_op stay silent.
+        assert count_bool_flags(lex, src)? == 4
+        // Inside blood.* namespace, private bool-param-flag also requires blood_repo.
+        let blood_src = "namespace blood.demo\npriv fn p1(a: bool, b: bool) {}\n"
+        assert count_bool_flags(lex, blood_src)? == 0
+        lex.blood_repo = true
+        assert count_bool_flags(lex, blood_src)? == 1
+    }
 }
 
 test "four texts in a row are found where there is a body" {

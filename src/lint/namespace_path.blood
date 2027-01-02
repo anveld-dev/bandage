@@ -1,0 +1,163 @@
+/// Repository-policy namespace-path rules (opt-in `blood_repo`):
+/// * `MultiNamespaceFile`: production file under `std/`, `pkg/`, `compiler/`, or `apps/` declaring >1 namespace.
+/// * `MixedNamespaceDir`: directory whose production files mix >1 namespace (flagging non-plurality namespaces, or all on a tie).
+namespace bandage.check
+
+priv const DEFAULT_NS: str = "<default>"
+priv const SUMMARY_MAX_NAMES: u64 = 8
+priv const SUMMARY_NAME_MAX_BYTES: u64 = 64
+priv const SUMMARY_MAX_BYTES: u64 = 240
+
+priv struct NsEntry {
+    ns: str
+    line: u32
+}
+
+priv struct FileNs {
+    path: str
+    dir: str
+    entries: Vec<NsEntry>
+}
+
+priv struct DirSummary {
+    count: u64
+    primary: Option<str>
+    preview: str
+}
+
+/// Evaluate `MultiNamespaceFile` and `MixedNamespaceDir` over all eligible workspace files.
+pub fn check_namespace_path(p: bandage.project.Project, mut sink: bandage.finding.Sink) {
+    if !p.config.blood_repo { return }
+    let want_multi = !(p.config.severity_of(.MultiNamespaceFile) is .Off)
+    let want_mixed = !(p.config.severity_of(.MixedNamespaceDir) is .Off)
+    if !want_multi && !want_mixed { return }
+
+    let files: Vec<FileNs> = []
+    for f in p.files {
+        if !is_eligible_file(f) { continue }
+        let default_ns = if f.pkg.to_u64() < p.packages.len() { p.packages[f.pkg.to_u64()].manifest.name } else { "" }
+        let entries = file_namespaces(p.names, f, default_ns)
+        if entries.len() == 0 { continue }
+        files.push(FileNs { path: f.path.clone(), dir: std.path.parent(f.path) ?? "", entries })
+    }
+    if files.len() == 0 { return }
+
+    if want_multi {
+        for f in files {
+            let k = f.entries.len()
+            if k < 2 { continue }
+            let names: Vec<str> = [e.ns.clone() for e in f.entries]
+            let preview = format_summary(names.view_of())
+            let msg = "file declares $k namespaces ($preview); keep one namespace per file"
+            for e in f.entries {
+                emit_lint_hit(mut sink, f.path, .MultiNamespaceFile, e.line, e.ns, msg)
+            }
+        }
+    }
+
+    if want_mixed {
+        let dir_counts: Map<str, Map<str, u64>> = Map.new()
+        for f in files {
+            let counts = dir_counts.remove(f.dir) ?? Map.new()
+            for e in f.entries {
+                let prev = counts.lookup(e.ns) ?? 0u64
+                counts.insert(e.ns.clone(), prev + 1u64)
+            }
+            dir_counts.insert(f.dir.clone(), move counts)
+        }
+
+        let summaries: Map<str, DirSummary> = Map.new()
+        for (dir, counts) in dir_counts.entries() {
+            if counts.len() < 2 { continue }
+            let names: Vec<str> = [k.clone() for k in counts.keys_view()]
+            names.sort()
+            let best_count: u64 = 0
+            let best_name = ""
+            let tied = false
+            for name in names {
+                let c = counts.lookup(name) ?? 0u64
+                if c > best_count {
+                    best_count = c
+                    best_name = name.clone()
+                    tied = false
+                } else if c == best_count {
+                    tied = true
+                }
+            }
+            let primary: Option<str> = if tied { .None } else { .Some(best_name) }
+            let preview = format_summary(names.view_of())
+            summaries.insert(dir.clone(), DirSummary { count: names.len(), primary, preview })
+        }
+
+        for f in files {
+            let .Some(summary) = summaries.lookup(f.dir) else { continue }
+            let msg = "directory `${f.dir}` mixes ${summary.count} namespaces (${summary.preview}); keep one namespace per directory"
+            for e in f.entries {
+                if summary.primary is .Some(primary) && primary == e.ns { continue }
+                emit_lint_hit(mut sink, f.path, .MixedNamespaceDir, e.line, e.ns, msg)
+            }
+        }
+    }
+}
+
+priv fn is_eligible_file(f: bandage.project.File) -> bool {
+    if !(f.role is .Code) || f.in_tests || f.ignore_definitions { return false }
+    let path = f.path
+    if bandage.source.is_test_path(path, true) { return false }
+    if !(path.starts_with("std/") || path.starts_with("pkg/") || path.starts_with("compiler/") || path.starts_with("apps/")) {
+        return false
+    }
+    !path.contains("/std_tests/") && !path.contains("/examples/") && !path.contains("/refusals/")
+}
+
+priv fn file_namespaces(names: bandage.lex.Names, f: bandage.project.File, default_ns: view str) -> Vec<NsEntry> {
+    let by_ns: Map<str, u32> = Map.new()
+    for item in f.parsed.items {
+        if item.kind is .Test { continue }
+        let ns_idx = item.ns.to_u64()
+        let ns = if ns_idx < f.parsed.namespaces.len() && f.parsed.namespaces[ns_idx].len() > 0 {
+            let parts = f.parsed.namespaces[ns_idx].view_of()
+            let b = std.text.Builder.new()
+            for i in 0..parts.len() {
+                if i > 0 { b.push_byte('.') }
+                b.push_str(names.text_of(parts[i]))
+            }
+            b.finish()
+        } else if default_ns.len() > 0 {
+            default_ns.to_owned()
+        } else {
+            DEFAULT_NS.clone()
+        }
+        if by_ns.lookup(ns) is .Some(prev_line) {
+            if item.line < prev_line { by_ns.insert(move ns, item.line) }
+        } else {
+            by_ns.insert(move ns, item.line)
+        }
+    }
+    let keys: Vec<str> = [k.clone() for k in by_ns.keys_view()]
+    keys.sort()
+    [NsEntry { ns: k.clone(), line: by_ns.lookup(k) ?? 1 } for k in keys]
+}
+
+priv fn clip_text(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let cut = std.text.floor_char_boundary(text, max_bytes)
+    "${text[0..cut]}..."
+}
+
+priv fn format_summary(names: [str]) -> str {
+    let total = names.len()
+    let out = ""
+    let shown: u64 = 0
+    for name in names {
+        if shown >= SUMMARY_MAX_NAMES || out.len() >= SUMMARY_MAX_BYTES { break }
+        let piece = clip_text(name, SUMMARY_NAME_MAX_BYTES)
+        let sep_len: u64 = if shown > 0 { 2 } else { 0 }
+        if shown > 0 && out.len() + sep_len + piece.len() > SUMMARY_MAX_BYTES { break }
+        if shown > 0 { out.push(", ") }
+        out.push(piece)
+        shown += 1
+    }
+    if shown < total { out.push(", ... (+${total - shown} more)") }
+    clip_text(out, SUMMARY_MAX_BYTES + 32)
+}
