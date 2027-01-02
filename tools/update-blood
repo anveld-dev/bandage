@@ -6,11 +6,14 @@ usage: tools/update-blood [VERSION]     the newest release if not given
 Runs all that CI does, then holds the new build against the old one and against the compiler, on
 Blood's own source. That last part takes some minutes. Some changes no test here can know of, such
 as syntax or manifests that only the new compiler takes, so read the release notes as well.
+
+Differences from the compiler that are explained already are in tools/known-differences. Only others fail.
 """
 import concurrent.futures, pathlib, re, shutil, subprocess, sys, tempfile
 
 HOME = pathlib.Path(__file__).resolve().parent.parent
 REPO = "https://github.com/anomalyco/blood"
+KNOWN = "tools/known-differences"
 PIN = r'(?m)^    toolchain: "(.*)"$'
 
 def run(*command, cwd=HOME):
@@ -55,16 +58,15 @@ def main():
             # Its manifests pin no version, and the default may be an older one.
             truth = pool.submit(quietly, "env", f"BLOOD_TOOLCHAIN={now}", "blood", "lint", "--dead", cwd=blood)
             # Two compiler runs in one checkout cancel each other, so this one waits for the other.
-            lint = pool.submit(lambda: truth.result() and quietly("env", f"BLOOD_TOOLCHAIN={now}", "tools/oracle", blood, "--lint", "--exact", "--missed"))
+            lint = pool.submit(lambda: truth.result() and quietly("env", f"BLOOD_TOOLCHAIN={now}", "tools/oracle", blood, "--lint", "--known", KNOWN, "--missed"))
             others = [pool.submit(quietly, *c) for c in (["tools/compare", old, "./bandage", blood], ["tools/compare", old, "./bandage", blood, "--random", "100"], ["tools/lexer", blood])]
             results = [f.result() for f in others]
             dead.write_text(truth.result()[1])
-            matches, said = lint.result()
-            results.append((matches, said[:6000]))  # the counts come first, then every difference
+            results.append(lint.result())
         ok, said = quietly("./bandage", blood, "--fail-on", "never")
-        results += [quietly("tools/oracle", blood, "--dead", dead), (ok, "\n".join(said.splitlines()[-3:]))]
+        results += [quietly("tools/oracle", blood, "--dead", dead, "--known", KNOWN), (ok, "\n".join(said.splitlines()[-3:]))]
         for _, said in results: print(said.strip()[-6000:], end="\n\n")
-    if not all(ok for ok, _ in results): sys.exit("Something differs. Find out why before you commit.")
-    print(f"Nothing differs. The numbers for the README are above; read {REPO}/releases/tag/v{now} too.")
+    if not all(ok for ok, _ in results): sys.exit(f"Something differs. Find out why before you commit. Differences from the compiler that are fine go in {KNOWN}.")
+    print(f"Nothing differs beyond {KNOWN}. The numbers for the README are above; read {REPO}/releases/tag/v{now} too.")
 
 main()

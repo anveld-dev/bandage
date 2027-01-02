@@ -46,6 +46,7 @@ For [compiler comparisons](benchmarks.md#check-your-own-project), `tools/oracle`
 accepts saved reports via `--lint-json FILE` or `--dead FILE`. By default, extra
 findings fail the comparison. Use `--check-coverage` to allow extras and catch
 missed or misclassified findings. With `--lint` or `--lint-json`, `--exact` fails on both.
+`--known FILE` fails on both too, except for the differences that FILE lists.
 
 ```sh
 tools/compare OLD NEW WORKSPACE  # compare reports from two builds
@@ -56,7 +57,8 @@ tools/pgo WORKSPACE              # build a binary with a profile from this works
 ## Release
 
 `tools/update-blood` updates the compiler pin, runs the suite, compares both builds on
-Blood's source, and checks dead code and lint there against the compiler.
+Blood's source, and checks dead code and lint there against the compiler. It fails on any
+difference that isn't in [tools/known-differences](../tools/known-differences).
 
 Add notes under `Unreleased` in the [changelog](../CHANGELOG.md), run `tools/release VERSION`,
 then commit and push to `main`. [CI](../.github/workflows/ci.yml) builds the release

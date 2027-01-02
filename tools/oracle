@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare bandage with the compiler on a workspace that `blood check` accepts.
 
-usage: tools/oracle WORKSPACE [--dead FILE | --lint | --lint-json FILE] [--closed-world | --open-world] [--missed] [--check-coverage | --exact]
+usage: tools/oracle WORKSPACE [--dead FILE | --lint | --lint-json FILE] [--closed-world | --open-world] [--missed] [--check-coverage | --exact | --known FILE]
 
 Exit 1 if bandage reports a dead or test-only definition the compiler considers live, or a
 test-only definition as dead. Count matches separately for each verdict. --dead FILE reads a
@@ -13,6 +13,10 @@ It still prints extra findings, so that an independent review can check them.
 With --lint compare the two lint reports by rule, relative path and line, counting repeated
 occurrences. --lint-json FILE uses saved output from blood lint --json. --exact exits 1 on any
 difference there, missing or extra.
+
+--known FILE exits 1 only on differences, missing or extra, that FILE doesn't list, for dead code as well
+as for lint. It prints them as FILE has them, and those that are gone. Lint is counted per file, so one
+difference that takes the place of another in the same file and rule goes unnoticed.
 """
 import argparse, collections, json, os, pathlib, re, subprocess, sys, tempfile
 
@@ -46,6 +50,20 @@ def compiler(text):
         if seen[section] != count:
             sys.exit(f"incomplete compiler report for {section} (expected {count}, read {seen[section]})")
     return found
+
+def unknown(args, mode, found):
+    """What differs beyond what --known lists. Each line of that file is a count and a key of `found`."""
+    known = collections.Counter()
+    for line in pathlib.Path(args.known).read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"): continue
+        count, key = line.split(" ", 1)
+        if key.startswith(mode + " "): known[key] = int(count)
+    new, gone = found - known, known - found
+    for title, rows in (("not in", new), ("gone, but still in", gone)):
+        if rows: print(f"{title} {args.known}: {sum(rows.values())}")
+        for key, count in sorted(rows.items()): print(f"{count} {key}")
+    print(f"{sum((found & known).values())} known {mode} differences")
+    return new
 
 def lint_locations(args, bandage):
     if args.lint_json:
@@ -86,10 +104,18 @@ def lint_locations(args, bandage):
     for rule in sorted(common.keys() | missed.keys() | added.keys()):
         print(f"{rule:34} {common[rule]:8} {missed[rule]:8} {added[rule]:8}")
     print(f"matched {sum(matched.values())} of {sum(expected.values())} by rule, file and line, {sum(extra.values())} additional")
+    differ = (("missed", missing), ("extra", extra))
+    new = None
+    if args.known:
+        found = collections.Counter()
+        for label, rows in differ:
+            for (rule, path, _), count in rows.items(): found[f"lint {label} {rule} {path}"] += count
+        new = unknown(args, "lint", found)
     if args.missed:
-        for label, rows in (("missed", missing), ("extra", extra)):
+        for label, rows in differ:
             for (rule, path, line), count in sorted(rows.items()):
-                print(f"  {label}  {rule}  {path}:{line}  ({count})")
+                if new is None or f"lint {label} {rule} {path}" in new: print(f"  {label}  {rule}  {path}:{line}  ({count})")
+    if args.known: return int(bool(new))
     if args.exact: return int(bool(missing or extra))
     return int(bool(missing if args.check_coverage else extra))
 
@@ -107,6 +133,7 @@ def main():
     strict = ap.add_mutually_exclusive_group()
     strict.add_argument("--check-coverage", action="store_true", help="check for missing or misclassified compiler findings instead of extra reports")
     strict.add_argument("--exact", action="store_true", help="with --lint or --lint-json, check for both missing and extra findings")
+    strict.add_argument("--known", metavar="FILE", help="check for differences that FILE doesn't list, missing or extra")
     args = ap.parse_args()
     if args.exact and not (args.lint or args.lint_json): ap.error("--exact needs --lint or --lint-json")
     bandage = binary()
@@ -132,7 +159,7 @@ def main():
     else: text = subprocess.run(["blood", "lint", "--dead"], cwd=args.workspace, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace").stdout
     truth = compiler(text)
     def key(f): return (f["name"], f["path"])
-    wrong = 0
+    wrong, differ = 0, collections.Counter()
     for rule in DEAD + ["test-only-definition", "unused-export"]:
         ok = truth["dead"] | (set() if rule in DEAD else truth["tests"])
         bad = [f for f in names[rule] if key(f) not in ok]
@@ -140,7 +167,9 @@ def main():
         # An export may be used by what the compiler generates; bandage only claims no code here names it.
         if rule == "unused-export": continue
         wrong += len(bad)
-        for f in bad: print(f"  {f['path']}:{f['line']} {f['name']}")
+        for f in bad:
+            print(f"  {f['path']}:{f['line']} {f['name']}")
+            differ[f"dead-code extra {rule} {f['path']} {f['name']}"] += 1
     print(f"the compiler lists {len(truth['dead'])} dead and {len(truth['tests'])} test-only")
     dead = {key(f) for r in DEAD for f in names[r]} & truth["dead"]
     tests = {key(f) for f in names["test-only-definition"]}
@@ -154,6 +183,10 @@ def main():
             print(f"  missed  {name}  {path}")
         for name, path in sorted(missed_tests):
             print(f"  missed test-only  {name}  {path}")
+    if args.known:
+        for label, rows in (("dead", rest), ("test-only", missed_tests)):
+            for name, path in rows: differ[f"dead-code missed {label} {path} {name}"] += 1
+        return int(bool(unknown(args, "dead-code", differ)))
     if args.check_coverage: return 1 if rest or missed_tests else 0
     return 1 if wrong else 0
 
