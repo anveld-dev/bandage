@@ -13,7 +13,7 @@ A linter for [Blood](https://blood-lang.org), written in Blood.<br>
 Catch bugs, dead code and duplicate functions even when your project won't compile.
 
 [![CI](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml/badge.svg)](https://github.com/anveld-dev/bandage/actions/workflows/ci.yml)
-![Blood 0.0.29](https://img.shields.io/badge/Blood-0.0.29-dc1f3a)
+![Blood 0.0.30](https://img.shields.io/badge/Blood-0.0.30-dc1f3a)
 [![License: MIT](https://img.shields.io/badge/license-MIT-dc1f3a)](LICENSE)
 
 </div>

@@ -37,7 +37,9 @@ def main():
         run("env", f"BLOOD_TOOLCHAIN={was}", "blood", "build", "--release")
         shutil.copy(HOME / "bandage", old)
         run("blood", "toolchain", "install", now)
-        run("blood", "toolchain", "use", now)
+        # Not `blood toolchain use`: the default Blood runs that itself, and an older one may refuse the manifest.
+        manifest = HOME / "package.blood"
+        manifest.write_text(re.sub(PIN, f'    toolchain: "{now}"', manifest.read_text()))
         run("blood", "pkg", "update")
         run("blood", "pkg", "fetch")
         readme = HOME / "README.md"

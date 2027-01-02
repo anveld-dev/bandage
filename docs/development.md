@@ -16,7 +16,7 @@ curl -fsSL https://github.com/anveld-dev/bandage/releases/latest/download/bandag
 ## Build from source
 
 Use the Blood version pinned in [package.blood](../package.blood), Clang 16+ and lld
-(`sudo apt install clang lld` on Ubuntu). Set `BLOOD_CC` to select a different Clang.
+(`sudo apt install clang lld` on Ubuntu). On Arm64 it takes Clang 18+ or Apple Clang 17+. Set `BLOOD_CC` to select a different Clang.
 
 ```sh
 git clone https://github.com/anveld-dev/bandage.git && cd bandage
@@ -26,7 +26,7 @@ blood build --release
 ```
 
 On Windows x86-64 you also need the Visual Studio Build Tools with the C++ workload, and Blood itself from its
-[installer](https://github.com/anomalyco/blood/blob/v0.0.29/docs/windows-bootstrap.md#install-it). The binary is
+[installer](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md#install-it). The binary is
 `bandage.exe`. There is no release build for Windows yet.
 
 ## Test

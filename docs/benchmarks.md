@@ -84,17 +84,18 @@ by `blood lint --dead`, excluding downloaded dependencies in `.blood/pkgs/`.
 
 | Workspace | Dead matched | Test-only matched | Extra dead | Extra test-only |
 | --- | ---: | ---: | ---: | ---: |
+| Blood 0.0.30 | 1,258 / 1,258 | 33,945 / 33,959 | 1 | 8 |
 | Blood 0.0.29 | 1,258 / 1,258 | 33,942 / 33,956 | 1 | 8 |
 | Blood 0.0.28 | 1,314 / 1,314 | 32,750 / 32,750 | 1 | 8 |
 | Blood 0.0.26 | 1,272 / 1,272 | 31,397 / 31,397 | 1 | 8 |
 | Earlier comparison across 68 workspaces | 23,914 / 23,914 | 73,425 / 73,425 | 2 | 20 |
 
-The nine extras are alike on all three versions. No production code uses them. They involve methods named
+The nine extras are alike on all four versions. No production code uses them. They involve methods named
 `is_str`, `disarm` and `wipe` on different types, which `blood lint --dead` doesn't tell apart
 by type. On 0.0.26 and 0.0.28, we gave them distinct names and updated their callers in a temporary copy.
 Blood then reported all nine in the same categories.
 
-Bandage keeps 14 definitions on Blood 0.0.29 that only tests use. Twelve are methods called `len`, which it keeps
+Bandage keeps the same 14 definitions on Blood 0.0.29 and 0.0.30 that only tests use. Twelve are methods called `len`, which it keeps
 because it can't tell the type in one `.len()` call. One is used by such a method, and one is a type whose name
 begins another's.
 The table uses the unmodified releases.
