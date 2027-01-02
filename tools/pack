@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pack the built ./bandage for a release: dist/bandage-TARGET.tar.gz
+# Pack the built ./bandage for a release: dist/bandage-TARGET.tar.gz, or .zip for Windows
 #
 # usage: tools/pack TARGET        such as linux-x86_64
 #
@@ -8,5 +8,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 target=${1:?usage: tools/pack TARGET}
 mkdir -p dist
-tar -czf "dist/bandage-$target.tar.gz" bandage LICENSE README.md
-echo "dist/bandage-$target.tar.gz"
+if [[ "$target" == windows-* ]]; then
+    archive="dist/bandage-$target.zip"
+    python3 -m zipfile -c "$archive" bandage.exe LICENSE README.md
+else
+    archive="dist/bandage-$target.tar.gz"
+    tar -czf "$archive" bandage LICENSE README.md
+fi
+echo "$archive"

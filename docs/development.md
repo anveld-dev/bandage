@@ -6,6 +6,10 @@
 x86-64 with AVX2, Linux Arm64 with Armv8.2-A and dot product, and Apple silicon on
 macOS 15+. Linux needs glibc 2.34 or newer.
 
+The build for Windows x86-64 with AVX2 is experimental. It needs `VCRUNTIME140.dll` from the
+[Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), as Blood itself does, until
+[Blood #1470](https://github.com/anomalyco/blood/issues/1470) is fixed. It is built without a profile.
+
 On Linux x86-64 with AVX2, you can run Bandage straight from your project folder.
 
 ```sh
@@ -27,7 +31,7 @@ blood build --release
 
 On Windows x86-64 you also need the Visual Studio Build Tools with the C++ workload, and Blood itself from its
 [installer](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md#install-it). The binary is
-`bandage.exe`. There is no release build for Windows yet.
+`bandage.exe`.
 
 ## Test
 
@@ -65,6 +69,6 @@ then commit and push to `main`. [CI](../.github/workflows/ci.yml) builds the rel
 binaries and [splits tests](../.github/workflows/tests.yml) across runners on each platform.
 Every runner must discover the same tests and each test must pass once per platform.
 
-The [release workflow](../.github/workflows/release.yml) tags and publishes after all three
-platforms pass. A failed build retries on the next push. Running Release by hand creates
+The [release workflow](../.github/workflows/release.yml) tags and publishes after every
+platform passes. A failed build retries on the next push. Running Release by hand creates
 the same archives without publishing.

@@ -17,7 +17,8 @@
 - `unused-fails` follows a `Result` through functions that pass on failures, such as `std.sync.Shared.with_mutex`,
   and the error of `fail err` where `err` comes from an `Option` or a `Result`.
 - `clone-in-loop` follows functions in other files that return `str`, `Vec`, `Map` or `Set`.
-- Runs on Windows when built from source, thanks to the port by t5k6 (#6).
+- Runs on Windows, thanks to the port by t5k6 (#6). The new download for Windows x86-64 is experimental and
+  needs the Visual C++ runtime, which you have if Blood runs on your machine.
 
 ## 0.3.2 (2026-12-30)
 

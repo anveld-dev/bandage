@@ -29,6 +29,10 @@ bandage          # run all checks
 bandage watch    # see what changed after each save
 ```
 
+Releases after 0.3.2 also have an experimental build for Windows (x86-64). It needs the
+[Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which you already have if Blood runs on
+your machine.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.svg">
   <img src="assets/demo-light.svg" alt="Bandage finds two unused functions, an unused dependency and an import cycle in a shop project.">
